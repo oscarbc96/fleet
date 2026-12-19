@@ -180,7 +180,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(2);
 /// Best effort: fleetd down, slow or hung is ignored. The call runs on a detached thread and is
 /// abandoned after 2 s, so this never depends on the client having its own timeout.
 fn notify(paths: &Paths, event: LockEvent, slot: u32, pid: u32, cmd: &str) {
-    // After one timeout fleetd is known hung: do not pay 2 s again per event.
+    // After one unanswered event fleetd is down or hung: do not pay up to 2 s again per event.
     if UNRESPONSIVE.load(Ordering::SeqCst) {
         return;
     }
@@ -194,12 +194,14 @@ fn notify(paths: &Paths, event: LockEvent, slot: u32, pid: u32, cmd: &str) {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        if let Ok(mut c) = Client::connect(&paths) {
-            let _ = c.call::<_, serde_json::Value>("lock", &params);
-        }
-        let _ = tx.send(());
+        let answered = Client::connect(&paths)
+            .ok()
+            .is_some_and(|mut c| c.call::<_, serde_json::Value>("lock", &params).is_ok());
+        let _ = tx.send(answered);
     });
-    if rx.recv_timeout(RPC_TIMEOUT).is_err() {
+    // The client's own read timeout is also 2 s, so a hung fleetd often reports a failed call
+    // just before `recv_timeout` expires: any notify that did not get an answer counts.
+    if rx.recv_timeout(RPC_TIMEOUT) != Ok(true) {
         UNRESPONSIVE.store(true, Ordering::SeqCst);
     }
 }

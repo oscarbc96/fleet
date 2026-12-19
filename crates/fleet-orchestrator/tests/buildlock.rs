@@ -131,13 +131,8 @@ fn hung_fleetd_does_not_block_lock() {
     let env = TestEnv::new();
     let state = env.temp.path().join("state");
     fs::create_dir_all(&state).unwrap();
+    // never accepts nor replies: connects land in the backlog and every call hangs
     let listener = std::os::unix::net::UnixListener::bind(state.join("fleetd.sock")).unwrap();
-    // accepts and never replies
-    let hold = std::thread::spawn(move || {
-        let conns: Vec<_> = listener.incoming().take(2).collect();
-        std::thread::sleep(Duration::from_secs(8));
-        drop(conns);
-    });
     let start = std::time::Instant::now();
     let out = env
         .fleet(&["lock", "sh", "-c", "exit 5"])
@@ -154,7 +149,16 @@ fn hung_fleetd_does_not_block_lock() {
         took >= Duration::from_secs(2),
         "timeout not exercised: {took:?}"
     );
-    drop(hold);
+    // the acquire event timed out, so the release event must not try (and pay 2 s) again
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_ok(), "acquire never connected");
+    let again = listener.accept();
+    assert!(
+        again
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
+        "release retried a hung fleetd"
+    );
 }
 
 #[test]
