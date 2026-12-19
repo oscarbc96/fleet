@@ -341,6 +341,22 @@ fn non_numeric_pid_is_stale_at_once() {
     assert!(is_stale(&slot, &old_boot()));
 }
 
+/// A winner that just made the slot has created `pid` but not written it yet (bash
+/// `echo $$ > pid` truncates first). A waiter that looks in that instant must see a fresh slot,
+/// not a stale one, or it moves the winner's slot aside and two builds hold it.
+#[test]
+fn fresh_slot_with_empty_pid_is_not_stale() {
+    let t = tempfile::tempdir().unwrap();
+    let slot = t.path().join("buildlock.d");
+    fs::create_dir(&slot).unwrap();
+    fs::write(slot.join("pid"), "").unwrap();
+    assert!(!is_stale(&slot, &old_boot()));
+    assert!(!try_take(&slot, "new", std::process::id(), &old_boot()).unwrap());
+    // with no pid for longer than the grace it is reclaimable, like bash
+    set_age(&slot, 100);
+    assert!(is_stale(&slot, &old_boot()));
+}
+
 #[test]
 fn run_dir_without_files_falls_back_to_fleet_light() {
     use fleet_orchestrator::buildlock::refusal_with;
@@ -367,7 +383,12 @@ fn concurrent_stale_reclaim_gives_one_winner() {
         .map(|_| Guard(Std::new("sleep").arg("30").spawn().unwrap()))
         .collect();
     let pids: Vec<u32> = sleepers.iter().map(|s| s.0.id()).collect();
-    for round in 0..60 {
+    // FLEET_TEST_RECLAIM_ROUNDS raises the rounds for a stress run
+    let rounds = std::env::var("FLEET_TEST_RECLAIM_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(60);
+    for round in 0..rounds {
         let t = tempfile::tempdir().unwrap();
         let slot = t.path().join("buildlock.d");
         assert!(try_take(&slot, "old", dead_pid(), &old_boot()).unwrap());

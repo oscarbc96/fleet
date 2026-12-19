@@ -46,18 +46,27 @@ pub fn is_stale(dir: &Path, clock: &dyn Clock) -> bool {
     };
     let mtime = secs(mtime);
     let before_boot = mtime < clock.boot_time().as_second();
-    match std::fs::read_to_string(dir.join("pid")) {
-        Ok(t) => match t.trim().parse::<u32>() {
+    // An empty pid is a winner between creating the file and writing it (bash `echo $$ > pid`
+    // truncates first): treat it like a missing pid, as bash `lock_stale` does, so a waiter never
+    // judges a fresh slot stale and moves it aside.
+    let pid = std::fs::read_to_string(dir.join("pid"))
+        .ok()
+        .filter(|t| !t.trim().is_empty());
+    match pid {
+        Some(t) => match t.trim().parse::<u32>() {
             Ok(pid) => !pid_alive(pid) || before_boot,
             Err(_) => true,
         },
-        Err(_) => before_boot || clock.now().as_second() - mtime > 60,
+        None => before_boot || clock.now().as_second() - mtime > 60,
     }
 }
 
 fn write_owner(dir: &Path, cmd: &str, pid: u32) -> Result<()> {
     let short: String = cmd.chars().take(120).collect();
-    std::fs::write(dir.join("pid"), pid.to_string()).map_err(|e| io(dir, e))?;
+    // Written aside and renamed in, so `pid` is either absent or complete, never partial.
+    let tmp = dir.join(format!(".pid.{pid}"));
+    std::fs::write(&tmp, pid.to_string()).map_err(|e| io(dir, e))?;
+    std::fs::rename(&tmp, dir.join("pid")).map_err(|e| io(dir, e))?;
     std::fs::write(dir.join("cmd"), short).map_err(|e| io(dir, e))
 }
 
