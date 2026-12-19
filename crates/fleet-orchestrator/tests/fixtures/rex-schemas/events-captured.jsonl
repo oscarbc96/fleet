@@ -1,0 +1,8 @@
+{"type":"session_event","payload":{"session_id":"session:S1","event":{"type":"block_event","payload":{"block_id":"block:B2","creator_name":"com.superlogical.terminal","name":"process_changed","payload":{"generation":2,"foreground":{"pid":47441,"user_id":501,"user":"user","name":"sleep","path":"/scrubbed","invoked_path":"/scrubbed","argv0":"sleep","cwd":"/scrubbed"}}}}}}
+{"type":"session_event","payload":{"session_id":"session:S1","event":{"type":"window_created","payload":{"window_id":"window:W3","label":"pw1"}}}}
+{"type":"session_event","payload":{"session_id":"session:S1","event":{"type":"block_event","payload":{"block_id":"block:B4","creator_name":"com.superlogical.terminal","name":"process_changed","payload":{"generation":1,"foreground":null}}}}}
+{"type":"session_event","payload":{"session_id":"session:S1","event":{"type":"block_event","payload":{"block_id":"block:B4","creator_name":"com.superlogical.terminal","name":"child_exited","payload":{"exit_code":0}}}}}
+{"type":"session_event","payload":{"session_id":"session:S1","event":{"type":"window_closed","payload":{"window_id":"window:W3"}}}}
+{"type":"session_event","payload":{"session_id":"session:S1","event":{"type":"block_closed","payload":{"block_id":"block:B4"}}}}
+{"type":"session_event","payload":{"session_id":"session:S1","event":{"type":"window_label_changed","payload":{"window_id":"window:W5","label":"pw2b"}}}}
+{"type":"session_destroyed","payload":{"session_id":"session:S1"}}

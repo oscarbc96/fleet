@@ -1,0 +1,1552 @@
+//! [`Store`] on Turso (in-process, no sqlite3 binary). One serialized connection for all
+//! reads and writes; every write method runs in one transaction. `backup` uses a second
+//! connection of the same database so `VACUUM INTO` never waits on the writer lock.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use ::turso::{Builder, Connection, Database, Value};
+use async_trait::async_trait;
+use tokio::sync::Mutex;
+
+use super::*;
+use crate::Error;
+use crate::clock::Clock;
+use crate::state::{self, Cause, RunState, WorkerState};
+
+/// Migrations by `PRAGMA user_version`: entry `i` takes the schema from version `i` to `i + 1`.
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema.sql"),
+    include_str!("schema_v2.sql"),
+    include_str!("schema_v3.sql"),
+];
+
+const RUN_COLS: &str = "id, project, ticket, kind, attempt, parent_run, state, exec, runtime, persona, model, effort, \
+cwd, run_dir, rex_session, priority, enqueued_at, waiting_reason, review_sha, verdict, created_at, updated_at, \
+prog_state, prog_kind, prog_msg, prog_at, pr, checks, checks_sha, ci_reruns, fix_rounds, merged_at";
+
+const LAUNCH_COLS: &str = "id, run_id, n, window_id, block_id, started_at, ended_at, verdict, messages, \
+tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, account";
+
+impl From<::turso::Error> for Error {
+    fn from(e: ::turso::Error) -> Self {
+        match e {
+            ::turso::Error::Constraint(m) => Error::Constraint(m),
+            e => Error::Db(e.to_string()),
+        }
+    }
+}
+
+pub struct TursoStore {
+    db: Database,
+    conn: Mutex<Connection>,
+    clock: Arc<dyn Clock>,
+}
+
+struct R(::turso::Row);
+
+impl R {
+    fn v(&self, i: usize) -> Result<Value> {
+        Ok(self.0.get_value(i)?)
+    }
+    fn i(&self, i: usize) -> Result<i64> {
+        match self.v(i)? {
+            Value::Integer(n) => Ok(n),
+            other => Err(Error::Db(format!(
+                "column {i}: expected integer, got {other:?}"
+            ))),
+        }
+    }
+    fn oi(&self, i: usize) -> Result<Option<i64>> {
+        match self.v(i)? {
+            Value::Null => Ok(None),
+            Value::Integer(n) => Ok(Some(n)),
+            other => Err(Error::Db(format!(
+                "column {i}: expected integer, got {other:?}"
+            ))),
+        }
+    }
+    fn s(&self, i: usize) -> Result<String> {
+        self.os(i)?
+            .ok_or_else(|| Error::Db(format!("column {i}: unexpected NULL")))
+    }
+    fn os(&self, i: usize) -> Result<Option<String>> {
+        match self.v(i)? {
+            Value::Null => Ok(None),
+            Value::Text(t) => Ok(Some(t)),
+            other => Err(Error::Db(format!(
+                "column {i}: expected text, got {other:?}"
+            ))),
+        }
+    }
+}
+
+fn bad(what: &str, v: &str) -> Error {
+    Error::Db(format!("unknown {what} `{v}` in database"))
+}
+
+fn exec_str(e: ExecLevel) -> &'static str {
+    match e {
+        ExecLevel::Local => "local",
+        ExecLevel::Light => "light",
+        ExecLevel::Ci => "ci",
+    }
+}
+
+fn parse_exec(s: &str) -> Result<ExecLevel> {
+    Ok(match s {
+        "local" => ExecLevel::Local,
+        "light" => ExecLevel::Light,
+        "ci" => ExecLevel::Ci,
+        _ => return Err(bad("exec level", s)),
+    })
+}
+
+fn parse_kind(s: &str) -> Result<RunKind> {
+    match s {
+        "work" => Ok(RunKind::Work),
+        "review" => Ok(RunKind::Review),
+        _ => Err(bad("run kind", s)),
+    }
+}
+
+fn text(s: &Option<String>) -> Value {
+    s.clone().map_or(Value::Null, Value::Text)
+}
+
+fn int(n: Option<i64>) -> Value {
+    n.map_or(Value::Null, Value::Integer)
+}
+
+fn run_row(r: &R) -> Result<RunRow> {
+    Ok(RunRow {
+        id: r.i(0)?,
+        project: r.s(1)?,
+        ticket: r.s(2)?,
+        kind: parse_kind(&r.s(3)?)?,
+        attempt: u32::try_from(r.i(4)?).map_err(|e| Error::Db(e.to_string()))?,
+        parent_run: r.oi(5)?,
+        state: {
+            let st = r.s(6)?;
+            RunState::parse(&st).ok_or_else(|| bad("run state", &st))?
+        },
+        exec: parse_exec(&r.s(7)?)?,
+        runtime: r.os(8)?,
+        persona: r.os(9)?,
+        model: r.os(10)?,
+        effort: r.os(11)?,
+        cwd: r.os(12)?,
+        run_dir: r.s(13)?,
+        rex_session: r.os(14)?,
+        priority: r.i(15)?,
+        enqueued_at: r.oi(16)?,
+        waiting_reason: r.os(17)?,
+        review_sha: r.os(18)?,
+        verdict: r.os(19)?,
+        created_at: r.oi(20)?,
+        updated_at: r.oi(21)?,
+        prog_state: r.os(22)?,
+        prog_kind: r.os(23)?,
+        prog_msg: r.os(24)?,
+        prog_at: r.oi(25)?,
+        pr: r.oi(26)?.and_then(|n| u64::try_from(n).ok()),
+        checks: r.os(27)?,
+        checks_sha: r.os(28)?,
+        ci_reruns: u32::try_from(r.i(29)?).unwrap_or(0),
+        fix_rounds: u32::try_from(r.i(30)?).unwrap_or(0),
+        merged_at: r.oi(31)?,
+    })
+}
+
+/// The `one_open_run` partial unique index covers (project, ticket, kind); the
+/// `(project, ticket, kind, attempt)` constraint also names `attempt`.
+#[doc(hidden)]
+pub fn is_one_open_run_violation(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    m.contains("unique") && m.contains("kind") && !m.contains("attempt")
+}
+
+fn to_u64(n: i64) -> Result<u64> {
+    u64::try_from(n).map_err(|e| Error::Db(format!("negative token count {n}: {e}")))
+}
+
+fn launch_row(r: &R) -> Result<LaunchRow> {
+    let tokens = match r.oi(9)? {
+        None => None,
+        Some(i) => Some(Tokens {
+            input: to_u64(i)?,
+            output: to_u64(r.oi(10)?.unwrap_or(0))?,
+            cache_read: to_u64(r.oi(11)?.unwrap_or(0))?,
+            cache_write: to_u64(r.oi(12)?.unwrap_or(0))?,
+        }),
+    };
+    Ok(LaunchRow {
+        id: r.s(0)?,
+        run_id: r.i(1)?,
+        n: u32::try_from(r.i(2)?).map_err(|e| Error::Db(e.to_string()))?,
+        window_id: r.os(3)?,
+        block_id: r.os(4)?,
+        started_at: r.oi(5)?,
+        ended_at: r.oi(6)?,
+        verdict: r
+            .os(7)?
+            .map(|v| Verdict::parse(&v).ok_or_else(|| bad("verdict", &v)))
+            .transpose()?,
+        messages: r.oi(8)?.unwrap_or(0),
+        tokens,
+        account: r.os(13)?,
+    })
+}
+
+async fn all(c: &Connection, sql: &str, params: Vec<Value>) -> Result<Vec<R>> {
+    let mut rows = c.query(sql, ::turso::params_from_iter(params)).await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        out.push(R(row));
+    }
+    Ok(out)
+}
+
+async fn one(c: &Connection, sql: &str, params: Vec<Value>) -> Result<Option<R>> {
+    Ok(all(c, sql, params).await?.into_iter().next())
+}
+
+async fn exec(c: &Connection, sql: &str, params: Vec<Value>) -> Result<u64> {
+    Ok(c.execute(sql, ::turso::params_from_iter(params)).await?)
+}
+
+async fn get_run_on(c: &Connection, id: RunId) -> Result<RunRow> {
+    match one(
+        c,
+        &format!("SELECT {RUN_COLS} FROM runs WHERE id = ?1"),
+        vec![Value::Integer(id)],
+    )
+    .await?
+    {
+        Some(r) => run_row(&r),
+        None => Err(Error::NotFound(format!("run {id}"))),
+    }
+}
+
+async fn transition_on(
+    c: &Connection,
+    now: i64,
+    id: RunId,
+    to: RunState,
+    cause: Cause,
+    note: Option<String>,
+    at: Option<i64>,
+) -> Result<RunRow> {
+    let cur = get_run_on(c, id).await?;
+    if cur.state == to && cause == Cause::Worker {
+        return Ok(cur);
+    }
+    state::check(cur.state, to, cause)?;
+    exec(
+        c,
+        "UPDATE runs SET state=?1, updated_at=?2 WHERE id=?3",
+        vec![
+            Value::Text(to.as_str().into()),
+            Value::Integer(now),
+            Value::Integer(id),
+        ],
+    )
+    .await?;
+    insert_event_on(
+        c,
+        now,
+        &NewEvent {
+            project: Some(cur.project.clone()),
+            run_id: Some(id),
+            ticket: Some(cur.ticket.clone()),
+            kind: "state_changed".into(),
+            judgment: false,
+            // `at` is when a replayed worker op logically happened (see `last_change`)
+            payload: Some(match at {
+                Some(at) => serde_json::json!({
+                    "from": cur.state.as_str(), "to": to.as_str(), "cause": cause, "note": note,
+                    "at": at,
+                }),
+                None => serde_json::json!({
+                    "from": cur.state.as_str(), "to": to.as_str(), "cause": cause, "note": note,
+                }),
+            }),
+        },
+    )
+    .await?;
+    get_run_on(c, id).await
+}
+
+/// When the run last changed state, as the worker saw it: the event time, or for a replayed
+/// worker op the instant the op happened (`at`), since replay writes the event later.
+async fn last_change(c: &Connection, run: RunId) -> Result<i64> {
+    let Some(r) = one(
+        c,
+        "SELECT ts, payload FROM events WHERE run_id=?1 AND kind='state_changed' \
+         ORDER BY id DESC LIMIT 1",
+        vec![Value::Integer(run)],
+    )
+    .await?
+    else {
+        return Ok(0);
+    };
+    let ts = r.i(0)?;
+    let at = r
+        .os(1)?
+        .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
+        .and_then(|v| v.get("at").and_then(serde_json::Value::as_i64));
+    Ok(at.unwrap_or(ts))
+}
+
+/// Apply a spooled op inside the caller's transaction. Refusals are decided before
+/// any write, so they leave nothing behind.
+async fn apply_op(c: &Connection, now: i64, op: &SpoolOp, ts: Option<i64>) -> Result<ApplyResult> {
+    use super::gate::report_gate;
+    let refuse = |why: String| Ok(ApplyResult::Refused(why));
+    let (run_dir, launch_id) = match op {
+        SpoolOp::Set(p) => (&p.run_dir, &p.launch_id),
+        SpoolOp::Ask(p) => (&p.run_dir, &p.launch_id),
+        SpoolOp::Report(p) => (&p.run_dir, &p.launch_id),
+    };
+    let Some(l) = one(
+        c,
+        "SELECT run_id, started_at FROM launches WHERE id=?1",
+        vec![Value::Text(launch_id.clone())],
+    )
+    .await?
+    else {
+        return refuse(format!("unknown launch {launch_id}"));
+    };
+    let run_id = l.i(0)?;
+    let started = l.oi(1)?.unwrap_or(0);
+    let cur = get_run_on(c, run_id).await?;
+    if cur.run_dir != *run_dir {
+        return refuse(format!(
+            "run_dir {run_dir} does not belong to launch {launch_id}"
+        ));
+    }
+    let current = one(
+        c,
+        "SELECT id FROM launches WHERE run_id=?1 ORDER BY n DESC LIMIT 1",
+        vec![Value::Integer(run_id)],
+    )
+    .await?
+    .map(|r| r.s(0))
+    .transpose()?
+    .unwrap_or_default();
+    if current != *launch_id {
+        return refuse(format!("stale launch {launch_id}, current {current}"));
+    }
+    // A replayed op older than the run's last state change describes a past the run has left
+    // (a spooled `blocked` the owner already answered): it must not move the run back.
+    // A report adds an event only and carries no state.
+    let at = ts.map(|t| t.min(now));
+    if let Some(t) = at
+        && !matches!(op, SpoolOp::Report(_))
+    {
+        let last = last_change(c, run_id).await?;
+        if t < last {
+            return refuse(format!(
+                "stale op from {t}, the run changed state at {last}"
+            ));
+        }
+    }
+    let ev = |kind: EventKind, detail: &str| {
+        kind.new_event(Some(&cur.project), Some(run_id), Some(&cur.ticket), detail)
+    };
+    let (to, note, question, verdict, wstate) = match op {
+        SpoolOp::Report(_) => {
+            insert_event_on(c, now, &ev(EventKind::Report, "")).await?;
+            return Ok(ApplyResult::Applied);
+        }
+        SpoolOp::Set(p) => (
+            p.state.run_state(),
+            p.note.clone(),
+            None,
+            p.verdict,
+            Some(p.state),
+        ),
+        SpoolOp::Ask(p) => (
+            RunState::Blocked,
+            Some(p.question.clone()),
+            Some(p.question.clone()),
+            None,
+            None,
+        ),
+    };
+    if cur.state != to {
+        if let Err(e) = state::check(cur.state, to, Cause::Worker) {
+            return refuse(e.to_string());
+        }
+        // Verdict rules: reviewers must give one to finish, workers must not.
+        if verdict.is_some() && cur.kind == RunKind::Work {
+            return refuse("a verdict is only valid on a review run".into());
+        }
+        if wstate == Some(WorkerState::Done) && cur.kind == RunKind::Review && verdict.is_none() {
+            return refuse("review runs must give --verdict pass|fail".into());
+        }
+        if cur.kind == RunKind::Review
+            && matches!(verdict, Some(v) if !matches!(v, Verdict::Pass | Verdict::Fail))
+        {
+            return refuse("review runs must give --verdict pass|fail".into());
+        }
+        if matches!(wstate, Some(WorkerState::Review | WorkerState::Done)) {
+            let started =
+                jiff::Timestamp::from_second(started).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+            if let Err(e) = report_gate(Path::new(run_dir), started) {
+                let name = wstate.map_or("", |w| {
+                    if w == WorkerState::Done {
+                        "done"
+                    } else {
+                        "review"
+                    }
+                });
+                return refuse(format!("cannot set {name}: {e}"));
+            }
+        }
+    } else if verdict.is_some() && cur.kind == RunKind::Work {
+        return refuse("a verdict is only valid on a review run".into());
+    }
+    let changed = cur.state != to;
+    // A new question on an already blocked run re-raises BLOCKED without a state change.
+    let new_question = question
+        .as_ref()
+        .filter(|q| cur.waiting_reason.as_deref() != Some(q.as_str()));
+    if let Some(q) = new_question {
+        exec(
+            c,
+            "UPDATE runs SET waiting_reason=?1 WHERE id=?2",
+            vec![Value::Text(q.clone()), Value::Integer(run_id)],
+        )
+        .await?;
+    }
+    // The verdict is written only by a real transition to review or done.
+    if changed
+        && matches!(wstate, Some(WorkerState::Review | WorkerState::Done))
+        && let Some(v) = verdict
+    {
+        exec(
+            c,
+            "UPDATE runs SET verdict=?1 WHERE id=?2",
+            vec![Value::Text(v.as_str().into()), Value::Integer(run_id)],
+        )
+        .await?;
+    }
+    transition_on(c, now, run_id, to, Cause::Worker, note.clone(), at).await?;
+    if to == RunState::Blocked && (changed || new_question.is_some()) {
+        let detail = question.clone().or(note).unwrap_or_default();
+        insert_event_on(c, now, &ev(EventKind::Blocked, &detail)).await?;
+    }
+    Ok(ApplyResult::Applied)
+}
+
+async fn insert_event_on(c: &Connection, ts: i64, e: &NewEvent) -> Result<EventId> {
+    exec(
+        c,
+        "INSERT INTO events(ts, project, run_id, ticket, kind, judgment, payload) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        vec![
+            Value::Integer(ts),
+            text(&e.project),
+            int(e.run_id),
+            text(&e.ticket),
+            Value::Text(e.kind.clone()),
+            Value::Integer(i64::from(e.judgment)),
+            e.payload.as_ref().map_or(Value::Null, |p| Value::Text(p.to_string())),
+        ],
+    )
+    .await?;
+    Ok(c.last_insert_rowid())
+}
+
+/// Commit on success, roll back on error.
+async fn finish<T>(c: &Connection, r: Result<T>) -> Result<T> {
+    match r {
+        Ok(v) => {
+            if let Err(e) = c.execute("COMMIT", ()).await {
+                let _ = c.execute("ROLLBACK", ()).await;
+                return Err(e.into());
+            }
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = c.execute("ROLLBACK", ()).await;
+            Err(e)
+        }
+    }
+}
+
+impl TursoStore {
+    /// Open (creating and migrating when needed) the database at `path`.
+    pub async fn open(path: &Path, clock: Arc<dyn Clock>) -> Result<TursoStore> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Error::Io {
+                path: dir.to_path_buf(),
+                source: e,
+            })?;
+        }
+        let db = Builder::new_local(&path.to_string_lossy())
+            .experimental_vacuum(true)
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        migrate(&conn).await?;
+        Ok(TursoStore {
+            db,
+            conn: Mutex::new(conn),
+            clock,
+        })
+    }
+
+    /// Read-only handle (CLI fallback while the daemon is down, backups). Never migrates.
+    pub async fn open_read_only(path: &Path) -> Result<TursoStore> {
+        let db = Builder::new_local(&path.to_string_lossy())
+            .experimental_vacuum(true)
+            .read_only(true)
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        Ok(TursoStore {
+            db,
+            conn: Mutex::new(conn),
+            clock: Arc::new(crate::clock::SystemClock),
+        })
+    }
+
+    /// An independent connection to the same database. For tests that need to hold a
+    /// transaction open next to the store.
+    #[doc(hidden)]
+    pub fn raw_connection(&self) -> Result<Connection> {
+        Ok(self.db.connect()?)
+    }
+
+    /// Test hook: open a write transaction, insert an event, then never finish.
+    /// Dropping the returned future (timeout or abort) must leave the store usable.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub async fn stall_in_write_tx(&self) -> Result<()> {
+        let c = self.begin().await?;
+        let ev = NewEvent {
+            project: None,
+            run_id: None,
+            ticket: None,
+            kind: "stalled".into(),
+            judgment: false,
+            payload: None,
+        };
+        insert_event_on(&c, self.now(), &ev).await?;
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+
+    fn now(&self) -> i64 {
+        self.clock.now().as_second()
+    }
+
+    /// Lock the connection. A future dropped between BEGIN and COMMIT leaves the
+    /// transaction open, so roll it back before anyone else uses the connection.
+    async fn lock(&self) -> Result<tokio::sync::MutexGuard<'_, Connection>> {
+        let g = self.conn.lock().await;
+        if !g.is_autocommit()? {
+            g.execute("ROLLBACK", ()).await?;
+        }
+        Ok(g)
+    }
+
+    async fn begin(&self) -> Result<tokio::sync::MutexGuard<'_, Connection>> {
+        let g = self.lock().await?;
+        g.execute("BEGIN IMMEDIATE", ()).await?;
+        Ok(g)
+    }
+}
+
+async fn migrate(c: &Connection) -> Result<()> {
+    let version = match one(c, "PRAGMA user_version", vec![]).await? {
+        Some(r) => usize::try_from(r.i(0)?).map_err(|e| Error::Db(e.to_string()))?,
+        None => 0,
+    };
+    if version > MIGRATIONS.len() {
+        return Err(Error::Db(format!(
+            "database schema version {version} is newer than this build ({})",
+            MIGRATIONS.len()
+        )));
+    }
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
+        c.execute("BEGIN IMMEDIATE", ()).await?;
+        let r: Result<()> = async {
+            for stmt in sql.split(";\n").map(str::trim).filter(|s| !s.is_empty()) {
+                c.execute(stmt, ()).await?;
+            }
+            c.execute(&format!("PRAGMA user_version = {}", i + 1), ())
+                .await?;
+            Ok(())
+        }
+        .await;
+        finish(c, r).await?;
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl Store for TursoStore {
+    async fn upsert_project(&self, p: &Project) -> Result<()> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = exec(
+            &c,
+            "INSERT INTO projects(name, root, adopted_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(name) DO UPDATE SET root = excluded.root",
+            vec![
+                Value::Text(p.name.clone()),
+                Value::Text(p.root.to_string_lossy().into_owned()),
+                Value::Integer(now),
+            ],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
+    async fn mark_adopted(&self, project: &str) -> Result<()> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = exec(
+            &c,
+            "UPDATE projects SET adopted_at=?1 WHERE name=?2",
+            vec![Value::Integer(now), Value::Text(project.into())],
+        )
+        .await
+        .and_then(|n| {
+            if n == 0 {
+                Err(Error::NotFound(format!("project {project}")))
+            } else {
+                Ok(())
+            }
+        });
+        finish(&c, r).await
+    }
+
+    async fn insert_run(&self, run: NewRun) -> Result<RunRow> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = async {
+            let kind = run.kind.as_str().to_string();
+            let key = vec![Value::Text(run.project.clone()), Value::Text(run.ticket.clone()), Value::Text(kind.clone())];
+            let open = one(&c, "SELECT id FROM runs WHERE project=?1 AND ticket=?2 AND kind=?3 AND state <> 'closed'", key.clone())
+                .await?;
+            if open.is_some() {
+                return Err(Error::RunExists);
+            }
+            let attempt = match one(&c, "SELECT coalesce(max(attempt), 0) FROM runs WHERE project=?1 AND ticket=?2 AND kind=?3", key).await? {
+                Some(r) => r.i(0)? + 1,
+                None => 1,
+            };
+            let ins = exec(
+                &c,
+                "INSERT INTO runs(project, ticket, kind, attempt, parent_run, state, exec, runtime, persona, model, effort, \
+                 cwd, run_dir, priority, enqueued_at, created_at, updated_at, rex_session, review_sha) \
+                 VALUES (?1,?2,?3,?4,?5,'queued',?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?14,?15,?16)",
+                vec![
+                    Value::Text(run.project.clone()),
+                    Value::Text(run.ticket.clone()),
+                    Value::Text(kind),
+                    Value::Integer(attempt),
+                    int(run.parent_run),
+                    Value::Text(exec_str(run.exec).into()),
+                    text(&run.runtime),
+                    text(&run.persona),
+                    text(&run.model),
+                    text(&run.effort),
+                    text(&run.cwd.as_ref().map(|p| p.to_string_lossy().into_owned())),
+                    Value::Text(run.run_dir.to_string_lossy().into_owned()),
+                    Value::Integer(run.priority),
+                    Value::Integer(now),
+                    text(&run.rex_session),
+                    text(&run.review_sha),
+                ],
+            )
+            .await;
+            match ins {
+                Ok(_) => {}
+                // The partial unique index is the backstop when another process raced us.
+                Err(Error::Constraint(m)) if is_one_open_run_violation(&m) => return Err(Error::RunExists),
+                Err(e) => return Err(e),
+            }
+            let id = c.last_insert_rowid();
+            insert_event_on(
+                &c,
+                now,
+                &NewEvent {
+                    project: Some(run.project.clone()),
+                    run_id: Some(id),
+                    ticket: Some(run.ticket.clone()),
+                    kind: "run_created".into(),
+                    judgment: false,
+                    payload: None,
+                },
+            )
+            .await?;
+            get_run_on(&c, id).await
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn get_run(&self, id: RunId) -> Result<RunRow> {
+        let c = self.lock().await?;
+        get_run_on(&c, id).await
+    }
+
+    async fn find_run(&self, project: &str, ticket: &str, kind: RunKind) -> Result<Option<RunRow>> {
+        let c = self.lock().await?;
+        let row = one(
+            &c,
+            &format!("SELECT {RUN_COLS} FROM runs WHERE project=?1 AND ticket=?2 AND kind=?3 ORDER BY attempt DESC LIMIT 1"),
+            vec![Value::Text(project.into()), Value::Text(ticket.into()), Value::Text(kind.as_str().into())],
+        )
+        .await?;
+        row.map(|r| run_row(&r)).transpose()
+    }
+
+    async fn list_runs(&self, f: RunFilter) -> Result<Vec<RunRow>> {
+        let mut conds = Vec::new();
+        let mut params = Vec::new();
+        let mut add = |col: &str, v: String| {
+            params.push(Value::Text(v));
+            conds.push(format!("{col} = ?{}", params.len()));
+        };
+        if let Some(p) = f.project {
+            add("project", p);
+        }
+        if let Some(t) = f.ticket {
+            add("ticket", t);
+        }
+        if let Some(k) = f.kind {
+            add("kind", k.as_str().into());
+        }
+        if let Some(s) = f.state {
+            add("state", s.as_str().into());
+        }
+        if f.open_only {
+            conds.push("state <> 'closed'".into());
+        }
+        let wher = if conds.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conds.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT {RUN_COLS} FROM runs{wher} ORDER BY priority DESC, enqueued_at ASC, id ASC"
+        );
+        let c = self.lock().await?;
+        all(&c, &sql, params).await?.iter().map(run_row).collect()
+    }
+
+    async fn transition(
+        &self,
+        id: RunId,
+        to: RunState,
+        cause: Cause,
+        note: Option<String>,
+    ) -> Result<RunRow> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = transition_on(&c, now, id, to, cause, note, None).await;
+        finish(&c, r).await
+    }
+
+    async fn claim_queued(&self, id: RunId) -> Result<bool> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = async {
+            let n = exec(
+                &c,
+                "UPDATE runs SET state='spawning', updated_at=?1 WHERE id=?2 AND state='queued'",
+                vec![Value::Integer(now), Value::Integer(id)],
+            )
+            .await?;
+            if n == 0 {
+                return Ok(false);
+            }
+            let cur = get_run_on(&c, id).await?;
+            insert_event_on(
+                &c,
+                now,
+                &NewEvent {
+                    project: Some(cur.project),
+                    run_id: Some(id),
+                    ticket: Some(cur.ticket),
+                    kind: "state_changed".into(),
+                    judgment: false,
+                    payload: Some(serde_json::json!({"from": "queued", "to": "spawning", "cause": Cause::Scheduler, "note": null})),
+                },
+            )
+            .await?;
+            Ok(true)
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn insert_launch(&self, l: NewLaunch) -> Result<LaunchRow> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = async {
+            let n = match one(
+                &c,
+                "SELECT coalesce(max(n), 0) FROM launches WHERE run_id=?1",
+                vec![Value::Integer(l.run_id)],
+            )
+            .await?
+            {
+                Some(r) => r.i(0)? + 1,
+                None => 1,
+            };
+            exec(
+                &c,
+                "INSERT INTO launches(id, run_id, n, started_at, account) VALUES (?1,?2,?3,?4,?5)",
+                vec![
+                    Value::Text(l.id.clone()),
+                    Value::Integer(l.run_id),
+                    Value::Integer(n),
+                    Value::Integer(now),
+                    text(&l.account),
+                ],
+            )
+            .await?;
+            let row = one(
+                &c,
+                &format!("SELECT {LAUNCH_COLS} FROM launches WHERE id=?1"),
+                vec![Value::Text(l.id)],
+            )
+            .await?
+            .ok_or_else(|| Error::Db("launch vanished".into()))?;
+            launch_row(&row)
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn set_launch_rex(
+        &self,
+        id: &str,
+        window_id: Option<&str>,
+        block_id: &str,
+    ) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "UPDATE launches SET window_id=COALESCE(?1, window_id), block_id=?2 WHERE id=?3",
+            vec![
+                window_id.map_or(Value::Null, |w| Value::Text(w.into())),
+                Value::Text(block_id.into()),
+                Value::Text(id.into()),
+            ],
+        )
+        .await
+        .and_then(|n| {
+            if n == 0 {
+                Err(Error::NotFound(format!("launch {id}")))
+            } else {
+                Ok(())
+            }
+        });
+        finish(&c, r).await
+    }
+
+    async fn end_launch(&self, id: &str, verdict: Verdict, tokens: Option<Tokens>) -> Result<()> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let t = |f: fn(&Tokens) -> u64| {
+            tokens.as_ref().map_or(Value::Null, |t| {
+                Value::Integer(i64::try_from(f(t)).unwrap_or(i64::MAX))
+            })
+        };
+        let r = exec(
+            &c,
+            "UPDATE launches SET ended_at=?1, verdict=?2, tokens_in=?3, tokens_out=?4, tokens_cache_read=?5, \
+             tokens_cache_write=?6 WHERE id=?7",
+            vec![
+                Value::Integer(now),
+                Value::Text(verdict.as_str().into()),
+                t(|t| t.input),
+                t(|t| t.output),
+                t(|t| t.cache_read),
+                t(|t| t.cache_write),
+                Value::Text(id.into()),
+            ],
+        )
+        .await
+        .and_then(|n| if n == 0 { Err(Error::NotFound(format!("launch {id}"))) } else { Ok(()) });
+        finish(&c, r).await
+    }
+
+    async fn append_event(&self, e: NewEvent) -> Result<EventId> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = insert_event_on(&c, now, &e).await;
+        finish(&c, r).await
+    }
+
+    async fn events_after(
+        &self,
+        cursor: EventId,
+        f: EventFilter,
+        limit: u32,
+    ) -> Result<Vec<EventRow>> {
+        let mut conds = vec!["id > ?1".to_string()];
+        let mut params = vec![Value::Integer(cursor)];
+        if let Some(p) = f.project {
+            params.push(Value::Text(p));
+            conds.push(format!("project = ?{}", params.len()));
+        }
+        if let Some(r) = f.run_id {
+            params.push(Value::Integer(r));
+            conds.push(format!("run_id = ?{}", params.len()));
+        }
+        if let Some(k) = f.kind {
+            params.push(Value::Text(k));
+            conds.push(format!("kind = ?{}", params.len()));
+        }
+        if f.judgment_only {
+            conds.push("judgment = 1".into());
+        }
+        params.push(Value::Integer(i64::from(limit)));
+        let sql = format!(
+            "SELECT id, ts, project, run_id, ticket, kind, judgment, payload FROM events WHERE {} ORDER BY id ASC LIMIT ?{}",
+            conds.join(" AND "),
+            params.len()
+        );
+        let c = self.lock().await?;
+        all(&c, &sql, params)
+            .await?
+            .iter()
+            .map(|r| {
+                Ok(EventRow {
+                    id: r.i(0)?,
+                    ts: r.oi(1)?.unwrap_or(0),
+                    project: r.os(2)?,
+                    run_id: r.oi(3)?,
+                    ticket: r.os(4)?,
+                    kind: r.s(5)?,
+                    judgment: r.i(6)? != 0,
+                    payload: r
+                        .os(7)?
+                        .map(|p| {
+                            serde_json::from_str(&p)
+                                .map_err(|e| Error::Db(format!("event payload: {e}")))
+                        })
+                        .transpose()?,
+                })
+            })
+            .collect()
+    }
+
+    async fn max_event_id(&self) -> Result<Option<EventId>> {
+        let c = self.lock().await?;
+        match one(&c, "SELECT max(id) FROM events", vec![]).await? {
+            Some(r) => r.oi(0),
+            None => Ok(None),
+        }
+    }
+
+    async fn cursor(&self, consumer: &str) -> Result<EventId> {
+        let c = self.lock().await?;
+        match one(
+            &c,
+            "SELECT cursor FROM consumers WHERE name=?1",
+            vec![Value::Text(consumer.into())],
+        )
+        .await?
+        {
+            Some(r) => r.i(0),
+            None => Ok(0),
+        }
+    }
+
+    async fn set_cursor(&self, consumer: &str, cursor: EventId) -> Result<()> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = exec(
+            &c,
+            "INSERT INTO consumers(name, cursor, seen_at) VALUES (?1,?2,?3) \
+             ON CONFLICT(name) DO UPDATE SET cursor=excluded.cursor, seen_at=excluded.seen_at",
+            vec![
+                Value::Text(consumer.into()),
+                Value::Integer(cursor),
+                Value::Integer(now),
+            ],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
+    async fn insert_outcome(&self, o: Outcome) -> Result<bool> {
+        let c = self.begin().await?;
+        let r = async {
+            if one(&c, "SELECT 1 FROM outcomes WHERE launch_id=?1", vec![Value::Text(o.launch_id.clone())]).await?.is_some() {
+                return Ok(false);
+            }
+            let tokens = o
+                .tokens
+                .as_ref()
+                .map(|t| serde_json::to_string(t).map_err(|e| Error::Db(e.to_string())))
+                .transpose()?;
+            exec(
+                &c,
+                "INSERT INTO outcomes(launch_id, run_id, ts, project, ticket, runtime, persona, model, effort, started, closed, \
+                 duration_s, final_state, verdict, launches, messages, note, tokens) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                vec![
+                    Value::Text(o.launch_id),
+                    Value::Integer(o.run_id),
+                    Value::Integer(o.ts),
+                    Value::Text(o.project),
+                    Value::Text(o.ticket),
+                    text(&o.runtime),
+                    text(&o.persona),
+                    text(&o.model),
+                    text(&o.effort),
+                    Value::Integer(o.started),
+                    Value::Integer(o.closed),
+                    Value::Integer(o.duration_s),
+                    Value::Text(o.final_state),
+                    o.verdict.map_or(Value::Null, |v| Value::Text(v.as_str().into())),
+                    Value::Integer(o.launches),
+                    Value::Integer(o.messages),
+                    text(&o.note),
+                    text(&tokens),
+                ],
+            )
+            .await?;
+            Ok(true)
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn list_outcomes(&self, run: RunId) -> Result<Vec<Outcome>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            "SELECT launch_id, run_id, ts, project, ticket, runtime, persona, model, effort, started, closed, \
+             duration_s, final_state, verdict, launches, messages, note, tokens \
+             FROM outcomes WHERE run_id=?1 ORDER BY ts ASC, launches ASC",
+            vec![Value::Integer(run)],
+        )
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(Outcome {
+                launch_id: r.s(0)?,
+                run_id: r.i(1)?,
+                ts: r.i(2)?,
+                project: r.s(3)?,
+                ticket: r.s(4)?,
+                runtime: r.os(5)?,
+                persona: r.os(6)?,
+                model: r.os(7)?,
+                effort: r.os(8)?,
+                started: r.i(9)?,
+                closed: r.i(10)?,
+                duration_s: r.i(11)?,
+                final_state: r.s(12)?,
+                verdict: r
+                    .os(13)?
+                    .map(|v| Verdict::parse(&v).ok_or_else(|| bad("verdict", &v)))
+                    .transpose()?,
+                launches: r.i(14)?,
+                messages: r.i(15)?,
+                note: r.os(16)?,
+                tokens: r
+                    .os(17)?
+                    .map(|t| serde_json::from_str(&t).map_err(|e| Error::Db(e.to_string())))
+                    .transpose()?,
+            })
+        })
+        .collect()
+    }
+
+    async fn apply_spool_at(
+        &self,
+        uuid: &str,
+        op: SpoolOp,
+        ts: Option<i64>,
+    ) -> Result<ApplyResult> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = async {
+            if let Some(prev) = one(
+                &c,
+                "SELECT result FROM spool_applied WHERE uuid=?1",
+                vec![Value::Text(uuid.into())],
+            )
+            .await?
+            {
+                let stored = prev.os(0)?.unwrap_or_default();
+                return Ok(match stored.strip_prefix("refused:") {
+                    Some(why) => ApplyResult::Refused(why.to_string()),
+                    None => ApplyResult::AlreadyApplied,
+                });
+            }
+            let res = apply_op(&c, now, &op, ts).await?;
+            let stored = match &res {
+                ApplyResult::Refused(why) => format!("refused:{why}"),
+                _ => "applied".to_string(),
+            };
+            exec(
+                &c,
+                "INSERT INTO spool_applied(uuid, applied_at, result) VALUES (?1,?2,?3)",
+                vec![
+                    Value::Text(uuid.into()),
+                    Value::Integer(now),
+                    Value::Text(stored),
+                ],
+            )
+            .await?;
+            Ok(res)
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn was_notified(&self, run: RunId, reason: &str) -> Result<bool> {
+        let c = self.lock().await?;
+        Ok(one(
+            &c,
+            "SELECT 1 FROM notified WHERE run_id=?1 AND reason=?2",
+            vec![Value::Integer(run), Value::Text(reason.into())],
+        )
+        .await?
+        .is_some())
+    }
+
+    async fn notify_once(&self, run: RunId, reason: &str) -> Result<bool> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = async {
+            let key = vec![Value::Integer(run), Value::Text(reason.into())];
+            if one(
+                &c,
+                "SELECT 1 FROM notified WHERE run_id=?1 AND reason=?2",
+                key,
+            )
+            .await?
+            .is_some()
+            {
+                return Ok(false);
+            }
+            exec(
+                &c,
+                "INSERT INTO notified(run_id, reason, ts) VALUES (?1,?2,?3)",
+                vec![
+                    Value::Integer(run),
+                    Value::Text(reason.into()),
+                    Value::Integer(now),
+                ],
+            )
+            .await?;
+            Ok(true)
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn set_program_status(
+        &self,
+        id: RunId,
+        state: Option<&str>,
+        kind: Option<&str>,
+        msg: Option<&str>,
+    ) -> Result<()> {
+        let c = self.begin().await?;
+        // All None clears the status, including the timestamp.
+        let at = if state.is_none() && kind.is_none() && msg.is_none() {
+            Value::Null
+        } else {
+            Value::Integer(self.now())
+        };
+        let o = |v: Option<&str>| v.map_or(Value::Null, |s| Value::Text(s.into()));
+        let r = exec(
+            &c,
+            "UPDATE runs SET prog_state=?1, prog_kind=?2, prog_msg=?3, prog_at=?4 WHERE id=?5",
+            vec![o(state), o(kind), o(msg), at, Value::Integer(id)],
+        )
+        .await
+        .and_then(|n| {
+            if n == 0 {
+                Err(Error::NotFound(format!("run {id}")))
+            } else {
+                Ok(())
+            }
+        });
+        finish(&c, r).await
+    }
+
+    async fn set_waiting_reason(&self, id: RunId, reason: Option<String>) -> Result<()> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = exec(
+            &c,
+            "UPDATE runs SET waiting_reason=?1, updated_at=?2 WHERE id=?3",
+            vec![text(&reason), Value::Integer(now), Value::Integer(id)],
+        )
+        .await
+        .and_then(|n| {
+            if n == 0 {
+                Err(Error::NotFound(format!("run {id}")))
+            } else {
+                Ok(())
+            }
+        });
+        finish(&c, r).await
+    }
+
+    async fn meta_get(&self, key: &str) -> Result<Option<String>> {
+        let c = self.lock().await?;
+        one(
+            &c,
+            "SELECT value FROM meta WHERE key=?1",
+            vec![Value::Text(key.into())],
+        )
+        .await?
+        .map(|r| r.s(0))
+        .transpose()
+    }
+
+    async fn meta_set(&self, key: &str, value: &str) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "INSERT INTO meta(key, value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            vec![Value::Text(key.into()), Value::Text(value.into())],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
+    async fn list_consumers(&self) -> Result<Vec<String>> {
+        let c = self.lock().await?;
+        all(&c, "SELECT name FROM consumers ORDER BY name", vec![])
+            .await?
+            .iter()
+            .map(|r| r.s(0))
+            .collect()
+    }
+
+    async fn run_by_dir(&self, dir: &str) -> Result<Option<RunRow>> {
+        let c = self.lock().await?;
+        let row = one(
+            &c,
+            &format!("SELECT {RUN_COLS} FROM runs WHERE run_dir=?1 ORDER BY attempt DESC, id DESC LIMIT 1"),
+            vec![Value::Text(dir.into())],
+        )
+        .await?;
+        row.map(|r| run_row(&r)).transpose()
+    }
+
+    async fn set_review_sha(&self, id: RunId, sha: Option<&str>) -> Result<()> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = exec(
+            &c,
+            "UPDATE runs SET review_sha=?1, updated_at=?2 WHERE id=?3",
+            vec![
+                sha.map_or(Value::Null, |v| Value::Text(v.into())),
+                Value::Integer(now),
+                Value::Integer(id),
+            ],
+        )
+        .await
+        .and_then(|n| {
+            if n == 0 {
+                Err(Error::NotFound(format!("run {id}")))
+            } else {
+                Ok(())
+            }
+        });
+        finish(&c, r).await
+    }
+
+    async fn set_checks(
+        &self,
+        id: RunId,
+        pr: Option<u64>,
+        state: Option<CheckState>,
+        sha: Option<&str>,
+    ) -> Result<()> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = async {
+            let cur = get_run_on(&c, id).await?;
+            let new_sha = sha.map(str::to_owned).or(cur.checks_sha.clone());
+            // the rerun counter belongs to one sha
+            let reruns = if new_sha == cur.checks_sha {
+                cur.ci_reruns
+            } else {
+                0
+            };
+            exec(
+                &c,
+                "UPDATE runs SET pr=COALESCE(?1, pr), checks=COALESCE(?2, checks), checks_sha=?3, \
+                 ci_reruns=?4, updated_at=?5 WHERE id=?6",
+                vec![
+                    pr.map_or(Value::Null, |n| Value::Integer(n as i64)),
+                    state.map_or(Value::Null, |s| Value::Text(s.as_str().into())),
+                    new_sha.map_or(Value::Null, Value::Text),
+                    Value::Integer(i64::from(reruns)),
+                    Value::Integer(now),
+                    Value::Integer(id),
+                ],
+            )
+            .await
+            .map(|_| ())
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn bump_fix_round(&self, id: RunId) -> Result<u32> {
+        let c = self.begin().await?;
+        let r = async {
+            exec(
+                &c,
+                "UPDATE runs SET fix_rounds=fix_rounds+1 WHERE id=?1",
+                vec![Value::Integer(id)],
+            )
+            .await?;
+            Ok(get_run_on(&c, id).await?.fix_rounds)
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn bump_ci_rerun(&self, id: RunId, sha: &str) -> Result<u32> {
+        let c = self.begin().await?;
+        let r = async {
+            let cur = get_run_on(&c, id).await?;
+            let n = if cur.checks_sha.as_deref() == Some(sha) {
+                cur.ci_reruns + 1
+            } else {
+                1
+            };
+            exec(
+                &c,
+                "UPDATE runs SET ci_reruns=?1, checks_sha=?2 WHERE id=?3",
+                vec![
+                    Value::Integer(i64::from(n)),
+                    Value::Text(sha.into()),
+                    Value::Integer(id),
+                ],
+            )
+            .await?;
+            Ok(n)
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn set_merged_at(&self, id: RunId) -> Result<()> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = exec(
+            &c,
+            "UPDATE runs SET merged_at=?1, updated_at=?1 WHERE id=?2",
+            vec![Value::Integer(now), Value::Integer(id)],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
+    async fn add_review_item(
+        &self,
+        project: &str,
+        run: RunId,
+        reason: &str,
+        text: &str,
+    ) -> Result<i64> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = async {
+            exec(
+                &c,
+                "INSERT INTO review_items(project, run_id, reason, text, created_at) VALUES (?1,?2,?3,?4,?5)",
+                vec![
+                    Value::Text(project.into()),
+                    Value::Integer(run),
+                    Value::Text(reason.into()),
+                    Value::Text(text.into()),
+                    Value::Integer(now),
+                ],
+            )
+            .await?;
+            let row = one(&c, "SELECT MAX(id) FROM review_items", vec![]).await?;
+            row.map_or(Ok(0), |r| r.i(0))
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn list_review_items(&self, project: Option<&str>) -> Result<Vec<ReviewItem>> {
+        let c = self.lock().await?;
+        let rows = all(
+            &c,
+            "SELECT id, project, run_id, reason, text, created_at, done_at FROM review_items \
+             ORDER BY id",
+            vec![],
+        )
+        .await?;
+        let mut out = Vec::new();
+        for r in rows {
+            let item = ReviewItem {
+                id: r.i(0)?,
+                project: r.s(1)?,
+                run_id: r.i(2)?,
+                reason: r.s(3)?,
+                text: r.s(4)?,
+                created_at: r.oi(5)?,
+                done_at: r.oi(6)?,
+            };
+            if project.is_none_or(|p| p == item.project) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn set_run_verdict(&self, id: RunId, verdict: Option<Verdict>) -> Result<()> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = exec(
+            &c,
+            "UPDATE runs SET verdict=?1, updated_at=?2 WHERE id=?3",
+            vec![
+                verdict.map_or(Value::Null, |v| Value::Text(v.as_str().into())),
+                Value::Integer(now),
+                Value::Integer(id),
+            ],
+        )
+        .await
+        .and_then(|n| {
+            if n == 0 {
+                Err(Error::NotFound(format!("run {id}")))
+            } else {
+                Ok(())
+            }
+        });
+        finish(&c, r).await
+    }
+
+    async fn update_run_params(&self, id: RunId, p: RunParams) -> Result<RunRow> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let text = |v: Option<String>| v.map_or(Value::Null, Value::Text);
+        let r = async {
+            let n = exec(
+                &c,
+                "UPDATE runs SET exec=COALESCE(?1, exec), runtime=COALESCE(?2, runtime), \
+                 persona=COALESCE(?3, persona), model=COALESCE(?4, model), \
+                 effort=COALESCE(?5, effort), updated_at=?6 WHERE id=?7",
+                vec![
+                    text(p.exec.map(|e| e.as_str().to_owned())),
+                    text(p.runtime),
+                    text(p.persona),
+                    text(p.model),
+                    text(p.effort),
+                    Value::Integer(now),
+                    Value::Integer(id),
+                ],
+            )
+            .await?;
+            if n == 0 {
+                return Err(Error::NotFound(format!("run {id}")));
+            }
+            get_run_on(&c, id).await
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn list_launches(&self, run: RunId) -> Result<Vec<LaunchRow>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            &format!("SELECT {LAUNCH_COLS} FROM launches WHERE run_id=?1 ORDER BY n ASC"),
+            vec![Value::Integer(run)],
+        )
+        .await?
+        .iter()
+        .map(launch_row)
+        .collect()
+    }
+
+    async fn list_projects(&self) -> Result<Vec<ProjectRow>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            "SELECT name, root, adopted_at FROM projects ORDER BY name",
+            vec![],
+        )
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(ProjectRow {
+                name: r.s(0)?,
+                root: PathBuf::from(r.s(1)?),
+                adopted_at: r.oi(2)?,
+            })
+        })
+        .collect()
+    }
+
+    async fn bump_launch_messages(&self, launch: &str, by: i64) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "UPDATE launches SET messages = coalesce(messages, 0) + ?1 WHERE id=?2",
+            vec![Value::Integer(by), Value::Text(launch.into())],
+        )
+        .await
+        .and_then(|n| {
+            if n == 0 {
+                Err(Error::NotFound(format!("launch {launch}")))
+            } else {
+                Ok(())
+            }
+        });
+        finish(&c, r).await
+    }
+
+    async fn touch_consumer(&self, name: &str, seen_at: i64) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "INSERT INTO consumers(name, cursor, seen_at) VALUES (?1, 0, ?2) \
+             ON CONFLICT(name) DO UPDATE SET seen_at=excluded.seen_at",
+            vec![Value::Text(name.into()), Value::Integer(seen_at)],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
+    async fn latest_launch(&self, run: RunId) -> Result<Option<LaunchRow>> {
+        let c = self.lock().await?;
+        let row = one(
+            &c,
+            &format!("SELECT {LAUNCH_COLS} FROM launches WHERE run_id=?1 ORDER BY n DESC LIMIT 1"),
+            vec![Value::Integer(run)],
+        )
+        .await?;
+        row.map(|r| launch_row(&r)).transpose()
+    }
+
+    async fn backup(&self, dest: &Path) -> Result<()> {
+        let conn = self.db.connect()?;
+        let quoted = dest.to_string_lossy().replace('\'', "''");
+        conn.execute(&format!("VACUUM INTO '{quoted}'"), ()).await?;
+        Ok(())
+    }
+}

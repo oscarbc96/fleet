@@ -1,0 +1,598 @@
+//! Worker guards: 1Password browsing guard and local build/test block, plus the per-run
+//! `guard.json` and `settings.json`. Best effort (it tokenizes command text), not a sandbox.
+//!
+//! Known bypasses, inherited from the bash guard and accepted: `sudo -u me cargo test` (sudo
+//! flags with values), `env -S`, `python -X dev -m pytest` (interpreter flags with values) and
+//! `go -C d test` (go flags with values).
+
+pub mod tokenize;
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::ExecLevel;
+use crate::error::{Error, Result as FleetResult};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuardSpec {
+    pub exec: ExecLevel,
+    #[serde(default)]
+    pub secrets_allow: Vec<String>,
+    #[serde(default)]
+    pub block: Vec<String>,
+}
+
+impl Default for GuardSpec {
+    fn default() -> Self {
+        GuardSpec {
+            exec: ExecLevel::Local,
+            secrets_allow: Vec::new(),
+            block: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Deny {
+    pub reason: String,
+    /// The offending simple command, words joined by spaces.
+    pub segment: String,
+}
+
+/// Refusal text for a blocked local build or test (shared with `fleet lock`).
+pub fn exec_deny_reason(exec: ExecLevel) -> String {
+    format!(
+        "{} worker: no local builds or tests; push and let CI run them",
+        exec.as_str()
+    )
+}
+
+fn op_deny(detail: &str) -> Deny {
+    Deny {
+        reason: format!(
+            "workers may not browse 1Password ({detail}). Use a known op:// reference with op read/op run; ask the manager for anything else."
+        ),
+        segment: String::new(),
+    }
+}
+
+fn is_assign(w: &str) -> bool {
+    match w.find('=') {
+        Some(p) if p > 0 => {
+            let name = &w[..p];
+            let mut ch = name.chars();
+            matches!(ch.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+                && ch.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    }
+}
+
+fn base(w: &str) -> &str {
+    w.rsplit('/').next().unwrap_or(w)
+}
+
+/// Drop wrapper prefixes (`env`, `nice`, `sudo`, `mise x --`, `bunx`, ...) and `VAR=val` prefixes.
+pub fn strip_wrappers(words: &[String]) -> &[String] {
+    let mut w = words;
+    let skip = |w: &[String], n: usize| -> usize { n.min(w.len()) };
+    while !w.is_empty() {
+        match base(&w[0]) {
+            "env" => {
+                w = &w[1..];
+                while let Some(f) = w.first() {
+                    if matches!(f.as_str(), "-C" | "--chdir" | "-u" | "--unset" | "-S") {
+                        w = &w[skip(w, 2)..];
+                    } else if f.starts_with('-') || is_assign(f) {
+                        w = &w[1..];
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            "nice" => {
+                w = &w[1..];
+                match w.first().map(String::as_str) {
+                    Some("-n" | "--adjustment") => w = &w[skip(w, 2)..],
+                    Some(f) if f.starts_with('-') => w = &w[1..],
+                    _ => {}
+                }
+                continue;
+            }
+            "caffeinate" => {
+                w = &w[1..];
+                while let Some(f) = w.first() {
+                    if matches!(f.as_str(), "-t" | "-w") {
+                        w = &w[skip(w, 2)..];
+                    } else if f.starts_with('-') {
+                        w = &w[1..];
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            "mise" if matches!(w.get(1).map(String::as_str), Some("x" | "exec")) => {
+                let rest = &w[2..];
+                if let Some(p) = rest.iter().position(|a| a == "--") {
+                    w = &rest[p + 1..];
+                } else {
+                    let mut r = rest;
+                    while let Some(f) = r.first() {
+                        if f.starts_with('-') || f.contains('@') {
+                            r = &r[1..];
+                        } else {
+                            break;
+                        }
+                    }
+                    w = r;
+                }
+                continue;
+            }
+            "sudo" | "command" | "exec" | "time" | "nohup" | "xargs" | "bunx" | "npx" => {
+                w = &w[1..];
+                continue;
+            }
+            "pnpm" if w.get(1).map(String::as_str) == Some("dlx") => {
+                w = &w[2..];
+                continue;
+            }
+            "uv" if w.get(1).map(String::as_str) == Some("run") => {
+                w = &w[2..];
+                continue;
+            }
+            _ => {}
+        }
+        if is_assign(&w[0]) || w[0].starts_with('-') {
+            w = &w[1..];
+            continue;
+        }
+        break;
+    }
+    w
+}
+
+/// Flags that take a separate value, per program (so the value is not mistaken for a subcommand).
+fn flags_with_value(prog: &str) -> &'static [&'static str] {
+    match prog {
+        "cargo" => &[
+            "--manifest-path",
+            "--config",
+            "-Z",
+            "-C",
+            "--color",
+            "--target-dir",
+            "--message-format",
+            "--target",
+            "--profile",
+            "-j",
+            "--jobs",
+            "-p",
+            "--package",
+            "--features",
+            "-F",
+        ],
+        "npm" | "bun" | "pnpm" | "yarn" | "npx" | "bunx" => &[
+            "--filter",
+            "-F",
+            "--dir",
+            "-C",
+            "--prefix",
+            "--workspace",
+            "--cwd",
+        ],
+        "make" | "just" => &["-C", "-f"],
+        _ => &[],
+    }
+}
+
+fn canon(argv0: &str) -> &str {
+    let b = base(argv0);
+    match b {
+        "python" | "python2" | "python3" => "python",
+        "fleet-next" | "$FLEET_BIN" | "${FLEET_BIN}" => "fleet",
+        _ => b,
+    }
+}
+
+/// Positional arguments of a command (flags and their values skipped, stops at `--`).
+fn positionals<'a>(prog: &str, args: &'a [String]) -> Vec<&'a str> {
+    let with_value = flags_with_value(prog);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a.starts_with('-') || a.starts_with('+') {
+            i += if with_value.contains(&a) { 2 } else { 1 };
+            continue;
+        }
+        out.push(a);
+        i += 1;
+    }
+    out
+}
+
+fn is_pm(p: &str) -> bool {
+    matches!(p, "npm" | "bun" | "pnpm" | "yarn")
+}
+
+fn run_word(a: &str) -> bool {
+    matches!(
+        a,
+        "run" | "run-script" | "rum" | "urn" | "exec" | "dlx" | "x"
+    )
+}
+
+/// Package-manager positionals: leading `run`-style words dropped, `t`/`tst` read as `test`.
+/// Returns the index of each positional in `args` with it.
+fn pm_positionals<'a>(prog: &str, args: &'a [String]) -> Vec<(usize, &'a str)> {
+    let with_value = flags_with_value(prog);
+    let mut out: Vec<(usize, &str)> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a.starts_with('-') || a.starts_with('+') {
+            i += if with_value.contains(&a) { 2 } else { 1 };
+            continue;
+        }
+        if out.is_empty() && run_word(a) {
+            i += 1;
+            continue;
+        }
+        out.push((i, a));
+        i += 1;
+    }
+    if let Some(first) = out.first_mut()
+        && matches!(first.1, "t" | "tst")
+    {
+        first.1 = "test";
+    }
+    out
+}
+
+/// Rule grammar: first word is the program (basename, `python3?` aliased, `fleet-next` is
+/// `fleet`); words starting with `-` must appear literally among the arguments; `...` lets the
+/// remaining positional words appear anywhere; other words are consecutive positionals from the
+/// first positional.
+fn rule_matches(words: &[String], rule: &str) -> bool {
+    let rw: Vec<&str> = rule.split_whitespace().collect();
+    let Some((prog, rest)) = rw.split_first() else {
+        return false;
+    };
+    let cmd = canon(&words[0]);
+    if is_pm(cmd) && cmd != canon(prog) {
+        // `npm exec vitest`, `pnpm vitest`: the tool after the manager is the program.
+        return match pm_positionals(cmd, &words[1..]).first() {
+            Some(&(i, _)) => rule_matches(&words[1 + i..], rule),
+            None => false,
+        };
+    }
+    if cmd != canon(prog) {
+        return false;
+    }
+    let args = &words[1..];
+    let pm = is_pm(cmd);
+    let gap = rest.contains(&"...");
+    let literals: Vec<&str> = rest
+        .iter()
+        .copied()
+        .filter(|r| r.starts_with('-'))
+        .collect();
+    let mut wanted: Vec<&str> = rest
+        .iter()
+        .copied()
+        .filter(|r| *r != "..." && !r.starts_with('-'))
+        .collect();
+    if !literals.iter().all(|l| args.iter().any(|a| a == l)) {
+        return false;
+    }
+    if pm {
+        while wanted.first().is_some_and(|w| run_word(w)) {
+            wanted.remove(0);
+        }
+        if let Some(first) = wanted.first_mut()
+            && matches!(*first, "t" | "tst")
+        {
+            *first = "test";
+        }
+    }
+    if wanted.is_empty() {
+        return true;
+    }
+    let pos: Vec<&str> = if pm {
+        pm_positionals(cmd, args)
+            .into_iter()
+            .map(|(_, a)| a)
+            .collect()
+    } else {
+        positionals(cmd, args)
+    };
+    if gap {
+        pos.windows(wanted.len())
+            .any(|win| win == wanted.as_slice())
+    } else {
+        pos.starts_with(&wanted)
+    }
+}
+
+fn allowed(r: &str, allow: &[String]) -> bool {
+    allow.is_empty()
+        || allow
+            .iter()
+            .any(|p| !p.is_empty() && r.starts_with(p.as_str()))
+}
+
+/// Every `op://` reference in `text`.
+fn refs(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(p) = rest.find("op://") {
+        let tail = &rest[p..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || "\"'`;|&<>()".contains(c))
+            .unwrap_or(tail.len());
+        out.push(&tail[..end]);
+        rest = &tail[end.max(5)..];
+    }
+    out
+}
+
+fn check_refs(text: &str, what: &str, allow: &[String]) -> Result<(), Deny> {
+    for r in refs(text) {
+        if !allowed(r, allow) {
+            return Err(op_deny(&format!(
+                "{what}: reference {r} outside this project's secrets_allow"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_op(
+    w: &[String],
+    text: &str,
+    spec: &GuardSpec,
+    read_file: &dyn Fn(&Path) -> Option<String>,
+) -> Result<(), Deny> {
+    let sub = w.get(1).map(String::as_str).unwrap_or("");
+    let allow = &spec.secrets_allow;
+    match sub {
+        "read" => {
+            if allow.is_empty() {
+                return Ok(());
+            }
+            let found: Vec<&str> = w[2..].iter().flat_map(|a| refs(a)).collect();
+            if found.is_empty() {
+                return Err(op_deny("op read without an op:// reference"));
+            }
+            for r in found {
+                if !allowed(r, allow) {
+                    return Err(op_deny(&format!(
+                        "op read: reference {r} outside this project's secrets_allow"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        "run" | "inject" => {
+            if allow.is_empty() {
+                return Ok(());
+            }
+            check_refs(text, &format!("op {sub}"), allow)?;
+            for (k, a) in w.iter().enumerate().skip(2) {
+                let f = if let Some(v) = a
+                    .strip_prefix("--env-file=")
+                    .or_else(|| a.strip_prefix("--in-file="))
+                {
+                    Some(v)
+                } else if matches!(a.as_str(), "--env-file" | "--in-file" | "-i") {
+                    w.get(k + 1).map(String::as_str)
+                } else {
+                    None
+                };
+                if let Some(content) = f
+                    .filter(|f| !f.is_empty())
+                    .and_then(|f| read_file(Path::new(f)))
+                {
+                    check_refs(&content, &format!("op {sub} file"), allow)?;
+                }
+            }
+            Ok(())
+        }
+        "whoami" | "--version" | "-v" | "--help" | "-h" | "help" | "" => Ok(()),
+        other => Err(op_deny(&format!("op {other}"))),
+    }
+}
+
+fn check_text(
+    text: &str,
+    spec: &GuardSpec,
+    read_file: &dyn Fn(&Path) -> Option<String>,
+    depth: u8,
+) -> Result<(), Deny> {
+    if depth > 8 {
+        return Ok(());
+    }
+    for cmd in tokenize::commands(text) {
+        let w = strip_wrappers(&cmd);
+        if w.is_empty() {
+            continue;
+        }
+        if spec.block.iter().any(|r| rule_matches(w, r)) {
+            return Err(Deny {
+                reason: exec_deny_reason(spec.exec),
+                segment: w.join(" "),
+            });
+        }
+        match base(&w[0]) {
+            "sh" | "bash" | "zsh" | "dash" | "ksh" => {
+                for (k, a) in w.iter().enumerate().skip(1) {
+                    if a.starts_with('-') {
+                        if a.contains('c') {
+                            if let Some(next) = w.get(k + 1).filter(|n| !n.is_empty()) {
+                                check_text(next, spec, read_file, depth + 1)?;
+                            }
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "eval" => check_text(&w[1..].join(" "), spec, read_file, depth + 1)?,
+            "op" => check_op(w, text, spec, read_file).map_err(|mut d| {
+                if d.segment.is_empty() {
+                    d.segment = w.join(" ");
+                }
+                d
+            })?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Check one Bash command line against the guards.
+pub fn check(
+    cmd: &str,
+    spec: &GuardSpec,
+    read_file: &dyn Fn(&Path) -> Option<String>,
+) -> Result<(), Deny> {
+    check_text(cmd, spec, read_file, 0)
+}
+
+const OP_DENY: [&str; 9] = [
+    "item",
+    "vault",
+    "document",
+    "account",
+    "signin",
+    "user",
+    "group",
+    "connect",
+    "service-account",
+];
+
+fn io_err(path: &Path, source: std::io::Error) -> Error {
+    Error::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// Escape `'` for use inside a single-quoted shell string.
+fn sh_quote(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+/// Write `<run_dir>/guard.json` and `<run_dir>/settings.json`.
+pub fn write_run_files(run_dir: &Path, spec: &GuardSpec, fleet_bin: &Path) -> FleetResult<()> {
+    std::fs::create_dir_all(run_dir).map_err(|e| io_err(run_dir, e))?;
+    let deny: Vec<String> = OP_DENY.iter().map(|s| format!("Bash(op {s}:*)")).collect();
+    let command = format!(
+        "'{}' hook guard --run '{}'",
+        sh_quote(&fleet_bin.display().to_string()),
+        sh_quote(&run_dir.display().to_string())
+    );
+    let settings = serde_json::json!({
+        "env": {"FLEET_EXEC": spec.exec.as_str()},
+        "permissions": {"deny": deny},
+        "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]},
+    });
+    let write = |name: &str, v: &serde_json::Value| -> FleetResult<()> {
+        let p = run_dir.join(name);
+        let text = serde_json::to_string_pretty(v).map_err(|e| Error::Other(e.to_string()))?;
+        std::fs::write(&p, text + "\n").map_err(|e| io_err(&p, e))
+    };
+    write(
+        "guard.json",
+        &serde_json::to_value(spec).map_err(|e| Error::Other(e.to_string()))?,
+    )?;
+    write("settings.json", &settings)
+}
+
+thread_local! {
+    static FALLBACK_WARNING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Load `<run_dir>/guard.json`. A missing or unreadable file must not open the guard: fall back to
+/// the exec level in `FLEET_EXEC` (set by `settings.json`, else the default config level) with the
+/// compiled-in block lists, and warn on stderr.
+pub fn load(run_dir: &Path) -> GuardSpec {
+    load_with(run_dir, std::env::var("FLEET_EXEC").ok().as_deref())
+}
+
+pub fn load_with(run_dir: &Path, env_exec: Option<&str>) -> GuardSpec {
+    let path = run_dir.join("guard.json");
+    if let Some(spec) = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+    {
+        return spec;
+    }
+    let cfg = crate::config::embedded_default().ok();
+    let exec = match env_exec {
+        Some("local") => ExecLevel::Local,
+        Some("light") => ExecLevel::Light,
+        Some("ci") => ExecLevel::Ci,
+        _ => cfg.as_ref().map_or(ExecLevel::Light, |c| c.exec),
+    };
+    let block = cfg
+        .and_then(|c| c.guards.exec.get(&exec).map(|g| g.block.clone()))
+        .unwrap_or_default();
+    FALLBACK_WARNING.with(|w| {
+        *w.borrow_mut() = Some(format!(
+            "fleet-guard: warning: {} missing or unreadable, using exec level {} with built-in lists",
+            path.display(),
+            exec.as_str()
+        ));
+    });
+    GuardSpec {
+        exec,
+        secrets_allow: Vec::new(),
+        block,
+    }
+}
+
+/// Entry point for `hook guard --run DIR`: returns the process exit code.
+pub fn hook(run_dir: &Path, stdin: &str) -> i32 {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(stdin) else {
+        return 0;
+    };
+    if v["tool_name"].as_str() != Some("Bash") {
+        return 0;
+    }
+    let Some(cmd) = v["tool_input"]["command"]
+        .as_str()
+        .filter(|c| !c.is_empty())
+    else {
+        return 0;
+    };
+    let spec = load(run_dir);
+    let result = check(cmd, &spec, &|p| std::fs::read_to_string(p).ok());
+    // The one-line fallback warning goes after any deny line, which stays first on stderr.
+    let warn = || {
+        if let Some(w) = FALLBACK_WARNING.with(|w| w.borrow_mut().take()) {
+            eprintln!("{w}");
+        }
+    };
+    match result {
+        Ok(()) => {
+            warn();
+            0
+        }
+        Err(d) => {
+            eprintln!("fleet-guard: blocked '{}': {}", d.segment, d.reason);
+            warn();
+            2
+        }
+    }
+}

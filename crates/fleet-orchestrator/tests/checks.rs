@@ -1,0 +1,701 @@
+mod fake_store;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fake_store::RecordingNotifier;
+use fleet_orchestrator::checks::{self, Checker};
+use fleet_orchestrator::clock::FakeClock;
+use fleet_orchestrator::config::{self, Config, Merge};
+use fleet_orchestrator::events::format_line;
+use fleet_orchestrator::forge::{CheckRun, CheckState, FakeForge, PrInfo, RepoRef, summarize};
+use fleet_orchestrator::paths::{Paths, RunKind};
+use fleet_orchestrator::project::Project;
+use fleet_orchestrator::protocol::{SetParams, SpawnParams};
+use fleet_orchestrator::review;
+use fleet_orchestrator::rex::RexCli;
+use fleet_orchestrator::spawn::{self, SpawnCtx};
+use fleet_orchestrator::state::{RunState, WorkerState};
+use fleet_orchestrator::store::{ApplyResult, RunFilter, RunId, RunRow, SpoolOp, Store, Verdict};
+use tempfile::TempDir;
+
+const REPORT: &str = "Result: ok\n- `cargo test` -> pass\n";
+
+struct Fx {
+    dir: TempDir,
+    ctx: SpawnCtx,
+    store: Arc<fleet_orchestrator::store::turso::TursoStore>,
+    project: Project,
+    cfg: Config,
+    clock: Arc<FakeClock>,
+    notifier: Arc<RecordingNotifier>,
+    forge: FakeForge,
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn cr(id: u64, name: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
+    CheckRun {
+        id,
+        name: name.into(),
+        state: CheckRun::classify(status, conclusion),
+        conclusion: conclusion.map(str::to_owned),
+        job_id: Some(id),
+        workflow_run_id: Some(1000 + id),
+    }
+}
+
+impl Fx {
+    async fn new() -> Fx {
+        Fx::with("git@github.com:demo/side.git", |_| {}).await
+    }
+
+    async fn with(origin: &str, edit: impl FnOnce(&mut Config)) -> Fx {
+        let dir = TempDir::new().unwrap();
+        let t = dir.path();
+        let root = t.join("demo");
+        fs::create_dir_all(root.join(".fleet/tickets")).unwrap();
+        fs::write(
+            root.join(".fleet/tickets/T-1.md"),
+            "---\nid: T-1\ntitle: Fix the thing\nstate: ready\n---\n\nDo it.\n",
+        )
+        .unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        fs::write(root.join("f.txt"), "x\n").unwrap();
+        git(&root, &["add", "f.txt"]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        git(&root, &["checkout", "-q", "-b", "fleet/T-1"]);
+        git(&root, &["remote", "add", "origin", origin]);
+        let rexdir = t.join("rex");
+        fs::create_dir_all(&rexdir).unwrap();
+        let state = t.join("state");
+        let state_s = state.display().to_string();
+        let paths = Paths::from_lookup(|k| match k {
+            "HOME" => Some(t.join("home").display().to_string()),
+            "FLEET_STATE_DIR" => Some(state_s.clone()),
+            "FLEET_BIN" => Some(t.join("bin/fleet-next").display().to_string()),
+            _ => None,
+        });
+        let mut cfg = config::embedded_default().unwrap();
+        edit(&mut cfg);
+        let cfg2 = cfg.clone();
+        let term =
+            RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
+                .with_env("FAKE_REX_DIR", &rexdir);
+        let clock: Arc<FakeClock> =
+            Arc::new(FakeClock::new("2020-01-01T00:00:00Z".parse().unwrap()));
+        let store = fake_store::open(&state, clock.clone()).await;
+        let notifier = Arc::new(RecordingNotifier::default());
+        let ctx = SpawnCtx {
+            store: store.clone(),
+            term: Arc::new(term),
+            notifier: notifier.clone(),
+            clock: clock.clone(),
+            paths,
+            cfg_for: Arc::new(move |_| cfg2.clone()),
+            hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
+            trust_poll: Duration::from_millis(1),
+        };
+        Fx {
+            dir,
+            ctx,
+            store,
+            project: Project {
+                name: "demo".into(),
+                root,
+            },
+            cfg,
+            clock,
+            notifier,
+            forge: FakeForge::new(),
+        }
+    }
+
+    fn rex(&self) -> PathBuf {
+        self.dir.path().join("rex")
+    }
+
+    fn windows(&self) -> usize {
+        fs::read_to_string(self.rex().join("calls.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("window new"))
+            .count()
+    }
+
+    fn sent(&self) -> String {
+        fs::read_to_string(self.rex().join("sent.log")).unwrap_or_default()
+    }
+
+    fn head(&self) -> String {
+        git(&self.project.root, &["rev-parse", "HEAD"])
+    }
+
+    fn pr(&self, sha: &str) {
+        self.forge.set_pr(Some(PrInfo {
+            number: 7,
+            head_sha: sha.into(),
+            base: "main".into(),
+            merged: false,
+            open: true,
+        }));
+    }
+
+    async fn start(&self, id: RunId) -> RunRow {
+        if let Some(t) = spawn::start(&self.ctx, id).await.unwrap() {
+            t.await.unwrap();
+        }
+        self.store.get_run(id).await.unwrap()
+    }
+
+    async fn work(&self) -> RunRow {
+        let p = SpawnParams {
+            project_root: self.project.root.display().to_string(),
+            ticket: "T-1".into(),
+            runtime: None,
+            persona: None,
+            model: None,
+            effort: None,
+            exec: None,
+            brief_path: None,
+            goal: None,
+            worktree: None,
+            cwd: Some(self.project.root.display().to_string()),
+            rex_session: Some("S-test".into()),
+            force: false,
+        };
+        let run = spawn::prepare_run(&self.ctx, &self.project, &self.cfg, &p)
+            .await
+            .unwrap();
+        self.start(run.id).await
+    }
+
+    async fn set(&self, run: &RunRow, state: WorkerState) {
+        let rd = PathBuf::from(&run.run_dir);
+        fs::write(rd.join("report.md"), REPORT).unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(rd.join("meta.json")).unwrap()).unwrap();
+        let p = SetParams {
+            run_dir: run.run_dir.clone(),
+            launch_id: meta["launch_id"].as_str().unwrap().into(),
+            state,
+            note: Some("x".into()),
+            verdict: None,
+            entry: uuid::Uuid::new_v4().to_string(),
+        };
+        let was = self.store.get_run(run.id).await.unwrap().state;
+        let r = self
+            .store
+            .apply_spool_once(&p.entry, SpoolOp::Set(p.clone()))
+            .await
+            .unwrap();
+        assert_eq!(r, ApplyResult::Applied);
+        review::after_set(&self.ctx, &self.cfg, &p, was)
+            .await
+            .unwrap();
+    }
+
+    async fn tick(&self) -> checks::TickReport {
+        checks::tick(&self.ctx, &self.forge).await.unwrap()
+    }
+
+    async fn run(&self, id: RunId) -> RunRow {
+        self.store.get_run(id).await.unwrap()
+    }
+
+    async fn events(&self, kind: &str) -> Vec<String> {
+        fake_store::all_events(&self.store)
+            .await
+            .iter()
+            .filter(|e| e.kind == kind)
+            .map(format_line)
+            .collect()
+    }
+
+    async fn n_events(&self) -> usize {
+        fake_store::all_events(&self.store).await.len()
+    }
+
+    /// A passed review of the current HEAD.
+    async fn passed(&self, run: &RunRow) {
+        self.store
+            .set_run_verdict(run.id, Some(Verdict::Pass))
+            .await
+            .unwrap();
+        self.store
+            .set_review_sha(run.id, Some(&self.head()))
+            .await
+            .unwrap();
+    }
+
+    async fn review_runs(&self) -> Vec<RunRow> {
+        self.store
+            .list_runs(RunFilter {
+                kind: Some(RunKind::Review),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+    }
+}
+
+fn names(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn summarize_table() {
+    use CheckState::*;
+    let ok = cr(1, "build", "completed", Some("success"));
+    let neutral = cr(2, "lint", "completed", Some("neutral"));
+    let skipped = cr(3, "docs", "completed", Some("skipped"));
+    let red = cr(4, "test", "completed", Some("failure"));
+    let action = cr(5, "gate", "completed", Some("action_required"));
+    let pend = cr(6, "slow", "in_progress", None);
+    let null = cr(7, "queued", "completed", None);
+    let timed = cr(8, "tm", "completed", Some("timed_out"));
+    let canc = cr(9, "cn", "completed", Some("cancelled"));
+    let none: Vec<String> = vec![];
+    assert_eq!(
+        summarize(&[ok.clone(), neutral, skipped], None, &none),
+        Green
+    );
+    assert_eq!(summarize(&[ok.clone(), red.clone()], None, &none), Red);
+    assert_eq!(summarize(&[ok.clone(), action], None, &none), Red);
+    assert_eq!(summarize(&[ok.clone(), pend.clone()], None, &none), Pending);
+    assert_eq!(summarize(&[ok.clone(), null], None, &none), Pending);
+    // red beats pending
+    assert_eq!(summarize(&[red.clone(), pend], None, &none), Red);
+    // infrastructure failures: cancelled summary
+    assert_eq!(
+        summarize(&[ok.clone(), timed.clone()], None, &none),
+        Cancelled
+    );
+    assert_eq!(summarize(&[canc, timed], None, &none), Cancelled);
+    // no checks yet is pending
+    assert_eq!(summarize(&[], None, &none), Pending);
+    // required Some: extra red optional check does not count, None counts it
+    let req = names(&["build"]);
+    assert_eq!(
+        summarize(&[ok.clone(), red.clone()], Some(&req), &none),
+        Green
+    );
+    assert_eq!(summarize(&[ok.clone(), red.clone()], None, &none), Red);
+    // a required name with no run yet is pending
+    assert_eq!(
+        summarize(std::slice::from_ref(&red), Some(&req), &none),
+        Pending
+    );
+    // ignored red check
+    assert_eq!(
+        summarize(&[ok.clone(), red.clone()], None, &names(&["test"])),
+        Green
+    );
+    // protection with an empty required list says nothing: every check counts
+    assert_eq!(summarize(&[], Some(&[]), &none), Pending);
+    assert_eq!(summarize(&[ok.clone(), red.clone()], Some(&[]), &none), Red);
+    // a required check is never ignored
+    assert_eq!(
+        summarize(&[red], Some(&names(&["test"])), &names(&["test"])),
+        Red
+    );
+}
+
+#[test]
+fn repo_ref_from_remote() {
+    let r = RepoRef::from_remote("git@github.com:demo/side.git").unwrap();
+    assert_eq!((r.owner.as_str(), r.name.as_str()), ("demo", "side"));
+    assert!(RepoRef::from_remote("https://github.com/demo/side").is_some());
+    assert!(RepoRef::from_remote("https://example.com/demo/side.git").is_none());
+}
+
+#[tokio::test]
+async fn non_github_remote_not_watched() {
+    let fx = Fx::with("https://example.com/demo/side.git", |_| {}).await;
+    fx.work().await;
+    fx.pr("abc");
+    let rep = fx.tick().await;
+    assert_eq!(rep.watched, 0);
+    assert!(fx.forge.calls().is_empty());
+}
+
+#[tokio::test]
+async fn red_infra_reruns_once() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(11, "build", "completed", Some("timed_out"))]);
+    let rep = fx.tick().await;
+    assert_eq!(rep.reruns, 1);
+    assert_eq!(fx.forge.count("rerun_failed"), 1);
+    assert_eq!(fx.events("CI_RERUN").await.len(), 1);
+    assert_eq!(fx.run(work.id).await.fix_rounds, 0);
+    // still timed out on the same sha: no second rerun, a fix round starts
+    let rep = fx.tick().await;
+    assert_eq!((rep.reruns, rep.fixes), (0, 1));
+    assert_eq!(fx.forge.count("rerun_failed"), 1);
+    assert_eq!(fx.run(work.id).await.fix_rounds, 1);
+}
+
+#[tokio::test]
+async fn red_running_says_with_log() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_log(12, "error[E0308]: mismatched types\n");
+    let rep = fx.tick().await;
+    assert_eq!(rep.fixes, 1);
+    let md = fs::read_to_string(PathBuf::from(&work.run_dir).join("ci-failure.md")).unwrap();
+    assert!(md.contains("# test"), "{md}");
+    assert!(md.contains("error[E0308]: mismatched types"), "{md}");
+    assert!(fx.sent().contains("ci-failure.md"), "{}", fx.sent());
+    let run = fx.run(work.id).await;
+    assert_eq!(run.fix_rounds, 1);
+    assert_eq!(run.checks.as_deref(), Some("red"));
+    assert_eq!(run.pr, Some(7));
+    assert_eq!(fx.events("CI_FIX").await.len(), 1);
+    assert_eq!(fx.events("CI_RED").await.len(), 1);
+    // the same sha again: no second round, no second CI_RED
+    fx.tick().await;
+    assert_eq!(fx.run(work.id).await.fix_rounds, 1);
+    assert_eq!(fx.events("CI_RED").await.len(), 1);
+    // the tab label carries the suffix
+    let label = fs::read_to_string(fx.rex().join("labels/w1")).unwrap();
+    assert!(label.ends_with(" ci:red"), "{label}");
+}
+
+#[tokio::test]
+async fn red_in_review_relaunches() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review).await;
+    let rv = fx.review_runs().await[0].clone();
+    fx.start(rv.id).await;
+    assert_eq!(fx.windows(), 2);
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_log(12, "boom");
+    fx.tick().await;
+    let rv = fx.run(rv.id).await;
+    assert_eq!(rv.state, RunState::Closed);
+    assert_eq!(rv.verdict.as_deref(), Some("abandoned"));
+    assert_eq!(fx.run(work.id).await.state, RunState::Running);
+    assert_eq!(fx.windows(), 3);
+    // the relaunch moved the inbox into the new launch's `inbox.now.md`
+    let now = fs::read_to_string(PathBuf::from(&work.run_dir).join("inbox.now.md")).unwrap();
+    assert!(now.contains("ci-failure.md"), "{now}");
+}
+
+#[tokio::test]
+async fn fix_cap_raises_needs_owner_once() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    for sha in ["s1", "s2", "s3"] {
+        fx.pr(sha);
+        fx.tick().await;
+    }
+    assert_eq!(fx.run(work.id).await.fix_rounds, 3);
+    fx.pr("s4");
+    fx.tick().await;
+    fx.tick().await;
+    fx.pr("s5");
+    fx.tick().await;
+    assert_eq!(fx.run(work.id).await.fix_rounds, 3);
+    let ev = fx.events("NEEDS_OWNER").await;
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert!(ev[0].contains("CI red after 3 fix rounds: test"), "{ev:?}");
+    assert_eq!(fx.notifier.0.lock().unwrap().len(), 1);
+    assert_eq!(fx.events("CI_FIX").await.len(), 3);
+}
+
+#[tokio::test]
+async fn log_is_redacted() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.pr(&fx.head());
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge
+        .set_log(12, &format!("pushing with {token} failed"));
+    fx.tick().await;
+    let md = fs::read_to_string(PathBuf::from(&work.run_dir).join("ci-failure.md")).unwrap();
+    assert!(!md.contains(&token), "{md}");
+    assert!(md.contains("pushing with"), "{md}");
+}
+
+#[tokio::test]
+async fn green_pass_never_merge_adds_review_item() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review).await;
+    fx.passed(&work).await;
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(1, "build", "completed", Some("success"))]);
+    fx.tick().await;
+    fx.tick().await;
+    let items = fx.store.list_review_items(None).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text, "ready to merge: PR #7");
+    assert_eq!(fx.forge.count("merge"), 0);
+    assert_eq!(fx.run(work.id).await.state, RunState::Review);
+    assert_eq!(fx.events("CI_GREEN").await.len(), 1);
+}
+
+#[tokio::test]
+async fn green_pass_on_green_merges() {
+    let fx = Fx::with("git@github.com:demo/side.git", |c| c.merge = Merge::OnGreen).await;
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review).await;
+    fx.passed(&work).await;
+    let head = fx.head();
+    fx.pr(&head);
+    fx.forge
+        .set_checks(vec![cr(1, "build", "completed", Some("success"))]);
+    let rep = fx.tick().await;
+    assert_eq!(rep.merged, 1);
+    assert_eq!(
+        fx.forge
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("merge"))
+            .count(),
+        1
+    );
+    assert!(
+        fx.forge
+            .calls()
+            .contains(&format!("merge demo/side 7 {head}")),
+        "{:?}",
+        fx.forge.calls()
+    );
+    assert_eq!(fx.events("MERGED").await.len(), 1);
+    let run = fx.run(work.id).await;
+    assert_eq!(run.state, RunState::Closed);
+    assert_eq!(run.verdict.as_deref(), Some("pass"));
+    assert!(run.merged_at.is_some());
+    // a closed run is not watched again
+    fx.tick().await;
+    assert_eq!(fx.forge.count("merge"), 1);
+}
+
+#[tokio::test]
+async fn running_run_with_stale_pass_is_left_alone() {
+    let fx = Fx::with("git@github.com:demo/side.git", |c| c.merge = Merge::OnGreen).await;
+    let work = fx.work().await;
+    fx.passed(&work).await;
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(1, "build", "completed", Some("success"))]);
+    fx.tick().await;
+    assert_eq!(fx.forge.count("merge"), 0);
+    assert!(fx.store.list_review_items(None).await.unwrap().is_empty());
+    assert_eq!(fx.run(work.id).await.state, RunState::Running);
+}
+
+#[tokio::test]
+async fn no_merge_on_pending_or_stale_verdict() {
+    let fx = Fx::with("git@github.com:demo/side.git", |c| c.merge = Merge::OnGreen).await;
+    let work = fx.work().await;
+    fx.passed(&work).await;
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(1, "build", "in_progress", None)]);
+    fx.tick().await;
+    assert_eq!(fx.forge.count("merge"), 0);
+    // green, but the verdict covers another sha
+    fx.store
+        .set_review_sha(work.id, Some("0000000"))
+        .await
+        .unwrap();
+    fx.forge
+        .set_checks(vec![cr(1, "build", "completed", Some("success"))]);
+    fx.tick().await;
+    assert_eq!(fx.forge.count("merge"), 0);
+    // green, right sha, but no pass verdict
+    fx.store
+        .set_review_sha(work.id, Some(&fx.head()))
+        .await
+        .unwrap();
+    fx.store.set_run_verdict(work.id, None).await.unwrap();
+    fx.tick().await;
+    assert_eq!(fx.forge.count("merge"), 0);
+    assert_eq!(fx.run(work.id).await.state, RunState::Running);
+}
+
+#[tokio::test]
+async fn forge_error_changes_nothing() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_failing(true);
+    let before = fx.n_events().await;
+    let rep = fx.tick().await;
+    assert_eq!(rep.fixes, 0);
+    let run = fx.run(work.id).await;
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!((run.fix_rounds, run.ci_reruns), (0, 0));
+    assert_eq!(run.checks, None);
+    assert_eq!(fx.n_events().await, before);
+    assert!(fx.sent().is_empty());
+}
+
+fn commit_lines(fx: &Fx, n: usize) {
+    let body: String = (0..n).map(|i| format!("line {i}\n")).collect();
+    fs::write(fx.project.root.join("fix.txt"), body).unwrap();
+    git(&fx.project.root, &["add", "fix.txt"]);
+    git(&fx.project.root, &["commit", "-q", "-m", "fix"]);
+}
+
+#[tokio::test]
+async fn carry_over_small_fix() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.passed(&work).await;
+    review::mark_ci_fix(&fx.ctx, work.id).await.unwrap();
+    commit_lines(&fx, 5);
+    git(
+        &fx.project.root,
+        &["update-ref", "refs/remotes/origin/fleet/T-1", "HEAD"],
+    );
+    fx.set(&work, WorkerState::Review).await;
+    assert!(fx.review_runs().await.is_empty());
+    assert_eq!(fx.windows(), 1);
+    let ev = fx.events("REVIEW_DONE").await;
+    assert!(
+        ev.iter()
+            .any(|l| l.starts_with("REVIEW_DONE T-1 pass carried over (5 lines)")),
+        "{ev:?}"
+    );
+    let run = fx.run(work.id).await;
+    assert_eq!(run.verdict.as_deref(), Some("pass"));
+    assert_eq!(run.review_sha.as_deref(), Some(fx.head().as_str()));
+}
+
+#[tokio::test]
+async fn carry_over_large_fix_spawns_reviewer() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.passed(&work).await;
+    review::mark_ci_fix(&fx.ctx, work.id).await.unwrap();
+    commit_lines(&fx, 30);
+    git(
+        &fx.project.root,
+        &["update-ref", "refs/remotes/origin/fleet/T-1", "HEAD"],
+    );
+    fx.set(&work, WorkerState::Review).await;
+    assert_eq!(fx.review_runs().await.len(), 1);
+    assert!(fx.events("REVIEW_DONE").await.is_empty());
+}
+
+#[tokio::test]
+async fn carry_over_waits_for_push() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.passed(&work).await;
+    review::mark_ci_fix(&fx.ctx, work.id).await.unwrap();
+    commit_lines(&fx, 4);
+    // not pushed: no reviewer, no carry over yet
+    fx.set(&work, WorkerState::Review).await;
+    assert!(fx.review_runs().await.is_empty());
+    assert!(fx.events("REVIEW_DONE").await.is_empty());
+    // the PR head reaches HEAD: the tick finishes the carry over
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(1, "build", "in_progress", None)]);
+    fx.tick().await;
+    let ev = fx.events("REVIEW_DONE").await;
+    assert!(
+        ev.iter().any(|l| l.contains("pass carried over (4 lines)")),
+        "{ev:?}"
+    );
+    assert!(fx.review_runs().await.is_empty());
+    assert_eq!(
+        fx.run(work.id).await.review_sha.as_deref(),
+        Some(fx.head().as_str())
+    );
+}
+
+#[tokio::test]
+async fn poll_interval_respected() {
+    let fx = Fx::new().await;
+    fx.work().await;
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(1, "build", "in_progress", None)]);
+    let checker = Checker::new();
+    checker.tick(&fx.ctx, &fx.forge).await.unwrap();
+    fx.clock.advance(Duration::from_secs(10));
+    checker.tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert_eq!(fx.forge.count("checks"), 1);
+    fx.clock.advance(Duration::from_secs(60));
+    checker.tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert_eq!(fx.forge.count("checks"), 2);
+}
+
+#[tokio::test]
+async fn merged_pr_found_open_is_not_closed_by_daemon() {
+    // F53: a PR merged by someone else is not a merge this daemon made
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.forge.set_pr(Some(PrInfo {
+        number: 7,
+        head_sha: fx.head(),
+        base: "main".into(),
+        merged: true,
+        open: false,
+    }));
+    fx.tick().await;
+    assert_eq!(fx.run(work.id).await.state, RunState::Running);
+    assert_eq!(fx.forge.count("checks"), 0);
+}
+
+#[tokio::test]
+async fn refused_merge_raises_one_owner_item_and_stops_retrying() {
+    let fx = Fx::with("git@github.com:demo/side.git", |c| c.merge = Merge::OnGreen).await;
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review).await;
+    fx.passed(&work).await;
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(1, "build", "completed", Some("success"))]);
+    fx.forge
+        .set_merge_refused(Some("github merge: 405 not mergeable"));
+    fx.tick().await;
+    fx.clock.advance(Duration::from_secs(120));
+    fx.tick().await;
+    assert_eq!(fx.forge.count("merge"), 1, "no retry on the same sha");
+    let ev = fx.events("NEEDS_OWNER").await;
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert!(ev[0].contains("cannot be merged"), "{ev:?}");
+    assert_eq!(fx.run(work.id).await.state, RunState::Review);
+}

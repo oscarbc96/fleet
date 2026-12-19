@@ -1,0 +1,49 @@
+{
+ "input": {
+  "type": "object",
+  "properties": {
+   "event_scope": {
+    "type": "string",
+    "description": "Which events to receive. 'session' sends every session's events except block_event, plus session_created, session_destroyed, session_moved, and tailscale_status_changed. 'all' also sends block_event and the client events, such as client_joined."
+   }
+  },
+  "required": [
+   "event_scope"
+  ],
+  "additionalProperties": false
+ },
+ "output": {
+  "type": "object",
+  "properties": {
+   "sessions": {
+    "type": [
+     "null",
+     "array"
+    ],
+    "items": {
+     "type": "object",
+     "properties": {
+      "label": {
+       "type": "string",
+       "description": "The session's label."
+      },
+      "session_id": {
+       "type": "string",
+       "description": "The session's ID."
+      }
+     },
+     "required": [
+      "session_id",
+      "label"
+     ],
+     "additionalProperties": false
+    },
+    "description": "Every session on the server when this connection started receiving events."
+   }
+  },
+  "required": [
+   "sessions"
+  ],
+  "additionalProperties": false
+ }
+}

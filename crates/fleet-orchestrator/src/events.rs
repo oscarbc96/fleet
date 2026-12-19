@@ -1,0 +1,654 @@
+//! Events: kinds, formatting, the live hub (cursor consumers, dashes, IDLE, RELOAD),
+//! the subscribe stream and the `fleet events` client.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader,
+};
+use tokio::sync::{mpsc, watch};
+
+use crate::clock::Clock;
+use crate::notify::{Handoff, Notifier};
+use crate::paths::Paths;
+use crate::protocol::SubscribeParams;
+use crate::store::{EventFilter, EventId, EventRow, NewEvent, RunRow, Store};
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    NeedsOwner,
+    Blocked,
+    ReviewDone,
+    Changes,
+    Idle,
+    Reload,
+    NewIssue,
+    AutoStarted,
+    AutoQueued,
+    StateChanged,
+    Spawned,
+    LaunchEnded,
+    Report,
+    Stray,
+    ProgramStatus,
+    Lock,
+    SpoolRefused,
+    Undelivered,
+    CiRed,
+    CiGreen,
+    CiRerun,
+    CiFix,
+    Merged,
+}
+
+impl EventKind {
+    pub fn wire(&self) -> &'static str {
+        match self {
+            EventKind::NeedsOwner => "NEEDS_OWNER",
+            EventKind::Blocked => "BLOCKED",
+            EventKind::ReviewDone => "REVIEW_DONE",
+            EventKind::Changes => "CHANGES",
+            EventKind::Idle => "IDLE",
+            EventKind::Reload => "RELOAD",
+            EventKind::NewIssue => "NEW_ISSUE",
+            EventKind::AutoStarted => "AUTO-STARTED",
+            EventKind::AutoQueued => "AUTO-QUEUED",
+            EventKind::StateChanged => "state_changed",
+            EventKind::Spawned => "spawned",
+            EventKind::LaunchEnded => "launch_ended",
+            EventKind::Report => "report",
+            EventKind::Stray => "stray",
+            EventKind::ProgramStatus => "program_status",
+            EventKind::Lock => "lock",
+            EventKind::SpoolRefused => "spool_refused",
+            EventKind::Undelivered => "undelivered",
+            EventKind::CiRed => "CI_RED",
+            EventKind::CiGreen => "CI_GREEN",
+            EventKind::CiRerun => "CI_RERUN",
+            EventKind::CiFix => "CI_FIX",
+            EventKind::Merged => "MERGED",
+        }
+    }
+
+    /// Judgment events are the ones a manager acts on.
+    pub fn judgment(&self) -> bool {
+        matches!(
+            self,
+            EventKind::NeedsOwner
+                | EventKind::Blocked
+                | EventKind::ReviewDone
+                | EventKind::Changes
+                | EventKind::Idle
+                | EventKind::Reload
+                | EventKind::NewIssue
+                | EventKind::AutoStarted
+                | EventKind::AutoQueued
+                | EventKind::Undelivered
+                | EventKind::Merged
+        )
+    }
+
+    /// Payload is JSON `{"detail": ...}`; `format_line` prints the detail.
+    pub fn new_event(
+        &self,
+        project: Option<&str>,
+        run_id: Option<i64>,
+        ticket: Option<&str>,
+        detail: &str,
+    ) -> NewEvent {
+        NewEvent {
+            project: project.map(str::to_owned),
+            run_id,
+            ticket: ticket.map(str::to_owned),
+            kind: self.wire().to_owned(),
+            judgment: self.judgment(),
+            payload: Some(json!({ "detail": detail })),
+        }
+    }
+}
+
+/// `<KIND> <ticket or -> <detail> (#<id>)`.
+pub fn format_line(e: &EventRow) -> String {
+    let detail = match &e.payload {
+        None => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+    };
+    let mut line = format!(
+        "{} {}",
+        e.kind.to_uppercase(),
+        e.ticket.as_deref().unwrap_or("-")
+    );
+    if !detail.is_empty() {
+        line.push(' ');
+        line.push_str(&detail);
+    }
+    format!("{line} (#{})", e.id)
+}
+
+/// Sinks of attached dash consumers (`notify` events go here).
+#[derive(Default)]
+pub struct Dashes {
+    sinks: Mutex<Vec<(u64, mpsc::Sender<Value>)>>,
+}
+
+impl Dashes {
+    fn add(&self, id: u64, sink: mpsc::Sender<Value>) {
+        self.sinks.lock().unwrap().push((id, sink));
+    }
+
+    fn remove(&self, id: u64) {
+        self.sinks.lock().unwrap().retain(|(i, _)| *i != id);
+    }
+
+    pub fn attached(&self) -> usize {
+        self.sinks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| !s.is_closed())
+            .count()
+    }
+
+    /// Deliver to every attached dash; returns how many accepted it.
+    pub fn send(&self, msg: &Value) -> usize {
+        let mut n = 0;
+        for (_, s) in self.sinks.lock().unwrap().iter() {
+            if s.try_send(msg.clone()).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+}
+
+/// What the IDLE timer needs to know about a project.
+#[async_trait]
+pub trait IdleProbe: Send + Sync {
+    /// `(queued runs, free slots of the project's default exec class)`.
+    async fn state(&self, project: &str) -> Result<(u32, u32)>;
+}
+
+struct NamedSub {
+    id: u64,
+    name: String,
+    sink: mpsc::Sender<Value>,
+}
+
+pub struct Hub {
+    store: Arc<dyn Store>,
+    clock: Arc<dyn Clock>,
+    pub dashes: Arc<Dashes>,
+    named: Mutex<Vec<NamedSub>>,
+    seen: Mutex<HashMap<String, i64>>,
+    last_idle: Mutex<HashMap<String, i64>>,
+    next_sub: Mutex<u64>,
+    wake: watch::Sender<u64>,
+}
+
+fn is_dash(consumer: &Option<String>) -> bool {
+    match consumer {
+        None => true,
+        Some(n) => n == "dash" || n.starts_with("dash:"),
+    }
+}
+
+fn manager_project(name: &str) -> Option<&str> {
+    name.strip_prefix("manager:")
+}
+
+impl Hub {
+    pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>) -> Arc<Hub> {
+        Arc::new(Hub {
+            store,
+            clock,
+            dashes: Arc::new(Dashes::default()),
+            named: Mutex::new(Vec::new()),
+            seen: Mutex::new(HashMap::new()),
+            last_idle: Mutex::new(HashMap::new()),
+            next_sub: Mutex::new(0),
+            wake: watch::channel(0).0,
+        })
+    }
+
+    pub fn store(&self) -> &Arc<dyn Store> {
+        &self.store
+    }
+
+    /// Append an event and wake the subscribers.
+    pub async fn emit(&self, e: NewEvent) -> Result<EventId> {
+        let id = self.store.append_event(e).await?;
+        self.wake.send_modify(|v| *v += 1);
+        Ok(id)
+    }
+
+    fn touch(&self, name: &str) {
+        self.seen
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), self.clock.now().as_second());
+    }
+
+    async fn latest(&self) -> Result<EventId> {
+        Ok(self.store.max_event_id().await?.unwrap_or(0))
+    }
+
+    /// Start a subscription. Messages (`event`, `notify`) arrive on the receiver; the sender takes acks.
+    /// A named consumer resumes after its stored cursor; `None` / `dash` stream live only and store nothing.
+    pub fn subscribe(
+        self: &Arc<Self>,
+        p: SubscribeParams,
+    ) -> (mpsc::Receiver<Value>, mpsc::UnboundedSender<EventId>) {
+        let (out, rx) = mpsc::channel::<Value>(256);
+        let (ack_tx, mut acks) = mpsc::unbounded_channel::<EventId>();
+        let id = {
+            let mut n = self.next_sub.lock().unwrap();
+            *n += 1;
+            *n
+        };
+        let dash = is_dash(&p.consumer);
+        let name = p.consumer.clone();
+        if dash {
+            self.dashes.add(id, out.clone());
+        } else if let Some(n) = &name {
+            self.named.lock().unwrap().push(NamedSub {
+                id,
+                name: n.clone(),
+                sink: out.clone(),
+            });
+            self.touch(n);
+        }
+        let mut wake = self.wake.subscribe();
+        let hub = Arc::clone(self);
+        let filter = EventFilter {
+            project: p.project.clone(),
+            judgment_only: p.judgment_only,
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            let res = hub
+                .stream(&name, dash, &filter, &out, &mut acks, &mut wake)
+                .await;
+            if let Err(e) = res {
+                tracing::warn!(error = %e, "subscription ended");
+            }
+            hub.dashes.remove(id);
+            hub.named.lock().unwrap().retain(|s| s.id != id);
+        });
+        (rx, ack_tx)
+    }
+
+    async fn ack(
+        &self,
+        dash: bool,
+        name: &Option<String>,
+        stored: &mut EventId,
+        n: EventId,
+    ) -> Result<()> {
+        if let (false, Some(c)) = (dash, name) {
+            if n > *stored {
+                self.store.set_cursor(c, n).await?;
+                *stored = n;
+            }
+            self.touch(c);
+        }
+        Ok(())
+    }
+
+    /// Stream the backlog and then live events. Acks are applied while the backlog is still being
+    /// sent (a slow or full output never blocks them), so the cursor advances during a long drain.
+    async fn stream(
+        &self,
+        name: &Option<String>,
+        dash: bool,
+        filter: &EventFilter,
+        out: &mpsc::Sender<Value>,
+        acks: &mut mpsc::UnboundedReceiver<EventId>,
+        wake: &mut watch::Receiver<u64>,
+    ) -> Result<()> {
+        let mut pos = match (dash, name) {
+            (false, Some(n)) => {
+                let c = self.store.cursor(n).await?;
+                if n.starts_with("manager:") {
+                    // Make the consumer known to RELOAD even before its first ack.
+                    self.store.set_cursor(n, c).await?;
+                }
+                c
+            }
+            _ => self.latest().await?,
+        };
+        let mut stored = pos;
+        let mut acks_open = true;
+        loop {
+            loop {
+                let rows = self.store.events_after(pos, filter.clone(), 100).await?;
+                if rows.is_empty() {
+                    break;
+                }
+                for r in rows {
+                    pos = r.id;
+                    let msg = json!({"jsonrpc": "2.0", "method": "event", "params": r});
+                    loop {
+                        tokio::select! {
+                            permit = out.reserve() => {
+                                match permit {
+                                    Ok(p) => p.send(msg),
+                                    Err(_) => return Ok(()),
+                                }
+                                break;
+                            }
+                            ack = acks.recv(), if acks_open => match ack {
+                                Some(n) => self.ack(dash, name, &mut stored, n).await?,
+                                None => acks_open = false,
+                            },
+                        }
+                    }
+                }
+            }
+            tokio::select! {
+                changed = wake.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
+                ack = acks.recv(), if acks_open => match ack {
+                    Some(n) => self.ack(dash, name, &mut stored, n).await?,
+                    None => acks_open = false,
+                },
+                () = out.closed() => return Ok(()),
+            }
+        }
+    }
+
+    /// IDLE timer. Call on every daemon tick.
+    pub async fn idle_tick(&self, probe: &dyn IdleProbe, idle_every: Duration) -> Result<()> {
+        let now = self.clock.now().as_second();
+        let every = i64::try_from(idle_every.as_secs()).unwrap_or(i64::MAX);
+        let live: Vec<String> = {
+            let named = self.named.lock().unwrap();
+            named
+                .iter()
+                .filter(|s| !s.sink.is_closed())
+                .map(|s| s.name.clone())
+                .collect()
+        };
+        for n in &live {
+            self.touch(n);
+        }
+        let mut projects: Vec<String> = self
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, ts)| now - **ts <= every)
+            .filter_map(|(n, _)| manager_project(n).map(str::to_owned))
+            .collect();
+        projects.sort();
+        projects.dedup();
+        for project in projects {
+            if let Err(e) = self.idle_one(probe, &project, now, every).await {
+                tracing::warn!(project, error = %e, "idle check failed");
+            }
+        }
+        Ok(())
+    }
+
+    async fn idle_one(
+        &self,
+        probe: &dyn IdleProbe,
+        project: &str,
+        now: i64,
+        every: i64,
+    ) -> Result<()> {
+        let (queued, free) = probe.state(project).await?;
+        if queued > 0 || free == 0 {
+            // The condition stopped holding: the next time it holds IDLE fires at once.
+            self.last_idle.lock().unwrap().remove(project);
+            return Ok(());
+        }
+        let due = {
+            let last = self.last_idle.lock().unwrap();
+            last.get(project).is_none_or(|t| now - *t >= every)
+        };
+        if !due {
+            return Ok(());
+        }
+        let detail = format!("{free} free slots, nothing queued");
+        self.emit(EventKind::Idle.new_event(Some(project), None, None, &detail))
+            .await?;
+        self.last_idle
+            .lock()
+            .unwrap()
+            .insert(project.to_owned(), now);
+        Ok(())
+    }
+
+    /// On start: compare `version` with the stored `last_version`; on change emit one RELOAD
+    /// per project with a manager consumer. Returns the number of events emitted.
+    pub async fn check_reload(&self, version: &str) -> Result<usize> {
+        let prev = self.store.meta_get("last_version").await?;
+        let Some(prev) = prev else {
+            self.store.meta_set("last_version", version).await?;
+            return Ok(0);
+        };
+        if prev == version {
+            return Ok(0);
+        }
+        let mut projects: Vec<String> = self
+            .store
+            .list_consumers()
+            .await?
+            .iter()
+            .filter_map(|n| manager_project(n).map(str::to_owned))
+            .collect();
+        projects.sort();
+        projects.dedup();
+        for p in &projects {
+            let detail = format!("fleetd {prev} -> {version}");
+            self.emit(EventKind::Reload.new_event(Some(p), None, None, &detail))
+                .await?;
+        }
+        self.store.meta_set("last_version", version).await?;
+        Ok(projects.len())
+    }
+}
+
+/// NEEDS_OWNER: always an event; one notification per run and reason.
+pub async fn raise_needs_owner(
+    hub: &Hub,
+    notifier: &dyn Notifier,
+    run: &RunRow,
+    reason: &str,
+    text: &str,
+) -> Result<()> {
+    let detail = format!("{reason}: {text}");
+    hub.emit(EventKind::NeedsOwner.new_event(
+        Some(&run.project),
+        Some(run.id),
+        Some(&run.ticket),
+        &detail,
+    ))
+    .await?;
+    // The slot is consumed only after the notifier handed the alert off, so a failure retries.
+    if hub.store.was_notified(run.id, reason).await? {
+        return Ok(());
+    }
+    let title = format!("fleet: {} needs you", run.ticket);
+    let body = format!("{} {reason}: {text}", run.ticket);
+    match notifier.needs_owner(&run.ticket, reason, &title, &body) {
+        Ok(Handoff::Delivered) => {
+            hub.store.notify_once(run.id, reason).await?;
+        }
+        Ok(Handoff::Undelivered) => {
+            hub.store.notify_once(run.id, reason).await?;
+            let detail = format!("{reason}: no dash attached and macOS notifications are off");
+            hub.emit(EventKind::Undelivered.new_event(
+                Some(&run.project),
+                Some(run.id),
+                Some(&run.ticket),
+                &detail,
+            ))
+            .await?;
+        }
+        Err(e) => tracing::warn!(error = %e, "notification failed, will retry"),
+    }
+    Ok(())
+}
+
+/// The run left NEEDS YOU (state change or `say`): attached dashes get `clear`.
+pub fn clear_needs_owner(notifier: &dyn Notifier, run: &RunRow, reason: &str) {
+    if let Err(e) = notifier.clear(&run.ticket, reason) {
+        tracing::warn!(error = %e, "clear notification failed");
+    }
+}
+
+/// Serve `subscribe` on an accepted connection: answer the request, then stream events and read acks.
+/// The daemon calls this when it reads a `subscribe` request and hands over the connection.
+pub async fn serve_subscription<R, W>(
+    hub: Arc<Hub>,
+    id: Option<u64>,
+    params: SubscribeParams,
+    reader: R,
+    mut writer: W,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send,
+{
+    let io = |e: std::io::Error| Error::Other(e.to_string());
+    let resp = json!({"jsonrpc": "2.0", "id": id, "result": {"subscribed": true}});
+    writer
+        .write_all(format!("{resp}\n").as_bytes())
+        .await
+        .map_err(io)?;
+    let (mut rx, ack_tx) = hub.subscribe(params);
+    let (eof_tx, mut eof_rx) = mpsc::channel::<()>(1);
+    tokio::spawn(async move {
+        let mut lines = TokioBufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if v.get("method").and_then(Value::as_str) == Some("subscribe.ack")
+                && let Some(n) = v.pointer("/params/id").and_then(Value::as_i64)
+            {
+                let _ = ack_tx.send(n);
+            }
+        }
+        let _ = eof_tx.send(()).await;
+    });
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                let Some(msg) = msg else { break };
+                if writer.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            _ = eof_rx.recv() => break,
+        }
+    }
+    Ok(())
+}
+
+/// Options of `fleet events`.
+pub struct FollowOpts {
+    pub project: Option<String>,
+    pub consumer: Option<String>,
+    pub all: bool,
+    pub follow: bool,
+    /// Without `follow`: print only the last N lines.
+    pub last: usize,
+}
+
+/// `fleet events --follow`: subscribe as a consumer (default `manager:<project>`), print each event
+/// line, ack after printing. Without `--follow` it is a read-only look: no ack, no cursor write, a
+/// throwaway `look:<pid>` consumer unless `--consumer` is given; it prints the last `last` lines and
+/// stops after 300 ms without a new event.
+/// `FLEET_TEST_NO_ACK=1` skips the ack (test hook for at-least-once delivery).
+pub fn run_events(paths: &Paths, opts: &FollowOpts, out: &mut dyn Write) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let mut stream = match crate::rpc::client::Client::connect(paths) {
+        Ok(c) => c.into_stream(),
+        Err(crate::rpc::client::ConnectError::VersionMismatch { .. }) => {
+            anyhow::bail!(crate::hints::restart_fleetd())
+        }
+        Err(crate::rpc::client::ConnectError::Down) => anyhow::bail!(crate::hints::NOT_RUNNING),
+        Err(e) => anyhow::bail!("{e}"),
+    };
+    // subscribers block on reads for as long as the stream lives
+    stream.set_read_timeout(None)?;
+    let consumer = opts.consumer.clone().unwrap_or_else(|| {
+        if !opts.follow {
+            return format!("look:{}", std::process::id());
+        }
+        match &opts.project {
+            Some(p) => format!("manager:{p}"),
+            None => "manager".to_owned(),
+        }
+    });
+    let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "subscribe", "params": {
+        "consumer": consumer, "project": opts.project, "judgment_only": !opts.all}});
+    writeln!(stream, "{req}")?;
+    if !opts.follow {
+        stream.set_read_timeout(Some(Duration::from_millis(300)))?;
+    }
+    let no_ack = !opts.follow || std::env::var("FLEET_TEST_NO_ACK").is_ok_and(|v| v == "1");
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(e) => return Err(e).context("reading events"),
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(err) = v.get("error") {
+            anyhow::bail!("subscribe refused: {err}");
+        }
+        if v.get("method").and_then(Value::as_str) != Some("event") {
+            continue;
+        }
+        let row: EventRow = serde_json::from_value(v["params"].clone()).context("bad event")?;
+        if !opts.follow {
+            tail.push_back(format_line(&row));
+            if tail.len() > opts.last {
+                tail.pop_front();
+            }
+            continue;
+        }
+        writeln!(out, "{}", format_line(&row))?;
+        out.flush()?;
+        if !no_ack {
+            let ack =
+                json!({"jsonrpc": "2.0", "method": "subscribe.ack", "params": {"id": row.id}});
+            writeln!(stream, "{ack}")?;
+        }
+    }
+    for l in tail {
+        writeln!(out, "{l}")?;
+    }
+    Ok(())
+}

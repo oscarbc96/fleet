@@ -1,0 +1,1 @@
+/goal Ticket {ticket} is finished as the brief {run_dir}/brief.md defines: every acceptance check in it passes with evidence in {run_dir}/report.md and {run_dir}/status line 1 is review or done. Also met if {run_dir}/status line 1 is blocked with a question for the manager. Start by loading the fleet-worker skill, then read the brief.{extra}

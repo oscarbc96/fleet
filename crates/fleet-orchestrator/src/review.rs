@@ -1,0 +1,497 @@
+//! Review flow: when a work run enters `review`, queue a reviewer run on the same worktree;
+//! when the reviewer finishes, book it and tell the manager (`REVIEW_DONE`). The daemon never
+//! closes the work run for a verdict: the manager decides, except after a merge it made itself
+//! on a pass verdict (task 20).
+
+use std::path::{Path, PathBuf};
+
+use crate::config::Config;
+use crate::events::{EventKind, raise_needs_owner};
+use crate::guard::GuardSpec;
+use crate::paths::RunKind;
+use crate::protocol::SetParams;
+use crate::spawn::{SpawnCtx, SpawnFile, enqueue_run};
+use crate::state::{Cause, RunState, WorkerState};
+use crate::store::{NewRun, Outcome, RunId, RunRow, Verdict};
+use crate::{Error, Result};
+
+const TEMPLATE: &str = include_str!("../templates/review-brief.md");
+
+fn err(msg: impl Into<String>) -> Error {
+    Error::Other(msg.into())
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// Fill `{name}` placeholders in one pass, so text inside a value is never expanded again.
+fn render(tpl: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(tpl.len());
+    let mut rest = tpl;
+    'scan: while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        for (k, v) in vars {
+            if let Some(after) = rest
+                .strip_prefix('{')
+                .and_then(|r| r.strip_prefix(*k))
+                .and_then(|r| r.strip_prefix('}'))
+            {
+                out.push_str(v);
+                rest = after;
+                continue 'scan;
+            }
+        }
+        out.push('{');
+        rest = &rest[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+async fn head_sha(cwd: &str) -> Result<String> {
+    let cwd = PathBuf::from(cwd);
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(&cwd)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .await
+        .map_err(|e| err(format!("git rev-parse in {}: {e}", cwd.display())))?;
+    if !out.status.success() {
+        return Err(err(format!(
+            "git rev-parse HEAD in {}: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Outcome of the verdict carry over check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Carry {
+    /// The pass verdict moved to HEAD; this many lines changed.
+    Done(u32),
+    /// Small fix, but HEAD is not pushed yet: wait for the PR head to reach HEAD.
+    Wait,
+    /// Not eligible: queue the reviewer.
+    No,
+}
+
+fn pending_key(id: RunId) -> String {
+    format!("ci_fix_pending:{id}")
+}
+
+fn wait_key(id: RunId) -> String {
+    format!("ci_carry_wait:{id}")
+}
+
+/// A CI fix round started for this run: its next return to `review` may carry the verdict over.
+pub async fn mark_ci_fix(ctx: &SpawnCtx, run: RunId) -> Result<()> {
+    ctx.store.meta_set(&pending_key(run), "1").await
+}
+
+/// The run waits for its CI fix to be pushed before the verdict carries over.
+pub async fn carry_waiting(ctx: &SpawnCtx, run: RunId) -> bool {
+    ctx.store
+        .meta_get(&wait_key(run))
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|v| !v.is_empty())
+}
+
+async fn git_out(cwd: &str, args: &[&str]) -> Option<String> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .await
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Insertions plus deletions of `git diff --shortstat <old> HEAD`.
+async fn changed_lines(cwd: &str, old: &str) -> Option<u32> {
+    let out = git_out(cwd, &["diff", "--shortstat", old, "HEAD"]).await?;
+    let mut total = 0u32;
+    for part in out.split(',') {
+        let part = part.trim();
+        if (part.contains("insertion") || part.contains("deletion"))
+            && let Some(n) = part
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+        {
+            total += n;
+        }
+    }
+    Some(total)
+}
+
+/// Verdict carry over: after a `CI_FIX` round a small change keeps the earlier `pass`.
+/// `pushed` is `None` to check `refs/remotes/origin/<branch>` against HEAD, or the caller's
+/// answer (the tick compares the PR head with HEAD).
+pub async fn try_carry_over(
+    ctx: &SpawnCtx,
+    cfg: &Config,
+    work: &RunRow,
+    pushed: Option<bool>,
+) -> Result<Carry> {
+    let pending = ctx.store.meta_get(&pending_key(work.id)).await?;
+    if pending.is_none_or(|v| v.is_empty()) {
+        return Ok(Carry::No);
+    }
+    let passed = work.verdict.as_deref().and_then(Verdict::parse) == Some(Verdict::Pass);
+    let (Some(old), Some(cwd), true) = (work.review_sha.as_deref(), work.cwd.as_deref(), passed)
+    else {
+        return Ok(Carry::No);
+    };
+    let Some(n) = changed_lines(cwd, old).await else {
+        return Ok(Carry::No);
+    };
+    if n > cfg.checks.rereview_lines {
+        return Ok(Carry::No);
+    }
+    let head = head_sha(cwd).await?;
+    let pushed = match pushed {
+        Some(p) => p,
+        None => match git_out(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await {
+            Some(b) => {
+                git_out(cwd, &["rev-parse", &format!("refs/remotes/origin/{b}")]).await
+                    == Some(head.clone())
+            }
+            None => false,
+        },
+    };
+    if !pushed {
+        return Ok(Carry::Wait);
+    }
+    ctx.store.set_review_sha(work.id, Some(&head)).await?;
+    ctx.store.meta_set(&pending_key(work.id), "").await?;
+    ctx.store.meta_set(&wait_key(work.id), "").await?;
+    ctx.hub
+        .emit(EventKind::ReviewDone.new_event(
+            Some(&work.project),
+            Some(work.id),
+            Some(&work.ticket),
+            &format!("pass carried over ({n} lines)"),
+        ))
+        .await?;
+    Ok(Carry::Done(n))
+}
+
+/// A work run entered `review`: queue a reviewer run unless `review.auto` is off or a review
+/// run of the ticket is still open. Returns the new review run.
+pub async fn on_worker_review(
+    ctx: &SpawnCtx,
+    cfg: &Config,
+    work_run: RunId,
+) -> Result<Option<RunId>> {
+    if !cfg.review.auto {
+        return Ok(None);
+    }
+    let work = ctx.store.get_run(work_run).await?;
+    if work.kind != RunKind::Work || work.state != RunState::Review {
+        return Ok(None);
+    }
+    match try_carry_over(ctx, cfg, &work, None).await? {
+        Carry::Done(_) => return Ok(None),
+        Carry::Wait => {
+            ctx.store.meta_set(&wait_key(work.id), "1").await?;
+            return Ok(None);
+        }
+        Carry::No => {
+            ctx.store.meta_set(&pending_key(work.id), "").await?;
+            ctx.store.meta_set(&wait_key(work.id), "").await?;
+        }
+    }
+    let prev = ctx
+        .store
+        .find_run(&work.project, &work.ticket, RunKind::Review)
+        .await?;
+    let prev = match prev {
+        Some(r) if r.state == RunState::Failed => {
+            // a failed reviewer holds no slot: close it so a fresh one can be queued
+            Some(close_failed(ctx, &r).await?)
+        }
+        other => other,
+    };
+    if prev.as_ref().is_some_and(|r| r.state != RunState::Closed) {
+        return Ok(None);
+    }
+    let cwd = work
+        .cwd
+        .clone()
+        .ok_or_else(|| err(format!("{} has no worktree to review", work.ticket)))?;
+    let sha = head_sha(&cwd).await?;
+    let attempt = prev.map_or(1, |r| r.attempt + 1);
+    let work_dir = PathBuf::from(&work.run_dir);
+    let sf_work: Option<SpawnFile> = std::fs::read_to_string(work_dir.join("spawn.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let title = sf_work
+        .as_ref()
+        .map(|s| s.title.clone())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| work.ticket.clone());
+    let project_root = sf_work.map(|s| s.project_root).unwrap_or_default();
+
+    let verdict_cmd = "$FLEET_BIN set done --verdict pass|fail \"<one line>\"";
+    let brief = render(
+        cfg.templates
+            .0
+            .get("review_brief")
+            .map(String::as_str)
+            .unwrap_or(TEMPLATE),
+        &[
+            ("ticket", &work.ticket),
+            ("sha", &sha),
+            ("brief", &read(&work_dir.join("brief.md"))),
+            ("report", &read(&work_dir.join("report.md"))),
+            ("verdict_cmd", verdict_cmd),
+        ],
+    );
+    let exec = cfg.exec.tighten(cfg.review.exec)?;
+    let run_dir = ctx
+        .paths
+        .run_dir(&work.project, &work.ticket, RunKind::Review, attempt);
+    let spec = GuardSpec {
+        exec,
+        secrets_allow: cfg.guards.secrets_allow.clone(),
+        block: cfg
+            .guards
+            .exec
+            .get(&exec)
+            .map(|g| g.block.clone())
+            .unwrap_or_default(),
+    };
+    let sf = SpawnFile {
+        title: format!("review: {title}"),
+        goal: Some(format!(
+            "{rd}/report.md holds your review and {rd}/status line 1 is done with a pass or fail verdict",
+            rd = run_dir.display()
+        )),
+        project_root,
+        worktree: None,
+    };
+    let new = NewRun {
+        project: work.project.clone(),
+        ticket: work.ticket.clone(),
+        kind: RunKind::Review,
+        parent_run: Some(work.id),
+        exec,
+        runtime: Some(cfg.review.runtime.clone()),
+        persona: Some(cfg.review.persona.clone()),
+        model: Some(cfg.review.model.clone()),
+        effort: None,
+        cwd: Some(PathBuf::from(&cwd)),
+        rex_session: work.rex_session.clone(),
+        run_dir,
+        priority: 0,
+        review_sha: Some(sha),
+    };
+    let run = enqueue_run(ctx, new, &brief, &spec, &sf).await?;
+    Ok(Some(run.id))
+}
+
+/// Close a `failed` review run (`failed -> closing -> closed`, both `Close`).
+async fn close_failed(ctx: &SpawnCtx, run: &RunRow) -> Result<RunRow> {
+    ctx.store
+        .transition(run.id, RunState::Closing, Cause::Close, None)
+        .await?;
+    ctx.store
+        .transition(run.id, RunState::Closed, Cause::Close, None)
+        .await
+}
+
+/// Close the run's open launch (booked with `verdict`) and its tab; best effort on the tab.
+async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Option<String>) {
+    let Ok(Some(l)) = ctx.store.latest_launch(run.id).await else {
+        return;
+    };
+    if l.ended_at.is_some() {
+        return;
+    }
+    let cfg = (ctx.cfg_for)(&run.project);
+    if let (Some(session), Some(w)) = (run.rex_session.clone().or(cfg.rex_session), &l.window_id) {
+        let _ = ctx.term.close_window(&session, w).await;
+    }
+    if let Err(e) = ctx.store.end_launch(&l.id, verdict, l.tokens).await {
+        tracing::warn!(error = %e, run = run.id, "could not end the review launch");
+        return;
+    }
+    let now = ctx.clock.now().as_second();
+    let started = l.started_at.unwrap_or(now);
+    let outcome = Outcome {
+        launch_id: l.id.clone(),
+        run_id: run.id,
+        ts: now,
+        project: run.project.clone(),
+        ticket: run.ticket.clone(),
+        runtime: run.runtime.clone(),
+        persona: run.persona.clone(),
+        model: run.model.clone(),
+        effort: run.effort.clone(),
+        started,
+        closed: now,
+        duration_s: (now - started).max(0),
+        final_state: "closed".into(),
+        verdict: Some(verdict),
+        launches: i64::from(l.n),
+        messages: l.messages,
+        note,
+        tokens: l.tokens,
+    };
+    if let Err(e) = ctx.store.insert_outcome(outcome).await {
+        tracing::warn!(error = %e, run = run.id, "could not record the review outcome");
+    }
+}
+
+/// The reviewer reported done with a verdict: close its run, book its launch, store the verdict
+/// on the work run and raise `REVIEW_DONE <ticket> <pass|fail> <note>`. The work run stays in
+/// `review`: the manager decides what happens to it.
+pub async fn on_reviewer_done(
+    ctx: &SpawnCtx,
+    review_run: RunId,
+    verdict: Verdict,
+    note: Option<&str>,
+) -> Result<()> {
+    if !matches!(verdict, Verdict::Pass | Verdict::Fail) {
+        return Err(err("review runs must give --verdict pass|fail"));
+    }
+    let run = ctx.store.get_run(review_run).await?;
+    if run.kind != RunKind::Review {
+        return Err(err(format!("run {review_run} is not a review run")));
+    }
+    if run.state == RunState::Closed {
+        return Ok(());
+    }
+    // Verdict and REVIEW_DONE first, the close last: a retry after a crash never loses the event.
+    ctx.store.set_run_verdict(run.id, Some(verdict)).await?;
+    if let Some(parent) = run.parent_run {
+        // a verdict never lands on a work run that was closed or sent back to work meanwhile
+        let parent_row = ctx.store.get_run(parent).await?;
+        if matches!(parent_row.state, RunState::Review | RunState::Closing) {
+            ctx.store.set_run_verdict(parent, Some(verdict)).await?;
+            // the merge guard compares the work run's review_sha with the PR head
+            ctx.store
+                .set_review_sha(parent, run.review_sha.as_deref())
+                .await?;
+        }
+    }
+    let detail = match note.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => format!("{} {n}", verdict.as_str()),
+        None => verdict.as_str().to_string(),
+    };
+    ctx.hub
+        .emit(EventKind::ReviewDone.new_event(
+            Some(&run.project),
+            Some(run.id),
+            Some(&run.ticket),
+            &detail,
+        ))
+        .await?;
+    let cause = if run.state == RunState::Closing {
+        Cause::Close
+    } else {
+        Cause::Stop
+    };
+    let run = ctx
+        .store
+        .transition(run.id, RunState::Closed, cause, None)
+        .await?;
+    book_launch(ctx, &run, verdict, note.map(str::to_owned)).await;
+    Ok(())
+}
+
+/// The work run left `review` for work (changes asked): round N's verdict and pinned sha are
+/// cleared so round N+1 starts clean (the dash keys "still being reviewed" on no verdict), and
+/// the open review run of the ticket is abandoned.
+pub async fn on_changes_asked(ctx: &SpawnCtx, work_run: RunId) -> Result<()> {
+    ctx.store.set_run_verdict(work_run, None).await?;
+    ctx.store.set_review_sha(work_run, None).await?;
+    on_worker_working(ctx, work_run).await
+}
+
+/// The work run went back to work after `review` (changes asked): an open review run of the
+/// ticket is closed as `abandoned`.
+pub async fn on_worker_working(ctx: &SpawnCtx, work_run: RunId) -> Result<()> {
+    let work = ctx.store.get_run(work_run).await?;
+    let Some(rv) = ctx
+        .store
+        .find_run(&work.project, &work.ticket, RunKind::Review)
+        .await?
+    else {
+        return Ok(());
+    };
+    let rv = match rv.state {
+        RunState::Closed => return Ok(()),
+        RunState::Failed => close_failed(ctx, &rv).await?,
+        RunState::Queued => {
+            ctx.store
+                .transition(
+                    rv.id,
+                    RunState::Closed,
+                    Cause::Cancel,
+                    Some("abandoned".into()),
+                )
+                .await?
+        }
+        _ => {
+            ctx.store
+                .transition(
+                    rv.id,
+                    RunState::Closed,
+                    Cause::Stop,
+                    Some("abandoned".into()),
+                )
+                .await?
+        }
+    };
+    ctx.store
+        .set_run_verdict(rv.id, Some(Verdict::Abandoned))
+        .await?;
+    book_launch(ctx, &rv, Verdict::Abandoned, Some("abandoned".into())).await;
+    Ok(())
+}
+
+/// What the daemon calls after a worker `set` was applied: `was` is the run's state before it.
+/// Sets must be applied and handed here one at a time (the spool replays in order): the
+/// review run is decided from the run's current state and the one-open-review check.
+/// A reviewer that cannot be queued (no git head, exec level refused) raises NEEDS_OWNER
+/// `review` on the work run instead of failing the already applied set.
+pub async fn after_set(ctx: &SpawnCtx, cfg: &Config, p: &SetParams, was: RunState) -> Result<()> {
+    let Some(run) = ctx.store.run_by_dir(&p.run_dir).await? else {
+        return Ok(());
+    };
+    match (run.kind, p.state) {
+        (RunKind::Work, WorkerState::Review) if was != RunState::Review => {
+            if let Err(e) = on_worker_review(ctx, cfg, run.id).await {
+                tracing::warn!(ticket = %run.ticket, error = %e, "could not queue the reviewer");
+                raise_needs_owner(
+                    &ctx.hub,
+                    ctx.notifier.as_ref(),
+                    &run,
+                    "review",
+                    &format!("no reviewer queued: {e}"),
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        (RunKind::Work, WorkerState::Working) if was == RunState::Review => {
+            on_changes_asked(ctx, run.id).await
+        }
+        (RunKind::Review, WorkerState::Done) if was != RunState::Closing => match p.verdict {
+            Some(v) => on_reviewer_done(ctx, run.id, v, p.note.as_deref()).await,
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}

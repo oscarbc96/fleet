@@ -1,0 +1,98 @@
+use std::sync::Mutex;
+use std::time::Duration;
+
+use jiff::Timestamp;
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+    fn boot_time(&self) -> Timestamp;
+}
+
+pub struct SystemClock;
+
+impl SystemClock {
+    /// Boot time from an optional `FLEET_BOOT_TIME` override (epoch seconds),
+    /// falling back to the kernel value.
+    pub fn boot_time_with(override_secs: Option<&str>) -> Timestamp {
+        if let Some(raw) = override_secs {
+            match raw
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .and_then(|n| Timestamp::from_second(n).ok())
+            {
+                Some(ts) => return ts,
+                None => tracing::warn!(
+                    value = raw,
+                    "malformed FLEET_BOOT_TIME, using kernel boot time"
+                ),
+            }
+        }
+        kernel_boot_time().unwrap_or_else(|| {
+            tracing::warn!("kern.boottime sysctl failed, falling back to the unix epoch");
+            Timestamp::UNIX_EPOCH
+        })
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
+    }
+
+    fn boot_time(&self) -> Timestamp {
+        Self::boot_time_with(std::env::var("FLEET_BOOT_TIME").ok().as_deref())
+    }
+}
+
+fn kernel_boot_time() -> Option<Timestamp> {
+    let name = c"kern.boottime";
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut len = std::mem::size_of::<libc::timeval>();
+    // SAFETY: name is NUL terminated; tv and len describe a valid writable buffer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut tv).cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    Timestamp::from_second(tv.tv_sec).ok()
+}
+
+pub struct FakeClock {
+    now: Mutex<Timestamp>,
+    boot: Timestamp,
+}
+
+impl FakeClock {
+    pub fn new(ts: Timestamp) -> Self {
+        Self {
+            now: Mutex::new(ts),
+            boot: ts,
+        }
+    }
+
+    pub fn advance(&self, d: Duration) {
+        let mut g = self.now.lock().unwrap();
+        *g = g.checked_add(d).expect("fake clock overflow");
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Timestamp {
+        *self.now.lock().unwrap()
+    }
+
+    fn boot_time(&self) -> Timestamp {
+        self.boot
+    }
+}

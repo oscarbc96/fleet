@@ -1,0 +1,55 @@
+{
+ "input": {
+  "type": "object",
+  "properties": {
+   "action": {
+    "type": "string",
+    "description": "The name of an action the client declared, such as pane.split. client.inspect lists them. At most 256 bytes."
+   },
+   "args": {
+    "description": "The action's arguments, as a JSON object. Leave it out if there are none."
+   },
+   "block_id": {
+    "type": "string",
+    "description": "The block to act on instead of the client's focused block, if any. The client receives it without the server checking it."
+   },
+   "client_id": {
+    "type": "string",
+    "description": "The client to ask. To find one by its label, call target.resolve with kinds set to client."
+   },
+   "origin": {
+    "type": "string",
+    "description": "What caused the request, such as key, palette, api, or cli. The client receives it unchanged. Empty means api."
+   },
+   "session_id": {
+    "type": "string",
+    "description": "The session the action applies to, if any. The client receives it without the server checking it."
+   },
+   "timeout_ms": {
+    "type": "integer",
+    "description": "How long to wait for the answer, in milliseconds, once the client is sent the request. Defaults to 10000. Values over 30000 count as 30000."
+   }
+  },
+  "required": [
+   "client_id",
+   "action"
+  ],
+  "additionalProperties": false
+ },
+ "output": {
+  "type": "object",
+  "properties": {
+   "performed_by": {
+    "type": "string",
+    "description": "The client that performed the action. It is always the client that client_id named."
+   },
+   "result": {
+    "description": "What the client's action returned. Left out if it returned null, as most actions do."
+   }
+  },
+  "required": [
+   "performed_by"
+  ],
+  "additionalProperties": false
+ }
+}

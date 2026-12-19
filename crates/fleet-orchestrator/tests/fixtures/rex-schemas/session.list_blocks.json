@@ -1,0 +1,83 @@
+{
+ "input": {
+  "type": "object",
+  "properties": {
+   "session_id": {
+    "type": "string",
+    "description": "The session to act on."
+   }
+  },
+  "required": [
+   "session_id"
+  ],
+  "additionalProperties": false
+ },
+ "output": {
+  "type": "object",
+  "properties": {
+   "blocks": {
+    "type": [
+     "null",
+     "array"
+    ],
+    "items": {
+     "type": "object",
+     "properties": {
+      "block_id": {
+       "type": [
+        "string",
+        "null"
+       ],
+       "description": "The block's ID."
+      },
+      "creator_name": {
+       "type": "string",
+       "description": "The creator that made the block, such as com.superlogical.terminal."
+      },
+      "flavor": {
+       "type": "string",
+       "description": "The flavor the block was made from, such as com.superlogical.terminal.shell."
+      },
+      "host_id": {
+       "type": "string",
+       "description": "Identifies the machine and account the block runs as. If it equals your local server's host_id, the block sees the same files you do. Otherwise treat the block as remote."
+      },
+      "label": {
+       "type": "string",
+       "description": "The block's label."
+      },
+      "owner": {
+       "type": [
+        "string",
+        "null"
+       ],
+       "description": "The client that owns the block. Left out when the block has no owner."
+      },
+      "placement": {
+       "type": "string",
+       "description": "Whether the block is in a window: 'placed' or 'detached'. Treat a value you don't know as 'detached'."
+      },
+      "window_id": {
+       "type": [
+        "string",
+        "null"
+       ],
+       "description": "The window the block is in. Left out when the block is detached."
+      }
+     },
+     "required": [
+      "block_id",
+      "label",
+      "placement"
+     ],
+     "additionalProperties": false
+    },
+    "description": "Every block in the session, including detached blocks."
+   }
+  },
+  "required": [
+   "blocks"
+  ],
+  "additionalProperties": false
+ }
+}

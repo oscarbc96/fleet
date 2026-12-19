@@ -1,0 +1,378 @@
+mod support;
+
+use std::path::Path;
+
+use fleet_orchestrator::config::ExecLevel;
+use fleet_orchestrator::guard::tokenize;
+use fleet_orchestrator::guard::{self, GuardSpec, strip_wrappers};
+use support::TestEnv;
+
+fn spec(exec: ExecLevel, allow: &[&str]) -> GuardSpec {
+    let cfg = fleet_orchestrator::config::embedded_default().unwrap();
+    let block = cfg
+        .guards
+        .exec
+        .get(&exec)
+        .map(|g| g.block.clone())
+        .unwrap_or_default();
+    GuardSpec {
+        exec,
+        secrets_allow: allow.iter().map(|s| s.to_string()).collect(),
+        block,
+    }
+}
+
+fn files(p: &Path) -> Option<String> {
+    match p.to_str()? {
+        "E" => Some("TOKEN=op://prod/a/b\n".into()),
+        "T" => Some("x: op://dev/a/b\n".into()),
+        _ => None,
+    }
+}
+
+fn run(rows: &[(&str, bool)], s: &GuardSpec) {
+    for (cmd, allow) in rows {
+        let got = guard::check(cmd, s, &files);
+        assert_eq!(got.is_ok(), *allow, "{cmd:?} -> {got:?}");
+    }
+}
+
+#[test]
+fn op_guard_empty_allow() {
+    run(
+        &[
+            ("op item list", false),
+            ("op read op://v/i/f", true),
+            ("op whoami", true),
+            ("echo hi && op vault ls", false),
+            ("bash -c \"op item get x\"", false),
+            ("eval op document list", false),
+            ("FOO=1 env -u X op account list", false),
+            ("cat <<EOF\nop item list\nEOF", true),
+            ("echo 'op item list'", true),
+            ("echo $(op user list)", false),
+            ("echo `op group list`", false),
+            ("# op item list", true),
+        ],
+        &spec(ExecLevel::Local, &[]),
+    );
+}
+
+#[test]
+fn op_guard_reason_text() {
+    let err = guard::check("op item list", &spec(ExecLevel::Local, &[]), &files).unwrap_err();
+    assert_eq!(
+        err.reason,
+        "workers may not browse 1Password (op item). Use a known op:// reference with op read/op run; ask the manager for anything else."
+    );
+}
+
+#[test]
+fn op_guard_secrets_allow() {
+    run(
+        &[
+            ("op read op://dev/x/y", true),
+            ("op read op://prod/x/y", false),
+            ("op read", false),
+            ("op run --env-file=E -- cmd", false),
+            ("op run --env-file E -- cmd", false),
+            ("op inject -i T", true),
+            ("TOKEN=op://prod/a/b op run -- cmd", false),
+            ("op whoami", true),
+        ],
+        &spec(ExecLevel::Local, &["op://dev/"]),
+    );
+}
+
+#[test]
+fn exec_light() {
+    run(
+        &[
+            ("cargo test", false),
+            ("cargo +nightly --manifest-path a/Cargo.toml clippy", false),
+            ("cargo fmt", true),
+            ("make lint", true),
+            ("make -C x test", false),
+            ("python3 -m pytest -q", false),
+            ("bunx vitest", false),
+            ("npm run build", false),
+            ("git push", true),
+            ("mise x -- cargo build", false),
+            ("nice -n 5 go test ./...", false),
+            ("fleet lock cargo test", false),
+            ("fleet-next lock cargo test", false),
+            ("tsc --build", false),
+            ("tsc --noEmit", true),
+            ("pnpm dlx vitest", false),
+            ("uv run pytest", false),
+            ("docker build .", false),
+            ("docker ps", true),
+            ("echo hi; cargo check", false),
+            ("bash -c 'cargo test'", false),
+        ],
+        &spec(ExecLevel::Light, &[]),
+    );
+    let err = guard::check("cargo test", &spec(ExecLevel::Light, &[]), &files).unwrap_err();
+    assert_eq!(
+        err.reason,
+        "light worker: no local builds or tests; push and let CI run them"
+    );
+}
+
+#[test]
+fn exec_ci_and_local() {
+    run(
+        &[
+            ("cargo doc", false),
+            ("cargo fmt", true),
+            ("cargo test", false),
+        ],
+        &spec(ExecLevel::Ci, &[]),
+    );
+    run(
+        &[("cargo test", true), ("cargo doc", true)],
+        &spec(ExecLevel::Local, &[]),
+    );
+}
+
+#[test]
+fn tokenizer_shapes() {
+    let w = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        tokenize::commands("a 'b c' \"d e\" f\\ g"),
+        vec![w(&["a", "b c", "d e", "f g"])]
+    );
+    assert_eq!(
+        tokenize::commands("a; b && c | d"),
+        vec![w(&["a"]), w(&["b"]), w(&["c"]), w(&["d"])]
+    );
+    assert_eq!(
+        tokenize::commands("cat <<-EOF\n\tbody x\n\tEOF\necho after"),
+        vec![w(&["cat"]), w(&["echo", "after"])]
+    );
+    assert_eq!(
+        tokenize::commands("echo hi # comment\nls"),
+        vec![w(&["echo", "hi"]), w(&["ls"])]
+    );
+    let v = tokenize::commands("echo \"$(op item list)\"");
+    assert!(v.contains(&w(&["op", "item", "list"])), "{v:?}");
+}
+
+#[test]
+fn strip_wrappers_table() {
+    let w = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+    for (inp, out) in [
+        ("env -u X A=1 cargo test", "cargo test"),
+        ("nice -n 5 caffeinate -t 10 sudo time cargo b", "cargo b"),
+        ("mise x node@22 -- bun test", "bun test"),
+        ("A=1 B=2 nohup xargs go test", "go test"),
+        ("command exec op whoami", "op whoami"),
+    ] {
+        let words = w(inp);
+        assert_eq!(strip_wrappers(&words), w(out).as_slice(), "{inp}");
+    }
+}
+
+#[test]
+fn hook_cli_exit_codes() {
+    let env = TestEnv::new();
+    let dir = env.temp.path().join("run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_str().unwrap();
+    let deny = env
+        .fleet(&["hook", "guard", "--run", d])
+        .write_stdin(r#"{"tool_name":"Bash","tool_input":{"command":"op item list"}}"#)
+        .assert()
+        .code(2);
+    let err = String::from_utf8_lossy(&deny.get_output().stderr).to_string();
+    assert!(err.starts_with("fleet-guard: blocked"), "{err}");
+    env.fleet(&["hook", "guard", "--run", d])
+        .write_stdin(r#"{"tool_name":"Edit"}"#)
+        .assert()
+        .code(0);
+    env.fleet(&["hook", "guard", "--run", d])
+        .write_stdin("garbage")
+        .assert()
+        .code(0);
+    env.fleet(&["hook", "guard", "--run", d])
+        .write_stdin(r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#)
+        .assert()
+        .code(0);
+}
+
+#[test]
+fn hook_cli_reads_guard_json() {
+    let env = TestEnv::new();
+    let dir = env.temp.path().join("run");
+    guard::write_run_files(
+        &dir,
+        &spec(ExecLevel::Light, &[]),
+        Path::new("/bin/fleet-next"),
+    )
+    .unwrap();
+    env.fleet(&["hook", "guard", "--run", dir.to_str().unwrap()])
+        .write_stdin(r#"{"tool_name":"Bash","tool_input":{"command":"cargo test"}}"#)
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn settings_json_shape() {
+    let env = TestEnv::new();
+    let dir = env.temp.path().join("run");
+    guard::write_run_files(
+        &dir,
+        &spec(ExecLevel::Light, &["op://dev/"]),
+        Path::new("/opt/bin/fleet-next"),
+    )
+    .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+    let cmd = format!("'/opt/bin/fleet-next' hook guard --run '{}'", dir.display());
+    assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["command"], cmd);
+    assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "Bash");
+    assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["type"], "command");
+    assert_eq!(v["permissions"]["deny"].as_array().unwrap().len(), 9);
+    assert_eq!(v["permissions"]["deny"][0], "Bash(op item:*)");
+    assert_eq!(v["env"]["FLEET_EXEC"], "light");
+    let g: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("guard.json")).unwrap()).unwrap();
+    assert_eq!(g["exec"], "light");
+    assert_eq!(g["secrets_allow"][0], "op://dev/");
+}
+
+#[test]
+fn ci_list_is_expanded_from_light() {
+    let s = spec(ExecLevel::Ci, &[]);
+    assert!(!s.block.iter().any(|b| b == "@light"));
+    assert!(s.block.iter().any(|b| b == "cargo test"));
+    assert!(s.block.iter().any(|b| b == "cargo doc"));
+}
+
+#[test]
+fn package_manager_forms() {
+    let rows: Vec<(&str, bool)> = [
+        "npm run test",
+        "npm t",
+        "npm run-script build",
+        "pnpm run build",
+        "pnpm vitest",
+        "yarn run test",
+        "bun run test",
+        "npm exec vitest",
+        "npm --prefix x run build",
+    ]
+    .into_iter()
+    .map(|c| (c, false))
+    .chain([
+        ("npm install", true),
+        ("npm run lint", true),
+        ("pnpm add x", true),
+    ])
+    .collect();
+    run(&rows, &spec(ExecLevel::Light, &[]));
+}
+
+#[test]
+fn here_string_is_not_heredoc() {
+    run(
+        &[
+            ("true <<< a\ncargo test", false),
+            ("cat <<< x\nop item list", false),
+        ],
+        &spec(ExecLevel::Light, &[]),
+    );
+}
+
+#[test]
+fn op_read_checks_every_ref() {
+    run(
+        &[
+            ("op read op://dev/a/b op://prod/c/d", false),
+            ("op read op://dev/a/b op://dev/c/d", true),
+        ],
+        &spec(ExecLevel::Local, &["op://dev/"]),
+    );
+}
+
+#[test]
+fn local_block_is_applied() {
+    let s = GuardSpec {
+        exec: ExecLevel::Local,
+        secrets_allow: vec![],
+        block: vec!["cargo doc".into()],
+    };
+    run(&[("cargo doc", false), ("cargo test", true)], &s);
+}
+
+#[test]
+fn deny_names_the_segment() {
+    let e = guard::check(
+        "echo hi && cargo test -q",
+        &spec(ExecLevel::Light, &[]),
+        &files,
+    )
+    .unwrap_err();
+    assert_eq!(e.segment, "cargo test -q");
+}
+
+#[test]
+fn missing_guard_json_does_not_fail_open() {
+    let env = TestEnv::new();
+    let dir = env.temp.path().join("run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_str().unwrap();
+    let cargo = r#"{"tool_name":"Bash","tool_input":{"command":"echo a && cargo test"}}"#;
+    let out = env
+        .fleet(&["hook", "guard", "--run", d])
+        .env("FLEET_EXEC", "light")
+        .write_stdin(cargo)
+        .assert()
+        .code(2);
+    let err = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(err.contains("warning"), "{err}");
+    assert!(err.contains("blocked 'cargo test'"), "{err}");
+    std::fs::write(dir.join("guard.json"), "{broken").unwrap();
+    env.fleet(&["hook", "guard", "--run", d])
+        .env("FLEET_EXEC", "light")
+        .write_stdin(cargo)
+        .assert()
+        .code(2);
+    env.fleet(&["hook", "guard", "--run", d])
+        .env("FLEET_EXEC", "ci")
+        .write_stdin(r#"{"tool_name":"Bash","tool_input":{"command":"cargo doc"}}"#)
+        .assert()
+        .code(2);
+    env.fleet(&["hook", "guard", "--run", d])
+        .env("FLEET_EXEC", "local")
+        .write_stdin(cargo)
+        .assert()
+        .code(0);
+    env.fleet(&["hook", "guard", "--run", d])
+        .env("FLEET_EXEC", "light")
+        .write_stdin(r#"{"tool_name":"Bash","tool_input":{"command":"op item list"}}"#)
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn settings_paths_escape_single_quotes() {
+    let env = TestEnv::new();
+    let dir = env.temp.path().join("it's run");
+    guard::write_run_files(
+        &dir,
+        &spec(ExecLevel::Light, &[]),
+        Path::new("/o'pt/fleet-next"),
+    )
+    .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+    let cmd = v["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        cmd.starts_with("'/o'\\''pt/fleet-next' hook guard --run '"),
+        "{cmd}"
+    );
+    assert!(cmd.ends_with("it'\\''s run'"), "{cmd}");
+}

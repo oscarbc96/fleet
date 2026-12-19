@@ -1,0 +1,833 @@
+//! `fleet dash`: read-only dashboard over the daemon, plus OSC 7501 owner alerts.
+mod osc;
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+pub use osc::{Alerts, OscRecord, osc7501, record_for_row};
+
+use crate::capacity::Capacity;
+use crate::paths::{Paths, RunKind};
+use crate::protocol::{ListParams, PROTOCOL_VERSION, RunView};
+use crate::rex::Terminal;
+use crate::rpc::client::Client;
+use crate::store::EventRow;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub run_id: i64,
+    pub project: String,
+    pub ticket: String,
+    pub kind: RunKind,
+    pub worker: String,
+    /// `running`, `blocked`, `review`, `failed`, `queued`, ...
+    pub state: String,
+    /// Unix seconds of the last state change; orders NEEDS YOU by age.
+    pub since: i64,
+    /// Unix seconds of the last event seen for the run (the last-signal column).
+    pub signal: i64,
+    pub session: Option<String>,
+    /// An open NEEDS_OWNER keeps the row in NEEDS YOU whatever its run state.
+    pub owner: bool,
+    /// Question, verdict, failure reason or waiting reason.
+    pub text: String,
+    pub tokens: String,
+    /// `-`, `pend`, `red`, `green` or `merged`.
+    pub checks: String,
+    pub window_id: Option<String>,
+    pub block_id: Option<String>,
+}
+
+/// Input plus output tokens, compact (`950`, `12.3k`, `1.2M`).
+fn fmt_tokens(t: crate::store::Tokens) -> String {
+    let n = t.input + t.output;
+    match n {
+        0..1000 => n.to_string(),
+        1000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+/// CHECKS column of a run.
+fn fmt_checks(v: &RunView) -> String {
+    if v.merged {
+        return "merged".into();
+    }
+    match v.checks.as_deref() {
+        Some("pending") => "pend",
+        Some("red") => "red",
+        Some("green") => "green",
+        _ => "-",
+    }
+    .into()
+}
+
+impl Row {
+    pub fn new(project: &str, ticket: &str) -> Row {
+        Row {
+            run_id: 0,
+            project: project.into(),
+            ticket: ticket.into(),
+            kind: RunKind::Work,
+            worker: String::new(),
+            state: String::new(),
+            since: 0,
+            signal: 0,
+            session: None,
+            owner: false,
+            text: String::new(),
+            tokens: "-".into(),
+            checks: "-".into(),
+            window_id: None,
+            block_id: None,
+        }
+    }
+
+    fn from_view(v: &RunView, auto_review: bool) -> Row {
+        let state = v.state.as_str();
+        let reason = v
+            .question
+            .clone()
+            .or_else(|| v.waiting_reason.clone())
+            .filter(|t| !t.is_empty());
+        let pending = review_pending(state, auto_review, v.verdict.is_some());
+        let needs = !pending && section_of(state, reason.is_some()) == Section::Needs;
+        let owner = needs && !matches!(state, "blocked" | "review");
+        let text = if needs {
+            v.question
+                .clone()
+                .or_else(|| v.verdict.map(|d| d.as_str().to_string()))
+                .or_else(|| v.waiting_reason.clone())
+        } else {
+            v.waiting_reason.clone()
+        };
+        Row {
+            run_id: v.id,
+            project: v.project.clone(),
+            ticket: v.ticket.clone(),
+            kind: v.kind,
+            worker: v.persona.clone().unwrap_or_else(|| v.runtime.clone()),
+            state: state.to_string(),
+            since: v.updated_at,
+            signal: v.updated_at,
+            session: v.rex_session.clone(),
+            owner,
+            text: text.unwrap_or_default(),
+            tokens: v.tokens.map_or_else(|| "-".into(), fmt_tokens),
+            checks: fmt_checks(v),
+            window_id: v.window_id.clone(),
+            block_id: v.block_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Needs,
+    Running,
+    Queue,
+    Gone,
+}
+
+/// A `review` run with auto review on and no verdict yet: the reviewer is still working.
+fn review_pending(state: &str, auto_review: bool, has_verdict: bool) -> bool {
+    state == "review" && auto_review && !has_verdict
+}
+
+/// `has_reason`: a failed run is only NEEDS YOU when it carries a NEEDS_OWNER reason.
+fn section_of(state: &str, has_reason: bool) -> Section {
+    match state {
+        "blocked" | "review" => Section::Needs,
+        "failed" | "spawning" | "running" | "closing" if has_reason => Section::Needs,
+        "queued" => Section::Queue,
+        "spawning" | "running" | "closing" => Section::Running,
+        _ => Section::Gone,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Model {
+    pub needs_you: Vec<Row>,
+    pub running: Vec<Row>,
+    pub queue: Vec<Row>,
+    pub capacity: Capacity,
+    pub free_gb: f64,
+    /// Unix seconds, for ages.
+    pub now: i64,
+    pub down: bool,
+    /// Shown instead of `fleetd down`, e.g. `restart fleetd`.
+    pub notice: Option<String>,
+    /// `review.auto`: a run in `review` without a verdict is still being reviewed, so it
+    /// is RUNNING until the verdict lands.
+    pub auto_review: bool,
+}
+
+impl Model {
+    /// Build from a daemon `ls`. Texts already known for a run survive a resync.
+    pub fn from_runs(views: &[RunView], old: &Model) -> Model {
+        let mut m = Model {
+            capacity: old.capacity.clone(),
+            free_gb: old.free_gb,
+            now: old.now,
+            auto_review: old.auto_review,
+            ..Model::default()
+        };
+        for v in views {
+            let mut row = Row::from_view(v, old.auto_review);
+            let section = if row.owner {
+                Section::Needs
+            } else if review_pending(&row.state, old.auto_review, v.verdict.is_some()) {
+                Section::Running
+            } else {
+                section_of(&row.state, false)
+            };
+            if let Some(prev) = old.find(row.run_id) {
+                if row.text.is_empty() && section == Section::Needs {
+                    row.text = prev.text.clone();
+                }
+                row.signal = row.signal.max(prev.signal);
+            }
+            m.put(section, row);
+        }
+        m
+    }
+
+    fn find(&self, run_id: i64) -> Option<&Row> {
+        self.needs_you
+            .iter()
+            .chain(&self.running)
+            .chain(&self.queue)
+            .find(|r| r.run_id == run_id && run_id != 0)
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = &Row> {
+        self.needs_you
+            .iter()
+            .chain(self.running.iter())
+            .chain(self.queue.iter())
+    }
+
+    pub fn len(&self) -> usize {
+        self.needs_you.len() + self.running.len() + self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn selected(&self, sel: usize) -> Option<&Row> {
+        self.rows().nth(sel)
+    }
+
+    fn put(&mut self, section: Section, row: Row) {
+        match section {
+            Section::Needs => {
+                self.needs_you.push(row);
+                self.needs_you.sort_by_key(|r| r.since);
+            }
+            Section::Running => self.running.push(row),
+            Section::Queue => self.queue.push(row),
+            Section::Gone => {}
+        }
+    }
+
+    fn take(&mut self, project: &str, ticket: &str, run_id: Option<i64>) -> Option<Row> {
+        // By run id when the event has one (a work and a review run can share a
+        // ticket); by project and ticket for events without a run id, and for rows an
+        // earlier id-less event created (id 0), which then adopt the id.
+        let probes: [&dyn Fn(&Row) -> bool; 2] = [
+            &|r| match run_id {
+                Some(id) => r.run_id == id,
+                None => r.ticket == ticket && r.project == project,
+            },
+            &|r| run_id.is_some() && r.run_id == 0 && r.ticket == ticket && r.project == project,
+        ];
+        for probe in probes {
+            for list in [&mut self.needs_you, &mut self.running, &mut self.queue] {
+                if let Some(i) = list.iter().position(probe) {
+                    return Some(list.remove(i));
+                }
+            }
+        }
+        None
+    }
+
+    /// A resync result plus the events that landed while its `ls` was in flight, so a
+    /// stale snapshot never undoes them.
+    pub fn merge_resync(mut fresh: Model, pending: &[EventRow]) -> Model {
+        for ev in pending {
+            fresh.apply(ev);
+        }
+        fresh
+    }
+
+    /// Apply one daemon event: moves the run to the section its new state belongs to.
+    /// Returns true for kinds that change the layout (the caller resyncs), false for noise.
+    pub fn apply(&mut self, ev: &EventRow) -> bool {
+        let Some(ticket) = ev.ticket.as_deref() else {
+            return false;
+        };
+        let project = ev.project.clone().unwrap_or_default();
+        let (state, section) = match ev.kind.as_str() {
+            "BLOCKED" => ("blocked".to_string(), Section::Needs),
+            "REVIEW_DONE" => ("review".to_string(), Section::Needs),
+            "NEEDS_OWNER" => (String::new(), Section::Needs),
+            "CHANGES" => ("running".to_string(), Section::Running),
+            "state_changed" => {
+                let to = ev
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.get("to").or_else(|| p.get("state")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                // Judgment events carry the text; a bare failed transition is not NEEDS YOU.
+                let section = if review_pending(to, self.auto_review, false) {
+                    Section::Running
+                } else {
+                    section_of(to, false)
+                };
+                (to.to_string(), section)
+            }
+            _ => {
+                // Any other event is still a signal for its row.
+                let checks = match ev.kind.as_str() {
+                    "CI_RED" => Some("red"),
+                    "CI_GREEN" => Some("green"),
+                    "MERGED" => Some("merged"),
+                    _ => None,
+                };
+                for list in [&mut self.needs_you, &mut self.running, &mut self.queue] {
+                    for r in list.iter_mut() {
+                        if r.ticket == ticket && r.project == project {
+                            r.signal = ev.ts;
+                            if let Some(c) = checks {
+                                r.checks = c.into();
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+        };
+        let old = self.take(&project, ticket, ev.run_id);
+        let mut section = section;
+        // The owner flag ends when the run leaves failed or blocked for another state.
+        let mut old = old;
+        if let Some(o) = old.as_mut()
+            && o.owner
+            && ev.kind != "NEEDS_OWNER"
+            && matches!(o.state.as_str(), "failed" | "blocked")
+            && !state.is_empty()
+            && state != o.state
+        {
+            o.owner = false;
+        }
+        if old.as_ref().is_some_and(|o| o.owner)
+            && section != Section::Gone
+            && section != Section::Needs
+        {
+            // The store clears NEEDS_OWNER; until a resync says so the row stays.
+            section = Section::Needs;
+        }
+        if section == Section::Gone {
+            return true;
+        }
+        let mut row = old.unwrap_or_else(|| Row::new(&project, ticket));
+        let state = if ev.kind == "NEEDS_OWNER" {
+            row.owner = true;
+            if row.state.is_empty() {
+                "failed".to_string()
+            } else {
+                row.state.clone()
+            }
+        } else {
+            state
+        };
+        if let Some(id) = ev.run_id {
+            row.run_id = id;
+        }
+        if row.project.is_empty() {
+            row.project = project;
+        }
+        row.state = state;
+        row.since = ev.ts;
+        row.signal = ev.ts;
+        match detail(ev.payload.as_ref()) {
+            Some(d) => row.text = d,
+            None if section != Section::Needs => row.text.clear(),
+            None => {}
+        }
+        self.put(section, row);
+        true
+    }
+}
+
+/// The human text of an event payload (`detail`, `text`, `question`, `reason` or a bare string).
+fn detail(p: Option<&Value>) -> Option<String> {
+    let p = p?;
+    if let Some(s) = p.as_str() {
+        return Some(s.to_string());
+    }
+    ["detail", "text", "question", "reason", "note"]
+        .iter()
+        .find_map(|k| p.get(k).and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+fn age(now: i64, since: i64) -> String {
+    let d = (now - since).max(0);
+    match d {
+        0..=59 => format!("{d}s"),
+        60..=3599 => format!("{}m", d / 60),
+        3600..=86399 => format!("{}h", d / 3600),
+        _ => format!("{}d", d / 86400),
+    }
+}
+
+fn header(title: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        title.to_string(),
+        Style::default().add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn row_line(text: String, selected: bool) -> Line<'static> {
+    let style = if selected {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default()
+    };
+    Line::from(Span::styled(
+        format!("{} {text}", if selected { ">" } else { " " }),
+        style,
+    ))
+}
+
+/// Pure draw of the three sections. `sel` indexes needs_you, running, queue in order.
+pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
+    let mut lines: Vec<Line> = Vec::new();
+    if let Some(n) = &model.notice {
+        lines.push(Line::from(Span::styled(
+            n.clone(),
+            Style::default().fg(Color::Red),
+        )));
+    } else if model.down {
+        lines.push(Line::from(Span::styled(
+            "fleetd down (retrying every 2s)",
+            Style::default().fg(Color::Red),
+        )));
+    }
+    let mut idx = 0usize;
+    lines.push(header(&format!("NEEDS YOU ({})", model.needs_you.len())));
+    for r in &model.needs_you {
+        lines.push(row_line(
+            format!(
+                "{} {} {} {} {} {} {}  {}",
+                r.project,
+                r.ticket,
+                r.worker,
+                r.state,
+                age(model.now, r.since),
+                r.checks,
+                r.tokens,
+                r.text
+            ),
+            idx == sel,
+        ));
+        idx += 1;
+    }
+    let c = &model.capacity;
+    lines.push(header(&format!(
+        "RUNNING ({})   local {}/{}  light {}/{}  mem {:.1} GB free",
+        model.running.len(),
+        c.live,
+        c.live + c.slots,
+        c.light_live,
+        c.light_live + c.light_slots,
+        model.free_gb
+    )));
+    for r in &model.running {
+        lines.push(row_line(
+            format!(
+                "{} {} {} {} {} {} {}",
+                r.project,
+                r.ticket,
+                r.worker,
+                r.state,
+                age(model.now, r.signal),
+                r.checks,
+                r.tokens
+            ),
+            idx == sel,
+        ));
+        idx += 1;
+    }
+    lines.push(header(&format!("QUEUE ({})", model.queue.len())));
+    for r in &model.queue {
+        lines.push(row_line(
+            format!("{} {} {}", r.project, r.ticket, r.text),
+            idx == sel,
+        ));
+        idx += 1;
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "up/down select  enter jump  p peek  q quit",
+        Style::default().fg(Color::DarkGray),
+    )));
+    frame.render_widget(Paragraph::new(lines), frame.area());
+}
+
+/// Peek popup over the dashboard.
+pub fn render_popup(frame: &mut Frame, title: &str, text: &str) {
+    let area = frame.area();
+    let [v] = Layout::vertical([Constraint::Percentage(80)])
+        .flex(Flex::Center)
+        .areas(area);
+    let [popup]: [Rect; 1] = Layout::horizontal([Constraint::Percentage(90)])
+        .flex(Flex::Center)
+        .areas(v);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(text.to_string())
+            .wrap(Wrap { trim: false })
+            .alignment(Alignment::Left)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(title.to_string()),
+            ),
+        popup,
+    );
+}
+
+/// Session id that owns `window_id`, found through the terminal.
+async fn session_of(term: &dyn Terminal, row: &Row, window_id: &str) -> Option<String> {
+    if let Some(s) = &row.session {
+        return Some(s.clone());
+    }
+    let blocks = term.list_blocks(None).await.ok()?;
+    blocks
+        .into_iter()
+        .find(|b| b.window_id.as_deref() == Some(window_id))
+        .map(|b| b.session)
+}
+
+/// `enter`: jump to the selected run's tab.
+pub async fn focus_selected(model: &Model, sel: usize, term: &dyn Terminal) -> bool {
+    let Some(row) = model.selected(sel) else {
+        return false;
+    };
+    let Some(window) = row.window_id.clone() else {
+        return false;
+    };
+    let Some(session) = session_of(term, row, &window).await else {
+        return false;
+    };
+    term.focus(&session, &window).await.is_ok()
+}
+
+/// `p`: the last screen lines of the selected run's block.
+pub async fn peek_selected(model: &Model, sel: usize, term: &dyn Terminal) -> Option<String> {
+    let row = model.selected(sel)?;
+    let (window, block) = (row.window_id.clone()?, row.block_id.clone()?);
+    let session = session_of(term, row, &window).await?;
+    let screen = term.capture(&session, &block, u32::MAX).await.ok()?;
+    Some(crate::ops::tail_redacted(&screen, 40))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Quit,
+    Up,
+    Down,
+    Focus,
+    Peek,
+    ClosePopup,
+}
+
+/// Key map. Read-only: no write keys in M1.
+pub fn action_for(code: KeyCode, popup_open: bool) -> Action {
+    match code {
+        KeyCode::Char('q') => Action::Quit,
+        KeyCode::Esc if popup_open => Action::ClosePopup,
+        KeyCode::Esc => Action::Quit,
+        _ if popup_open => Action::ClosePopup,
+        KeyCode::Up | KeyCode::Char('k') => Action::Up,
+        KeyCode::Down | KeyCode::Char('j') => Action::Down,
+        KeyCode::Enter => Action::Focus,
+        KeyCode::Char('p') => Action::Peek,
+        _ => Action::None,
+    }
+}
+
+#[derive(Deserialize)]
+struct CapacityReply {
+    #[serde(flatten)]
+    cap: Capacity,
+    #[serde(default)]
+    free_gb: f64,
+}
+
+enum Msg {
+    Key(KeyCode),
+    Line(String),
+    Disconnected,
+    /// fleetd refused our protocol (1005).
+    Restart,
+    /// A background resync finished.
+    Synced(Sync, Box<Model>),
+}
+
+#[derive(PartialEq)]
+enum Sync {
+    Ok,
+    Down,
+    Restart,
+}
+
+fn resync(paths: &Paths, model: &mut Model) -> Sync {
+    let mut client = match Client::connect(paths) {
+        Ok(c) => c,
+        Err(crate::rpc::client::ConnectError::VersionMismatch { .. }) => return Sync::Restart,
+        Err(_) => return Sync::Down,
+    };
+    let Ok(views) = client.call::<_, Vec<RunView>>(
+        "ls",
+        &ListParams {
+            project: None,
+            all: false,
+        },
+    ) else {
+        return Sync::Down;
+    };
+    let cap = client.call::<_, CapacityReply>("capacity", &json!({})).ok();
+    let mut fresh = Model::from_runs(&views, model);
+    fresh.now = jiff::Timestamp::now().as_second();
+    if let Some(c) = cap {
+        fresh.capacity = c.cap;
+        fresh.free_gb = c.free_gb;
+    }
+    *model = fresh;
+    Sync::Ok
+}
+
+/// Live-only subscription (`consumer: None`): lines are forwarded until the socket closes.
+/// The `hello` and `subscribe` replies are checked; a 1005 becomes `Msg::Restart`.
+fn spawn_subscription(paths: &Paths, tx: mpsc::UnboundedSender<Msg>) {
+    let path = paths.socket_path.clone();
+    std::thread::spawn(move || {
+        let fail = |m: Msg| {
+            let _ = tx.send(m);
+        };
+        let Ok(stream) = UnixStream::connect(path) else {
+            return fail(Msg::Disconnected);
+        };
+        let Ok(mut w) = stream.try_clone() else {
+            return fail(Msg::Disconnected);
+        };
+        let hello = json!({"jsonrpc":"2.0","id":1,"method":"hello",
+            "params":{"client_version":env!("CARGO_PKG_VERSION"),"protocol":[PROTOCOL_VERSION.0, PROTOCOL_VERSION.1]}});
+        let sub = json!({"jsonrpc":"2.0","id":2,"method":"subscribe",
+            "params":{"consumer":null,"project":null,"judgment_only":false}});
+        if writeln!(w, "{hello}")
+            .and_then(|_| writeln!(w, "{sub}"))
+            .is_err()
+        {
+            return fail(Msg::Disconnected);
+        }
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            if let Some(code) = reply_error(&line) {
+                return fail(if code == 1005 {
+                    Msg::Restart
+                } else {
+                    Msg::Disconnected
+                });
+            }
+            if tx.send(Msg::Line(line)).is_err() {
+                return;
+            }
+        }
+        fail(Msg::Disconnected);
+    });
+}
+
+/// Error code of a JSON-RPC error reply, if the line is one.
+fn reply_error(line: &str) -> Option<i64> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    v.get("error")?.get("code")?.as_i64()
+}
+
+/// Apply one pushed line. True when the layout changed and a (debounced) resync is due.
+fn handle_line(
+    line: &str,
+    model: &mut Model,
+    alerts: &mut Alerts<impl Write>,
+    pending: Option<&mut Vec<EventRow>>,
+) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    let params = v.get("params").cloned().unwrap_or(Value::Null);
+    match v.get("method").and_then(Value::as_str) {
+        Some("event") => {
+            if let Ok(ev) = serde_json::from_value::<EventRow>(params) {
+                let changed = model.apply(&ev);
+                let _ = alerts.sync(model);
+                if let Some(p) = pending {
+                    p.push(ev);
+                }
+                return changed;
+            }
+        }
+        Some("notify") => {
+            let _ = alerts.on_notify(model, &params);
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Run the RPC calls off the event loop so keys stay responsive.
+fn start_resync(paths: &Paths, model: &Model, tx: &mpsc::UnboundedSender<Msg>) {
+    let (paths, mut snapshot, tx) = (paths.clone(), model.clone(), tx.clone());
+    tokio::task::spawn_blocking(move || {
+        let status = resync(&paths, &mut snapshot);
+        let _ = tx.send(Msg::Synced(status, Box::new(snapshot)));
+    });
+}
+
+const DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Run the dashboard until `q`. Alerts go to stdout (the dash's own terminal).
+pub fn run(paths: &Paths, term: &dyn Terminal) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
+        let keys = tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(ev) = event::read() {
+                if let Event::Key(k) = ev
+                    && k.kind == KeyEventKind::Press
+                    && keys.send(Msg::Key(k.code)).is_err()
+                {
+                    return;
+                }
+            }
+        });
+
+        let mut terminal = ratatui::init();
+        let mut alerts = Alerts::new(std::io::stdout());
+        let mut model = Model {
+            auto_review: crate::config::load(paths, None, &toml::Table::new())
+                .map(|(c, _)| c.review.auto)
+                .unwrap_or(true),
+            ..Model::default()
+        };
+        let mut sel = 0usize;
+        let mut popup: Option<(String, String)> = None;
+        let mut connected = false;
+        let mut resync_due: Option<tokio::time::Instant> = None;
+        let mut inflight = false;
+        let mut pending: Vec<EventRow> = Vec::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+
+        let result: anyhow::Result<()> = async {
+            loop {
+                model.now = jiff::Timestamp::now().as_second();
+                model.down = !connected;
+                sel = sel.min(model.len().saturating_sub(1));
+                terminal.draw(|f| {
+                    render(f, &model, sel);
+                    if let Some((t, body)) = &popup {
+                        render_popup(f, t, body);
+                    }
+                })?;
+                let due = resync_due;
+                tokio::select! {
+                    _ = tick.tick() => {
+                        if !connected && !inflight {
+                            inflight = true;
+                            pending.clear();
+                            start_resync(paths, &model, &tx);
+                        }
+                    }
+                    _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
+                        resync_due = None;
+                        if !inflight {
+                            inflight = true;
+                            pending.clear();
+                            start_resync(paths, &model, &tx);
+                        } else {
+                            resync_due = Some(tokio::time::Instant::now() + DEBOUNCE);
+                        }
+                    }
+                    Some(msg) = rx.recv() => match msg {
+                        Msg::Synced(status, fresh) => {
+                            inflight = false;
+                            match status {
+                                Sync::Ok => {
+                                    model = Model::merge_resync(*fresh, &pending);
+                                    pending.clear();
+                                    model.notice = None;
+                                    if !connected {
+                                        connected = true;
+                                        spawn_subscription(paths, tx.clone());
+                                    }
+                                    // Vanished items get their `clear` here.
+                                    alerts.sync(&model)?;
+                                }
+                                Sync::Restart => model.notice = Some("restart fleetd".into()),
+                                Sync::Down => {}
+                            }
+                        }
+                        Msg::Disconnected => connected = false,
+                        Msg::Restart => {
+                            connected = false;
+                            model.notice = Some("restart fleetd".into());
+                        }
+                        Msg::Line(l) => {
+                            if handle_line(&l, &mut model, &mut alerts, inflight.then_some(&mut pending))
+                                && resync_due.is_none() {
+                                resync_due = Some(tokio::time::Instant::now() + DEBOUNCE);
+                            }
+                        }
+                        Msg::Key(code) => match action_for(code, popup.is_some()) {
+                            Action::Quit => break,
+                            Action::Up => sel = sel.saturating_sub(1),
+                            Action::Down => sel += 1,
+                            Action::ClosePopup => popup = None,
+                            Action::Focus => { focus_selected(&model, sel, term).await; }
+                            Action::Peek => {
+                                if let Some(text) = peek_selected(&model, sel, term).await {
+                                    let t = model.selected(sel).map(|r| r.ticket.clone()).unwrap_or_default();
+                                    popup = Some((t, text));
+                                }
+                            }
+                            Action::None => {}
+                        },
+                    },
+                }
+            }
+            Ok(())
+        }
+        .await;
+        ratatui::restore();
+        result
+    })
+}

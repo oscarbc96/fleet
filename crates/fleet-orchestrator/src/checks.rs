@@ -1,0 +1,676 @@
+//! PR checks: one tick watches the pull request of every open work run, reruns infrastructure
+//! failures, starts fix rounds on red, and merges on green when the config says so.
+//! Forge errors are logged and change nothing; they never raise NEEDS_OWNER.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::Mutex;
+
+use crate::Result;
+use crate::config::{Config, Merge};
+use crate::events::{EventKind, raise_needs_owner};
+use crate::forge::{CheckRun, CheckState, Forge, PrInfo, RepoRef};
+use crate::ops;
+use crate::paths::RunKind;
+use crate::protocol::RunRef;
+use crate::redact::redact;
+use crate::review::{self, Carry};
+use crate::spawn::{SpawnCtx, SpawnFile};
+use crate::state::{Cause, RunState};
+use crate::store::{RunFilter, RunRow, Verdict};
+
+pub use crate::forge::summarize;
+
+/// Longest tab label, in characters.
+const MAX_LABEL: usize = 128;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TickReport {
+    pub watched: u32,
+    pub red: u32,
+    pub reruns: u32,
+    pub fixes: u32,
+    pub merged: u32,
+}
+
+/// Keeps the per-run poll times between ticks.
+#[derive(Default)]
+pub struct Checker {
+    last_poll: Mutex<HashMap<i64, i64>>,
+}
+
+/// One tick without poll gating (every watched run is polled).
+pub async fn tick(ctx: &SpawnCtx, forge: &dyn Forge) -> Result<TickReport> {
+    Checker::default().tick(ctx, forge).await
+}
+
+/// ` ci:red`, ` ci:pending` or ` ci:green` for a stored check state.
+pub fn label_suffix(checks: Option<&str>) -> &'static str {
+    match checks {
+        Some("red") => " ci:red",
+        Some("pending") => " ci:pending",
+        Some("green") => " ci:green",
+        _ => "",
+    }
+}
+
+/// Tab label with the CI suffix, at most 128 characters (the base is cut, never the suffix).
+pub fn label_with_ci(base: &str, checks: Option<&str>) -> String {
+    let suffix = label_suffix(checks);
+    let room = MAX_LABEL - suffix.chars().count();
+    let base: String = base.chars().take(room).collect();
+    format!("{base}{suffix}")
+}
+
+async fn git(cwd: &str, args: &[&str]) -> Option<String> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .await
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn run_ref(run: &RunRow) -> RunRef {
+    RunRef {
+        project: run.project.clone(),
+        ticket: run.ticket.clone(),
+        kind: run.kind,
+    }
+}
+
+impl Checker {
+    pub fn new() -> Checker {
+        Checker::default()
+    }
+
+    pub async fn tick(&self, ctx: &SpawnCtx, forge: &dyn Forge) -> Result<TickReport> {
+        let mut rep = TickReport::default();
+        let runs = ctx
+            .store
+            .list_runs(RunFilter {
+                kind: Some(RunKind::Work),
+                open_only: true,
+                ..Default::default()
+            })
+            .await?;
+        for run in runs {
+            if !matches!(
+                run.state,
+                RunState::Running | RunState::Review | RunState::Closing
+            ) {
+                continue;
+            }
+            if run.merged_at.is_some() {
+                // a merge this daemon made whose close did not finish
+                if let Err(e) = ops::close(ctx, &run_ref(&run), Verdict::Pass, Some("merged")).await
+                {
+                    tracing::warn!(ticket = %run.ticket, error = %e, "closing a merged run failed");
+                }
+                continue;
+            }
+            let cfg = (ctx.cfg_for)(&run.project);
+            if !cfg.checks.enabled {
+                continue;
+            }
+            let poll = cfg.checks.poll.as_secs() as i64;
+            let now = ctx.clock.now().as_second();
+            {
+                let mut g = self.last_poll.lock().unwrap();
+                if g.get(&run.id).is_some_and(|t| now - t < poll) {
+                    continue;
+                }
+                g.insert(run.id, now);
+            }
+            match watch(ctx, forge, &cfg, &run, &mut rep).await {
+                Ok(()) => {}
+                Err(e) => {
+                    tracing::warn!(ticket = %run.ticket, error = %e, "checks poll failed");
+                }
+            }
+        }
+        Ok(rep)
+    }
+}
+
+/// Repo and branch of the run's worktree, `None` when it is not watchable.
+async fn locate(run: &RunRow) -> Option<(RepoRef, String, String)> {
+    let cwd = run.cwd.as_deref()?;
+    let url = git(cwd, &["remote", "get-url", "origin"]).await?;
+    let repo = RepoRef::from_remote(&url)?;
+    let branch = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    if matches!(branch.as_str(), "main" | "master" | "HEAD" | "") {
+        return None;
+    }
+    let head = git(cwd, &["rev-parse", "HEAD"]).await?;
+    Some((repo, branch, head))
+}
+
+async fn watch(
+    ctx: &SpawnCtx,
+    forge: &dyn Forge,
+    cfg: &Config,
+    run: &RunRow,
+    rep: &mut TickReport,
+) -> Result<()> {
+    let Some((repo, branch, local_head)) = locate(run).await else {
+        return Ok(());
+    };
+    rep.watched += 1;
+    let Some(pr) = forge.pr_for_branch(&repo, &branch).await? else {
+        return Ok(());
+    };
+    if !pr.open || pr.merged {
+        return Ok(());
+    }
+    // a small CI fix that was not pushed when the worker set review: finish the carry over
+    if run.state == RunState::Review && review::carry_waiting(ctx, run.id).await {
+        let pushed = pr.head_sha == local_head;
+        if pushed {
+            match review::try_carry_over(ctx, cfg, run, Some(true)).await? {
+                Carry::Done(_) | Carry::Wait => {}
+                Carry::No => {
+                    review::on_worker_review(ctx, cfg, run.id).await?;
+                }
+            }
+        }
+    }
+    let checks = forge.checks(&repo, &pr.head_sha).await?;
+    let required = forge.required(&repo, &pr.base).await?;
+    let state = summarize(&checks, required.as_deref(), &cfg.checks.ignore);
+
+    // re-read: the carry over may have changed the row
+    let run = ctx.store.get_run(run.id).await?;
+    let changed = run.checks.as_deref() != Some(state.as_str())
+        || run.checks_sha.as_deref() != Some(&pr.head_sha)
+        || run.pr != Some(pr.number);
+    ctx.store
+        .set_checks(run.id, Some(pr.number), Some(state), Some(&pr.head_sha))
+        .await?;
+    if changed {
+        let sha7: String = pr.head_sha.chars().take(7).collect();
+        let kind = match state {
+            CheckState::Red => Some(EventKind::CiRed),
+            CheckState::Green => Some(EventKind::CiGreen),
+            _ => None,
+        };
+        let same_report = run.checks_sha.as_deref() == Some(&pr.head_sha)
+            && run.checks.as_deref() == Some(state.as_str());
+        if let Some(k) = kind
+            && !same_report
+        {
+            ctx.hub
+                .emit(k.new_event(
+                    Some(&run.project),
+                    Some(run.id),
+                    Some(&run.ticket),
+                    &format!("PR #{} {sha7} checks {}", pr.number, state.as_str()),
+                ))
+                .await?;
+        }
+        update_label(ctx, &run, state).await;
+    }
+    // counters of the stored sha: a new sha reset them in `set_checks`
+    let run = ctx.store.get_run(run.id).await?;
+    match state {
+        CheckState::Pending => Ok(()),
+        CheckState::Green => green(ctx, forge, cfg, &repo, &run, &pr, rep).await,
+        CheckState::Red | CheckState::Cancelled => {
+            red(
+                ctx,
+                forge,
+                cfg,
+                &repo,
+                &run,
+                &pr,
+                &checks,
+                required.as_deref(),
+                rep,
+            )
+            .await
+        }
+    }
+}
+
+async fn update_label(ctx: &SpawnCtx, run: &RunRow, state: CheckState) {
+    let cfg = (ctx.cfg_for)(&run.project);
+    let Some(session) = run.rex_session.clone().or(cfg.rex_session) else {
+        return;
+    };
+    let Ok(Some(l)) = ctx.store.latest_launch(run.id).await else {
+        return;
+    };
+    let Some(window) = l.window_id else {
+        return;
+    };
+    let title = std::fs::read_to_string(Path::new(&run.run_dir).join("spawn.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<SpawnFile>(&t).ok())
+        .map(|s| s.title)
+        .filter(|t| !t.is_empty())
+        .unwrap_or_default();
+    let base = crate::spawn::label(&run.ticket, run.state.as_str(), &title);
+    let label = label_with_ci(base.trim_end(), Some(state.as_str()));
+    if let Err(e) = ctx.term.set_label(&session, &window, &label).await {
+        tracing::warn!(error = %e, ticket = %run.ticket, "label update failed");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn red(
+    ctx: &SpawnCtx,
+    forge: &dyn Forge,
+    cfg: &Config,
+    repo: &RepoRef,
+    run: &RunRow,
+    pr: &PrInfo,
+    checks: &[CheckRun],
+    required: Option<&[String]>,
+    rep: &mut TickReport,
+) -> Result<()> {
+    rep.red += 1;
+    // a closing run is watched for merge only (F62)
+    if run.state == RunState::Closing {
+        return Ok(());
+    }
+    let counted = |c: &&CheckRun| match required {
+        Some(req) => req.contains(&c.name),
+        None => !cfg.checks.ignore.contains(&c.name),
+    };
+    let failing: Vec<&CheckRun> = checks
+        .iter()
+        .filter(counted)
+        .filter(|c| matches!(c.state, CheckState::Red | CheckState::Cancelled))
+        .collect();
+    // infrastructure failures are rerun while the budget of this sha lasts
+    let infra: Vec<&&CheckRun> = failing.iter().filter(|c| c.is_infra()).collect();
+    let reruns = if run.checks_sha.as_deref() == Some(&pr.head_sha) {
+        run.ci_reruns
+    } else {
+        0
+    };
+    if !infra.is_empty() && reruns < cfg.checks.rerun {
+        let ids: BTreeSet<u64> = infra.iter().filter_map(|c| c.workflow_run_id).collect();
+        if !ids.is_empty() {
+            for id in &ids {
+                forge.rerun_failed(repo, *id).await?;
+            }
+            ctx.store.bump_ci_rerun(run.id, &pr.head_sha).await?;
+            rep.reruns += 1;
+            let names: Vec<&str> = infra.iter().map(|c| c.name.as_str()).collect();
+            ctx.hub
+                .emit(EventKind::CiRerun.new_event(
+                    Some(&run.project),
+                    Some(run.id),
+                    Some(&run.ticket),
+                    &format!("rerun failed jobs of {}", names.join(", ")),
+                ))
+                .await?;
+            return Ok(());
+        }
+    }
+    let sha_key = format!("ci_fix_sha:{}", run.id);
+    let say_key = format!("ci_say_pending:{}", run.id);
+    let done_sha = ctx.store.meta_get(&sha_key).await?.unwrap_or_default();
+    let text = fix_text(&pr.head_sha);
+    if done_sha == pr.head_sha {
+        // this sha already had its fix round: only a say that found the worker busy retries
+        if ctx.store.meta_get(&say_key).await?.as_deref() == Some(&pr.head_sha)
+            && run.state == RunState::Running
+        {
+            let r = ops::say(ctx, &run_ref(run), &text).await?;
+            if r.outcome != ops::SayOutcome::Inboxed {
+                ctx.store.meta_set(&say_key, "").await?;
+            }
+        }
+        return Ok(());
+    }
+    let names: Vec<&str> = failing.iter().map(|c| c.name.as_str()).collect();
+    if run.fix_rounds >= cfg.checks.fix_max {
+        if !ctx.store.was_notified(run.id, "ci").await? {
+            raise_needs_owner(
+                &ctx.hub,
+                ctx.notifier.as_ref(),
+                run,
+                "ci",
+                &format!(
+                    "{} CI red after {} fix rounds: {}",
+                    run.ticket,
+                    run.fix_rounds,
+                    names.join(", ")
+                ),
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+    // logs first: a forge error here changes nothing
+    let mut doc = String::new();
+    for c in &failing {
+        doc.push_str(&format!("# {}\n\n", c.name));
+        match c.job_id {
+            Some(job) => {
+                let tail = forge.job_log_tail(repo, job, cfg.checks.log_lines).await?;
+                doc.push_str(&format!("```\n{}\n```\n\n", redact(tail.trim_end())));
+            }
+            None => doc.push_str("(no job log: a commit status)\n\n"),
+        }
+    }
+    let dir = Path::new(&run.run_dir);
+    let file = dir.join("ci-failure.md");
+    std::fs::write(&file, doc).map_err(|e| crate::Error::Io {
+        path: file.clone(),
+        source: e,
+    })?;
+    ops::inbox_note(
+        ctx,
+        dir,
+        &format!(
+            "CI is red on {}: see {}",
+            sha7(&pr.head_sha),
+            file.display()
+        ),
+    )?;
+    ctx.store.bump_fix_round(run.id).await?;
+    ctx.store.meta_set(&sha_key, &pr.head_sha).await?;
+    review::mark_ci_fix(ctx, run.id).await?;
+    rep.fixes += 1;
+    ctx.hub
+        .emit(EventKind::CiFix.new_event(
+            Some(&run.project),
+            Some(run.id),
+            Some(&run.ticket),
+            &format!("fix round {} on {}", run.fix_rounds + 1, names.join(", ")),
+        ))
+        .await?;
+    match run.state {
+        RunState::Running => {
+            // the sha is already marked handled: a failed say must stay retryable
+            let r = match ops::say(ctx, &run_ref(run), &text).await {
+                Ok(r) => r,
+                Err(e) => {
+                    ctx.store.meta_set(&say_key, &pr.head_sha).await?;
+                    return Err(e);
+                }
+            };
+            if r.outcome == ops::SayOutcome::Inboxed {
+                ctx.store.meta_set(&say_key, &pr.head_sha).await?;
+            }
+        }
+        RunState::Review => {
+            ctx.store
+                .transition(run.id, RunState::Running, Cause::ChangesAsked, None)
+                .await?;
+            review::on_changes_asked(ctx, run.id).await?;
+            ops::inbox_note(ctx, dir, &text)?;
+            ops::relaunch(
+                ctx,
+                &run_ref(run),
+                true,
+                true,
+                &crate::protocol::SpawnOverrides::default(),
+            )
+            .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn sha7(sha: &str) -> String {
+    sha.chars().take(7).collect()
+}
+
+fn fix_text(sha: &str) -> String {
+    format!(
+        "CI is red on {}: read ci-failure.md in your run directory, fix, push, then set review again",
+        sha7(sha)
+    )
+}
+
+async fn green(
+    ctx: &SpawnCtx,
+    forge: &dyn Forge,
+    cfg: &Config,
+    repo: &RepoRef,
+    run: &RunRow,
+    pr: &PrInfo,
+    rep: &mut TickReport,
+) -> Result<()> {
+    // a run back at work keeps its old verdict: only review and closing runs are finished
+    if !matches!(run.state, RunState::Review | RunState::Closing) {
+        return Ok(());
+    }
+    let passed = run.verdict.as_deref().and_then(Verdict::parse) == Some(Verdict::Pass);
+    if !passed || run.review_sha.as_deref() != Some(&pr.head_sha) {
+        return Ok(());
+    }
+    match cfg.merge {
+        Merge::Never => {
+            if ctx
+                .store
+                .notify_once(run.id, &format!("ready:{}", pr.head_sha))
+                .await?
+            {
+                let text = format!("ready to merge: PR #{}", pr.number);
+                ctx.store
+                    .add_review_item(&run.project, run.id, "ready-to-merge", &text)
+                    .await?;
+                if let Err(e) = ctx
+                    .notifier
+                    .notify(&format!("fleet: {} ready to merge", run.ticket), &text)
+                {
+                    tracing::warn!(error = %e, "ready to merge notification failed");
+                }
+            }
+        }
+        Merge::OnGreen => {
+            let refused_key = format!("merge_refused:{}", run.id);
+            if ctx.store.meta_get(&refused_key).await?.as_deref() == Some(&pr.head_sha) {
+                // this sha was refused for a lasting reason: wait for a new push
+                return Ok(());
+            }
+            match forge.merge(repo, pr.number, &pr.head_sha).await {
+                Ok(()) => {}
+                Err(crate::Error::MergeRefused(why)) => {
+                    ctx.store.meta_set(&refused_key, &pr.head_sha).await?;
+                    raise_needs_owner(
+                        &ctx.hub,
+                        ctx.notifier.as_ref(),
+                        run,
+                        "merge_refused",
+                        &format!("PR #{} cannot be merged: {why}", pr.number),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+            ctx.store.set_merged_at(run.id).await?;
+            rep.merged += 1;
+            ctx.hub
+                .emit(EventKind::Merged.new_event(
+                    Some(&run.project),
+                    Some(run.id),
+                    Some(&run.ticket),
+                    &format!("PR #{} merged", pr.number),
+                ))
+                .await?;
+            ops::close(ctx, &run_ref(run), Verdict::Pass, Some("merged")).await?;
+        }
+    }
+    Ok(())
+}
+
+enum ForgeState {
+    /// Not resolved yet (or 1Password was locked): try again at `retry_at`.
+    Unresolved {
+        retry_at: i64,
+    },
+    Ready(std::sync::Arc<dyn Forge>),
+    /// No token anywhere: one warning was logged.
+    Disabled,
+}
+
+enum Token {
+    Found(String),
+    Locked,
+    Missing,
+}
+
+async fn command_out(bin: &str, args: &[&str]) -> Option<String> {
+    let out = tokio::process::Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!t.is_empty()).then_some(t)
+}
+
+/// `FLEET_GITHUB_TOKEN`, else `op read` of the configured `op://` reference, else
+/// `gh auth token`. The token is never logged or stored.
+async fn resolve_token(cfg: &Config) -> Token {
+    if let Ok(t) = std::env::var("FLEET_GITHUB_TOKEN")
+        && !t.is_empty()
+    {
+        return Token::Found(t);
+    }
+    if let Some(r) = &cfg.github.token {
+        return match command_out("op", &["read", r]).await {
+            Some(t) => Token::Found(t),
+            None => Token::Locked,
+        };
+    }
+    match command_out("gh", &["auth", "token"]).await {
+        Some(t) => Token::Found(t),
+        None => Token::Missing,
+    }
+}
+
+/// The daemon's checks task: resolves the forge once, then ticks gated by `checks.poll`.
+pub struct Runner {
+    checker: Checker,
+    forge: tokio::sync::Mutex<ForgeState>,
+    busy: tokio::sync::Mutex<()>,
+}
+
+impl Default for Runner {
+    fn default() -> Self {
+        Runner {
+            checker: Checker::default(),
+            forge: tokio::sync::Mutex::new(ForgeState::Unresolved { retry_at: 0 }),
+            busy: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+impl Runner {
+    pub fn new() -> Runner {
+        Runner::default()
+    }
+
+    /// One pass; skipped when the previous one still runs.
+    pub async fn run_once(&self, ctx: &SpawnCtx) {
+        let Ok(_busy) = self.busy.try_lock() else {
+            return;
+        };
+        let runs = match ctx
+            .store
+            .list_runs(RunFilter {
+                kind: Some(RunKind::Work),
+                open_only: true,
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, "checks: could not list runs");
+                return;
+            }
+        };
+        let Some(first) = runs.iter().find(|r| {
+            matches!(
+                r.state,
+                RunState::Running | RunState::Review | RunState::Closing
+            ) && (ctx.cfg_for)(&r.project).checks.enabled
+        }) else {
+            return;
+        };
+        let forge = match self.forge(ctx, first).await {
+            Some(f) => f,
+            None => return,
+        };
+        if let Err(e) = self.checker.tick(ctx, forge.as_ref()).await {
+            tracing::warn!(error = %e, "checks tick failed");
+        }
+    }
+
+    async fn forge(&self, ctx: &SpawnCtx, first: &RunRow) -> Option<std::sync::Arc<dyn Forge>> {
+        let mut g = self.forge.lock().await;
+        let now = ctx.clock.now().as_second();
+        match &*g {
+            ForgeState::Ready(f) => return Some(f.clone()),
+            ForgeState::Disabled => return None,
+            ForgeState::Unresolved { retry_at } if now < *retry_at => return None,
+            ForgeState::Unresolved { .. } => {}
+        }
+        let cfg = (ctx.cfg_for)(&first.project);
+        let poll = cfg.checks.poll.as_secs() as i64;
+        match resolve_token(&cfg).await {
+            Token::Found(t) => {
+                let api = std::env::var("FLEET_GITHUB_API").ok();
+                match crate::forge::GithubForge::new(api.as_deref(), &t) {
+                    Ok(f) => {
+                        let f: std::sync::Arc<dyn Forge> = std::sync::Arc::new(f);
+                        *g = ForgeState::Ready(f.clone());
+                        Some(f)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "checks disabled: could not build the GitHub client");
+                        *g = ForgeState::Disabled;
+                        None
+                    }
+                }
+            }
+            Token::Locked => {
+                *g = ForgeState::Unresolved {
+                    retry_at: now + poll.max(1),
+                };
+                if !ctx
+                    .store
+                    .was_notified(first.id, "1password")
+                    .await
+                    .unwrap_or(true)
+                    && let Err(e) = raise_needs_owner(
+                        &ctx.hub,
+                        ctx.notifier.as_ref(),
+                        first,
+                        "1password",
+                        "1Password locked: cannot read the GitHub token, PR checks wait",
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %e, "could not raise the 1Password alert");
+                }
+                None
+            }
+            Token::Missing => {
+                tracing::warn!(
+                    "PR checks disabled: no GitHub token (set [github] token or run gh auth login)"
+                );
+                *g = ForgeState::Disabled;
+                None
+            }
+        }
+    }
+}

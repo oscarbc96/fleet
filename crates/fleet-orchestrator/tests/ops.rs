@@ -1,0 +1,848 @@
+mod fake_store;
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fleet_orchestrator::clock::FakeClock;
+use fleet_orchestrator::config::{self, Config};
+use fleet_orchestrator::ops::{self, SayOutcome};
+use fleet_orchestrator::paths::{Paths, RunKind};
+use fleet_orchestrator::project::Project;
+use fleet_orchestrator::protocol::{ListParams, RunRef, SpawnOverrides, SpawnParams};
+use fleet_orchestrator::rex::RexCli;
+use fleet_orchestrator::spawn::{self, SpawnCtx};
+use fleet_orchestrator::state::{Cause, RunState};
+use fleet_orchestrator::store::turso::TursoStore;
+use fleet_orchestrator::store::{RunRow, Store, Verdict};
+use tempfile::TempDir;
+
+const LAUNCH_SID_TOKENS: (u64, u64) = (7, 11);
+
+struct Fx {
+    dir: TempDir,
+    ctx: SpawnCtx,
+    store: Arc<TursoStore>,
+    project: Project,
+    cfg: Config,
+}
+
+impl Fx {
+    async fn new() -> Fx {
+        let dir = TempDir::new().unwrap();
+        let t = dir.path();
+        let state = t.join("state");
+        let root = t.join("demo");
+        fs::create_dir_all(root.join(".fleet/tickets")).unwrap();
+        fs::write(
+            root.join(".fleet/tickets/T-1.md"),
+            "---\nid: T-1\ntitle: Fix the thing\nstate: ready\n---\n\nDo it.\n",
+        )
+        .unwrap();
+        let rexdir = t.join("rex");
+        fs::create_dir_all(&rexdir).unwrap();
+        let state_s = state.display().to_string();
+        let paths = Paths::from_lookup(|k| match k {
+            "HOME" => Some(t.join("home").display().to_string()),
+            "FLEET_STATE_DIR" => Some(state_s.clone()),
+            "FLEET_BIN" => Some(t.join("bin/fleet-next").display().to_string()),
+            "FLEET_CLAUDE_HOME" => Some(t.join("claude").display().to_string()),
+            _ => None,
+        });
+        let cfg = config::embedded_default().unwrap();
+        let cfg2 = cfg.clone();
+        let term =
+            RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
+                .with_env("FAKE_REX_DIR", &rexdir);
+        let clock: Arc<FakeClock> =
+            Arc::new(FakeClock::new("2026-12-19T10:00:00Z".parse().unwrap()));
+        let store = fake_store::open(&state, clock.clone()).await;
+        let ctx = SpawnCtx {
+            store: store.clone(),
+            term: Arc::new(term),
+            notifier: Arc::new(fake_store::RecordingNotifier::default()),
+            clock: clock.clone(),
+            paths,
+            cfg_for: Arc::new(move |_| cfg2.clone()),
+            hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
+            trust_poll: std::time::Duration::from_millis(1),
+        };
+        Fx {
+            dir,
+            ctx,
+            store,
+            project: Project {
+                name: "demo".into(),
+                root,
+            },
+            cfg,
+        }
+    }
+
+    fn rex(&self) -> PathBuf {
+        self.dir.path().join("rex")
+    }
+
+    fn r(&self, ticket: &str) -> RunRef {
+        RunRef {
+            project: "demo".into(),
+            ticket: ticket.into(),
+            kind: RunKind::Work,
+        }
+    }
+
+    fn params(&self, ticket: &str) -> SpawnParams {
+        SpawnParams {
+            project_root: self.project.root.display().to_string(),
+            ticket: ticket.into(),
+            runtime: None,
+            persona: None,
+            model: None,
+            effort: None,
+            exec: None,
+            brief_path: None,
+            goal: None,
+            worktree: None,
+            cwd: None,
+            rex_session: Some("S-test".into()),
+            force: false,
+        }
+    }
+
+    /// Enqueue only: the run stays `queued`.
+    async fn queue(&self, ticket: &str) -> RunRow {
+        spawn::prepare_run(&self.ctx, &self.project, &self.cfg, &self.params(ticket))
+            .await
+            .unwrap()
+    }
+
+    async fn spawn(&self, ticket: &str) -> RunRow {
+        let run = self.queue(ticket).await;
+        if let Some(t) = spawn::start(&self.ctx, run.id).await.unwrap() {
+            t.await.unwrap();
+        }
+        self.store.get_run(run.id).await.unwrap()
+    }
+
+    async fn state(&self, run: &RunRow) -> RunState {
+        self.store.get_run(run.id).await.unwrap().state
+    }
+
+    fn sent(&self) -> String {
+        fs::read_to_string(self.rex().join("sent.log")).unwrap_or_default()
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.rex().join("calls.log")).unwrap_or_default()
+    }
+
+    fn screen(&self, block: &str, text: &str) {
+        fs::write(self.rex().join(format!("screen.{block}")), text).unwrap();
+    }
+
+    fn run_dir(&self) -> PathBuf {
+        self.dir.path().join("state/runs/demo/T-1/work-1")
+    }
+}
+
+#[tokio::test]
+async fn ls_shows_waiting_reason() {
+    let fx = Fx::new().await;
+    let run = fx.queue("T-1").await;
+    fx.store
+        .set_waiting_reason(run.id, Some("waiting for a free slot".into()))
+        .await
+        .unwrap();
+    let views = ops::ls(
+        &fx.ctx,
+        &ListParams {
+            project: None,
+            all: false,
+        },
+    )
+    .await
+    .unwrap();
+    let text = ops::format_ls(&views, 0);
+    let row = text.lines().find(|l| l.contains("T-1")).unwrap();
+    assert!(
+        row.contains("queued") && row.contains("waiting for a free slot"),
+        "{text}"
+    );
+    assert!(row.contains("claude/") && row.contains("local"), "{text}");
+    assert!(text.starts_with("demo\n"), "{text}");
+}
+
+#[tokio::test]
+async fn ls_marks_light_and_hides_closed() {
+    let fx = Fx::new().await;
+    let mut p = fx.params("T-1");
+    p.exec = Some("light".into());
+    spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+        .await
+        .unwrap();
+    let all = |all| ListParams { project: None, all };
+    let views = ops::ls(&fx.ctx, &all(false)).await.unwrap();
+    assert!(
+        ops::format_ls(&views, 0).contains("*/"),
+        "star after the persona"
+    );
+    ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Pass, None)
+        .await
+        .unwrap();
+    assert!(ops::ls(&fx.ctx, &all(false)).await.unwrap().is_empty());
+    assert_eq!(ops::ls(&fx.ctx, &all(true)).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn say_typed_when_idle_prompt() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.screen("b1", "some output\n\u{276f} \n");
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "please rebase")
+        .await
+        .unwrap();
+    assert_eq!(out.outcome, SayOutcome::Typed);
+    let sent = fx.sent();
+    let paste = sent.find("please rebase").expect("paste sent");
+    let enter = sent.rfind("send-key").expect("enter sent");
+    assert!(paste < enter && sent.contains("enter"), "{sent}");
+    let delivered = fs::read_to_string(fx.run_dir().join("inbox.delivered.md")).unwrap();
+    assert!(delivered.contains("please rebase"));
+    let inbox = fs::read_to_string(fx.run_dir().join("inbox.md")).unwrap();
+    assert!(inbox.is_empty());
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l.messages, 1);
+}
+
+#[tokio::test]
+async fn say_to_blocked_answers_and_resumes() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.store
+        .transition(run.id, RunState::Blocked, Cause::Worker, Some("q".into()))
+        .await
+        .unwrap();
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "use option b")
+        .await
+        .unwrap();
+    assert_eq!(out.outcome, SayOutcome::Typed);
+    assert_eq!(fx.state(&run).await, RunState::Running);
+}
+
+#[tokio::test]
+async fn say_busy_goes_to_inbox() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.screen("b1", "\u{273b} Working\u{2026}\n");
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "later please")
+        .await
+        .unwrap();
+    assert_eq!(out.outcome, SayOutcome::Inboxed);
+    assert_eq!(out.message, "busy: message saved to inbox");
+    assert!(fx.sent().is_empty(), "nothing typed: {}", fx.sent());
+    let inbox = fs::read_to_string(fx.run_dir().join("inbox.md")).unwrap();
+    assert!(inbox.contains("later please"));
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l.messages, 0);
+}
+
+#[tokio::test]
+async fn say_queued_saved() {
+    let fx = Fx::new().await;
+    let run = fx.queue("T-1").await;
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "read the spec")
+        .await
+        .unwrap();
+    assert_eq!(out.outcome, SayOutcome::QueuedInbox);
+    assert_eq!(out.message, "queued: message saved to inbox");
+    let inbox = fs::read_to_string(fx.run_dir().join("inbox.md")).unwrap();
+    assert!(inbox.contains("read the spec"));
+    assert!(fx.store.latest_launch(run.id).await.unwrap().is_none());
+    assert!(fx.calls().is_empty(), "no rex call: {}", fx.calls());
+}
+
+#[tokio::test]
+async fn say_closed_refused() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Pass, None)
+        .await
+        .unwrap();
+    let e = ops::say(&fx.ctx, &fx.r("T-1"), "hello").await.unwrap_err();
+    assert_eq!(e.to_string(), "T-1 is closed");
+}
+
+#[tokio::test]
+async fn say_dead_worker_inboxes_and_relaunches() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fs::remove_file(fx.rex().join("alive/b1")).unwrap();
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "are you there")
+        .await
+        .unwrap();
+    assert_eq!(out.outcome, SayOutcome::InboxedRelaunched);
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l.n, 2);
+    // the new launch read the inbox: it moved to the delivered log
+    let delivered = fs::read_to_string(fx.run_dir().join("inbox.delivered.md")).unwrap();
+    assert!(delivered.contains("are you there"));
+}
+
+#[tokio::test]
+async fn peek_redacts() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    let secret = format!("ghp_{}", "a".repeat(20));
+    fx.screen("b1", &format!("line one\ntoken {secret}\nline three\n"));
+    let text = ops::peek(&fx.ctx, &fx.r("T-1"), 40).await.unwrap();
+    assert!(
+        text.contains("[redacted]") && !text.contains("ghp_"),
+        "{text}"
+    );
+    let last = ops::peek(&fx.ctx, &fx.r("T-1"), 1).await.unwrap();
+    assert_eq!(last, "line three");
+}
+
+#[tokio::test]
+async fn stop_closes_with_stopped() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    ops::stop(&fx.ctx, &fx.r("T-1")).await.unwrap();
+    let sent = fx.sent();
+    assert_eq!(sent.matches("ctrl+c").count(), 1, "{sent}");
+    assert_eq!(fx.state(&run).await, RunState::Closed);
+    let outs = fx.store.list_outcomes(run.id).await.unwrap();
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].verdict, Some(Verdict::Stopped));
+    assert_eq!(outs[0].final_state, "running", "state before the stop");
+    // the tab stays open, and its label says stopped
+    assert!(fx.rex().join("alive/b1").exists());
+    assert_eq!(
+        fs::read_to_string(fx.rex().join("labels/w1")).unwrap(),
+        "T-1 stopped"
+    );
+    assert!(!fx.calls().contains("close_window"));
+}
+
+async fn fail_run(fx: &Fx, run: &RunRow) {
+    fx.store
+        .transition(run.id, RunState::Failed, Cause::Daemon, Some("died".into()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn relaunch_failed_adds_launch() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fail_run(&fx, &run).await;
+    let t = ops::relaunch(
+        &fx.ctx,
+        &fx.r("T-1"),
+        false,
+        false,
+        &SpawnOverrides {
+            model: Some("opus".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    if let Some(t) = t {
+        t.await.unwrap();
+    }
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l.n, 2);
+    assert_eq!(l.window_id.as_deref(), Some("w2"));
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert!(fx.calls().contains(&format!("--env FLEET_LAUNCH={}", l.id)));
+    assert_eq!(
+        fx.store.get_run(run.id).await.unwrap().model.as_deref(),
+        Some("opus")
+    );
+}
+
+#[tokio::test]
+async fn relaunch_exec_only_tightens() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fail_run(&fx, &run).await;
+    let o = SpawnOverrides {
+        exec: Some("light".into()),
+        ..Default::default()
+    };
+    if let Some(t) = ops::relaunch(&fx.ctx, &fx.r("T-1"), false, false, &o)
+        .await
+        .unwrap()
+    {
+        t.await.unwrap();
+    }
+    assert_eq!(
+        fx.store.get_run(run.id).await.unwrap().exec.as_str(),
+        "light"
+    );
+    fail_run(&fx, &run).await;
+    let o = SpawnOverrides {
+        exec: Some("local".into()),
+        ..Default::default()
+    };
+    let e = ops::relaunch(&fx.ctx, &fx.r("T-1"), false, false, &o)
+        .await
+        .expect_err("loosening is refused");
+    assert!(e.to_string().contains("tighten"), "{e}");
+}
+
+#[tokio::test]
+async fn relaunch_replace_books_relaunched() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    let first = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    // running without --replace is refused
+    assert!(
+        ops::relaunch(&fx.ctx, &fx.r("T-1"), false, false, &Default::default())
+            .await
+            .is_err()
+    );
+    if let Some(t) = ops::relaunch(&fx.ctx, &fx.r("T-1"), true, false, &Default::default())
+        .await
+        .unwrap()
+    {
+        t.await.unwrap();
+    }
+    assert!(!fx.rex().join("alive/b1").exists(), "old window closed");
+    let outs = fx.store.list_outcomes(run.id).await.unwrap();
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].launch_id, first.id);
+    assert_eq!(outs[0].verdict, Some(Verdict::Relaunched));
+    assert_eq!(fx.store.latest_launch(run.id).await.unwrap().unwrap().n, 2);
+}
+
+#[tokio::test]
+async fn relaunch_queued_is_started_from_its_row_never_booked() {
+    let fx = Fx::new().await;
+    let run = fx.queue("T-1").await;
+    let o = SpawnOverrides {
+        model: Some("haiku".into()),
+        ..Default::default()
+    };
+    if let Some(t) = ops::relaunch(&fx.ctx, &fx.r("T-1"), false, false, &o)
+        .await
+        .unwrap()
+    {
+        t.await.unwrap();
+    }
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert!(fx.store.list_outcomes(run.id).await.unwrap().is_empty());
+    assert!(fx.calls().contains("haiku"));
+}
+
+#[tokio::test]
+async fn relaunch_if_open_on_closed_is_silent() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Pass, None)
+        .await
+        .unwrap();
+    let windows = fx.calls().matches("window new").count();
+    assert!(
+        ops::relaunch(&fx.ctx, &fx.r("T-1"), false, true, &Default::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fx.calls().matches("window new").count(), windows);
+    // without --if-open a closed run is an error
+    assert!(
+        ops::relaunch(&fx.ctx, &fx.r("T-1"), false, false, &Default::default())
+            .await
+            .is_err()
+    );
+}
+
+fn write_transcript(fx: &Fx, sid: &str) {
+    let proj = fx.dir.path().join("claude/projects/-demo");
+    fs::create_dir_all(&proj).unwrap();
+    let (i, o) = LAUNCH_SID_TOKENS;
+    fs::write(
+        proj.join(format!("{sid}.jsonl")),
+        format!(
+            r#"{{"message":{{"id":"m1","usage":{{"input_tokens":{i},"output_tokens":{o},"cache_read_input_tokens":1,"cache_creation_input_tokens":2}}}}}}"#
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn close_books_tokens_once() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    write_transcript(&fx, &l.id);
+    ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Pass, Some("shipped"))
+        .await
+        .unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Closed);
+    let outs = fx.store.list_outcomes(run.id).await.unwrap();
+    assert_eq!(outs.len(), 1);
+    let o = &outs[0];
+    assert_eq!(o.verdict, Some(Verdict::Pass));
+    assert_eq!(o.note.as_deref(), Some("shipped"));
+    assert_eq!(o.final_state, "running", "state before the close");
+    let t = o.tokens.expect("tokens");
+    assert_eq!(
+        (t.input, t.output, t.cache_read, t.cache_write),
+        (7, 11, 1, 2)
+    );
+    assert!(!fx.rex().join("alive/b1").exists(), "tab closed");
+    // brief.md stays
+    assert!(fx.run_dir().join("brief.md").exists());
+    let again = ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Pass, None)
+        .await
+        .unwrap_err();
+    assert_eq!(again.to_string(), "T-1 is closed");
+    assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 1);
+    let ended = fake_store::all_events(&fx.store)
+        .await
+        .into_iter()
+        .filter(|e| e.kind == "launch_ended")
+        .count();
+    assert_eq!(ended, 1);
+}
+
+#[tokio::test]
+async fn close_default_verdict_is_unverified_and_closing_run_closes() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    // the worker's `done` leaves the run closing
+    fx.store
+        .transition(run.id, RunState::Closing, Cause::Worker, None)
+        .await
+        .unwrap();
+    ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Unverified, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Closed);
+    let outs = fx.store.list_outcomes(run.id).await.unwrap();
+    assert_eq!(outs[0].verdict, Some(Verdict::Unverified));
+}
+
+#[tokio::test]
+async fn close_queued_cancels_and_books_nothing() {
+    let fx = Fx::new().await;
+    let run = fx.queue("T-1").await;
+    ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Abandoned, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Closed);
+    assert!(fx.store.list_outcomes(run.id).await.unwrap().is_empty());
+    // a queue pass starting it later opens nothing
+    assert!(spawn::start(&fx.ctx, run.id).await.unwrap().is_none());
+    assert!(!fx.calls().contains("window new"));
+}
+
+/// A spawn failure ends the launch as abandoned without an outcome row, then fails the run.
+async fn abandon_launch_and_fail(fx: &Fx, run: &RunRow) {
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    fx.store
+        .end_launch(&l.id, Verdict::Abandoned, None)
+        .await
+        .unwrap();
+    fail_run(fx, run).await;
+}
+
+#[tokio::test]
+async fn close_failed_run_books_its_launch() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    abandon_launch_and_fail(&fx, &run).await;
+    ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Fail, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Closed);
+    let outs = fx.store.list_outcomes(run.id).await.unwrap();
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].verdict, Some(Verdict::Fail));
+    assert_eq!(outs[0].final_state, "failed");
+}
+
+#[tokio::test]
+async fn relaunch_books_an_abandoned_launch() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    abandon_launch_and_fail(&fx, &run).await;
+    let first = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    let t = ops::relaunch(
+        &fx.ctx,
+        &fx.r("T-1"),
+        false,
+        false,
+        &SpawnOverrides::default(),
+    )
+    .await
+    .unwrap();
+    if let Some(t) = t {
+        t.await.unwrap();
+    }
+    let outs = fx.store.list_outcomes(run.id).await.unwrap();
+    assert_eq!(outs.len(), 1, "{outs:?}");
+    assert_eq!(outs[0].launch_id, first.id);
+    assert_eq!(outs[0].verdict, Some(Verdict::Relaunched));
+    assert_eq!(outs[0].final_state, "relaunched");
+}
+
+#[tokio::test]
+async fn stop_without_a_block_or_with_a_dead_one_still_closes() {
+    let fx = Fx::new().await;
+    // spawning, no launch yet
+    let run = fx.queue("T-1").await;
+    fx.store
+        .transition(run.id, RunState::Spawning, Cause::Scheduler, None)
+        .await
+        .unwrap();
+    ops::stop(&fx.ctx, &fx.r("T-1")).await.unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Closed);
+    assert!(!fx.sent().contains("ctrl+c"));
+    // dead block
+    let fx = Fx::new().await;
+    let run2 = fx.spawn("T-1").await;
+    fs::remove_file(fx.rex().join("alive/b1")).unwrap();
+    ops::stop(&fx.ctx, &fx.r("T-1")).await.unwrap();
+    assert_eq!(fx.state(&run2).await, RunState::Closed);
+    assert!(!fx.sent().contains("ctrl+c"));
+    assert_eq!(fx.store.list_outcomes(run2.id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn close_books_every_launch_without_an_outcome() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    ops::relaunch(
+        &fx.ctx,
+        &fx.r("T-1"),
+        true,
+        false,
+        &SpawnOverrides::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .await
+    .unwrap();
+    // launch 1 is booked `relaunched` by the relaunch; add a third open one by hand
+    ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Pass, None)
+        .await
+        .unwrap();
+    let outs = fx.store.list_outcomes(run.id).await.unwrap();
+    assert_eq!(outs.len(), 2, "{outs:?}");
+}
+
+#[tokio::test]
+async fn say_footer_under_the_prompt_still_types() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    fx.screen(
+        "b1",
+        "\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f}\u{a0}\n\u{2500}\u{2500}\u{2500}\u{2500}\n  \u{23f5}\u{23f5} bypass permissions on (shift+tab to cycle)\n",
+    );
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "go on").await.unwrap();
+    assert_eq!(out.outcome, SayOutcome::Typed, "{}", out.message);
+}
+
+#[tokio::test]
+async fn say_to_blocked_resets_the_goal_first() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.store
+        .transition(run.id, RunState::Blocked, Cause::Worker, Some("q".into()))
+        .await
+        .unwrap();
+    ops::say(&fx.ctx, &fx.r("T-1"), "use option b")
+        .await
+        .unwrap();
+    let sent = fx.sent();
+    let goal = sent.find("/goal ").expect(&sent);
+    let msg = sent.find("use option b").expect(&sent);
+    assert!(goal < msg, "{sent}");
+}
+
+#[tokio::test]
+async fn peek_drops_blank_lines_before_the_tail() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    fx.screen("b1", "one\n\n\ntwo\n\n  \n");
+    assert_eq!(
+        ops::peek(&fx.ctx, &fx.r("T-1"), 2).await.unwrap(),
+        "one\ntwo"
+    );
+}
+
+#[tokio::test]
+async fn close_redacts_logs() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    let secret = format!("ghp_{}", "b".repeat(24));
+    let log = fx.run_dir().join("round.log");
+    fs::write(&log, format!("start\nauth {secret}\nend\n")).unwrap();
+    fs::write(fx.run_dir().join("notes.txt"), format!("keep {secret}")).unwrap();
+    ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Pass, None)
+        .await
+        .unwrap();
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(
+        text.contains("[redacted]") && !text.contains("ghp_"),
+        "{text}"
+    );
+    assert!(text.contains("start") && text.contains("end"));
+    // only *.log files are touched
+    assert!(
+        fs::read_to_string(fx.run_dir().join("notes.txt"))
+            .unwrap()
+            .contains("ghp_")
+    );
+}
+
+#[tokio::test]
+async fn unknown_run_is_not_found() {
+    let fx = Fx::new().await;
+    let e = ops::say(&fx.ctx, &fx.r("T-9"), "x").await.unwrap_err();
+    assert!(matches!(e, fleet_orchestrator::Error::NotFound(_)));
+}
+
+// ---- through the CLI and a real fleetd, with the fake rex ----
+
+use std::os::unix::net::UnixStream;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use support::{Fleetd, TestEnv};
+
+fn start_fleetd(env: &TestEnv, rexdir: &Path) -> Fleetd {
+    let mut cmd = env.fleetd_command();
+    cmd.env("PATH", std::env::var("PATH").unwrap())
+        .env(
+            "FLEET_REX_BIN",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"),
+        )
+        .env("FAKE_REX_DIR", rexdir)
+        .stderr(Stdio::null());
+    let child = cmd.spawn().expect("spawn fleetd");
+    let socket = env.socket_path();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(&socket).is_err() {
+        assert!(Instant::now() < deadline, "fleetd did not start");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Fleetd { child, socket }
+}
+
+fn git_project(env: &TestEnv) -> PathBuf {
+    let root = env.temp.path().join("demo");
+    fs::create_dir_all(root.join(".fleet/tickets")).unwrap();
+    fs::write(
+        root.join(".fleet/tickets/T-1.md"),
+        "---\nid: T-1\ntitle: Fix it\nstate: ready\n---\n\nDo it.\n",
+    )
+    .unwrap();
+    let ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    root
+}
+
+#[test]
+fn cli_close_say_state_round_trip() {
+    let env = TestEnv::new();
+    let rexdir = env.temp.path().join("rex");
+    fs::create_dir_all(&rexdir).unwrap();
+    let root = git_project(&env);
+    let _d = start_fleetd(&env, &rexdir);
+    let fleet = |args: &[&str]| {
+        let mut c = env.fleet(args);
+        c.current_dir(&root)
+            .env("PATH", std::env::var("PATH").unwrap());
+        c
+    };
+    fleet(&["spawn", "T-1", "--session", "S-test"])
+        .assert()
+        .success();
+    // queued, spawning or running: all close
+    let wait = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait {
+        let out = fleet(&["state", "T-1"]).output().unwrap();
+        if String::from_utf8_lossy(&out.stdout).trim() == "running" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fleet(&["close", "T-1", "--verdict", "pass"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("closed T-1"));
+    fleet(&["state", "T-1"])
+        .assert()
+        .success()
+        .stdout("closed\n");
+    fleet(&["close", "T-1"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("T-1 is closed"));
+    fleet(&["say", "T-1", "hello", "there"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("T-1 is closed"));
+    fleet(&["say", "T-9", "hello"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("no run T-9"));
+    fleet(&["dir", "T-1"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("work-1"));
+    fleet(&["ls"]).assert().success().stdout("");
+    fleet(&["ls", "--all"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("T-1").and(predicates::str::contains("closed")));
+    let out = fleet(&["ls", "--all", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["state"], "closed");
+}
+
+use predicates::prelude::PredicateBooleanExt;
+
+#[test]
+fn cli_say_queued_is_saved() {
+    let env = TestEnv::new();
+    let rexdir = env.temp.path().join("rex");
+    fs::create_dir_all(&rexdir).unwrap();
+    fs::create_dir_all(env.temp.path().join("config")).unwrap();
+    fs::write(
+        env.temp.path().join("config/config.toml"),
+        "[capacity]\nhard_max = 0\n",
+    )
+    .unwrap();
+    let root = git_project(&env);
+    let _d = start_fleetd(&env, &rexdir);
+    let fleet = |args: &[&str]| {
+        let mut c = env.fleet(args);
+        c.current_dir(&root)
+            .env("PATH", std::env::var("PATH").unwrap());
+        c
+    };
+    fleet(&["spawn", "T-1", "--session", "S-test"])
+        .assert()
+        .success();
+    fleet(&["say", "T-1", "read", "the", "spec"])
+        .assert()
+        .code(0)
+        .stdout("queued: message saved to inbox\n");
+    fleet(&["state", "T-1"])
+        .assert()
+        .success()
+        .stdout("queued\n");
+}

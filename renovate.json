@@ -1,0 +1,70 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigestsToSemver"
+  ],
+  "mise": {
+    "enabled": true
+  },
+  "cargo": {
+    "rangeStrategy": "bump"
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": [
+      "before 5am on monday"
+    ]
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "cargo-dist version in dist-workspace.toml must match mise.toml",
+      "managerFilePatterns": [
+        "/^dist-workspace\\.toml$/"
+      ],
+      "matchStrings": [
+        "cargo-dist-version = \"(?<currentValue>[^\"]+)\""
+      ],
+      "depNameTemplate": "axodotdev/cargo-dist",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.+)$"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Group non-major updates",
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "non-major dependencies"
+    },
+    {
+      "description": "cargo-dist: mise.toml and dist-workspace.toml move together",
+      "matchDepNames": [
+        "cargo-dist",
+        "axodotdev/cargo-dist"
+      ],
+      "groupName": "cargo-dist",
+      "labels": [
+        "cargo-dist"
+      ]
+    },
+    {
+      "description": "turso is pinned exactly on purpose (no sqlite3 fallback): own group, manual review",
+      "matchPackageNames": [
+        "turso"
+      ],
+      "groupName": "turso",
+      "labels": [
+        "manual-review"
+      ],
+      "automerge": false,
+      "dependencyDashboardApproval": false
+    }
+  ],
+  "schedule": [
+    "before 5am on monday"
+  ]
+}

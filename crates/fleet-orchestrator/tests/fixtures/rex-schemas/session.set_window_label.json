@@ -1,0 +1,41 @@
+{
+ "input": {
+  "type": "object",
+  "properties": {
+   "label": {
+    "type": "string",
+    "description": "The new label, up to 128 characters. An empty or missing label restores a default made from the window's ID."
+   },
+   "session_id": {
+    "type": "string",
+    "description": "The session to act on."
+   },
+   "window_id": {
+    "type": [
+     "string",
+     "null"
+    ],
+    "description": "The window to relabel."
+   }
+  },
+  "required": [
+   "session_id",
+   "window_id"
+  ],
+  "additionalProperties": false
+ },
+ "output": {
+  "type": "object",
+  "properties": {
+   "revision": {
+    "type": "integer",
+    "description": "The session's revision after this call. It is unchanged if the call changed nothing that session.view shows, unless the method's notes say otherwise.",
+    "minimum": 0
+   }
+  },
+  "required": [
+   "revision"
+  ],
+  "additionalProperties": false
+ }
+}

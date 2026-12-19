@@ -1,0 +1,38 @@
+# Install
+
+fleet ships as a GitHub release built with cargo-dist for macOS (arm64 and x86_64). Each archive holds both binaries, `fleet-next` and `fleetd`. Installs go through mise, and `fleetd` runs as a mise user service.
+
+Add this to the global mise config, `~/.config/mise/config.toml`. It must be the global file, because the service runs from `/` and does not see project configs:
+
+```toml
+[tools]
+"github:oscarbc96/fleet" = { version = "latest", postinstall = "fleet-next daemon restart || true" }
+
+[bootstrap.services.fleetd]
+scope = "user"
+command = "<HOME>/.local/share/mise/shims/fleetd"
+requires_tools = true
+environment = { PATH = "<HOME>/.local/share/mise/shims:/usr/bin:/bin:/usr/sbin:/sbin", FLEET_BIN = "<HOME>/.local/share/mise/shims/fleet-next" }
+```
+
+Replace `<HOME>` with your absolute home directory: mise passes `environment` through unexpanded, so `~` would not resolve. `FLEET_BIN` is the path workers use to call back; it must be the stable shim, because the versioned install directory is removed after an upgrade (fleetd also defaults to the shim when it runs from a mise install directory). `PATH` must let fleetd find `rex`, `git`, `gh` and `op`; add the directories where those live on your machine.
+
+Then:
+
+```sh
+mise install
+mise bootstrap services apply
+mise bootstrap services status
+```
+
+The `postinstall` hook restarts fleetd after every `mise install` or `mise upgrade` of fleet, so the daemon runs the new version. `|| true` keeps the install green when fleetd is not running.
+
+If the hook did not run (for example the tool was installed some other way), the CLI covers it: when a command finds a fleetd older than itself, or one whose protocol major differs, it asks fleetd to restart once, waits up to 10 seconds for it to return and carries on, printing `fleetd upgraded a.b.c -> x.y.z` on stderr. A newer or equal daemon is never restarted, and a failed attempt is not repeated for the same CLI version. Auto-restart needs the mise service, because a fleetd started by hand just exits instead of coming back. Set `FLEET_NO_AUTO_RESTART=1` to turn this off. As a last resort restart by hand:
+
+```sh
+fleet-next daemon restart
+```
+
+## Why a user service and not a LaunchDaemon
+
+`fleetd` needs your login session: it talks to Rex, uses your git and `gh` credentials and reads secrets through `op`. A LaunchDaemon runs outside that session, so it could not reach any of them. A mise user service runs inside it.

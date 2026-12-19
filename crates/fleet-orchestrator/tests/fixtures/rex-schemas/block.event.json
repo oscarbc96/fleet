@@ -1,0 +1,41 @@
+{
+ "input": {
+  "type": "object",
+  "properties": {
+   "block_id": {
+    "type": "string",
+    "description": "The block to send the event to."
+   },
+   "event": {
+    "type": "object",
+    "properties": {
+     "payload": {
+      "description": "The event's fields. Leaving it out is the same as an empty object."
+     },
+     "type": {
+      "type": "string",
+      "description": "The kind of event, such as key, paste, mouse, wheel, or focus."
+     }
+    },
+    "description": "The event to send: its type, such as paste, and its payload.",
+    "required": [
+     "type"
+    ]
+   },
+   "session_id": {
+    "type": "string",
+    "description": "The session that holds the block."
+   }
+  },
+  "required": [
+   "session_id",
+   "block_id",
+   "event"
+  ],
+  "additionalProperties": false
+ },
+ "output": {
+  "type": "object",
+  "additionalProperties": false
+ }
+}

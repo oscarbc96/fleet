@@ -1,0 +1,20 @@
+use clap::Parser;
+use fleet_orchestrator::paths::Paths;
+
+#[derive(Parser)]
+#[command(name = "fleetd", version, about = "Fleet daemon")]
+struct Cli {}
+
+fn main() -> anyhow::Result<()> {
+    let _cli = Cli::parse();
+    let paths = Paths::from_env();
+    fleet_orchestrator::daemon::init_logging(&paths)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let code = rt.block_on(fleet_orchestrator::daemon::run(paths))?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}

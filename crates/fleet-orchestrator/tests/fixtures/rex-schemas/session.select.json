@@ -1,0 +1,18 @@
+{
+ "input": {
+  "properties": {
+   "session_id": {
+    "description": "The identifier that the session's server assigned.",
+    "type": "string"
+   },
+   "window_id": {
+    "description": "A window in the session to show. If omitted, the session opens as usual.",
+    "type": "string"
+   }
+  },
+  "required": [
+   "session_id"
+  ],
+  "type": "object"
+ }
+}

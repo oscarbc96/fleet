@@ -1,0 +1,107 @@
+{
+ "note": "Captured from rex 1.0.1 (api_revision 31) with a scratch session (window open/close, --keep-open, label change, kill); ids, users and paths scrubbed. Scrubbed raw lines: events-captured.jsonl.",
+ "envelope": {
+  "type": "session_event",
+  "payload": {
+   "session_id": "string",
+   "event": {
+    "type": "string",
+    "payload": "object"
+   }
+  }
+ },
+ "top_level_types": [
+  "session_event",
+  "session_destroyed",
+  "client_joined",
+  "client_left"
+ ],
+ "session_event_types_observed": [
+  "block_event",
+  "block_created",
+  "block_closed",
+  "block_owner_changed",
+  "client_connected",
+  "client_disconnected",
+  "session_view_changed",
+  "window_created",
+  "window_closed",
+  "window_label_changed"
+ ],
+ "block_event_payload_fields": [
+  "block_id",
+  "creator_name",
+  "name",
+  "payload"
+ ],
+ "block_event_names_observed": [
+  "process_changed",
+  "child_exited",
+  "program_status_changed",
+  "program_status_removed",
+  "size_changed",
+  "ports_changed"
+ ],
+ "block_event_names_documented": [
+  "program_resume_changed"
+ ],
+ "no_such_event": "block_exited. A program exit is block_event child_exited; closing the window gives window_closed then block_closed.",
+ "program_status_changed": {
+  "event.payload": {
+   "block_id": "string",
+   "creator_name": "string",
+   "name": "program_status_changed",
+   "payload": {
+    "id": "string, empty for the root record",
+    "record": {
+     "state": "idle|working|done|blocked|error",
+     "kind": "optional",
+     "app": "optional",
+     "effective_app": "optional",
+     "msg": "plain text (observed decoded)",
+     "updated_at": "rfc3339",
+     "owner": {
+      "pid": 0,
+      "name": "string"
+     }
+    },
+    "reason": "report"
+   }
+  }
+ },
+ "program_status_removed": {
+  "event.payload": {
+   "block_id": "string",
+   "name": "program_status_removed",
+   "payload": {
+    "ids": [
+     "string"
+    ],
+    "reason": "clear"
+   }
+  }
+ },
+ "fields": {
+  "window_created": {
+   "window_id": "string",
+   "label": "string"
+  },
+  "window_closed": {
+   "window_id": "string"
+  },
+  "window_label_changed": {
+   "window_id": "string",
+   "label": "string"
+  },
+  "block_closed": {
+   "block_id": "string"
+  },
+  "block_event/process_changed": {
+   "generation": "int",
+   "foreground": "object|null"
+  },
+  "block_event/child_exited": {
+   "exit_code": "int"
+  }
+ }
+}

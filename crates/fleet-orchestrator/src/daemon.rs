@@ -1,0 +1,744 @@
+//! fleetd main loop. Later tasks register handlers and timers here.
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
+
+use crate::capacity;
+use crate::clock::{Clock, SystemClock};
+use crate::config::{self, Config};
+use crate::events::{self, Hub, IdleProbe};
+use crate::notify::{Notifier, Osascript, Rex};
+use crate::ops;
+use crate::paths::Paths;
+use crate::probe::{MacSampler, Sampler};
+use crate::protocol::*;
+use crate::queue::{self, RecentSpawns, Spawner};
+use crate::rex::RexCli;
+use crate::rpc::server::{self, Handler};
+use crate::spawn::{self, SpawnCtx};
+use crate::state::RunState;
+use crate::store::EventKind;
+use crate::store::turso::TursoStore;
+use crate::store::{RunFilter, RunId, RunRow, Store};
+
+/// Exit code that makes the mise user service restart fleetd.
+pub const EXIT_RESTART: i32 = 75;
+
+/// Send tracing output to `<state>/fleetd.log`.
+pub fn init_logging(paths: &Paths) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&paths.state_dir)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.state_dir.join("fleetd.log"))?;
+    tracing_subscriber::fmt()
+        .with_writer(std::sync::Mutex::new(file))
+        .with_ansi(false)
+        .init();
+    Ok(())
+}
+
+struct DaemonHandler {
+    exit: mpsc::UnboundedSender<i32>,
+    pending: std::sync::Mutex<Option<i32>>,
+    store: Arc<TursoStore>,
+    paths: Paths,
+    /// Build-lock holders by 0-based slot index into `buildlock::SLOTS`.
+    locks: std::sync::Mutex<HashMap<u32, LockHold>>,
+    hub: Arc<Hub>,
+    spawn: Arc<SpawnCtx>,
+    sched: Arc<Sched>,
+    roots: Roots,
+    /// Runs enqueued by `spawn` whose reply is still being written.
+    enqueued: std::sync::Mutex<usize>,
+    replayer: Arc<Replayer>,
+}
+
+/// Spool replay, one at a time: on start, on client connect and on a timer.
+struct Replayer {
+    store: Arc<TursoStore>,
+    paths: Paths,
+    hook: ReviewHook,
+    gate: tokio::sync::Mutex<()>,
+}
+
+impl Replayer {
+    async fn run(&self) {
+        let _one = self.gate.lock().await;
+        match crate::spool::replay_with(&self.paths, &*self.store, Some(&self.hook)).await {
+            Ok(r) if r.applied + r.refused > 0 => {
+                tracing::info!(
+                    applied = r.applied,
+                    skipped = r.skipped,
+                    refused = r.refused,
+                    "spool replayed"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "spool replay failed"),
+        }
+    }
+}
+
+/// Review flow after an applied worker `set` (live or replayed): queue the reviewer, record a
+/// verdict. Failures are logged; the set itself already applied.
+struct ReviewHook(Arc<SpawnCtx>);
+
+#[async_trait::async_trait]
+impl crate::spool::SetHook for ReviewHook {
+    async fn after_set(&self, p: &crate::protocol::SetParams, was: crate::state::RunState) -> bool {
+        let ctx = &self.0;
+        let project = match ctx.store.run_by_dir(&p.run_dir).await {
+            Ok(Some(r)) => r.project,
+            Ok(None) => return true,
+            Err(e) => {
+                tracing::warn!(error = %e, "review hook lookup failed");
+                return false;
+            }
+        };
+        let cfg = (ctx.cfg_for)(&project);
+        // A failed flow raised NEEDS_OWNER itself (or is logged): the owner knows, so the hook
+        // counts as done and is not repeated.
+        if let Err(e) = crate::review::after_set(ctx, &cfg, p, was).await {
+            tracing::warn!(error = %e, run_dir = %p.run_dir, "review flow failed after set");
+        }
+        true
+    }
+}
+
+/// On start: review runs left in `closing` (a crash mid-close) are finished. One with a
+/// verdict gets its REVIEW_DONE and is closed; one without (a failed reviewer whose two-step
+/// close was cut) goes through the ordinary close, which books its launch.
+async fn finish_closing_reviews(ctx: &SpawnCtx) {
+    let filter = crate::store::RunFilter {
+        kind: Some(crate::paths::RunKind::Review),
+        state: Some(crate::state::RunState::Closing),
+        ..Default::default()
+    };
+    let runs = match ctx.store.list_runs(filter).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not list closing reviews");
+            return;
+        }
+    };
+    for run in runs {
+        let Some(v) = run
+            .verdict
+            .as_deref()
+            .and_then(crate::store::Verdict::parse)
+        else {
+            let r = RunRef {
+                project: run.project.clone(),
+                ticket: run.ticket.clone(),
+                kind: run.kind,
+            };
+            if let Err(e) = ops::close(ctx, &r, crate::store::Verdict::Unverified, None).await {
+                tracing::warn!(error = %e, run = run.id, "could not finish a closing review");
+            }
+            continue;
+        };
+        if let Err(e) = crate::review::on_reviewer_done(ctx, run.id, v, None).await {
+            tracing::warn!(error = %e, run = run.id, "could not finish a closing review");
+        }
+    }
+}
+
+/// Project roots by name, for per-project config lookups from sync code.
+type Roots = Arc<std::sync::Mutex<HashMap<String, std::path::PathBuf>>>;
+
+#[derive(Debug, Clone)]
+struct LockHold {
+    pid: u32,
+    cmd: Option<String>,
+}
+
+fn bad(e: impl std::fmt::Display) -> RpcError {
+    RpcError::new(ERR_BAD_PARAMS, e.to_string())
+}
+
+/// Map an operator-command error to its wire code.
+fn op_err(e: crate::Error) -> RpcError {
+    match e {
+        crate::Error::NotFound(m) => RpcError::new(ERR_NOT_FOUND, m),
+        crate::Error::Transition(t) => RpcError::new(ERR_REFUSED_TRANSITION, t.to_string()),
+        e @ (crate::Error::Io { .. } | crate::Error::Db(_) | crate::Error::Terminal(_)) => {
+            internal(e)
+        }
+        other => RpcError::new(ERR_BAD_PARAMS, other.to_string()),
+    }
+}
+
+fn internal(e: impl std::fmt::Display) -> RpcError {
+    RpcError::new(-32603, e.to_string())
+}
+
+/// Wire view of a run. `question` is the blocked run's pending question; any other
+/// waiting reason (queue wait, NEEDS_OWNER text) goes to `waiting_reason`.
+pub fn run_view(r: RunRow, launch: Option<crate::store::LaunchRow>) -> RunView {
+    let blocked = r.state == RunState::Blocked;
+    RunView {
+        id: r.id,
+        project: r.project,
+        ticket: r.ticket,
+        kind: r.kind,
+        attempt: r.attempt,
+        state: r.state,
+        exec: r.exec.as_str().into(),
+        runtime: r.runtime.unwrap_or_default(),
+        persona: r.persona,
+        model: r.model,
+        launch_n: launch.as_ref().map_or(0, |l| l.n),
+        window_id: launch.as_ref().and_then(|l| l.window_id.clone()),
+        block_id: launch.as_ref().and_then(|l| l.block_id.clone()),
+        question: if blocked {
+            r.waiting_reason.clone()
+        } else {
+            None
+        },
+        waiting_reason: if blocked { None } else { r.waiting_reason },
+        verdict: r.verdict.as_deref().and_then(crate::store::Verdict::parse),
+        tokens: launch.and_then(|l| l.tokens),
+        rex_session: r.rex_session,
+        checks: r.checks,
+        pr: r.pr,
+        merged: r.merged_at.is_some(),
+        run_dir: r.run_dir,
+        updated_at: r.updated_at.unwrap_or(0),
+    }
+}
+
+#[async_trait]
+impl Handler for DaemonHandler {
+    async fn subscribe(&self, id: Option<u64>, params: Value, stream: tokio::net::UnixStream) {
+        let p: SubscribeParams = match serde_json::from_value(params) {
+            Ok(p) => p,
+            Err(e) => {
+                use tokio::io::AsyncWriteExt;
+                let resp = Response::err(id, bad(e));
+                let mut stream = stream;
+                if let Ok(line) = serde_json::to_string(&resp) {
+                    let _ = stream.write_all(format!("{line}\n").as_bytes()).await;
+                }
+                return;
+            }
+        };
+        let (r, w) = stream.into_split();
+        if let Err(e) = events::serve_subscription(self.hub.clone(), id, p, r, w).await {
+            tracing::debug!(error = %e, "subscription ended");
+        }
+    }
+
+    async fn after_reply(&self, method: &str) {
+        if method == "hello" {
+            // A client connected: drain whatever it spooled while we were away.
+            let r = self.replayer.clone();
+            tokio::spawn(async move { r.run().await });
+            return;
+        }
+        if method == "spawn" {
+            // The reply is out: open the tab through the queue, so capacity still gates it.
+            let n = std::mem::take(&mut *self.enqueued.lock().expect("enqueued lock"));
+            if n > 0 {
+                let sched = self.sched.clone();
+                tokio::spawn(async move { sched.pass().await });
+            }
+            return;
+        }
+        if method == "shutdown" {
+            let code = self.pending.lock().expect("pending lock").take();
+            if let Some(code) = code {
+                let _ = self.exit.send(code);
+            }
+        }
+    }
+
+    async fn handle(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        match method {
+            "shutdown" => {
+                let p: ShutdownParams = serde_json::from_value(params).map_err(bad)?;
+                let code = if p.restart { EXIT_RESTART } else { 0 };
+                *self.pending.lock().expect("pending lock") = Some(code);
+                Ok(json!({ "pid": std::process::id() }))
+            }
+            "ls" => {
+                let p: ListParams = serde_json::from_value(params).map_err(bad)?;
+                let out = ops::ls(&self.spawn, &p).await.map_err(op_err)?;
+                serde_json::to_value(out).map_err(internal)
+            }
+            "get" => {
+                let r: RunRef = serde_json::from_value(params).map_err(bad)?;
+                let v = ops::get(&self.spawn, &r).await.map_err(op_err)?;
+                serde_json::to_value(v).map_err(internal)
+            }
+            "say" => {
+                let p: SayParams = serde_json::from_value(params).map_err(bad)?;
+                let out = ops::say(&self.spawn, &p.run, &p.text)
+                    .await
+                    .map_err(op_err)?;
+                serde_json::to_value(out).map_err(internal)
+            }
+            "peek" => {
+                let p: PeekParams = serde_json::from_value(params).map_err(bad)?;
+                let text = ops::peek(&self.spawn, &p.run, p.lines)
+                    .await
+                    .map_err(op_err)?;
+                Ok(json!({ "text": text }))
+            }
+            "stop" => {
+                let r: RunRef = serde_json::from_value(params).map_err(bad)?;
+                ops::stop(&self.spawn, &r).await.map_err(op_err)?;
+                Ok(json!({}))
+            }
+            "relaunch" => {
+                let p: RelaunchParams = serde_json::from_value(params).map_err(bad)?;
+                // the trust watcher keeps running detached
+                ops::relaunch(&self.spawn, &p.run, p.replace, p.if_open, &p.overrides)
+                    .await
+                    .map_err(op_err)?;
+                Ok(json!({}))
+            }
+            "close" => {
+                let p: CloseParams = serde_json::from_value(params).map_err(bad)?;
+                ops::close(&self.spawn, &p.run, p.verdict, p.note.as_deref())
+                    .await
+                    .map_err(op_err)?;
+                Ok(json!({}))
+            }
+            "lock" => {
+                let p: LockParams = serde_json::from_value(params).map_err(bad)?;
+                self.lock_event(p).await
+            }
+            "adopt" => {
+                let p: AdoptParams = serde_json::from_value(params).map_err(bad)?;
+                let root = std::path::PathBuf::from(p.project_root);
+                let project =
+                    tokio::task::spawn_blocking(move || crate::project::resolve(&root, &[]))
+                        .await
+                        .map_err(internal)?
+                        .map_err(bad)?;
+                let report = crate::adopt::handle(&*self.store, &self.paths.bash_home, &project)
+                    .await
+                    .map_err(internal)?;
+                serde_json::to_value(report).map_err(internal)
+            }
+            "spawn" => {
+                let p: SpawnParams = serde_json::from_value(params).map_err(bad)?;
+                let root = std::path::PathBuf::from(&p.project_root);
+                let project =
+                    tokio::task::spawn_blocking(move || crate::project::resolve(&root, &[]))
+                        .await
+                        .map_err(internal)?
+                        .map_err(bad)?;
+                self.store
+                    .upsert_project(&project)
+                    .await
+                    .map_err(internal)?;
+                self.roots
+                    .lock()
+                    .expect("roots lock")
+                    .insert(project.name.clone(), project.root.clone());
+                let (cfg, _) =
+                    config::load(&self.paths, Some(&project), &toml::Table::new()).map_err(bad)?;
+                let run = spawn::prepare_run(&self.spawn, &project, &cfg, &p)
+                    .await
+                    .map_err(bad)?;
+                *self.enqueued.lock().expect("enqueued lock") += 1;
+                let launch = self.store.latest_launch(run.id).await.map_err(internal)?;
+                serde_json::to_value(run_view(run, launch)).map_err(internal)
+            }
+            "set" | "ask" | "report" => {
+                let hook = ReviewHook(self.spawn.clone());
+                crate::worker::handle_rpc_with(&*self.store, method, params, Some(&hook)).await
+            }
+            "capacity" => {
+                let reply = capacity_now(&self.store, &self.paths)
+                    .await
+                    .map_err(internal)?;
+                serde_json::to_value(reply).map_err(internal)
+            }
+            _ => Err(RpcError::new(
+                ERR_UNKNOWN_METHOD,
+                format!("unknown method {method}"),
+            )),
+        }
+    }
+}
+
+impl DaemonHandler {
+    /// Track who holds a build slot and log it as a non-judgment `lock` event. A `release`
+    /// that arrives before its `acquire` (the daemon restarted in between) is accepted.
+    async fn lock_event(&self, p: LockParams) -> Result<Value, RpcError> {
+        if p.slot as usize >= crate::buildlock::SLOTS.len() {
+            return Err(bad(format!("slot {} out of range", p.slot)));
+        }
+        let verb = match p.event {
+            LockEvent::Acquire => "acquire",
+            LockEvent::Release => "release",
+            LockEvent::Heartbeat => "heartbeat",
+        };
+        {
+            let mut g = self.locks.lock().expect("locks lock");
+            match p.event {
+                LockEvent::Acquire | LockEvent::Heartbeat => {
+                    g.insert(
+                        p.slot,
+                        LockHold {
+                            pid: p.pid,
+                            cmd: p.cmd.clone(),
+                        },
+                    );
+                }
+                LockEvent::Release => match g.remove(&p.slot) {
+                    Some(h) => {
+                        tracing::debug!(slot = p.slot, pid = h.pid, cmd = ?h.cmd, "lock released")
+                    }
+                    None => tracing::debug!(slot = p.slot, pid = p.pid, "release without acquire"),
+                },
+            }
+        }
+        if p.event != LockEvent::Heartbeat {
+            let project = match &p.run_dir {
+                Some(d) => self.store.run_by_dir(d).await.map_err(internal)?,
+                None => None,
+            };
+            let detail = format!(
+                "{verb} slot {} pid {} {}",
+                p.slot,
+                p.pid,
+                p.cmd.as_deref().unwrap_or("")
+            );
+            let ev = EventKind::Lock.new_event(
+                project.as_ref().map(|r| r.project.as_str()),
+                project.as_ref().map(|r| r.id),
+                project.as_ref().map(|r| r.ticket.as_str()),
+                detail.trim_end(),
+            );
+            self.store.append_event(ev).await.map_err(internal)?;
+        }
+        Ok(json!({}))
+    }
+}
+
+async fn capacity_now(store: &TursoStore, paths: &Paths) -> crate::Result<CapacityReply> {
+    let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
+    let open = store
+        .list_runs(RunFilter {
+            open_only: true,
+            ..Default::default()
+        })
+        .await?;
+    let (live, light_live) = queue::live_counts(&open);
+    let sample = MacSampler.sample(&std::env::current_dir().unwrap_or_else(|_| "/".into()))?;
+    let capacity = capacity::compute(&sample, &cfg.capacity, live, light_live, 0, 0);
+    Ok(CapacityReply {
+        capacity,
+        free_gb: sample.free_gb,
+    })
+}
+
+/// Feeds the IDLE timer: queued runs of the project and free local slots.
+struct DaemonIdle {
+    store: Arc<TursoStore>,
+    paths: Paths,
+}
+
+#[async_trait]
+impl IdleProbe for DaemonIdle {
+    async fn state(&self, project: &str) -> crate::Result<(u32, u32)> {
+        let queued = self
+            .store
+            .list_runs(RunFilter {
+                project: Some(project.to_owned()),
+                state: Some(RunState::Queued),
+                ..Default::default()
+            })
+            .await?
+            .len() as u32;
+        let cap = capacity_now(&self.store, &self.paths).await?;
+        Ok((queued, cap.capacity.slots))
+    }
+}
+
+/// The queue's spawner: opens the tab of a claimed run.
+struct StartSpawner(Arc<SpawnCtx>);
+
+#[async_trait]
+impl Spawner for StartSpawner {
+    async fn start(&self, run: RunId) -> crate::Result<()> {
+        // the trust watcher runs detached
+        spawn::start(&self.0, run).await.map(|_| ())
+    }
+}
+
+/// One scheduler: drains the queue with per-project config. Passes never overlap.
+struct Sched {
+    store: Arc<TursoStore>,
+    paths: Paths,
+    global: Config,
+    recent: RecentSpawns,
+    spawner: StartSpawner,
+    clock: Arc<dyn Clock>,
+    roots: Roots,
+    gate: tokio::sync::Mutex<()>,
+}
+
+impl Sched {
+    async fn pass(&self) {
+        let _one_at_a_time = self.gate.lock().await;
+        let mut per_project: HashMap<String, Config> = HashMap::new();
+        match self.store.list_projects().await {
+            Ok(projects) => {
+                for p in projects {
+                    let proj = crate::project::Project {
+                        name: p.name.clone(),
+                        root: p.root.clone(),
+                    };
+                    self.roots
+                        .lock()
+                        .expect("roots lock")
+                        .insert(p.name.clone(), p.root);
+                    match config::load(&self.paths, Some(&proj), &toml::Table::new()) {
+                        Ok((c, _)) => {
+                            per_project.insert(p.name, c);
+                        }
+                        Err(e) => {
+                            tracing::warn!(project = %p.name, error = %e, "project config load failed")
+                        }
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "list projects failed"),
+        }
+        let cfg_for = |name: &str| per_project.get(name).unwrap_or(&self.global).clone();
+        match queue::pass_with(
+            &*self.store,
+            &MacSampler,
+            &cfg_for,
+            self.clock.as_ref(),
+            &self.spawner,
+            &self.global.capacity,
+            &self.recent,
+        )
+        .await
+        {
+            Ok(r) => {
+                if !r.started.is_empty() || !r.failed.is_empty() {
+                    tracing::info!(started = ?r.started, failed = ?r.failed, "queue pass");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "queue pass failed"),
+        }
+    }
+}
+
+/// Run until shutdown; returns the process exit code.
+pub async fn run(paths: Paths) -> anyhow::Result<i32> {
+    // Claim the singleton before touching the store.
+    let bound = server::bind(&paths)?;
+    // Registered before the slow start-up work: a SIGTERM during it still exits cleanly.
+    let mut term = signal(SignalKind::terminate())?;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let store = Arc::new(TursoStore::open(&paths.db_path, clock.clone()).await?);
+    let global = match config::load(&paths, None, &toml::Table::new()) {
+        Ok((cfg, _)) => cfg,
+        Err(e) => {
+            tracing::warn!(error = %e, "config load failed, using defaults");
+            config::embedded_default()?
+        }
+    };
+    let tick = global.timers.tick;
+    let hub = Hub::new(store.clone(), clock.clone());
+    let notifier: Arc<dyn Notifier> = match global.notifications.backend {
+        config::NotifyBackend::Rex => Arc::new(Rex::new(
+            hub.dashes.clone(),
+            Osascript::from_env(),
+            global.notifications.macos,
+        )),
+        config::NotifyBackend::Osascript => Arc::new(Osascript::from_env()),
+    };
+    // Consumed by the reconcile wiring (NEEDS_OWNER); held for the daemon's lifetime.
+    if let Err(e) = hub.check_reload(env!("CARGO_PKG_VERSION")).await {
+        tracing::warn!(error = %e, "reload check failed");
+    }
+    let idle = DaemonIdle {
+        store: store.clone(),
+        paths: paths.clone(),
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let roots: Roots = Arc::default();
+    let cfg_roots = roots.clone();
+    let (cfg_paths, cfg_global) = (paths.clone(), global.clone());
+    let spawn_ctx = Arc::new(SpawnCtx {
+        store: store.clone(),
+        hub: hub.clone(),
+        term: Arc::new(RexCli::new(paths.rex_bin.clone())),
+        notifier: notifier.clone(),
+        clock: clock.clone(),
+        paths: paths.clone(),
+        cfg_for: Arc::new(move |name| {
+            let root = cfg_roots.lock().expect("roots lock").get(name).cloned();
+            match root {
+                Some(root) => config::load(
+                    &cfg_paths,
+                    Some(&crate::project::Project {
+                        name: name.to_owned(),
+                        root,
+                    }),
+                    &toml::Table::new(),
+                )
+                .map_or_else(|_| cfg_global.clone(), |(c, _)| c),
+                None => cfg_global.clone(),
+            }
+        }),
+        trust_poll: Duration::from_secs(1),
+    });
+    let sched = Arc::new(Sched {
+        store: store.clone(),
+        paths: paths.clone(),
+        global: global.clone(),
+        recent: RecentSpawns::default(),
+        spawner: StartSpawner(spawn_ctx.clone()),
+        clock: clock.clone(),
+        roots: roots.clone(),
+        gate: tokio::sync::Mutex::new(()),
+    });
+    let checks_runner = Arc::new(crate::checks::Runner::new());
+    let replayer = Arc::new(Replayer {
+        store: store.clone(),
+        paths: paths.clone(),
+        hook: ReviewHook(spawn_ctx.clone()),
+        gate: tokio::sync::Mutex::new(()),
+    });
+    // Reconcile with Rex once, then follow its events (which reconcile again on reconnect).
+    // The scheduler waits for the first reconcile: it must not requeue a run the scheduler is
+    // spawning right now, nor spawn over a tab it has not matched yet.
+    let reconciled = Arc::new(tokio::sync::Notify::new());
+    let rex_task = {
+        let ctx = spawn_ctx.clone();
+        let reconciled = reconciled.clone();
+        tokio::spawn(async move {
+            match crate::reconcile::startup(&ctx.hub, &*ctx.notifier, &*ctx.term, &*ctx.clock).await
+            {
+                Ok(r) if r.deferred => {
+                    tracing::warn!("startup reconcile deferred, rex unreachable")
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "startup reconcile failed"),
+            }
+            reconciled.notify_one();
+            if let Err(e) =
+                crate::reconcile::run_events(&ctx.hub, &*ctx.notifier, &*ctx.term, &*ctx.clock)
+                    .await
+            {
+                tracing::warn!(error = %e, "rex event stream ended");
+            }
+        })
+    };
+    let handler: Arc<dyn Handler> = Arc::new(DaemonHandler {
+        exit: tx,
+        pending: std::sync::Mutex::new(None),
+        store: store.clone(),
+        paths: paths.clone(),
+        locks: std::sync::Mutex::new(HashMap::new()),
+        hub: hub.clone(),
+        spawn: spawn_ctx.clone(),
+        sched: sched.clone(),
+        roots,
+        enqueued: std::sync::Mutex::new(0),
+        replayer: replayer.clone(),
+    });
+    let replay_every = crate::spool::replay_interval_env(global.timers.spool_replay)
+        .max(Duration::from_millis(20));
+    let tick_every = tick.max(Duration::from_millis(50));
+
+    // Nothing slow runs in this task: every accept waits for the loop below, so the socket is
+    // served from its own task and the periodic work from two more. Each of those loops runs
+    // its passes one at a time, and a pass that overruns delays its next tick (never bursts).
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut server_task = {
+        let paths = paths.clone();
+        tokio::spawn(async move { server::serve_bound(&paths, bound, handler).await })
+    };
+    let replay_task = {
+        let (ctx, replayer, mut stop) = (spawn_ctx.clone(), replayer.clone(), stop_rx.clone());
+        tokio::spawn(async move {
+            finish_closing_reviews(&ctx).await;
+            replayer.run().await;
+            let mut tick = tokio::time::interval(replay_every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = tick.tick() => replayer.run().await,
+                }
+            }
+        })
+    };
+    let tick_task = {
+        let (ctx, sched, hub, mut stop) = (
+            spawn_ctx.clone(),
+            sched.clone(),
+            hub.clone(),
+            stop_rx.clone(),
+        );
+        let (store, db_path, clock) = (store.clone(), paths.db_path.clone(), clock.clone());
+        let idle_every = global.timers.idle_every;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = reconciled.notified() => {}
+                _ = stop.changed() => return,
+            }
+            let mut interval = tokio::time::interval(tick_every);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = interval.tick() => {}
+                }
+                sched.pass().await;
+                {
+                    let (r, c) = (checks_runner.clone(), ctx.clone());
+                    tokio::spawn(async move { r.run_once(&c).await });
+                }
+                if let Err(e) = hub.idle_tick(&idle, idle_every).await {
+                    tracing::warn!(error = %e, "idle tick failed");
+                }
+                if let Err(e) = crate::backup::nightly(&*store, &db_path, clock.as_ref()).await {
+                    tracing::warn!(error = %e, "database backup failed");
+                }
+            }
+        })
+    };
+    let code = tokio::select! {
+        r = &mut server_task => {
+            // serve only returns on a bind failure or accept error.
+            r??;
+            0
+        }
+        Some(code) = rx.recv() => code,
+        _ = term.recv() => 0,
+    };
+    rex_task.abort();
+    let _ = stop_tx.send(true);
+    // Let a pass that is mid-spawn finish (a tab opened but not recorded is what startup then
+    // has to untangle); a pass stuck beyond the grace is dropped.
+    for t in [replay_task, tick_task] {
+        let abort = t.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(10), t)
+            .await
+            .is_err()
+        {
+            abort.abort();
+        }
+    }
+    server_task.abort();
+    let _ = std::fs::remove_file(&paths.socket_path);
+    tracing::info!(code, "fleetd exiting");
+    Ok(code)
+}

@@ -1,0 +1,405 @@
+mod events_support;
+mod support;
+
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use events_support::{MemStore, mem, serve};
+use fleet_orchestrator::clock::FakeClock;
+use fleet_orchestrator::events::{EventKind, Hub, IdleProbe, format_line};
+use fleet_orchestrator::paths::Paths;
+use fleet_orchestrator::protocol::SubscribeParams;
+use fleet_orchestrator::store::{EventRow, Store};
+use support::TestEnv;
+
+fn hub(store: &Arc<MemStore>) -> Arc<Hub> {
+    Hub::new(
+        store.clone(),
+        Arc::new(FakeClock::new("2026-12-19T10:00:00Z".parse().unwrap())),
+    )
+}
+
+fn setup() -> (TestEnv, Paths) {
+    let env = TestEnv::new();
+    let paths = Paths::from_lookup(|k| {
+        env.env_vars()
+            .into_iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v)
+    });
+    std::fs::create_dir_all(&paths.state_dir).unwrap();
+    (env, paths)
+}
+
+/// Run `fleet-next events ...`, read the first stdout line, kill the CLI.
+async fn first_line(env: &TestEnv, args: &[&str], extra: &[(&str, &str)]) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleet-next"));
+    cmd.env_clear()
+        .arg("events")
+        .args(args)
+        .stdout(Stdio::piped());
+    for (k, v) in env.env_vars() {
+        cmd.env(k, v);
+    }
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let out = child.stdout.take().unwrap();
+    let line = tokio::task::spawn_blocking(move || {
+        let mut l = String::new();
+        BufReader::new(out).read_line(&mut l).unwrap();
+        l
+    })
+    .await
+    .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    line.trim_end().to_owned()
+}
+
+async fn wait_cursor(store: &MemStore, consumer: &str, want: i64) {
+    for _ in 0..100 {
+        if store.cursor(consumer).await.unwrap() == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("cursor {consumer} never reached {want}");
+}
+
+async fn blocked(h: &Hub, text: &str) {
+    h.emit(EventKind::Blocked.new_event(Some("demo"), Some(1), Some("T-1"), text))
+        .await
+        .unwrap();
+}
+
+const ARGS: [&str; 3] = ["--project", "demo", "--follow"];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_prints_judgment_only() {
+    let (env, paths) = setup();
+    let store = mem().await;
+    let h = hub(&store);
+    h.emit(EventKind::StateChanged.new_event(
+        Some("demo"),
+        Some(1),
+        Some("T-1"),
+        "queued -> spawning",
+    ))
+    .await
+    .unwrap();
+    blocked(&h, "which region?").await;
+    let _s = serve(&paths.socket_path, h.clone());
+    assert_eq!(
+        first_line(&env, &ARGS, &[]).await,
+        "BLOCKED T-1 which region? (#2)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cursor_survives_cli_restart() {
+    let (env, paths) = setup();
+    let store = mem().await;
+    let h = hub(&store);
+    let _s = serve(&paths.socket_path, h.clone());
+    blocked(&h, "one").await;
+    assert_eq!(first_line(&env, &ARGS, &[]).await, "BLOCKED T-1 one (#1)");
+    wait_cursor(&store, "manager:demo", 1).await;
+    blocked(&h, "two").await;
+    assert_eq!(first_line(&env, &ARGS, &[]).await, "BLOCKED T-1 two (#2)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cursor_survives_fleetd_restart() {
+    let (env, paths) = setup();
+    let store = mem().await;
+    let h = hub(&store);
+    let s = serve(&paths.socket_path, h.clone());
+    blocked(&h, "one").await;
+    assert_eq!(first_line(&env, &ARGS, &[]).await, "BLOCKED T-1 one (#1)");
+    wait_cursor(&store, "manager:demo", 1).await;
+    s.abort();
+    let h2 = hub(&store);
+    blocked(&h2, "two").await;
+    let _s2 = serve(&paths.socket_path, h2);
+    assert_eq!(first_line(&env, &ARGS, &[]).await, "BLOCKED T-1 two (#2)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unacked_event_is_redelivered() {
+    let (env, paths) = setup();
+    let store = mem().await;
+    let h = hub(&store);
+    let _s = serve(&paths.socket_path, h.clone());
+    blocked(&h, "one").await;
+    assert_eq!(
+        first_line(&env, &ARGS, &[("FLEET_TEST_NO_ACK", "1")]).await,
+        "BLOCKED T-1 one (#1)"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(store.cursor("manager:demo").await.unwrap(), 0);
+    assert_eq!(first_line(&env, &ARGS, &[]).await, "BLOCKED T-1 one (#1)");
+}
+
+#[tokio::test]
+async fn dash_consumer_stores_no_cursor() {
+    let store = mem().await;
+    let h = hub(&store);
+    for consumer in [Some("dash".to_owned()), None] {
+        let (mut rx, acks) = h.subscribe(SubscribeParams {
+            consumer,
+            project: None,
+            judgment_only: true,
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let id = h
+            .emit(EventKind::Blocked.new_event(Some("demo"), None, Some("T-1"), "x"))
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg["method"], "event");
+        assert_eq!(msg["params"]["id"], id);
+        acks.send(id).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(store.list_consumers().await.unwrap().is_empty());
+}
+
+struct Probe(std::sync::Mutex<(u32, u32)>);
+
+#[async_trait]
+impl IdleProbe for Probe {
+    async fn state(&self, _project: &str) -> fleet_orchestrator::Result<(u32, u32)> {
+        Ok(*self.0.lock().unwrap())
+    }
+}
+
+async fn idle_count(store: &MemStore) -> usize {
+    store
+        .events_after(0, Default::default(), 100)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "IDLE")
+        .count()
+}
+
+#[tokio::test]
+async fn idle_repeats_every_idle_every() {
+    let store = mem().await;
+    let clock = Arc::new(FakeClock::new("2026-12-19T10:00:00Z".parse().unwrap()));
+    let h = Hub::new(store.clone(), clock.clone());
+    let (_rx, _acks) = h.subscribe(SubscribeParams {
+        consumer: Some("manager:demo".into()),
+        project: Some("demo".into()),
+        judgment_only: true,
+    });
+    let probe = Probe(std::sync::Mutex::new((0, 3)));
+    let every = Duration::from_secs(30 * 60);
+    h.idle_tick(&probe, every).await.unwrap();
+    assert_eq!(idle_count(&store).await, 1);
+    let rows = store.events_after(0, Default::default(), 10).await.unwrap();
+    assert_eq!(
+        format_line(&rows[0]),
+        "IDLE - 3 free slots, nothing queued (#1)"
+    );
+    clock.advance(Duration::from_secs(10 * 60));
+    h.idle_tick(&probe, every).await.unwrap();
+    assert_eq!(idle_count(&store).await, 1);
+    clock.advance(Duration::from_secs(20 * 60));
+    *probe.0.lock().unwrap() = (1, 3);
+    h.idle_tick(&probe, every).await.unwrap();
+    assert_eq!(idle_count(&store).await, 1, "a queued run stops IDLE");
+    *probe.0.lock().unwrap() = (0, 3);
+    h.idle_tick(&probe, every).await.unwrap();
+    assert_eq!(idle_count(&store).await, 2);
+}
+
+#[tokio::test]
+async fn reload_on_version_change() {
+    let store = mem().await;
+    store.set_cursor("manager:demo", 0).await.unwrap();
+    store.set_cursor("dash", 0).await.unwrap();
+    let h = hub(&store);
+    assert_eq!(
+        h.check_reload("0.1.0").await.unwrap(),
+        0,
+        "first start only records the version"
+    );
+    assert_eq!(h.check_reload("0.1.0").await.unwrap(), 0);
+    assert_eq!(h.check_reload("0.2.0").await.unwrap(), 1);
+    let rows: Vec<EventRow> = store.events_after(0, Default::default(), 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].kind.as_str(), rows[0].project.as_deref()),
+        ("RELOAD", Some("demo"))
+    );
+    assert_eq!(
+        store.meta_get("last_version").await.unwrap().as_deref(),
+        Some("0.2.0")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_backlog_drains_and_cursor_reaches_end() {
+    let (env, paths) = setup();
+    let store = mem().await;
+    let h = hub(&store);
+    for i in 0..1000 {
+        blocked(&h, &format!("e{i}")).await;
+    }
+    let _s = serve(&paths.socket_path, h.clone());
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleet-next"));
+    cmd.env_clear()
+        .arg("events")
+        .args(ARGS)
+        .stdout(Stdio::piped());
+    for (k, v) in env.env_vars() {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let out = child.stdout.take().unwrap();
+    let reader =
+        tokio::task::spawn_blocking(move || BufReader::new(out).lines().take(1000).count());
+    let n = tokio::time::timeout(Duration::from_secs(20), reader)
+        .await
+        .expect("drain stalled")
+        .unwrap();
+    assert_eq!(n, 1000);
+    wait_cursor(&store, "manager:demo", 1000).await;
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[tokio::test]
+async fn acks_are_applied_while_the_backlog_is_blocked() {
+    let store = mem().await;
+    let h = hub(&store);
+    for i in 0..1000 {
+        blocked(&h, &format!("e{i}")).await;
+    }
+    let (mut rx, acks) = h.subscribe(SubscribeParams {
+        consumer: Some("manager:demo".into()),
+        project: Some("demo".into()),
+        judgment_only: true,
+    });
+    // Take one message and stop reading: the output channel fills and the sender blocks.
+    rx.recv().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    acks.send(1).unwrap();
+    wait_cursor(&store, "manager:demo", 1).await;
+}
+
+#[tokio::test]
+async fn subscribed_manager_is_listed_without_an_ack() {
+    let store = mem().await;
+    let h = hub(&store);
+    let (_rx, _acks) = h.subscribe(SubscribeParams {
+        consumer: Some("manager:demo".into()),
+        project: Some("demo".into()),
+        judgment_only: true,
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        store.list_consumers().await.unwrap(),
+        vec!["manager:demo".to_owned()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_off_read_is_read_only() {
+    let (env, paths) = setup();
+    let store = mem().await;
+    let h = hub(&store);
+    store.set_cursor("manager:demo", 0).await.unwrap();
+    blocked(&h, "one").await;
+    blocked(&h, "two").await;
+    let _s = serve(&paths.socket_path, h.clone());
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleet-next"));
+    cmd.env_clear()
+        .args(["events", "--project", "demo", "--last", "1"]);
+    for (k, v) in env.env_vars() {
+        cmd.env(k, v);
+    }
+    let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "BLOCKED T-1 two (#2)"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(store.cursor("manager:demo").await.unwrap(), 0);
+    assert_eq!(
+        store.list_consumers().await.unwrap(),
+        vec!["manager:demo".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn idle_fires_at_once_after_the_condition_returns() {
+    let store = mem().await;
+    let clock = Arc::new(FakeClock::new("2026-12-19T10:00:00Z".parse().unwrap()));
+    let h = Hub::new(store.clone(), clock.clone());
+    let (_rx, _acks) = h.subscribe(SubscribeParams {
+        consumer: Some("manager:demo".into()),
+        project: Some("demo".into()),
+        judgment_only: true,
+    });
+    let probe = Probe(std::sync::Mutex::new((0, 2)));
+    let every = Duration::from_secs(30 * 60);
+    h.idle_tick(&probe, every).await.unwrap();
+    clock.advance(Duration::from_secs(5 * 60));
+    *probe.0.lock().unwrap() = (1, 2);
+    h.idle_tick(&probe, every).await.unwrap();
+    clock.advance(Duration::from_secs(60));
+    *probe.0.lock().unwrap() = (0, 2);
+    h.idle_tick(&probe, every).await.unwrap();
+    assert_eq!(idle_count(&store).await, 2);
+}
+
+#[test]
+fn events_major_mismatch_says_restart() {
+    let env = TestEnv::new();
+    let _d = env.start_fleetd();
+    env.fleet(&["events", "--follow"])
+        .env("FLEET_TEST_PROTOCOL", "2.0")
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicates::str::contains("restart fleetd"));
+}
+
+#[test]
+fn events_garbled_or_empty_hello_reply_is_an_error() {
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    for reply in [Some("not json\n"), None] {
+        let env = TestEnv::new();
+        std::fs::create_dir_all(env.socket_path().parent().unwrap()).unwrap();
+        let l = UnixListener::bind(env.socket_path()).unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(s.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            if let Some(r) = reply {
+                s.write_all(r.as_bytes()).unwrap();
+            }
+            // dropping the stream closes it: the empty reply
+        });
+        env.fleet(&["events", "--last", "5"])
+            .assert()
+            .failure()
+            .code(1);
+        t.join().unwrap();
+    }
+}

@@ -1,0 +1,40 @@
+{
+ "input": {
+  "type": "object",
+  "additionalProperties": false
+ },
+ "output": {
+  "type": "object",
+  "properties": {
+   "sessions": {
+    "type": [
+     "null",
+     "array"
+    ],
+    "items": {
+     "type": "object",
+     "properties": {
+      "label": {
+       "type": "string",
+       "description": "The session's label."
+      },
+      "session_id": {
+       "type": "string",
+       "description": "The session's ID."
+      }
+     },
+     "required": [
+      "session_id",
+      "label"
+     ],
+     "additionalProperties": false
+    },
+    "description": "Every session on the server. New sessions go at the end, and session.move changes the order."
+   }
+  },
+  "required": [
+   "sessions"
+  ],
+  "additionalProperties": false
+ }
+}

@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Hermetic stand-in for the rex CLI. State lives in $FAKE_REX_DIR.
+set -u
+d="${FAKE_REX_DIR:?FAKE_REX_DIR not set}"
+mkdir -p "$d/labels" "$d/alive" "$d/resume" "$d/status" "$d/exit"
+printf '%s\n' "$*" >> "$d/calls.log"
+
+if [ -e "$d/down" ]; then
+  echo "Error: no Rex server is running at /fake/sock, and autostart is disabled" >&2
+  exit 4
+fi
+if [ -e "$d/fail" ]; then # content: 1 (bad_request) or 3 (not_found)
+  case "$(cat "$d/fail")" in
+    3) echo 'Error: stream response "control-1" failed: block not found (status=404 code=not_found)' >&2; exit 3 ;;
+    *) echo 'Error: stream response "control-1" failed: bad input (status=400 code=bad_request)' >&2; exit 1 ;;
+  esac
+fi
+
+field() { # field NAME JSON -> string value of "NAME":"..."
+  printf '%s' "$2" | sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p"
+}
+
+while :; do case "${1:-}" in --timeout) shift 2 ;; --autostart=false) shift ;; *) break ;; esac; done
+if [ "${1:-}" = window ] && [ -x "$d/on_window" ]; then "$d/on_window"; fi
+
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  whoami)
+    echo '{"session_id":"S-test"}'
+    ;;
+  window)
+    [ "${1:-}" = new ] || { echo "unsupported window cmd" >&2; exit 2; }
+    shift
+    label=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --) shift; break ;;
+        -s|-c|--env) shift 2 ;;
+        -*) shift ;;
+        *) [ -z "$label" ] && label="$1"; shift ;;
+      esac
+    done
+    n=$(( $(cat "$d/n" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$d/n"
+    printf '%s\n' "$*" > "$d/win.w$n"
+    printf '%s' "$label" > "$d/labels/w$n"
+    touch "$d/alive/b$n"
+    echo "{\"window_id\":\"w$n\",\"block_ids\":[\"b$n\"]}"
+    ;;
+  api)
+    [ "${1:-}" = call ] || { echo "unsupported api cmd" >&2; exit 2; }
+    shift
+    while [ $# -gt 0 ]; do
+      case "$1" in -s) shift 2 ;; *) break ;; esac
+    done
+    method="$1"
+    args="${2:-{\}}"
+    case "$method" in
+      session.set_window_label)
+        w=$(field window_id "$args")
+        printf '%s' "$(field label "$args")" > "$d/labels/$w"
+        echo '{"revision":1}'
+        ;;
+      session.close_window)
+        w=$(field window_id "$args")
+        rm -f "$d/alive/b${w#w}"
+        echo '{"revision":1}'
+        ;;
+      session.focus_window)
+        echo "$method $args" >> "$d/sent.log"
+        echo '{"revision":1}'
+        ;;
+      client.perform|block.event)
+        echo "$method $args" >> "$d/sent.log"
+        if [ "$method" = client.perform ]; then
+          echo '{"performed_by":"client:fake"}'
+        else
+          echo '{}'
+        fi
+        ;;
+      client.list)
+        if [ -e "$d/clients.json" ]; then cat "$d/clients.json"; else echo '{"clients":[{"client_id":"client:fake","info":{"kind":"app"},"principal":{"kind":"peer","transport":"unix","display":"uid 1"},"connected_at":"2026-01-01T00:00:00Z","connection_state":"connected","session_ids":["S-test"]}]}'; fi
+        ;;
+      session.list)
+        echo '{"sessions":[{"session_id":"S-test","label":"test"}]}'
+        ;;
+      session.list_blocks)
+        out=""
+        for f in "$d"/alive/b*; do
+          [ -e "$f" ] || continue
+          b=$(basename "$f")
+          w="w${b#b}"
+          l=$(cat "$d/labels/$w" 2>/dev/null)
+          out="$out${out:+,}{\"block_id\":\"$b\",\"label\":\"$l\",\"placement\":\"placed\",\"window_id\":\"$w\"}"
+        done
+        echo "{\"blocks\":[$out]}"
+        ;;
+      block.method)
+        b=$(field block_id "$args")
+        m=$(field method "$args")
+        case "$m" in
+          process)
+            if [ -e "$d/alive/$b" ]; then
+              echo '{"child":{"pid":1,"user_id":0,"name":"claude"},"last_exit":null}'
+            else
+              echo "{\"child\":null,\"last_exit\":{\"exit_code\":$(cat "$d/exit/$b" 2>/dev/null || echo 0)}}"
+            fi
+            ;;
+          program_resume_records)
+            cat "$d/resume/$b.json" 2>/dev/null || echo '{"records":[]}'
+            ;;
+          program_status)
+            cat "$d/status/$b.json" 2>/dev/null || echo '{"records":[]}'
+            ;;
+          *) echo "unknown block method $m" >&2; exit 1 ;;
+        esac
+        ;;
+      *) echo "Error: failed: no handler for method \"$method\" (status=404 code=method_not_found)" >&2; exit 3 ;;
+    esac
+    ;;
+  send-key)
+    echo "send-key $*" >> "$d/sent.log"
+    ;;
+  capture)
+    b=""
+    while [ $# -gt 0 ]; do
+      case "$1" in -b) b="$2"; shift 2 ;; *) shift ;; esac
+    done
+    if [ -e "$d/screen.$b" ]; then cat "$d/screen.$b"; else printf '❯ \n'; fi
+    ;;
+  events)
+    [ -e "$d/events.jsonl" ] || : > "$d/events.jsonl"
+    echo $$ > "$d/events.pid"
+    exec tail -n +1 -F "$d/events.jsonl"
+    ;;
+  *)
+    echo "fake-rex: unsupported command $cmd" >&2
+    exit 2
+    ;;
+esac

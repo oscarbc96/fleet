@@ -1,0 +1,185 @@
+//! Owner notifications. Backend `rex`: attached dash consumers first, else osascript.
+//! notify-rust is not used (no banner seen in the 12-19 spike).
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+
+use crate::events::Dashes;
+use crate::{Error, Result};
+
+/// Result of handing a NEEDS_OWNER alert to a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handoff {
+    Delivered,
+    /// Nobody could be reached (no dash attached and macOS notifications off).
+    Undelivered,
+}
+
+pub trait Notifier: Send + Sync {
+    fn notify(&self, title: &str, body: &str) -> Result<()>;
+
+    /// A run needs the owner. Backends that know about dashes route there first.
+    fn needs_owner(
+        &self,
+        _ticket: &str,
+        _reason: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<Handoff> {
+        self.notify(title, body).map(|()| Handoff::Delivered)
+    }
+
+    /// The run left NEEDS YOU.
+    fn clear(&self, _ticket: &str, _reason: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// `osascript -e 'display notification ...'`. The binary comes from `FLEET_OSASCRIPT`.
+pub struct Osascript {
+    bin: PathBuf,
+}
+
+impl Osascript {
+    pub fn new(bin: impl Into<PathBuf>) -> Self {
+        Self { bin: bin.into() }
+    }
+
+    pub fn from_env() -> Self {
+        Self::new(std::env::var_os("FLEET_OSASCRIPT").unwrap_or_else(|| "osascript".into()))
+    }
+
+    fn escape(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    pub fn script(title: &str, body: &str) -> String {
+        format!(
+            "display notification \"{}\" with title \"{}\"",
+            Self::escape(body),
+            Self::escape(title)
+        )
+    }
+}
+
+impl Notifier for Osascript {
+    fn notify(&self, title: &str, body: &str) -> Result<()> {
+        let out = Command::new(&self.bin)
+            .arg("-e")
+            .arg(Self::script(title, body))
+            .output()
+            .map_err(|source| Error::Io {
+                path: self.bin.clone(),
+                source,
+            })?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(Error::Other(format!(
+                "osascript exited with {}",
+                out.status
+            )))
+        }
+    }
+}
+
+/// Default backend: dash consumers get a `notify` event, else osascript (when `macos`).
+pub struct Rex {
+    dashes: Arc<Dashes>,
+    fallback: Osascript,
+    macos: bool,
+}
+
+impl Rex {
+    pub fn new(dashes: Arc<Dashes>, fallback: Osascript, macos: bool) -> Self {
+        Self {
+            dashes,
+            fallback,
+            macos,
+        }
+    }
+
+    fn dash_notify(ticket: &str, reason: &str, state: &str) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notify",
+            "params": {"ticket": ticket, "reason": reason, "state": state},
+        })
+    }
+}
+
+impl Notifier for Rex {
+    fn notify(&self, title: &str, body: &str) -> Result<()> {
+        if self.macos {
+            self.fallback.notify(title, body)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn needs_owner(&self, ticket: &str, reason: &str, title: &str, body: &str) -> Result<Handoff> {
+        if self
+            .dashes
+            .send(&Self::dash_notify(ticket, reason, "blocked"))
+            > 0
+        {
+            return Ok(Handoff::Delivered);
+        }
+        if !self.macos {
+            return Ok(Handoff::Undelivered);
+        }
+        self.fallback
+            .notify(title, body)
+            .map(|()| Handoff::Delivered)
+    }
+
+    fn clear(&self, ticket: &str, reason: &str) -> Result<()> {
+        self.dashes
+            .send(&Self::dash_notify(ticket, reason, "clear"));
+        Ok(())
+    }
+}
+
+/// Test notifier: appends `title | body` lines to the file named by `FLEET_TEST_NOTIFY_LOG`.
+pub struct RecordingNotifier {
+    path: Option<PathBuf>,
+}
+
+impl RecordingNotifier {
+    pub fn new() -> Self {
+        Self {
+            path: std::env::var_os("FLEET_TEST_NOTIFY_LOG").map(PathBuf::from),
+        }
+    }
+
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: Some(path.into()),
+        }
+    }
+}
+
+impl Default for RecordingNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Notifier for RecordingNotifier {
+    fn notify(&self, title: &str, body: &str) -> Result<()> {
+        let Some(path) = self.path.clone() else {
+            return Err(Error::Other("FLEET_TEST_NOTIFY_LOG not set".into()));
+        };
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|source| Error::Io {
+                path: path.clone(),
+                source,
+            })?;
+        writeln!(f, "{title} | {body}").map_err(|source| Error::Io { path, source })
+    }
+}

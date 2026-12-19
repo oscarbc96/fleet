@@ -1,0 +1,242 @@
+//! Git worktrees next to the main clone, built warm (port of `wt-new`).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::{Error, Result};
+
+fn err(msg: impl Into<String>) -> Error {
+    Error::Other(msg.into())
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| Error::Io {
+            path: dir.to_path_buf(),
+            source: e,
+        })
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> bool {
+    git(dir, args).map(|o| o.status.success()).unwrap_or(false)
+}
+
+fn git_text(dir: &Path, args: &[&str]) -> Result<String> {
+    let o = git(dir, args)?;
+    if !o.status.success() {
+        return Err(err(format!(
+            "git {} failed in {}: {}",
+            args.join(" "),
+            dir.display(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+fn is_bare(clone: &Path) -> bool {
+    git_text(clone, &["rev-parse", "--is-bare-repository"]).is_ok_and(|s| s == "true")
+}
+
+/// Same as bash `wt-new`: drop the first path segment, squeeze runs of characters outside
+/// `[A-Za-z0-9._-]` to one `-`, at most 40 characters.
+pub fn slug(branch: &str) -> String {
+    let rest = match branch.split_once('/') {
+        Some((head, rest)) if !head.is_empty() => rest,
+        _ => branch,
+    };
+    let mut out = String::new();
+    let mut in_run = false;
+    for c in rest.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            out.push(c);
+            in_run = false;
+        } else if !in_run {
+            out.push('-');
+            in_run = true;
+        }
+    }
+    out.chars().take(40).collect()
+}
+
+/// Sibling directory `<clone>-wt-<slug>`. `clone` is the main clone or bare repository directory.
+pub fn sibling(clone: &Path, branch: &str) -> PathBuf {
+    let name = clone
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    clone.with_file_name(format!("{name}-wt-{}", slug(branch)))
+}
+
+fn main_dir(clone: &Path) -> Result<PathBuf> {
+    let top = if is_bare(clone) {
+        clone.to_path_buf()
+    } else {
+        PathBuf::from(git_text(clone, &["rev-parse", "--show-toplevel"])?)
+    };
+    top.canonicalize().map_err(|e| Error::Io {
+        path: top,
+        source: e,
+    })
+}
+
+fn ref_exists(dir: &Path, r: &str) -> bool {
+    git_ok(dir, &["show-ref", "--verify", "--quiet", r])
+}
+
+fn fetch(dir: &Path, name: &str) -> bool {
+    let spec = format!("+refs/heads/{name}:refs/remotes/origin/{name}");
+    git_ok(dir, &["fetch", "-q", "origin", &spec]) || git_ok(dir, &["fetch", "-q", "origin", name])
+}
+
+fn default_base(main: &Path) -> String {
+    git_text(
+        main,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .ok()
+    .map(|s| s.trim_start_matches("origin/").to_string())
+    .unwrap_or_else(|| "main".to_string())
+}
+
+/// Create (or reuse) the worktree for `branch` next to `clone` and return its path.
+pub fn ensure(clone: &Path, branch: &str, base: Option<&str>) -> Result<PathBuf> {
+    if branch.is_empty() || branch.starts_with('-') {
+        return Err(err(format!("invalid branch name {branch:?}")));
+    }
+    let main = main_dir(clone)?;
+    let bare = is_bare(&main);
+    let dir = sibling(&main, branch);
+
+    if dir.exists() {
+        let head = git_text(&dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        if head == branch {
+            return Ok(dir);
+        }
+        return Err(err(format!(
+            "{} exists but is on {head}, not {branch}",
+            dir.display()
+        )));
+    }
+
+    let dir_s = dir.to_string_lossy().into_owned();
+    let local = format!("refs/heads/{branch}");
+    if ref_exists(&main, &local) {
+        git_text(&main, &["worktree", "add", "-q", &dir_s, branch])?;
+    } else if git_ok(
+        &main,
+        &[
+            "ls-remote",
+            "-q",
+            "--exit-code",
+            "--heads",
+            "origin",
+            branch,
+        ],
+    ) {
+        fetch(&main, branch);
+        let start = format!("origin/{branch}");
+        let mut a = vec!["worktree", "add", "-q"];
+        if !bare {
+            a.push("--track");
+        }
+        a.extend(["-b", branch, &dir_s, &start]);
+        git_text(&main, &a)?;
+    } else {
+        let base = base
+            .map(|b| b.trim_start_matches("origin/").to_string())
+            .unwrap_or_else(|| default_base(&main));
+        fetch(&main, &base);
+        let remote = format!("refs/remotes/origin/{base}");
+        let start = if ref_exists(&main, &remote) {
+            format!("origin/{base}")
+        } else if ref_exists(&main, &format!("refs/heads/{base}")) {
+            base.clone()
+        } else {
+            return Err(err(format!(
+                "base branch {base} not found in {}",
+                main.display()
+            )));
+        };
+        git_text(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--no-track",
+                "-b",
+                branch,
+                &dir_s,
+                &start,
+            ],
+        )?;
+    }
+
+    warm_target(&main, &dir, bare);
+    bun_install(&dir);
+    Ok(dir)
+}
+
+/// Worktree paths of the repository (porcelain list), bare entry excluded.
+fn worktrees(main: &Path) -> Vec<PathBuf> {
+    let Ok(text) = git_text(main, &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cur: Option<PathBuf> = None;
+    for l in text.lines().chain(std::iter::once("")) {
+        if let Some(p) = l.strip_prefix("worktree ") {
+            cur = Some(PathBuf::from(p));
+        } else if l == "bare" {
+            cur = None;
+        } else if l.is_empty() {
+            out.extend(cur.take());
+        }
+    }
+    out
+}
+
+/// APFS clone of a warm `target/` (clone or a sibling worktree) into the new tree. Best effort.
+fn warm_target(main: &Path, dir: &Path, bare: bool) {
+    if dir.join("target").exists() {
+        return;
+    }
+    let mut sources: Vec<PathBuf> = Vec::new();
+    if !bare {
+        sources.push(main.to_path_buf());
+    }
+    sources.extend(worktrees(main).into_iter().filter(|w| w != dir));
+    let Some(src) = sources.into_iter().find(|s| s.join("target").is_dir()) else {
+        return;
+    };
+    let ok = Command::new("cp")
+        .args(["-c", "-R"])
+        .arg(src.join("target"))
+        .arg(dir.join("target"))
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        tracing::warn!(src = %src.display(), "warm target/ copy failed");
+    }
+}
+
+fn bun_install(dir: &Path) {
+    if !(dir.join("bun.lock").exists() || dir.join("bun.lockb").exists()) {
+        return;
+    }
+    let ok = Command::new("bun")
+        .args(["install", "--frozen-lockfile"])
+        .current_dir(dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        tracing::warn!(dir = %dir.display(), "bun install did not run or failed");
+    }
+}

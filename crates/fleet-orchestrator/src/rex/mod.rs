@@ -1,0 +1,176 @@
+//! Terminal abstraction over the `rex` CLI.
+
+mod cli;
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+pub use cli::{RexCli, classify, parse_event, parse_events};
+
+/// Maximum window label length accepted by rex.
+pub const MAX_LABEL: usize = 128;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RexError {
+    /// Rex could not be reached (exit 4 or any connect failure, spawn failure,
+    /// timeout). Never to be read as "the process is dead".
+    #[error("rex unreachable: {0}")]
+    Unreachable(String),
+    /// Rex answered: the window, block or session does not exist (exit 3, status 404).
+    #[error("rex call {method}: not found: {msg}")]
+    NotFound { method: String, msg: String },
+    /// Rex answered, but rejected the call (exit 1/2, status 400) or the answer was malformed.
+    #[error("rex call {method} failed: {msg}")]
+    Call { method: String, msg: String },
+}
+
+pub type Result<T> = std::result::Result<T, RexError>;
+
+#[derive(Debug, Clone)]
+pub struct OpenWindow {
+    pub session: String,
+    pub label: String,
+    pub cwd: String,
+    pub env: Vec<(String, String)>,
+    pub keep_open: bool,
+    pub argv: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowRef {
+    pub window_id: String,
+    pub block_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockInfo {
+    pub session: String,
+    pub window_id: Option<String>,
+    pub block_id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcState {
+    Running { pid: u32 },
+    Exited { code: i32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeRecord {
+    pub chosen: bool,
+    pub trusted: bool,
+    pub env: BTreeMap<String, String>,
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramStatus {
+    pub id: Option<String>,
+    pub state: ProgStatus,
+    pub app: Option<String>,
+    pub kind: Option<String>,
+    pub msg: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgStatus {
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+}
+
+impl ProgStatus {
+    /// Unknown values read as `Idle`, as the rex docs ask.
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "working" => Self::Working,
+            "done" => Self::Done,
+            "blocked" => Self::Blocked,
+            "error" => Self::Error,
+            _ => Self::Idle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RexEvent {
+    WindowOpened {
+        session: Option<String>,
+        window_id: String,
+    },
+    WindowClosed {
+        session: Option<String>,
+        window_id: String,
+    },
+    /// A block was freed (`block_closed`).
+    BlockClosed {
+        session: Option<String>,
+        block_id: String,
+    },
+    /// The block's program exited (`child_exited`); the block may stay open.
+    BlockExited {
+        session: Option<String>,
+        block_id: String,
+        code: i32,
+    },
+    /// Foreground process of a block changed; re-read `process`.
+    ProcessChanged {
+        session: Option<String>,
+        block_id: String,
+    },
+    LabelChanged {
+        session: Option<String>,
+        window_id: String,
+        label: String,
+    },
+    ResumeChanged {
+        session: Option<String>,
+        block_id: String,
+    },
+    /// A program in a block reported a status (OSC 7501).
+    ProgramStatus {
+        session: Option<String>,
+        block_id: String,
+        id: Option<String>,
+        state: ProgStatus,
+        kind: Option<String>,
+        app: Option<String>,
+        msg: Option<String>,
+    },
+    ProgramStatusRemoved {
+        session: Option<String>,
+        block_id: String,
+        id: Option<String>,
+    },
+    /// The event child ended; the stream reconnects after a backoff.
+    Disconnected,
+    Other(Value),
+}
+
+/// Everything fleet needs from the terminal multiplexer. Block methods take
+/// the session explicitly because rex calls need it.
+#[async_trait]
+pub trait Terminal: Send + Sync {
+    /// Session id of the calling shell.
+    async fn whoami(&self) -> Result<String>;
+    async fn open_window(&self, w: OpenWindow) -> Result<WindowRef>;
+    async fn set_label(&self, session: &str, window_id: &str, label: &str) -> Result<()>;
+    async fn close_window(&self, session: &str, window_id: &str) -> Result<()>;
+    async fn focus(&self, session: &str, window_id: &str) -> Result<()>;
+    /// `None` lists every session.
+    async fn list_blocks(&self, session: Option<&str>) -> Result<Vec<BlockInfo>>;
+    async fn process(&self, session: &str, block: &str) -> Result<ProcState>;
+    async fn resume_records(&self, session: &str, block: &str) -> Result<Vec<ResumeRecord>>;
+    async fn program_status(&self, session: &str, block: &str) -> Result<Vec<ProgramStatus>>;
+    async fn capture(&self, session: &str, block: &str, lines: u32) -> Result<String>;
+    async fn paste(&self, session: &str, block: &str, text: &str) -> Result<()>;
+    async fn key(&self, session: &str, block: &str, key: &str) -> Result<()>;
+    /// Event stream with automatic reconnect; ends when the receiver drops.
+    async fn events(&self) -> Result<mpsc::Receiver<RexEvent>>;
+}

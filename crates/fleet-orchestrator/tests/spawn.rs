@@ -1,0 +1,840 @@
+mod fake_store;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fake_store::RecordingNotifier;
+use fleet_orchestrator::clock::FakeClock;
+use fleet_orchestrator::config::{self, Config, ExecLevel, Templates};
+use fleet_orchestrator::paths::Paths;
+use fleet_orchestrator::project::Project;
+use fleet_orchestrator::protocol::SpawnParams;
+use fleet_orchestrator::rex::RexCli;
+use fleet_orchestrator::spawn::{self, SpawnCtx};
+use fleet_orchestrator::state::{Cause, RunState};
+use fleet_orchestrator::store::RunRow;
+use fleet_orchestrator::store::turso::TursoStore;
+use tempfile::TempDir;
+
+struct Fx {
+    dir: TempDir,
+    ctx: SpawnCtx,
+    store: Arc<TursoStore>,
+    notifier: Arc<RecordingNotifier>,
+    project: Project,
+    cfg: Config,
+}
+
+impl Fx {
+    async fn new() -> Fx {
+        Fx::with(|_| {}).await
+    }
+
+    async fn with(edit: impl FnOnce(&mut Config)) -> Fx {
+        let dir = TempDir::new().unwrap();
+        let t = dir.path();
+        let state = t.join("state");
+        let root = t.join("demo");
+        fs::create_dir_all(root.join(".fleet/tickets")).unwrap();
+        fs::write(
+            root.join(".fleet/tickets/T-1.md"),
+            "---\nid: T-1\ntitle: Fix the thing\nstate: ready\n---\n\nDo it.\n",
+        )
+        .unwrap();
+        let rexdir = t.join("rex");
+        fs::create_dir_all(&rexdir).unwrap();
+        let state_s = state.display().to_string();
+        let paths = Paths::from_lookup(|k| match k {
+            "HOME" => Some(t.join("home").display().to_string()),
+            "FLEET_STATE_DIR" => Some(state_s.clone()),
+            "FLEET_BIN" => Some(t.join("bin/fleet-next").display().to_string()),
+            _ => None,
+        });
+        let mut cfg = config::embedded_default().unwrap();
+        edit(&mut cfg);
+        let notifier = Arc::new(RecordingNotifier::default());
+        let cfg2 = cfg.clone();
+        let term =
+            RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
+                .with_env("FAKE_REX_DIR", &rexdir);
+        let clock: Arc<FakeClock> =
+            Arc::new(FakeClock::new("2026-12-19T10:00:00Z".parse().unwrap()));
+        let store = fake_store::open(&state, clock.clone()).await;
+        let ctx = SpawnCtx {
+            store: store.clone(),
+            term: Arc::new(term),
+            notifier: notifier.clone(),
+            clock: clock.clone(),
+            paths,
+            cfg_for: Arc::new(move |_| cfg2.clone()),
+            hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
+            trust_poll: std::time::Duration::from_millis(1),
+        };
+        Fx {
+            dir,
+            ctx,
+            store,
+            notifier,
+            project: Project {
+                name: "demo".into(),
+                root,
+            },
+            cfg,
+        }
+    }
+
+    fn rex(&self) -> PathBuf {
+        self.dir.path().join("rex")
+    }
+
+    fn params(&self, ticket: &str) -> SpawnParams {
+        SpawnParams {
+            project_root: self.project.root.display().to_string(),
+            ticket: ticket.into(),
+            runtime: None,
+            persona: None,
+            model: None,
+            effort: None,
+            exec: None,
+            brief_path: None,
+            goal: None,
+            worktree: None,
+            cwd: None,
+            rex_session: Some("S-test".into()),
+            force: false,
+        }
+    }
+
+    async fn prepare(&self, p: &SpawnParams) -> fleet_orchestrator::Result<RunRow> {
+        spawn::prepare_run(&self.ctx, &self.project, &self.cfg, p).await
+    }
+
+    async fn spawn(&self, ticket: &str) -> RunRow {
+        let run = self.prepare(&self.params(ticket)).await.unwrap();
+        if let Some(t) = spawn::start(&self.ctx, run.id).await.unwrap() {
+            t.await.unwrap();
+        }
+        self.ctx.store.get_run(run.id).await.unwrap()
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.rex().join("calls.log")).unwrap_or_default()
+    }
+
+    fn windows(&self) -> usize {
+        self.calls()
+            .lines()
+            .filter(|l| l.contains("window new"))
+            .count()
+    }
+}
+
+fn run_dir(fx: &Fx) -> PathBuf {
+    fx.dir.path().join("state/runs/demo/T-1/work-1")
+}
+
+#[tokio::test]
+async fn spawn_opens_one_tab() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(fx.windows(), 1);
+    let calls = fx.calls();
+    let rd = run_dir(&fx);
+    let meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(rd.join("meta.json")).unwrap()).unwrap();
+    let launch = meta["launch_id"].as_str().unwrap();
+    for want in [
+        "--focus=false".to_string(),
+        format!("--env FLEET_RUN={}", rd.display()),
+        "--env FLEET_TICKET=T-1".to_string(),
+        format!("--env FLEET_LAUNCH={launch}"),
+        "--env FLEET_EXEC=local".to_string(),
+        format!(
+            "--env FLEET_BIN={}",
+            fx.dir.path().join("bin/fleet-next").display()
+        ),
+        format!("--settings {}/settings.json", rd.display()),
+        format!("--session-id {launch}"),
+        "--agent coder".to_string(),
+        "-n demo-T-1".to_string(),
+        format!(
+            "/goal Ticket T-1 is finished as the brief {}/brief.md defines",
+            rd.display()
+        ),
+    ] {
+        assert!(calls.contains(&want), "missing {want:?} in {calls}");
+    }
+    assert!(!calls.contains("Manager messages"));
+    assert_eq!(
+        fs::read_to_string(fx.rex().join("labels/w1")).unwrap(),
+        "T-1 running Fix the thing"
+    );
+    assert_eq!(
+        fake_store::launches(&fx.store).await[0].block_id.as_deref(),
+        Some("b1")
+    );
+    assert!(
+        fs::read_to_string(rd.join("status"))
+            .unwrap()
+            .starts_with("working\nspawned ")
+    );
+    assert_eq!(
+        fs::read_to_string(rd.join("brief.md")).unwrap(),
+        "# Fix the thing\n\nDo it.\n"
+    );
+    assert!(rd.join("guard.json").exists() && rd.join("settings.json").exists());
+    assert_eq!(fs::read_to_string(rd.join("inbox.md")).unwrap(), "");
+}
+
+#[tokio::test]
+async fn brief_from_file() {
+    let fx = Fx::new().await;
+    let b = fx.dir.path().join("b.md");
+    fs::write(&b, "# custom\nbrief\n").unwrap();
+    let mut p = fx.params("T-1");
+    p.brief_path = Some(b.display().to_string());
+    fx.prepare(&p).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(run_dir(&fx).join("brief.md")).unwrap(),
+        "# custom\nbrief\n"
+    );
+}
+
+#[tokio::test]
+async fn no_brief_errors() {
+    let fx = Fx::new().await;
+    let e = fx.prepare(&fx.params("T-9")).await.unwrap_err().to_string();
+    assert_eq!(
+        e,
+        "no brief: pass --brief FILE or add .fleet/tickets/<ID>.md"
+    );
+    assert_eq!(fx.windows(), 0);
+}
+
+#[tokio::test]
+async fn spawn_twice_refused() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    let e = fx.prepare(&fx.params("T-1")).await.unwrap_err().to_string();
+    assert_eq!(e, "T-1 already has an open run");
+    assert_eq!(fx.windows(), 1);
+}
+
+#[tokio::test]
+async fn force_is_not_double_start() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    let mut p = fx.params("T-1");
+    p.force = true;
+    let e = fx.prepare(&p).await.unwrap_err().to_string();
+    assert_eq!(e, "T-1 already has an open run");
+    assert_eq!(fx.windows(), 1);
+}
+
+#[tokio::test]
+async fn window_error_fails_run() {
+    let fx = Fx::new().await;
+    fs::write(fx.rex().join("down"), "").unwrap();
+    let run = fx.spawn("T-1").await;
+    assert_eq!(run.state, RunState::Failed);
+    let ev = fake_store::events(&fx.store).await;
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].kind, "NEEDS_OWNER");
+    assert!(
+        ev[0].payload.as_ref().unwrap()["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("spawn_failed:")
+    );
+    let n = fx.notifier.0.lock().unwrap().clone();
+    assert_eq!(n.len(), 1);
+    assert!(n[0].contains("T-1"), "{n:?}");
+    assert!(
+        fake_store::note(&fx.store, run.id)
+            .await
+            .unwrap()
+            .contains("spawn failed")
+    );
+}
+
+#[tokio::test]
+async fn queued_when_no_slot() {
+    // The slot decision belongs to the queue pass (Task 10); prepare_run alone never opens a tab.
+    let fx = Fx::new().await;
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    assert_eq!(run.state, RunState::Queued);
+    assert_eq!(fx.windows(), 0);
+}
+
+#[tokio::test]
+async fn closed_while_queued_never_opens() {
+    let fx = Fx::new().await;
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    fx.ctx
+        .store
+        .transition(run.id, RunState::Closed, Cause::Cancel, None)
+        .await
+        .unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(
+        fx.ctx.store.get_run(run.id).await.unwrap().state,
+        RunState::Closed
+    );
+    assert_eq!(fx.windows(), 0);
+    assert!(fake_store::launches(&fx.store).await.is_empty());
+}
+
+#[tokio::test]
+async fn closed_while_claimed_never_opens() {
+    let fx = Fx::new().await;
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    assert!(fx.ctx.store.claim_queued(run.id).await.unwrap());
+    fx.ctx
+        .store
+        .transition(run.id, RunState::Closed, Cause::Stop, None)
+        .await
+        .unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(fx.windows(), 0);
+}
+
+#[tokio::test]
+async fn inbox_moved_on_spawn() {
+    let fx = Fx::new().await;
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    let rd = PathBuf::from(&run.run_dir);
+    fs::write(rd.join("inbox.md"), "\n## manager\nuse sqlite\n").unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(rd.join("inbox.now.md")).unwrap(),
+        "\n## manager\nuse sqlite\n"
+    );
+    assert_eq!(
+        fs::read_to_string(rd.join("inbox.delivered.md")).unwrap(),
+        "\n## manager\nuse sqlite\n"
+    );
+    assert_eq!(fs::read_to_string(rd.join("inbox.md")).unwrap(), "");
+    assert!(fx.calls().contains(&format!(
+        "Manager messages are waiting in {}/inbox.now.md: read it after the brief.",
+        rd.display()
+    )));
+}
+
+#[tokio::test]
+async fn exec_light_sets_guard() {
+    let fx = Fx::new().await;
+    let mut p = fx.params("T-1");
+    p.exec = Some("light".into());
+    let run = fx.prepare(&p).await.unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(run.exec, ExecLevel::Light);
+    let g: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(run_dir(&fx).join("guard.json")).unwrap())
+            .unwrap();
+    assert_eq!(g["exec"], "light");
+    assert!(
+        g["block"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b == "cargo test")
+    );
+    assert!(fx.calls().contains("--env FLEET_EXEC=light"));
+}
+
+#[tokio::test]
+async fn exec_cannot_loosen() {
+    let fx = Fx::with(|c| c.exec = ExecLevel::Ci).await;
+    let mut p = fx.params("T-1");
+    p.exec = Some("local".into());
+    assert!(fx.prepare(&p).await.is_err());
+    assert_eq!(fx.windows(), 0);
+}
+
+#[tokio::test]
+async fn trust_prompt_accepted() {
+    let fx = Fx::new().await;
+    fs::write(
+        fx.rex().join("screen.b1"),
+        "Do you trust this folder?\n\u{276f} 1. Yes, I trust this folder\n  2. No\n",
+    )
+    .unwrap();
+    fx.spawn("T-1").await;
+    let sent = fs::read_to_string(fx.rex().join("sent.log")).unwrap();
+    assert!(
+        sent.lines()
+            .any(|l| l.contains("send-key") && l.contains("enter")),
+        "{sent}"
+    );
+}
+
+#[tokio::test]
+async fn no_trust_prompt_sends_nothing() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    assert!(!fx.rex().join("sent.log").exists());
+}
+
+#[tokio::test]
+async fn relaunch_goal_and_template_override() {
+    let dir = TempDir::new().unwrap();
+    let rd = dir.path();
+    let tpl = Templates::default();
+    let g = spawn::goal_text(&tpl, "T-1", rd, false, None);
+    assert!(g.ends_with("then read the brief."), "{g}");
+    fs::write(rd.join("inbox.now.md"), "hi\n").unwrap();
+    let r = spawn::goal_text(&tpl, "T-1", rd, true, None);
+    assert!(r.ends_with(&format!(
+        " This is a relaunch: read {0}/report.md (if any), {0}/inbox.now.md (new manager messages) and git status first, then continue.",
+        rd.display()
+    )));
+    let mut m = std::collections::BTreeMap::new();
+    m.insert(
+        "goal".to_string(),
+        "do {ticket} in {run_dir}{extra}".to_string(),
+    );
+    assert_eq!(
+        spawn::goal_text(&Templates(m), "T-2", rd, false, None),
+        format!(
+            "do T-2 in {0} Manager messages are waiting in {0}/inbox.now.md: read it after the brief.",
+            rd.display()
+        )
+    );
+}
+
+#[tokio::test]
+async fn trust_cursor_not_on_yes_presses_down_never_enter() {
+    let fx = Fx::new().await;
+    fs::write(
+        fx.rex().join("screen.b1"),
+        "Do you trust this folder?\n  1. Yes, I trust this folder\n\u{276f} 2. No, exit\n",
+    )
+    .unwrap();
+    fx.spawn("T-1").await;
+    let sent = fs::read_to_string(fx.rex().join("sent.log")).unwrap();
+    assert!(!sent.contains("enter"), "{sent}");
+    assert!(sent.contains("down"), "{sent}");
+}
+
+#[tokio::test]
+async fn goal_override_keeps_prefix_and_sentences() {
+    let dir = TempDir::new().unwrap();
+    let rd = dir.path();
+    let g = spawn::goal_text(
+        &Templates::default(),
+        "T-1",
+        rd,
+        false,
+        Some("the tests pass."),
+    );
+    assert_eq!(
+        g,
+        "/goal the tests pass. Start by loading the fleet-worker skill, then read the brief."
+    );
+}
+
+#[tokio::test]
+async fn goal_override_reaches_the_worker() {
+    let fx = Fx::new().await;
+    let mut p = fx.params("T-1");
+    p.goal = Some("X is done".into());
+    let run = fx.prepare(&p).await.unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert!(
+        fx.calls().contains(
+            "/goal X is done. Start by loading the fleet-worker skill, then read the brief."
+        ),
+        "{}",
+        fx.calls()
+    );
+}
+
+#[tokio::test]
+async fn failure_after_claim_fails_run_and_raises_needs_owner() {
+    let fx = Fx::new().await;
+    let mut p = fx.params("T-1");
+    // a worktree that cannot be built: the project root is not a git repo
+    p.worktree = Some(fleet_orchestrator::protocol::WorktreeReq {
+        branch: "feat/x".into(),
+        base: None,
+    });
+    let run = fx.prepare(&p).await.unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let got = fx.ctx.store.get_run(run.id).await.unwrap();
+    assert_eq!(got.state, RunState::Failed);
+    assert_eq!(fx.windows(), 0);
+    let ev = fake_store::events(&fx.store).await;
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].kind, "NEEDS_OWNER");
+    assert!(
+        ev[0].payload.as_ref().unwrap()["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("spawn_failed:")
+    );
+    assert_eq!(fx.notifier.0.lock().unwrap().len(), 1);
+    assert!(
+        fs::read_to_string(run_dir(&fx).join("status"))
+            .unwrap()
+            .starts_with("failed\n")
+    );
+}
+
+#[tokio::test]
+async fn window_failure_ends_the_launch() {
+    let fx = Fx::new().await;
+    fs::write(fx.rex().join("down"), "").unwrap();
+    let run = fx.spawn("T-1").await;
+    assert_eq!(run.state, RunState::Failed);
+    let l = fake_store::launches(&fx.store).await;
+    assert_eq!(l.len(), 1);
+    assert!(l[0].ended_at.is_some());
+}
+
+#[tokio::test]
+async fn missing_session_fails_the_run() {
+    let fx = Fx::new().await;
+    let mut p = fx.params("T-1");
+    p.rex_session = None;
+    let run = fx.prepare(&p).await.unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(
+        fx.ctx.store.get_run(run.id).await.unwrap().state,
+        RunState::Failed
+    );
+}
+
+#[tokio::test]
+async fn insert_failure_leaves_no_orphan_dir() {
+    let fx = Fx::new().await;
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    let before = run_dir(&fx);
+    assert!(before.exists());
+    // the second prepare is refused by validation or insert; the first dir stays, no work-2 dir
+    assert!(fx.prepare(&fx.params("T-1")).await.is_err());
+    assert!(!fx.dir.path().join("state/runs/demo/T-1/work-2").exists());
+    let _ = run;
+}
+
+#[tokio::test]
+async fn meta_json_light_and_kind() {
+    for (exec, light) in [("local", false), ("light", true), ("ci", true)] {
+        let fx = Fx::new().await;
+        let mut p = fx.params("T-1");
+        p.exec = Some(exec.into());
+        let run = fx.prepare(&p).await.unwrap();
+        spawn::start(&fx.ctx, run.id).await.unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(run_dir(&fx).join("meta.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta["light"], light, "{exec}");
+        assert_eq!(meta["kind"], "work");
+    }
+}
+
+#[tokio::test]
+async fn relaunch_books_the_previous_launch() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    let first = fake_store::launches(&fx.store).await[0].clone();
+    let meta1: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(run_dir(&fx).join("meta.json")).unwrap()).unwrap();
+    spawn::launch(&fx.ctx, run.id, Cause::RelaunchReplace)
+        .await
+        .unwrap();
+    let l = fake_store::launches(&fx.store).await;
+    assert_eq!(l.len(), 2);
+    assert_eq!(l[1].n, 2);
+    assert_eq!(
+        l[0].verdict,
+        Some(fleet_orchestrator::store::Verdict::Relaunched)
+    );
+    assert!(l[0].ended_at.is_some());
+    assert!(fake_store::has_outcome(&fx.store, &first, run.id).await);
+    let meta2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(run_dir(&fx).join("meta.json")).unwrap()).unwrap();
+    assert_ne!(meta1["launch_id"], meta2["launch_id"]);
+    assert_eq!(meta2["launch_id"], l[1].id);
+    assert!(fx.calls().contains("This is a relaunch"));
+    assert_eq!(
+        fx.ctx.store.get_run(run.id).await.unwrap().state,
+        RunState::Running
+    );
+}
+
+#[tokio::test]
+async fn live_launch_on_a_queued_run_is_claimed_and_adopted() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    let first = fake_store::launches(&fx.store).await[0].clone();
+    // legal path back to queued with the first window still alive
+    let st = &fx.ctx.store;
+    st.transition(run.id, RunState::Spawning, Cause::RelaunchReplace, None)
+        .await
+        .unwrap();
+    st.transition(run.id, RunState::Queued, Cause::SpawnAborted, None)
+        .await
+        .unwrap();
+    let trust = spawn::start(&fx.ctx, run.id).await.unwrap();
+    // adopted: no second tab, no second launch, the run is running again
+    assert!(trust.is_some());
+    if let Some(t) = trust {
+        let _ = t.await;
+    }
+    assert_eq!(fx.windows(), 1);
+    assert_eq!(st.get_run(run.id).await.unwrap().state, RunState::Running);
+    assert_eq!(fake_store::launches(&fx.store).await.len(), 1);
+    let meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(run_dir(&fx).join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["launch_id"], first.id.as_str());
+    assert_eq!(meta["window_id"].as_str(), first.window_id.as_deref());
+    assert_eq!(meta["block_id"].as_str(), first.block_id.as_deref());
+}
+
+#[tokio::test]
+async fn live_launch_on_a_spawning_run_is_adopted() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    let st = &fx.ctx.store;
+    st.transition(run.id, RunState::Spawning, Cause::RelaunchReplace, None)
+        .await
+        .unwrap();
+    if let Some(t) = spawn::start(&fx.ctx, run.id).await.unwrap() {
+        let _ = t.await;
+    }
+    assert_eq!(fx.windows(), 1);
+    assert_eq!(st.get_run(run.id).await.unwrap().state, RunState::Running);
+    assert_eq!(fake_store::launches(&fx.store).await.len(), 1);
+}
+
+#[tokio::test]
+async fn relaunch_from_failed_uses_relaunch_cause() {
+    let fx = Fx::new().await;
+    fs::write(fx.rex().join("down"), "").unwrap();
+    let run = fx.spawn("T-1").await;
+    assert_eq!(run.state, RunState::Failed);
+    fs::remove_file(fx.rex().join("down")).unwrap();
+    let t = spawn::launch(&fx.ctx, run.id, Cause::Relaunch)
+        .await
+        .unwrap();
+    if let Some(t) = t {
+        t.await.unwrap();
+    }
+    assert_eq!(
+        fx.ctx.store.get_run(run.id).await.unwrap().state,
+        RunState::Running
+    );
+    // the failed attempt opened none that stayed; the retry opened one more call
+    assert_eq!(fx.windows(), 2);
+}
+
+#[tokio::test]
+async fn error_after_running_fails_the_run() {
+    let fx = Fx::new().await;
+    let hook = fx.rex().join("on_window");
+    let rd = run_dir(&fx);
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\nchmod 444 {}/meta.json\n", rd.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = fx.spawn("T-1").await;
+    assert_eq!(run.state, RunState::Failed);
+    let ev = fake_store::events(&fx.store).await;
+    assert_eq!(ev.len(), 1);
+    assert!(
+        ev[0].payload.as_ref().unwrap()["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("spawn_failed:")
+    );
+    assert!(fake_store::launches(&fx.store).await[0].ended_at.is_some());
+}
+
+#[tokio::test]
+async fn missing_spawn_json_fails_the_run() {
+    let fx = Fx::new().await;
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    fs::remove_file(PathBuf::from(&run.run_dir).join("spawn.json")).unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(
+        fx.ctx.store.get_run(run.id).await.unwrap().state,
+        RunState::Failed
+    );
+    assert_eq!(fx.windows(), 0);
+    assert_eq!(fake_store::events(&fx.store).await.len(), 1);
+}
+
+#[tokio::test]
+async fn start_returns_a_detached_trust_task() {
+    let fx = Fx::new().await;
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    let t = spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(
+        fx.ctx.store.get_run(run.id).await.unwrap().state,
+        RunState::Running
+    );
+    assert!(t.is_some());
+    t.unwrap().await.unwrap();
+}
+
+#[test]
+fn goal_override_is_kept_without_the_marker() {
+    let dir = TempDir::new().unwrap();
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("goal".to_string(), "do {ticket}{extra}".to_string());
+    let g = spawn::goal_text(&Templates(m), "T-2", dir.path(), false, Some("it works."));
+    assert_eq!(g, "do T-2 Goal condition: it works.");
+}
+
+/// Delegates to the real client, and reports the window it closes to reconcile the way Rex
+/// does (an event right after the close).
+struct Echo {
+    inner: RexCli,
+    hub: Arc<fleet_orchestrator::events::Hub>,
+    notifier: Arc<RecordingNotifier>,
+}
+
+#[async_trait::async_trait]
+impl fleet_orchestrator::rex::Terminal for Echo {
+    async fn whoami(&self) -> fleet_orchestrator::rex::Result<String> {
+        self.inner.whoami().await
+    }
+    async fn open_window(
+        &self,
+        w: fleet_orchestrator::rex::OpenWindow,
+    ) -> fleet_orchestrator::rex::Result<fleet_orchestrator::rex::WindowRef> {
+        self.inner.open_window(w).await
+    }
+    async fn set_label(&self, s: &str, w: &str, l: &str) -> fleet_orchestrator::rex::Result<()> {
+        self.inner.set_label(s, w, l).await
+    }
+    async fn close_window(&self, s: &str, w: &str) -> fleet_orchestrator::rex::Result<()> {
+        self.inner.close_window(s, w).await?;
+        fleet_orchestrator::reconcile::on_event(
+            &self.hub,
+            &*self.notifier,
+            &self.inner,
+            fleet_orchestrator::rex::RexEvent::WindowClosed {
+                session: Some(s.into()),
+                window_id: w.into(),
+            },
+        )
+        .await
+        .unwrap();
+        Ok(())
+    }
+    async fn focus(&self, s: &str, w: &str) -> fleet_orchestrator::rex::Result<()> {
+        self.inner.focus(s, w).await
+    }
+    async fn list_blocks(
+        &self,
+        s: Option<&str>,
+    ) -> fleet_orchestrator::rex::Result<Vec<fleet_orchestrator::rex::BlockInfo>> {
+        self.inner.list_blocks(s).await
+    }
+    async fn process(
+        &self,
+        s: &str,
+        b: &str,
+    ) -> fleet_orchestrator::rex::Result<fleet_orchestrator::rex::ProcState> {
+        self.inner.process(s, b).await
+    }
+    async fn resume_records(
+        &self,
+        s: &str,
+        b: &str,
+    ) -> fleet_orchestrator::rex::Result<Vec<fleet_orchestrator::rex::ResumeRecord>> {
+        self.inner.resume_records(s, b).await
+    }
+    async fn program_status(
+        &self,
+        s: &str,
+        b: &str,
+    ) -> fleet_orchestrator::rex::Result<Vec<fleet_orchestrator::rex::ProgramStatus>> {
+        self.inner.program_status(s, b).await
+    }
+    async fn capture(&self, s: &str, b: &str, n: u32) -> fleet_orchestrator::rex::Result<String> {
+        self.inner.capture(s, b, n).await
+    }
+    async fn paste(&self, s: &str, b: &str, t: &str) -> fleet_orchestrator::rex::Result<()> {
+        self.inner.paste(s, b, t).await
+    }
+    async fn key(&self, s: &str, b: &str, k: &str) -> fleet_orchestrator::rex::Result<()> {
+        self.inner.key(s, b, k).await
+    }
+    async fn events(
+        &self,
+    ) -> fleet_orchestrator::rex::Result<
+        tokio::sync::mpsc::Receiver<fleet_orchestrator::rex::RexEvent>,
+    > {
+        self.inner.events().await
+    }
+}
+
+fn echo_ctx(fx: &Fx) -> SpawnCtx {
+    let rexdir = fx.rex();
+    SpawnCtx {
+        store: fx.ctx.store.clone(),
+        term: Arc::new(Echo {
+            inner: RexCli::new(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"),
+            )
+            .with_env("FAKE_REX_DIR", &rexdir),
+            hub: fx.ctx.hub.clone(),
+            notifier: fx.notifier.clone(),
+        }),
+        notifier: fx.ctx.notifier.clone(),
+        clock: fx.ctx.clock.clone(),
+        paths: fx.ctx.paths.clone(),
+        cfg_for: fx.ctx.cfg_for.clone(),
+        hub: fx.ctx.hub.clone(),
+        trust_poll: fx.ctx.trust_poll,
+    }
+}
+
+#[tokio::test]
+async fn relaunch_replace_is_not_failed_by_the_close_of_its_own_old_tab() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    let ctx = echo_ctx(&fx);
+    if let Some(t) = spawn::launch(&ctx, run.id, Cause::RelaunchReplace)
+        .await
+        .unwrap()
+    {
+        t.await.unwrap();
+    }
+    let now = fx.ctx.store.get_run(run.id).await.unwrap();
+    assert_eq!(
+        now.state,
+        RunState::Running,
+        "old tab's close event failed the run"
+    );
+    assert!(
+        fake_store::events(&fx.store).await.is_empty(),
+        "false NEEDS_OWNER"
+    );
+    assert_eq!(fx.windows(), 2);
+}
+
+#[tokio::test]
+async fn relaunch_that_cannot_open_its_tab_says_so() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fs::write(fx.rex().join("down"), "").unwrap();
+    let e = spawn::launch(&fx.ctx, run.id, Cause::RelaunchReplace)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.starts_with("spawn failed:"), "{e}");
+    assert_eq!(
+        fx.ctx.store.get_run(run.id).await.unwrap().state,
+        RunState::Failed
+    );
+}

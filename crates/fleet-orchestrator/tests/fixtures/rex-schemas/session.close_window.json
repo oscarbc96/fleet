@@ -1,0 +1,40 @@
+{
+ "input": {
+  "type": "object",
+  "properties": {
+   "session_id": {
+    "type": "string",
+    "description": "The session to act on."
+   },
+   "undoable": {
+    "type": "boolean",
+    "description": "If true, hold the window's blocks for about a minute so that the calling client can bring the window back with client.undo_close. Send it when a person closed the window. It only has an effect for a client attached to the session."
+   },
+   "window_id": {
+    "type": [
+     "string",
+     "null"
+    ],
+    "description": "The window to close. Leave it out to close the active window. Every block in it closes too."
+   }
+  },
+  "required": [
+   "session_id"
+  ],
+  "additionalProperties": false
+ },
+ "output": {
+  "type": "object",
+  "properties": {
+   "revision": {
+    "type": "integer",
+    "description": "The session's revision after this call. It is unchanged if the call changed nothing that session.view shows, unless the method's notes say otherwise.",
+    "minimum": 0
+   }
+  },
+  "required": [
+   "revision"
+  ],
+  "additionalProperties": false
+ }
+}

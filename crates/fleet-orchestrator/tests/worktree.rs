@@ -1,0 +1,185 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use fleet_orchestrator::worktree;
+use tempfile::TempDir;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Origin with `main` holding one commit.
+fn origin(root: &Path) -> std::path::PathBuf {
+    let o = root.join("origin");
+    fs::create_dir_all(&o).unwrap();
+    git(&o, &["init", "-q", "-b", "main"]);
+    fs::write(o.join("a.txt"), "a").unwrap();
+    git(&o, &["add", "."]);
+    git(&o, &["commit", "-q", "-m", "init"]);
+    o
+}
+
+fn clone(root: &Path, o: &Path, name: &str) -> std::path::PathBuf {
+    let c = root.join(name);
+    git(root, &["clone", "-q", o.to_str().unwrap(), name]);
+    c.canonicalize().unwrap()
+}
+
+#[test]
+fn sibling_name() {
+    let t = TempDir::new().unwrap();
+    let o = origin(t.path());
+    let c = clone(t.path(), &o, "proj");
+    let dir = worktree::ensure(&c, "feat/x-1", None).unwrap();
+    assert_eq!(dir, c.with_file_name("proj-wt-x-1"));
+    assert!(dir.join("a.txt").exists());
+    assert_eq!(
+        git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "feat/x-1"
+    );
+    // new branch from origin/main must not track it
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["config", "branch.feat/x-1.remote"])
+            .output()
+            .unwrap()
+            .stdout
+            .is_empty()
+    );
+}
+
+#[test]
+fn reuses_existing() {
+    let t = TempDir::new().unwrap();
+    let o = origin(t.path());
+    let c = clone(t.path(), &o, "proj");
+    let d1 = worktree::ensure(&c, "work/a", None).unwrap();
+    fs::write(d1.join("mine.txt"), "x").unwrap();
+    let d2 = worktree::ensure(&c, "work/a", None).unwrap();
+    assert_eq!(d1, d2);
+    assert!(d2.join("mine.txt").exists());
+    // same dir on another branch is refused
+    git(&d1, &["checkout", "-q", "-b", "other"]);
+    assert!(worktree::ensure(&c, "work/a", None).is_err());
+}
+
+#[test]
+fn bare_clone_no_track() {
+    let t = TempDir::new().unwrap();
+    let o = origin(t.path());
+    let b = t.path().join("proj.git");
+    git(
+        t.path(),
+        &["clone", "-q", "--bare", o.to_str().unwrap(), "proj.git"],
+    );
+    let b = b.canonicalize().unwrap();
+    // branch that appears on origin after the bare clone: remote-only
+    git(&o, &["checkout", "-q", "-b", "later"]);
+    fs::write(o.join("later.txt"), "l").unwrap();
+    git(&o, &["add", "."]);
+    git(&o, &["commit", "-q", "-m", "later"]);
+
+    let d = worktree::ensure(&b, "later", None).unwrap();
+    assert_eq!(d, b.with_file_name("proj.git-wt-later"));
+    assert!(d.join("later.txt").exists());
+    let cfg = Command::new("git")
+        .arg("-C")
+        .arg(&b)
+        .args(["config", "--get-regexp", "^branch\\.later\\."])
+        .output()
+        .unwrap();
+    assert!(
+        cfg.stdout.is_empty(),
+        "tracking set: {}",
+        String::from_utf8_lossy(&cfg.stdout)
+    );
+
+    let n = worktree::ensure(&b, "feat/new", Some("main")).unwrap();
+    assert!(n.join("a.txt").exists());
+    let cfg = Command::new("git")
+        .arg("-C")
+        .arg(&b)
+        .args(["config", "--get-regexp", "^branch\\.feat/new\\."])
+        .output()
+        .unwrap();
+    assert!(
+        cfg.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&cfg.stdout)
+    );
+}
+
+#[test]
+fn remote_base_fetched() {
+    let t = TempDir::new().unwrap();
+    let o = origin(t.path());
+    let c = clone(t.path(), &o, "proj");
+    // `dev` exists on origin only, created after the clone
+    git(&o, &["checkout", "-q", "-b", "dev"]);
+    fs::write(o.join("dev.txt"), "d").unwrap();
+    git(&o, &["add", "."]);
+    git(&o, &["commit", "-q", "-m", "dev"]);
+    let dev_sha = git(&o, &["rev-parse", "dev"]);
+    let d = worktree::ensure(&c, "feat/y", Some("origin/dev")).unwrap();
+    assert_eq!(git(&d, &["rev-parse", "HEAD"]), dev_sha);
+    assert!(d.join("dev.txt").exists());
+}
+
+#[test]
+fn warm_target_cloned() {
+    let t = TempDir::new().unwrap();
+    let o = origin(t.path());
+    let c = clone(t.path(), &o, "proj");
+    fs::create_dir_all(c.join("target/debug")).unwrap();
+    fs::write(c.join("target/debug/marker"), "warm").unwrap();
+    let d = worktree::ensure(&c, "feat/warm", None).unwrap();
+    assert_eq!(
+        fs::read_to_string(d.join("target/debug/marker")).unwrap(),
+        "warm"
+    );
+    // a later worktree can warm from a sibling worktree too
+    fs::remove_dir_all(c.join("target")).unwrap();
+    let d2 = worktree::ensure(&c, "feat/warm2", None).unwrap();
+    assert_eq!(
+        fs::read_to_string(d2.join("target/debug/marker")).unwrap(),
+        "warm"
+    );
+}
+
+#[test]
+fn slug_matches_bash() {
+    assert_eq!(worktree::slug("feat/x-1"), "x-1");
+    assert_eq!(worktree::slug("plain"), "plain");
+    assert_eq!(worktree::slug("a/b/c d"), "b-c-d");
+    assert_eq!(worktree::slug("a/b//c"), "b-c");
+    assert_eq!(worktree::slug(&format!("t/{}", "x".repeat(60))).len(), 40);
+}
+
+#[test]
+fn dash_branch_rejected() {
+    let t = TempDir::new().unwrap();
+    let o = origin(t.path());
+    let c = clone(t.path(), &o, "proj");
+    assert!(worktree::ensure(&c, "--detach", None).is_err());
+    assert!(worktree::ensure(&c, "-x", None).is_err());
+}

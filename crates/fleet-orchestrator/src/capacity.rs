@@ -1,0 +1,163 @@
+//! Machine capacity: port of the bash `capacity_json`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::CapacityCfg;
+use crate::probe::SystemSample;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Capacity {
+    pub slots: u32,
+    pub light_slots: u32,
+    pub limit: Option<String>,
+    pub light_limit: Option<String>,
+    pub live: u32,
+    pub light_live: u32,
+}
+
+fn floor(x: f64) -> i64 {
+    x.floor() as i64
+}
+
+pub fn compute(
+    s: &SystemSample,
+    cfg: &CapacityCfg,
+    live: u32,
+    light_live: u32,
+    recent: u32,
+    light_recent: u32,
+) -> Capacity {
+    let free = s.free_gb - cfg.reserve_gb;
+    let mem = floor(
+        (free
+            - f64::from(recent) * cfg.per_worker_gb
+            - f64::from(light_live) * cfg.light_worker_gb)
+            / cfg.per_worker_gb,
+    );
+    let cpu_cap = f64::from(s.ncpu) * cfg.max_load_ratio;
+    let cpu = if s.load1 >= cpu_cap {
+        0
+    } else {
+        floor(cpu_cap - s.load1).max(1)
+    };
+    let disk: i64 = if s.disk_free_gb < cfg.min_disk_gb {
+        0
+    } else {
+        99
+    };
+    let hard = i64::from(cfg.hard_max) - i64::from(live);
+    let slots = mem.min(cpu).min(disk).min(hard).max(0);
+    let limit = (slots == 0).then(|| {
+        [
+            ("memory", mem),
+            ("cpu load", cpu),
+            ("disk", disk),
+            ("hard_max", hard),
+        ]
+        .into_iter()
+        .find(|(_, v)| *v <= 0)
+        .map_or("memory", |(n, _)| n)
+        .to_string()
+    });
+
+    let lmem: i64 = if free - f64::from(light_recent) * cfg.light_worker_gb >= cfg.light_min_free_gb
+    {
+        99
+    } else {
+        0
+    };
+    let lcap = i64::from(cfg.light_max) - i64::from(light_live);
+    let light_slots = lmem.min(lcap).min(disk).max(0);
+    let light_limit = (light_slots == 0).then(|| {
+        [("memory", lmem), ("light_max", lcap), ("disk", disk)]
+            .into_iter()
+            .find(|(_, v)| *v <= 0)
+            .map_or("memory", |(n, _)| n)
+            .to_string()
+    });
+
+    Capacity {
+        slots: slots as u32,
+        light_slots: light_slots as u32,
+        limit,
+        light_limit,
+        live,
+        light_live,
+    }
+}
+
+/// Why `limit` (a name from [`Capacity::limit`] or `light_limit`) holds the slots at zero, with
+/// the measured value against the configured one, e.g. `waiting: disk 12 GB free < 25 GB`.
+pub fn explain(
+    limit: &str,
+    light: bool,
+    s: &SystemSample,
+    cfg: &CapacityCfg,
+    cap: &Capacity,
+) -> String {
+    match limit {
+        "disk" => format!(
+            "waiting: disk {:.0} GB free < {:.0} GB",
+            s.disk_free_gb, cfg.min_disk_gb
+        ),
+        "cpu load" => format!(
+            "waiting: cpu load {:.1} >= {:.1} (cpus {} x {})",
+            s.load1,
+            f64::from(s.ncpu) * cfg.max_load_ratio,
+            s.ncpu,
+            cfg.max_load_ratio
+        ),
+        "memory" if light => format!(
+            "waiting: memory {:.1} GB free after reserve < {:.1} GB",
+            s.free_gb - cfg.reserve_gb,
+            cfg.light_min_free_gb
+        ),
+        "memory" => format!(
+            "waiting: memory {:.1} GB free after reserve, {:.1} GB per worker",
+            s.free_gb - cfg.reserve_gb,
+            cfg.per_worker_gb
+        ),
+        "light_max" => format!(
+            "waiting: light slot ({} of {} light workers live)",
+            cap.light_live, cfg.light_max
+        ),
+        _ => format!(
+            "waiting: local slot ({} of {} workers live)",
+            cap.live, cfg.hard_max
+        ),
+    }
+}
+
+/// One-line human summary for `fleet-next capacity`.
+pub fn render(c: &Capacity, s: &SystemSample) -> String {
+    format!(
+        "slots {} (limited by {})  free {:.1} GB  load {:.1}/{} cpu  disk {:.0} GB  live workers {}  light workers {}  light slots {}",
+        c.slots,
+        c.limit.as_deref().unwrap_or("none"),
+        s.free_gb,
+        s.load1,
+        s.ncpu,
+        s.disk_free_gb,
+        c.live,
+        c.light_live,
+        c.light_slots
+    )
+}
+
+/// Output of `fleet-next capacity [--json]`, with the sampler injected.
+/// `live` and `light_live` are the open runs holding a worker (see `queue::live_counts`).
+pub fn cli_output(
+    sampler: &dyn crate::probe::Sampler,
+    cfg: &CapacityCfg,
+    disk_path: &std::path::Path,
+    live: (u32, u32),
+    json: bool,
+) -> crate::Result<String> {
+    let sample = sampler.sample(disk_path)?;
+    let cap = compute(&sample, cfg, live.0, live.1, 0, 0);
+    if json {
+        serde_json::to_string(&cap).map_err(|e| crate::Error::Other(e.to_string()))
+    } else {
+        Ok(render(&cap, &sample))
+    }
+}

@@ -1,0 +1,28 @@
+# Toolchain and dev tools for fleet, managed by mise (https://mise.jdx.dev).
+# `mise install` sets up everything; `mise run <task>` runs the common commands.
+
+[tools]
+rust = { version = "1.100.1", components = "clippy,rustfmt", targets = "aarch64-apple-darwin,x86_64-apple-darwin" }
+cargo-nextest = "0.9.154"
+cargo-dist = "0.34.0"
+ast-grep = "0.51.4"
+actionlint = "1.7.12"
+shellcheck = "0.12.0"
+
+[tasks.build]
+run = "cargo build --workspace"
+
+[tasks.test]
+run = "cargo nextest run --workspace"
+
+[tasks.doctest]
+run = "cargo test --doc --workspace"
+
+[tasks.lint]
+run = ["cargo fmt --all --check", "cargo clippy --workspace --all-targets -- -D warnings"]
+
+[tasks.fmt]
+run = "cargo fmt --all"
+
+[tasks.dist]
+run = "dist build --artifacts=local"

@@ -1,0 +1,57 @@
+[package]
+name = "fleet-orchestrator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "fleet_orchestrator"
+
+[[bin]]
+name = "fleet-next"
+path = "src/bin/fleet.rs"
+
+[[bin]]
+name = "fleetd"
+path = "src/bin/fleetd.rs"
+
+[features]
+# Test-only store hooks; enabled for this crate's own tests through the self dev-dependency.
+test-hooks = []
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+base64 = "0.23.1"
+ratatui = "0.30.2"
+clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = "4.6.12"
+jiff = { version = "1.1.1", features = ["serde"] }
+libc = "0.2.191"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1_smol = "1.0.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["process", "io-util", "rt-multi-thread", "macros", "time", "sync", "net", "signal"] }
+tokio-util = { version = "0.7.20", features = ["codec"] }
+futures-util = { version = "0.3.34", features = ["sink"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+octocrab = { version = "=0.55.6", default-features = false, features = ["default-client", "follow-redirect", "timeout", "rustls", "rustls-ring"] }
+turso = { version = "=0.8.4", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSProcessInfo"] }
+
+[dev-dependencies]
+fleet-orchestrator = { path = ".", features = ["test-hooks"] }
+tokio = { version = "1.54.2", features = ["rt", "macros", "time", "net", "io-util", "sync", "rt-multi-thread"] }
+assert_cmd = "2.2.2"
+jsonschema = "0.66.1"
+predicates = "3.1.4"
+tempfile = "3.27.0"
+wiremock = "=0.6.5"

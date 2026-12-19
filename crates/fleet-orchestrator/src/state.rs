@@ -1,0 +1,128 @@
+//! Run state machine: the single place that says which transitions are legal.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunState {
+    Queued,
+    Spawning,
+    Running,
+    Blocked,
+    Review,
+    Closing,
+    Closed,
+    Failed,
+}
+
+impl RunState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunState::Queued => "queued",
+            RunState::Spawning => "spawning",
+            RunState::Running => "running",
+            RunState::Blocked => "blocked",
+            RunState::Review => "review",
+            RunState::Closing => "closing",
+            RunState::Closed => "closed",
+            RunState::Failed => "failed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<RunState> {
+        Some(match s {
+            "queued" => RunState::Queued,
+            "spawning" => RunState::Spawning,
+            "running" => RunState::Running,
+            "blocked" => RunState::Blocked,
+            "review" => RunState::Review,
+            "closing" => RunState::Closing,
+            "closed" => RunState::Closed,
+            "failed" => RunState::Failed,
+            _ => return None,
+        })
+    }
+}
+
+/// States a worker may report. There is deliberately no `Failed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerState {
+    Working,
+    Blocked,
+    Review,
+    Done,
+}
+
+impl WorkerState {
+    pub fn run_state(self) -> RunState {
+        match self {
+            WorkerState::Working => RunState::Running,
+            WorkerState::Blocked => RunState::Blocked,
+            WorkerState::Review => RunState::Review,
+            WorkerState::Done => RunState::Closing,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    Scheduler,
+    SpawnOk,
+    SpawnAborted,
+    SpawnFailed,
+    Worker,
+    Answered,
+    ChangesAsked,
+    Relaunch,
+    RelaunchReplace,
+    Stop,
+    Cancel,
+    Close,
+    Daemon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("transition {from:?} -> {to:?} by {cause:?} is not allowed")]
+pub struct TransitionError {
+    pub from: RunState,
+    pub to: RunState,
+    pub cause: Cause,
+}
+
+pub fn check(from: RunState, to: RunState, cause: Cause) -> Result<(), TransitionError> {
+    use Cause::*;
+    use RunState::*;
+    let allowed = matches!(
+        (from, to, cause),
+        (Queued, Spawning, Scheduler)
+            | (Queued, Closed, Cancel)
+            | (Spawning, Running, SpawnOk)
+            | (Spawning, Failed, SpawnFailed)
+            | (Spawning, Queued, SpawnAborted)
+            | (Running, Blocked | Review | Closing, Worker)
+            | (Running, Failed, Daemon)
+            | (Running, Closing, Close)
+            | (Blocked, Running, Answered | Worker)
+            | (Blocked, Failed, Daemon)
+            | (Blocked, Closing, Worker | Close)
+            | (Review, Running, ChangesAsked | Worker)
+            | (Review, Closing, Worker | Close)
+            | (Review, Failed, Daemon)
+            | (Failed, Spawning, Relaunch)
+            | (Failed, Closing, Close)
+            | (Closing, Closed, Close)
+            | (Running | Blocked, Spawning, RelaunchReplace)
+            | (
+                Spawning | Running | Blocked | Review | Closing,
+                Closed,
+                Stop
+            )
+    );
+    if allowed {
+        Ok(())
+    } else {
+        Err(TransitionError { from, to, cause })
+    }
+}
