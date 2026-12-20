@@ -17,6 +17,7 @@ use crate::rex::{ProcState, ProgStatus, RexError};
 use crate::spawn::{self, SpawnCtx, TrustTask};
 use crate::state::{Cause, RunState};
 use crate::store::{LaunchRow, Outcome, RunFilter, RunParams, RunRow, Tokens, Verdict};
+use crate::tracker::TicketState;
 use crate::{Error, Result};
 
 fn err(msg: impl Into<String>) -> Error {
@@ -706,6 +707,7 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
                 .await?;
             write_status(&run, "closed\ncancelled\n");
             if !has_launches {
+                enqueue_close_state(ctx, &run, verdict).await;
                 return Ok(());
             }
         }
@@ -746,6 +748,11 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
             )
             .await?;
     }
+    let closed_run = ctx.store.get_run(run.id).await?;
+    enqueue_close_state(ctx, &closed_run, verdict).await;
+    if let Err(e) = crate::reviewq::auto_fyi(&ctx.hub, &ctx.store.get_run(run.id).await?).await {
+        tracing::warn!(error = %e, ticket = %run.ticket, "auto fyi failed");
+    }
     // a cancelled queued run keeps its `cancelled` status
     write_status(
         &run,
@@ -756,6 +763,39 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
         },
     );
     Ok(())
+}
+
+/// The tracker state a closed work run leaves behind: a pass with no PR, or with a merged one,
+/// is `done`; an abandoned run is `cancelled`. A pass with an open PR waits for the merge
+/// (the checks task queues `done` then); other verdicts leave the ticket as it is.
+async fn enqueue_close_state(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict) {
+    if run.kind != RunKind::Work {
+        return;
+    }
+    let state = match verdict {
+        Verdict::Pass if run.pr.is_none() || run.merged_at.is_some() => TicketState::Done,
+        Verdict::Abandoned => TicketState::Cancelled,
+        _ => return,
+    };
+    // a merge already queued its `done` (checks): never a second one after it was delivered
+    if state == TicketState::Done
+        && run.merged_at.is_some()
+        && !ctx
+            .store
+            .notify_once(run.id, "merged-done")
+            .await
+            .unwrap_or(true)
+    {
+        return;
+    }
+    crate::tracker::outbox::enqueue_logged(
+        &*ctx.store,
+        &*ctx.clock,
+        &run.project,
+        &run.ticket,
+        crate::tracker::outbox::OutboxOp::SetState(state),
+    )
+    .await;
 }
 
 /// A worker's `done` already stored its verdict; an explicit one given to `close` wins.

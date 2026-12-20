@@ -1,0 +1,8 @@
+{"data":{"team":{"id":"team-uuid-1","states":{"nodes":[
+ {"id":"s-backlog","name":"Backlog","type":"backlog"},
+ {"id":"s-todo","name":"Todo","type":"unstarted"},
+ {"id":"s-prog","name":"In Progress","type":"started"},
+ {"id":"s-rev","name":"In Review","type":"started"},
+ {"id":"s-done","name":"Done","type":"completed"},
+ {"id":"s-canc","name":"Canceled","type":"canceled"}]},
+ "labels":{"nodes":[{"id":"l-fleet","name":"fleet"},{"id":"l-bug","name":"bug"}]}}}}

@@ -396,11 +396,228 @@ pub struct NotifyCfg {
 #[serde(transparent)]
 pub struct Templates(pub BTreeMap<String, String>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackerBackend {
+    Local,
+    Github,
+    Jira,
+    Linear,
+}
+
+impl TrackerBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrackerBackend::Local => "local",
+            TrackerBackend::Github => "github",
+            TrackerBackend::Jira => "jira",
+            TrackerBackend::Linear => "linear",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackerAuth {
+    /// Empty or an `op://` reference.
+    #[serde(default)]
+    pub token: String,
+    /// Empty, an `op://` reference or a plain address.
+    #[serde(default)]
+    pub email: String,
+}
+
+/// State names per adapter; empty means the adapter default.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackerStates {
+    #[serde(default)]
+    pub in_progress: String,
+    #[serde(default)]
+    pub review: String,
+    #[serde(default)]
+    pub done: String,
+    #[serde(default)]
+    pub cancelled: String,
+}
+
+fn default_tracker_dir() -> String {
+    ".fleet/tickets".into()
+}
+fn default_prefix() -> String {
+    "T".into()
+}
+fn default_ready_label() -> String {
+    "fleet".into()
+}
+fn default_tracker_poll() -> Duration {
+    Duration::from_secs(120)
+}
+fn default_write_retries() -> u32 {
+    5
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrackerCfg {
-    pub backend: String,
+    pub backend: TrackerBackend,
+    #[serde(default = "default_tracker_dir")]
     pub dir: String,
+    #[serde(default = "default_prefix")]
+    pub prefix: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub project_key: String,
+    #[serde(default)]
+    pub team: String,
+    #[serde(default = "default_ready_label")]
+    pub ready_label: String,
+    #[serde(default = "default_tracker_poll", deserialize_with = "duration")]
+    pub poll: Duration,
+    #[serde(default = "default_write_retries")]
+    pub write_retries: u32,
+    #[serde(default)]
+    pub auth: TrackerAuth,
+    #[serde(default)]
+    pub states: TrackerStates,
+}
+
+/// Which tracker a repo owner maps to (`[orgs."<org>"]`, key `*` is the fallback).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrgRule {
+    pub backend: TrackerBackend,
+    pub if_public: Option<TrackerBackend>,
+    pub repo: Option<String>,
+    pub team: Option<String>,
+    pub base_url: Option<String>,
+    pub project_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoStartCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_auto_max")]
+    pub max: u32,
+    #[serde(default = "default_auto_every", deserialize_with = "duration")]
+    pub every: Duration,
+    #[serde(default = "default_retry_after", deserialize_with = "duration")]
+    pub retry_after: Duration,
+}
+
+fn default_auto_max() -> u32 {
+    2
+}
+fn default_auto_every() -> Duration {
+    Duration::from_secs(300)
+}
+fn default_retry_after() -> Duration {
+    Duration::from_secs(3600)
+}
+
+impl Default for AutoStartCfg {
+    fn default() -> Self {
+        AutoStartCfg {
+            enabled: false,
+            max: default_auto_max(),
+            every: default_auto_every(),
+            retry_after: default_retry_after(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoManageCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_manage_after", deserialize_with = "duration")]
+    pub after: Duration,
+    #[serde(default = "default_manage_command")]
+    pub command: Vec<String>,
+}
+
+fn default_manage_after() -> Duration {
+    Duration::from_secs(600)
+}
+fn default_manage_command() -> Vec<String> {
+    vec!["claude".into(), "-n".into(), "{project} manager".into()]
+}
+
+impl Default for AutoManageCfg {
+    fn default() -> Self {
+        AutoManageCfg {
+            enabled: false,
+            after: default_manage_after(),
+            command: default_manage_command(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NtfyWhen {
+    Always,
+    Away,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NtfyCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_ntfy_server")]
+    pub server: String,
+    /// Empty or an `op://` reference.
+    #[serde(default)]
+    pub topic: String,
+    /// Empty or an `op://` reference.
+    #[serde(default)]
+    pub token: String,
+    #[serde(default = "default_ntfy_when")]
+    pub when: NtfyWhen,
+    #[serde(default = "default_away_after", deserialize_with = "duration")]
+    pub away_after: Duration,
+    #[serde(default = "default_ntfy_events")]
+    pub events: Vec<String>,
+    #[serde(default = "default_max_per_hour")]
+    pub max_per_hour: u32,
+}
+
+fn default_ntfy_server() -> String {
+    "https://ntfy.sh".into()
+}
+fn default_ntfy_when() -> NtfyWhen {
+    NtfyWhen::Always
+}
+fn default_away_after() -> Duration {
+    Duration::from_secs(900)
+}
+fn default_ntfy_events() -> Vec<String> {
+    vec!["NEEDS_OWNER".into(), "BLOCKED".into(), "review".into()]
+}
+fn default_max_per_hour() -> u32 {
+    20
+}
+
+impl Default for NtfyCfg {
+    fn default() -> Self {
+        NtfyCfg {
+            enabled: false,
+            server: default_ntfy_server(),
+            topic: String::new(),
+            token: String::new(),
+            when: default_ntfy_when(),
+            away_after: default_away_after(),
+            events: default_ntfy_events(),
+            max_per_hour: default_max_per_hour(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -449,6 +666,14 @@ pub struct Config {
     #[serde(default)]
     pub github: GithubCfg,
     #[serde(default)]
+    pub orgs: BTreeMap<String, OrgRule>,
+    #[serde(default)]
+    pub auto_start: AutoStartCfg,
+    #[serde(default)]
+    pub auto_manage: AutoManageCfg,
+    #[serde(default)]
+    pub ntfy: NtfyCfg,
+    #[serde(default)]
     pub hosts: Vec<HostCfg>,
     pub liveness: LivenessCfg,
     pub power: PowerCfg,
@@ -475,9 +700,13 @@ fn merge_into(base: &mut toml::Table, over: toml::Table) {
     }
 }
 
-/// `[janitor]` and `[[hosts]]` belong to the machine, not a project.
+/// `[janitor]`, `[[hosts]]` and `[orgs]` belong to the machine, not a project.
 fn drop_global_only(t: &mut toml::Table, file: &str, warnings: &mut Vec<String>) {
-    for (key, shown) in [("janitor", "[janitor]"), ("hosts", "[[hosts]]")] {
+    for (key, shown) in [
+        ("janitor", "[janitor]"),
+        ("hosts", "[[hosts]]"),
+        ("orgs", "[orgs]"),
+    ] {
         if t.remove(key).is_some() {
             warnings.push(format!("{file}: {shown} is global only; ignored"));
         }
@@ -596,6 +825,7 @@ fn validate(cfg: &Config) -> Result<()> {
     {
         return bad("github.token must be an op:// reference".into());
     }
+    validate_m3(cfg)?;
     if let Some(w) = &cfg.requires.window
         && parse_window(w).is_none()
     {
@@ -644,6 +874,66 @@ fn validate(cfg: &Config) -> Result<()> {
         return bad("weight must be greater than 0".into());
     }
     Ok(())
+}
+
+fn validate_m3(cfg: &Config) -> Result<()> {
+    let bad = |m: String| Err(Error::Other(format!("config: {m}")));
+    let op_ref = |v: &str| v.is_empty() || v.starts_with("op://");
+    let t = &cfg.tracker;
+    if !op_ref(&t.auth.token) {
+        return bad("tracker.auth.token must be an op:// reference".into());
+    }
+    let e = &t.auth.email;
+    if !(e.is_empty() || e.starts_with("op://") || plain_address(e)) {
+        return bad("tracker.auth.email must be an op:// reference or an email address".into());
+    }
+    if !op_ref(&cfg.ntfy.topic) {
+        return bad("ntfy.topic must be an op:// reference".into());
+    }
+    if !op_ref(&cfg.ntfy.token) {
+        return bad("ntfy.token must be an op:// reference".into());
+    }
+    if cfg.ntfy.enabled && cfg.ntfy.topic.is_empty() {
+        return bad("ntfy.enabled needs ntfy.topic".into());
+    }
+    match t.backend {
+        TrackerBackend::Jira => {
+            for (key, v) in [
+                ("tracker.base_url", &t.base_url),
+                ("tracker.project_key", &t.project_key),
+                ("tracker.auth.token", &t.auth.token),
+                ("tracker.auth.email", &t.auth.email),
+            ] {
+                if v.is_empty() {
+                    return bad(format!("{key} is required for backend jira"));
+                }
+            }
+        }
+        TrackerBackend::Linear => {
+            for (key, v) in [
+                ("tracker.team", &t.team),
+                ("tracker.auth.token", &t.auth.token),
+            ] {
+                if v.is_empty() {
+                    return bad(format!("{key} is required for backend linear"));
+                }
+            }
+        }
+        TrackerBackend::Local | TrackerBackend::Github => {}
+    }
+    Ok(())
+}
+
+fn plain_address(e: &str) -> bool {
+    match e.split_once('@') {
+        Some((l, d)) => {
+            !l.is_empty()
+                && d.contains('.')
+                && !e.chars().any(|c| c.is_whitespace())
+                && !d.contains('@')
+        }
+        None => false,
+    }
 }
 
 /// Load the merged configuration. Returns the config and warnings.

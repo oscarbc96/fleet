@@ -6,7 +6,7 @@ Add this to the global mise config, `~/.config/mise/config.toml`. It must be the
 
 ```toml
 [tools]
-"github:oscarbc96/fleet" = { version = "0.2.0", postinstall = "fleet-next daemon restart || true" }
+"github:oscarbc96/fleet" = { version = "0.3.0", postinstall = "fleet-next daemon restart || true" }
 
 [bootstrap.services.fleetd]
 scope = "user"

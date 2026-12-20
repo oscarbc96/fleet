@@ -1,0 +1,17 @@
+{
+  "number": 2,
+  "title": "Open ready",
+  "body": "Body of Open ready",
+  "state": "open",
+  "state_reason": null,
+  "labels": [
+    {
+      "name": "fleet"
+    },
+    {
+      "name": "bug"
+    }
+  ],
+  "html_url": "https://github.com/example-org/demo/issues/2",
+  "updated_at": "2026-01-02T00:00:00Z"
+}

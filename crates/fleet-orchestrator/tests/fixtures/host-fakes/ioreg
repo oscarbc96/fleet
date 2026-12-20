@@ -1,0 +1,12 @@
+#!/bin/sh
+# Fake ioreg. $FAKE_IOREG_IDLE_NS = HIDIdleTime (default 0); $FAKE_IOREG_LOCKED=1 = screen locked.
+case "$*" in
+*IOHIDSystem*) printf '    | |   "HIDIdleTime" = %s\n' "${FAKE_IOREG_IDLE_NS:-0}" ;;
+*Root*)
+    if [ "$FAKE_IOREG_LOCKED" = 1 ]; then
+        printf '  | "IOConsoleUsers" = ({"kCGSSessionUserNameKey"="u","CGSSessionScreenIsLocked"=Yes,"kCGSSessionOnConsoleKey"=Yes})\n'
+    else
+        printf '  | "IOConsoleUsers" = ({"kCGSSessionUserNameKey"="u","kCGSSessionOnConsoleKey"=Yes})\n'
+    fi
+    ;;
+esac

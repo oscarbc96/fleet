@@ -1,0 +1,19 @@
+#!/bin/sh
+# Fake 1Password CLI. $FAKE_OP_DIR/locked (exists) = locked; items live in
+# $FAKE_OP_DIR/items/<ref with / replaced by _>. Every call is logged to $FAKE_OP_DIR/calls.log.
+echo "$*" >> "$FAKE_OP_DIR/calls.log"
+# $FAKE_OP_DIR/hang = never answers; $FAKE_OP_DIR/delay = seconds to wait before answering
+if [ -e "$FAKE_OP_DIR/hang" ]; then exec sleep 600; fi
+if [ -e "$FAKE_OP_DIR/delay" ]; then sleep "$(cat "$FAKE_OP_DIR/delay")"; fi
+if [ -e "$FAKE_OP_DIR/locked" ]; then
+    echo '[ERROR] account is not currently signed in' >&2
+    exit 1
+fi
+for last; do :; done
+f="$FAKE_OP_DIR/items/$(printf '%s' "$last" | tr / _)"
+if [ -f "$f" ]; then
+    cat "$f"
+else
+    echo "[ERROR] \"x\" isn't an item" >&2
+    exit 1
+fi

@@ -1,0 +1,4 @@
+{"data":{"team":{"id":"team-uuid-1","states":{"nodes":[
+ {"id":"s-todo","name":"Todo","type":"unstarted"},
+ {"id":"s-wip","name":"Doing","type":"started"}]},
+ "labels":{"nodes":[]}}}}

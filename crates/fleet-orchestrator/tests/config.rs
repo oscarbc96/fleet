@@ -437,3 +437,157 @@ fn failover_chain_duplicate_entry_is_error() {
     assert!(e.contains("twice"), "{e}");
     assert!(e.contains("claude:sonnet"), "{e}");
 }
+
+#[test]
+fn defaults_m3() {
+    let env = TestEnv::new();
+    let (c, _) = config::load(&paths(&env), None, &none()).unwrap();
+    assert_eq!(c.tracker.backend, config::TrackerBackend::Local);
+    assert_eq!(c.tracker.dir, ".fleet/tickets");
+    assert_eq!(c.tracker.prefix, "T");
+    assert_eq!(c.tracker.ready_label, "fleet");
+    assert_eq!(c.tracker.poll, Duration::from_secs(120));
+    assert_eq!(c.tracker.write_retries, 5);
+    assert!(c.orgs.is_empty());
+    assert!(!c.auto_start.enabled);
+    assert_eq!(c.auto_start.max, 2);
+    assert_eq!(c.auto_start.every, Duration::from_secs(300));
+    assert_eq!(c.auto_start.retry_after, Duration::from_secs(3600));
+    assert!(!c.auto_manage.enabled);
+    assert_eq!(c.auto_manage.after, Duration::from_secs(600));
+    assert_eq!(
+        c.auto_manage.command,
+        vec!["claude", "-n", "{project} manager"]
+    );
+    assert!(!c.ntfy.enabled);
+    assert_eq!(c.ntfy.server, "https://ntfy.sh");
+    assert_eq!(c.ntfy.when, config::NtfyWhen::Always);
+    assert_eq!(c.ntfy.away_after, Duration::from_secs(900));
+    assert_eq!(c.ntfy.events, vec!["NEEDS_OWNER", "BLOCKED", "review"]);
+    assert_eq!(c.ntfy.max_per_hour, 20);
+}
+
+#[test]
+fn tracker_token_must_be_op_ref() {
+    let e = load_global("[tracker.auth]\ntoken = \"plain\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("tracker.auth.token must be an op:// reference"),
+        "{e}"
+    );
+    load_global("[tracker.auth]\ntoken = \"op://v/i/f\"\n").unwrap();
+    let e = load_global("[tracker.auth]\nemail = \"not an address\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("tracker.auth.email"), "{e}");
+    load_global("[tracker.auth]\nemail = \"owner@example.org\"\n").unwrap();
+}
+
+#[test]
+fn ntfy_topic_must_be_op_ref() {
+    let e = load_global("[ntfy]\ntopic = \"plain\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("ntfy.topic must be an op:// reference"), "{e}");
+    let e = load_global("[ntfy]\ntoken = \"plain\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("ntfy.token must be an op:// reference"), "{e}");
+    load_global("[ntfy]\ntopic = \"op://v/i/f\"\n").unwrap();
+}
+
+#[test]
+fn ntfy_enabled_needs_topic() {
+    let e = load_global("[ntfy]\nenabled = true\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("ntfy.topic"), "{e}");
+    load_global("[ntfy]\nenabled = true\ntopic = \"op://v/i/f\"\n").unwrap();
+}
+
+#[test]
+fn jira_needs_base_url_and_key() {
+    let e = load_global("[tracker]\nbackend = \"jira\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("tracker.base_url"), "{e}");
+    let e = load_global(
+        "[tracker]\nbackend = \"jira\"\nbase_url = \"https://example.atlassian.net\"\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("tracker.project_key"), "{e}");
+    load_global(
+        "[tracker]\nbackend = \"jira\"\nbase_url = \"https://example.atlassian.net\"\nproject_key = \"K\"\n[tracker.auth]\ntoken = \"op://v/i/f\"\nemail = \"owner@example.org\"\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn linear_needs_team() {
+    let e =
+        load_global("[tracker]\nbackend = \"linear\"\n[tracker.auth]\ntoken = \"op://v/i/f\"\n")
+            .unwrap_err()
+            .to_string();
+    assert!(e.contains("tracker.team"), "{e}");
+    load_global(
+        "[tracker]\nbackend = \"linear\"\nteam = \"ENG\"\n[tracker.auth]\ntoken = \"op://v/i/f\"\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn orgs_global_only_warns_in_project() {
+    let env = TestEnv::new();
+    let p = paths(&env);
+    let root = env.temp.path().join("demo");
+    write(
+        &root.join(".fleet.toml"),
+        "[orgs.\"example-org\"]\nbackend = \"github\"\n",
+    );
+    let proj = Project {
+        name: "demo".into(),
+        root,
+    };
+    let (c, w) = config::load(&p, Some(&proj), &none()).unwrap();
+    assert!(c.orgs.is_empty());
+    assert!(
+        w.iter()
+            .any(|m| m.ends_with(".fleet.toml: [orgs] is global only; ignored")),
+        "{w:?}"
+    );
+}
+
+#[test]
+fn orgs_star_fallback_parses() {
+    let (c, _) = load_global(
+        "[orgs.\"*\"]\nbackend = \"local\"\n[orgs.\"example-org\"]\nbackend = \"linear\"\nif_public = \"github\"\nteam = \"ENG\"\n",
+    )
+    .unwrap();
+    assert_eq!(c.orgs["*"].backend, config::TrackerBackend::Local);
+    assert_eq!(
+        c.orgs["example-org"].backend,
+        config::TrackerBackend::Linear
+    );
+    assert_eq!(
+        c.orgs["example-org"].if_public,
+        Some(config::TrackerBackend::Github)
+    );
+    assert_eq!(c.orgs["example-org"].team.as_deref(), Some("ENG"));
+}
+
+#[test]
+fn auto_brief_template_has_placeholders() {
+    let t = include_str!("../templates/auto-brief.md");
+    for p in [
+        "{id}",
+        "{title}",
+        "{url}",
+        "{worktree}",
+        "{branch}",
+        "{body}",
+    ] {
+        assert!(t.contains(p), "missing {p}");
+    }
+}

@@ -1,29 +1,35 @@
-//! Local folder tracker: `<dir>/<ID>.md` with flat front matter between `---` lines.
+//! Local folder tracker: `<dir>/<ID>.md` or `<dir>/<ID>-<slug>.md` with flat front matter
+//! between `---` lines. Reads both the bash form (`status: in-progress`) and the M1 form
+//! (`state: in_progress`) and writes back the key and spelling it found.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::clock::{Clock, SystemClock};
+use async_trait::async_trait;
 
-use super::{Ticket, TicketState, Tracker};
+use super::{Changed, Cursor, NewTicket, Ticket, TicketState, Tracker, TrackerError};
+use crate::clock::{Clock, SystemClock};
+use crate::config::TrackerBackend;
 use crate::project::validate_ticket;
-use crate::{Error, Result};
 
 pub struct LocalTracker {
     dir: PathBuf,
+    prefix: String,
     clock: Arc<dyn Clock>,
 }
 
-fn err(msg: impl Into<String>) -> Error {
-    Error::Other(msg.into())
+type R<T> = Result<T, TrackerError>;
+
+fn err(msg: impl Into<String>) -> TrackerError {
+    TrackerError::Other(msg.into())
 }
 
-fn io(path: &Path, e: std::io::Error) -> Error {
-    Error::Io {
-        path: path.to_path_buf(),
-        source: e,
-    }
+fn io(path: &Path, e: std::io::Error) -> TrackerError {
+    TrackerError::Other(format!("io error at {}: {e}", path.display()))
+}
+
+fn bad_id(id: &str) -> TrackerError {
+    err(format!("invalid ticket id {id:?}"))
 }
 
 impl LocalTracker {
@@ -32,25 +38,115 @@ impl LocalTracker {
     }
 
     pub fn with_clock(dir: PathBuf, clock: Arc<dyn Clock>) -> LocalTracker {
-        LocalTracker { dir, clock }
+        LocalTracker {
+            dir,
+            prefix: "T".into(),
+            clock,
+        }
     }
 
-    fn path(&self, id: &str) -> Result<PathBuf> {
-        validate_ticket(id)?;
-        Ok(self.dir.join(format!("{id}.md")))
+    /// Prefix of ids made by `create` (default `T`).
+    pub fn with_prefix(mut self, prefix: &str) -> LocalTracker {
+        if !prefix.is_empty() {
+            self.prefix = prefix.to_string();
+        }
+        self
     }
 
-    fn read(&self, id: &str) -> Result<(PathBuf, String)> {
-        let p = self.path(id)?;
+    /// Like bash `l_file`: the first `<id>-<slug>.md` in name order, else `<id>.md`.
+    fn find(&self, id: &str) -> R<PathBuf> {
+        validate_ticket(id).map_err(|_| bad_id(id))?;
+        let pre = format!("{id}-");
+        let mut hits: Vec<PathBuf> = self
+            .md_files()?
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&pre))
+            })
+            .collect();
+        hits.sort();
+        if let Some(p) = hits.into_iter().next() {
+            return Ok(p);
+        }
+        let exact = self.dir.join(format!("{id}.md"));
+        if exact.is_file() {
+            return Ok(exact);
+        }
+        Err(TrackerError::NotFound(format!(
+            "ticket {id} in {}",
+            self.dir.display()
+        )))
+    }
+
+    fn md_files(&self) -> R<Vec<PathBuf>> {
+        let rd = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io(&self.dir, e)),
+        };
+        let mut paths: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "md"))
+            .collect();
+        paths.sort();
+        Ok(paths)
+    }
+
+    fn read(&self, id: &str) -> R<(PathBuf, String)> {
+        let p = self.find(id)?;
         match std::fs::read_to_string(&p) {
             Ok(s) => Ok((p, s)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(err(format!(
-                "ticket {id} not found in {}",
-                self.dir.display()
-            ))),
             Err(e) => Err(io(&p, e)),
         }
     }
+
+    /// Every readable ticket with its mtime in nanoseconds, one per id (a slug file wins over
+    /// `<id>.md`). Bad names, empty files and files without front matter are logged and skipped.
+    fn load_all(&self) -> R<Vec<(Ticket, u128)>> {
+        let mut by_id: std::collections::BTreeMap<String, PathBuf> = Default::default();
+        for p in self.md_files()? {
+            let stem = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Err(e) = validate_ticket(&stem) {
+                tracing::warn!(file = %p.display(), error = %e, "skipping ticket with a bad file name");
+                continue;
+            }
+            let id = id_of(&stem);
+            // md_files is sorted: keep a slug file over the bare `<id>.md`
+            if stem == id && by_id.contains_key(&id) {
+                continue;
+            }
+            by_id.insert(id, p);
+        }
+        let mut out = Vec::new();
+        for (id, p) in by_id {
+            match std::fs::read_to_string(&p)
+                .map_err(|e| io(&p, e))
+                .and_then(|text| parse(&id, &p, &text, true))
+            {
+                Ok(t) => out.push((t, mtime_nanos(&p).unwrap_or(0))),
+                Err(e) => {
+                    tracing::warn!(file = %p.display(), error = %e, "skipping unreadable ticket");
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// `T-0003-fix-login` is ticket `T-0003`; `T-7` is `T-7`; anything else is its own id.
+fn id_of(stem: &str) -> String {
+    if let Some((pre, rest)) = stem.split_once('-') {
+        let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 && (digits == rest.len() || rest[digits..].starts_with('-')) {
+            return format!("{pre}-{}", &rest[..digits]);
+        }
+    }
+    stem.to_string()
 }
 
 /// Split into (front matter lines, body). `None` when the file has no front matter.
@@ -82,15 +178,33 @@ fn parse_labels(v: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse(stem: &str, text: &str) -> Result<Ticket> {
+fn mtime(p: &Path) -> Option<i64> {
+    let m = std::fs::metadata(p).ok()?.modified().ok()?;
+    let d = m.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(d.as_secs() as i64)
+}
+
+fn mtime_nanos(p: &Path) -> Option<u128> {
+    let m = std::fs::metadata(p).ok()?.modified().ok()?;
+    Some(m.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos())
+}
+
+/// `strict` rejects an empty file or one without front matter (a half-written file must not
+/// show up as a todo ticket).
+fn parse(id: &str, path: &Path, text: &str, strict: bool) -> R<Ticket> {
     let mut t = Ticket {
-        id: stem.to_string(),
-        title: stem.to_string(),
+        id: id.to_string(),
+        title: id.to_string(),
         state: TicketState::Todo,
         labels: Vec::new(),
         body: text.to_string(),
+        url: path.display().to_string(),
+        updated_at: mtime(path),
     };
     let Some((fm, body)) = split(text) else {
+        if strict {
+            return Err(err(format!("ticket {id}: empty or no front matter")));
+        }
         return Ok(t);
     };
     t.body = body.strip_prefix('\n').unwrap_or(body).to_string();
@@ -102,9 +216,14 @@ fn parse(stem: &str, text: &str) -> Result<Ticket> {
         match k.trim() {
             // the file name is the id: a differing `id:` line is ignored
             "title" => t.title = v.trim_matches('"').to_string(),
-            "state" => {
-                t.state = TicketState::parse(v)
-                    .ok_or_else(|| err(format!("ticket {stem}: unknown state {v:?}")))?
+            "state" | "status" => {
+                // bash has no `ready` status: a `todo` ticket is ready
+                t.state = match TicketState::parse(v)
+                    .ok_or_else(|| err(format!("ticket {id}: unknown state {v:?}")))?
+                {
+                    TicketState::Todo => TicketState::Ready,
+                    other => other,
+                }
             }
             "labels" => t.labels = parse_labels(v),
             _ => {}
@@ -113,106 +232,247 @@ fn parse(stem: &str, text: &str) -> Result<Ticket> {
     Ok(t)
 }
 
-impl Tracker for LocalTracker {
-    fn list_ready(&self, exclude: &BTreeSet<String>) -> Result<Vec<Ticket>> {
-        let rd = match std::fs::read_dir(&self.dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(io(&self.dir, e)),
-        };
-        let mut paths: Vec<PathBuf> = rd
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "md"))
-            .collect();
-        paths.sort();
-        let mut out = Vec::new();
-        for p in paths {
-            let stem = p
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if let Err(e) = validate_ticket(&stem) {
-                tracing::warn!(file = %p.display(), error = %e, "skipping ticket with a bad file name");
-                continue;
-            }
-            if exclude.contains(&stem) {
-                continue;
-            }
-            let t = match std::fs::read_to_string(&p)
-                .map_err(|e| io(&p, e))
-                .and_then(|text| parse(&stem, &text))
-            {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::warn!(file = %p.display(), error = %e, "skipping unreadable ticket");
-                    continue;
-                }
-            };
-            let ready = t.state == TicketState::Ready
-                || (t.state == TicketState::Todo && t.labels.iter().any(|l| l == "fleet"));
-            if ready {
-                out.push(t);
-            }
+/// Rewrite (or add) one front matter line, leaving every other byte alone. `keys` are the
+/// accepted spellings of the key; `pick` gets the line found (key, value) and returns the
+/// (key, value) to write. With no line found the new one goes before the closing `---`.
+fn front_edit(
+    id: &str,
+    text: &str,
+    keys: &[&str],
+    pick: impl Fn(Option<(&str, &str)>) -> (String, String),
+) -> R<String> {
+    let mut lines = text.split_inclusive('\n');
+    if lines.next().map(str::trim_end) != Some("---") {
+        return Err(err(format!("ticket {id} has no front matter")));
+    }
+    let mut out = String::from("---\n");
+    let mut done = false;
+    let mut closed = false;
+    for l in lines {
+        if closed {
+            out.push_str(l);
+            continue;
         }
-        Ok(out)
+        if l.trim_end() == "---" {
+            if !done {
+                let (k, v) = pick(None);
+                out.push_str(&format!("{k}: {v}\n"));
+                done = true;
+            }
+            closed = true;
+            out.push_str(l);
+            continue;
+        }
+        let hit = if done {
+            None
+        } else {
+            l.split_once(':').filter(|(k, _)| keys.contains(&k.trim()))
+        };
+        if let Some((k, v)) = hit {
+            let (nk, nv) = pick(Some((k.trim(), v.trim())));
+            let eol = &l[l.trim_end_matches(['\n', '\r']).len()..];
+            out.push_str(&format!("{nk}: {nv}{eol}"));
+            done = true;
+        } else {
+            out.push_str(l);
+        }
     }
-
-    fn get(&self, id: &str) -> Result<Ticket> {
-        let (_, text) = self.read(id)?;
-        parse(id, &text)
+    if !closed {
+        return Err(err(format!("ticket {id}: front matter is not closed")));
     }
+    Ok(out)
+}
 
-    fn set_state(&self, id: &str, s: TicketState) -> Result<()> {
-        self.set_front(id, "state", s.as_str())
+fn state_value(s: TicketState, key: &str, old: &str) -> String {
+    let hyphen = if old.contains("in-progress") {
+        true
+    } else if old.contains("in_progress") {
+        false
+    } else {
+        key == "status"
+    };
+    match (s, hyphen) {
+        (TicketState::InProgress, true) => "in-progress".into(),
+        (TicketState::Ready, _) => "todo".into(),
+        _ => s.as_str().into(),
     }
+}
 
-    fn comment(&self, id: &str, text: &str) -> Result<()> {
-        use std::io::Write;
-        let (p, _) = self.read(id)?;
-        let now = self
-            .clock
+/// Append a log entry under `## Log` (created at the end when missing; an existing section
+/// gets the entry at its end, before the next `## ` heading).
+fn add_log(text: &str, stamp: &str, entry: &str) -> String {
+    let block = format!("\n### {stamp}\n{entry}\n");
+    let mut pos = 0;
+    let mut log_end: Option<usize> = None;
+    let mut in_log = false;
+    for l in text.split_inclusive('\n') {
+        let t = l.trim_end();
+        if in_log && t.starts_with("## ") {
+            log_end = Some(pos);
+            in_log = false;
+        }
+        if t == "## Log" && log_end.is_none() {
+            in_log = true;
+        }
+        pos += l.len();
+    }
+    if in_log {
+        log_end = Some(text.len());
+    }
+    match log_end {
+        Some(at) => {
+            let mut head = text[..at].to_string();
+            if !head.ends_with('\n') {
+                head.push('\n');
+            }
+            format!("{head}{block}{}", &text[at..])
+        }
+        None => {
+            let mut s = text.to_string();
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            format!("{s}\n## Log\n{block}")
+        }
+    }
+}
+
+impl LocalTracker {
+    fn stamp(&self) -> String {
+        self.clock
             .now()
             .to_zoned_datetime(jiff::tz::TimeZone::system())
-            .strftime("%Y-%m-%d %H:%M");
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&p)
-            .map_err(|e| io(&p, e))?;
-        write!(f, "\n## Comment {now}\n{text}\n").map_err(|e| io(&p, e))
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string()
     }
 
-    fn create(&self, title: &str, body: &str, labels: &[String]) -> Result<Ticket> {
-        for l in labels {
+    /// Temp file in the same directory, then rename, so a reader never sees a half file.
+    fn write(p: &Path, s: &str) -> R<()> {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let tmp = p.with_file_name(format!(".{name}.tmp{}", std::process::id()));
+        std::fs::write(&tmp, s).map_err(|e| io(&tmp, e))?;
+        std::fs::rename(&tmp, p).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            io(p, e)
+        })
+    }
+}
+
+#[async_trait]
+impl Tracker for LocalTracker {
+    fn backend(&self) -> TrackerBackend {
+        TrackerBackend::Local
+    }
+
+    async fn list_changed(&self, since: &Cursor) -> R<Changed> {
+        let all = self.load_all()?;
+        let after: Option<u128> = since.value.as_deref().and_then(|v| v.parse().ok());
+        let max = all.iter().map(|(_, m)| *m).max();
+        let tickets: Vec<Ticket> = all
+            .into_iter()
+            .filter(|(_, m)| after.is_none_or(|a| *m > a))
+            .map(|(t, _)| t)
+            .collect();
+        let not_modified = after.is_some() && tickets.is_empty();
+        let value = match (after, max) {
+            (Some(a), Some(m)) => Some(a.max(m)),
+            (a, m) => a.or(m),
+        };
+        Ok(Changed {
+            tickets,
+            cursor: Cursor {
+                value: value.map(|v| v.to_string()),
+                etag: None,
+            },
+            not_modified,
+        })
+    }
+
+    async fn list(&self, state: Option<TicketState>) -> R<Vec<Ticket>> {
+        Ok(self
+            .load_all()?
+            .into_iter()
+            .map(|(t, _)| t)
+            .filter(|t| state.is_none_or(|s| t.state == s))
+            .collect())
+    }
+
+    async fn get(&self, id: &str) -> R<Ticket> {
+        let (p, text) = self.read(id)?;
+        parse(id, &p, &text, false)
+    }
+
+    /// A run-driven write never reopens a ticket the owner closed.
+    async fn set_state(&self, id: &str, s: TicketState) -> R<()> {
+        if !s.is_closed() && self.get(id).await?.state.is_closed() {
+            return Ok(());
+        }
+        self.set_state_explicit(id, s).await
+    }
+
+    async fn set_state_explicit(&self, id: &str, s: TicketState) -> R<()> {
+        let (p, text) = self.read(id)?;
+        let edited = front_edit(id, &text, &["state", "status"], |found| match found {
+            Some((k, old)) => (k.to_string(), state_value(s, k, old)),
+            None => ("status".into(), state_value(s, "status", "")),
+        })?;
+        let logged = add_log(&edited, &self.stamp(), &format!("status -> {}", s.as_str()));
+        Self::write(&p, &logged)
+    }
+
+    async fn comment(&self, id: &str, text: &str) -> R<()> {
+        let (p, cur) = self.read(id)?;
+        Self::write(&p, &add_log(&cur, &self.stamp(), text))
+    }
+
+    async fn create(&self, t: NewTicket) -> R<Ticket> {
+        for l in &t.labels {
             if l.contains([',', ']', '[', '\n', '\r']) {
                 return Err(err(format!("invalid label {l:?}")));
             }
         }
-        std::fs::create_dir_all(&self.dir).map_err(|e| io(&self.dir, e))?;
-        if title.contains(['\n', '\r']) {
+        if t.title.contains(['\n', '\r']) {
             return Err(err("title must be a single line"));
+        }
+        std::fs::create_dir_all(&self.dir).map_err(|e| io(&self.dir, e))?;
+        if let Some(k) = &t.kind
+            && (k.is_empty() || k.contains([',', ']', '[', '\n', '\r']))
+        {
+            return Err(err(format!("invalid type {k:?}")));
+        }
+        let labels = &t.labels;
+        let mut extra = String::new();
+        if let Some(k) = &t.kind {
+            extra.push_str(&format!("type: {k}\n"));
+        }
+        if let Some(n) = t.priority {
+            extra.push_str(&format!("priority: {n}\n"));
         }
         // `create_new` is the claim: a concurrent creator that took the same number makes
         // this open fail with AlreadyExists, and the next number is tried.
+        let pre = format!("{}-", self.prefix);
         let mut id = String::new();
         for _ in 0..200 {
-            let next = std::fs::read_dir(&self.dir)
-                .map_err(|e| io(&self.dir, e))?
-                .filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    name.strip_suffix(".md")?
-                        .strip_prefix("T-")?
-                        .parse::<u64>()
-                        .ok()
+            let next = self
+                .md_files()?
+                .iter()
+                .filter_map(|p| {
+                    let stem = p.file_stem()?.to_string_lossy().into_owned();
+                    id_of(&stem).strip_prefix(&pre)?.parse::<u64>().ok()
                 })
                 .max()
                 .unwrap_or(0)
                 + 1;
-            let cand = format!("T-{next}");
-            let p = self.path(&cand)?;
+            let cand = format!("{pre}{next}");
+            let p = self.dir.join(format!("{cand}.md"));
             let text = format!(
-                "---\nid: {cand}\ntitle: {title}\nstate: todo\nlabels: [{}]\n---\n\n{body}\n",
-                labels.join(", ")
+                "---\nid: {cand}\ntitle: {}\nstatus: todo\n{extra}labels: [{}]\n---\n\n{}\n",
+                t.title,
+                labels.join(", "),
+                t.body
             );
             use std::io::Write;
             match std::fs::OpenOptions::new()
@@ -232,51 +492,22 @@ impl Tracker for LocalTracker {
         if id.is_empty() {
             return Err(err("could not allocate a ticket id"));
         }
-        self.get(&id)
+        self.get(&id).await
     }
 
-    fn link_pr(&self, id: &str, url: &str) -> Result<()> {
+    async fn link_pr(&self, id: &str, url: &str) -> R<()> {
         if url.contains(['\n', '\r']) {
             return Err(err("pr url must be a single line"));
         }
-        self.set_front(id, "pr", url)
-    }
-}
-
-impl LocalTracker {
-    /// Rewrite (or add) one `key: value` front matter line, leaving every other byte alone.
-    fn set_front(&self, id: &str, key: &str, value: &str) -> Result<()> {
         let (p, text) = self.read(id)?;
-        let mut lines = text.split_inclusive('\n');
-        if lines.next().map(str::trim_end) != Some("---") {
-            return Err(err(format!("ticket {id} has no front matter")));
+        let edited = front_edit(id, &text, &["pr"], |_| ("pr".into(), url.to_string()))?;
+        Self::write(&p, &edited)
+    }
+
+    fn url(&self, id: &str) -> String {
+        match self.find(id) {
+            Ok(p) => p.display().to_string(),
+            Err(_) => self.dir.join(format!("{id}.md")).display().to_string(),
         }
-        let mut out = String::from("---\n");
-        let mut done = false;
-        let mut closed = false;
-        for l in lines {
-            if closed {
-                out.push_str(l);
-                continue;
-            }
-            if l.trim_end() == "---" {
-                if !done {
-                    out.push_str(&format!("{key}: {value}\n"));
-                    done = true;
-                }
-                closed = true;
-                out.push_str(l);
-            } else if !done && l.split_once(':').is_some_and(|(k, _)| k.trim() == key) {
-                let eol = &l[l.trim_end_matches(['\n', '\r']).len()..];
-                out.push_str(&format!("{key}: {value}{eol}"));
-                done = true;
-            } else {
-                out.push_str(l);
-            }
-        }
-        if !closed {
-            return Err(err(format!("ticket {id}: front matter is not closed")));
-        }
-        std::fs::write(&p, out).map_err(|e| io(&p, e))
     }
 }

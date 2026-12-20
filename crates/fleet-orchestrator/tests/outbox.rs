@@ -1,0 +1,733 @@
+//! Tracker write outbox: what each run event queues, and how the drain delivers it.
+//! Real store in a temp dir, fake clock, fake tracker, fake forge, no network.
+mod fake_store;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fake_store::RecordingNotifier;
+use fleet_orchestrator::checks;
+use fleet_orchestrator::clock::{Clock, FakeClock};
+use fleet_orchestrator::config::{self, Config, Merge};
+use fleet_orchestrator::forge::{CheckRun, FakeForge, PrInfo};
+use fleet_orchestrator::ops;
+use fleet_orchestrator::paths::{Paths, RunKind};
+use fleet_orchestrator::project::Project;
+use fleet_orchestrator::protocol::{RunRef, SetParams, SpawnParams};
+use fleet_orchestrator::review;
+use fleet_orchestrator::rex::RexCli;
+use fleet_orchestrator::spawn::{self, SpawnCtx};
+use fleet_orchestrator::state::WorkerState;
+use fleet_orchestrator::store::turso::TursoStore;
+use fleet_orchestrator::store::{ApplyResult, OutboxRow, RunRow, SpoolOp, Store, Verdict};
+use fleet_orchestrator::tracker::outbox::{self, DrainReport, OutboxOp};
+use fleet_orchestrator::tracker::{FakeTracker, FixedOpener, Ticket, TicketState, TrackerError};
+use tempfile::TempDir;
+
+const REPORT: &str = "Result: ok\n- `cargo test` -> pass\n";
+
+struct Fx {
+    _dir: TempDir,
+    ctx: SpawnCtx,
+    store: Arc<TursoStore>,
+    project: Project,
+    cfg: Config,
+    clock: Arc<FakeClock>,
+    forge: FakeForge,
+    tracker: Arc<FakeTracker>,
+    opener: FixedOpener,
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn ticket(id: &str) -> Ticket {
+    Ticket {
+        id: id.into(),
+        title: format!("tracked {id}"),
+        state: TicketState::Ready,
+        labels: vec![],
+        body: "from the tracker".into(),
+        url: format!("fake://{id}"),
+        updated_at: None,
+    }
+}
+
+fn http() -> TrackerError {
+    TrackerError::Http {
+        status: 502,
+        msg: "bad gateway".into(),
+    }
+}
+
+/// An opener that never answers (a 1Password prompt nobody clicks).
+struct HangOpener;
+
+#[async_trait::async_trait]
+impl fleet_orchestrator::tracker::TrackerOpener for HangOpener {
+    async fn open(
+        &self,
+        _: &fleet_orchestrator::config::TrackerCfg,
+        _: &Path,
+    ) -> Result<Arc<dyn fleet_orchestrator::tracker::Tracker>, TrackerError> {
+        std::future::pending().await
+    }
+}
+
+impl Fx {
+    async fn new() -> Fx {
+        Fx::with(|_| {}).await
+    }
+
+    async fn with(edit: impl FnOnce(&mut Config)) -> Fx {
+        let dir = TempDir::new().unwrap();
+        let t = dir.path();
+        let root = t.join("demo");
+        fs::create_dir_all(root.join(".fleet/tickets")).unwrap();
+        fs::write(
+            root.join(".fleet/tickets/T-1.md"),
+            "---\nid: T-1\ntitle: Fix the thing\nstate: ready\n---\n\nDo it.\n",
+        )
+        .unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        fs::write(root.join("f.txt"), "x\n").unwrap();
+        git(&root, &["add", "f.txt"]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        git(&root, &["checkout", "-q", "-b", "fleet/T-1"]);
+        git(
+            &root,
+            &["remote", "add", "origin", "git@github.com:demo/side.git"],
+        );
+        let rexdir = t.join("rex");
+        fs::create_dir_all(&rexdir).unwrap();
+        let state = t.join("state");
+        let state_s = state.display().to_string();
+        let paths = Paths::from_lookup(|k| match k {
+            "HOME" => Some(t.join("home").display().to_string()),
+            "FLEET_STATE_DIR" => Some(state_s.clone()),
+            "FLEET_BIN" => Some(t.join("bin/fleet-next").display().to_string()),
+            _ => None,
+        });
+        let mut cfg = config::embedded_default().unwrap();
+        edit(&mut cfg);
+        let cfg2 = cfg.clone();
+        let term =
+            RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
+                .with_env("FAKE_REX_DIR", &rexdir);
+        let clock: Arc<FakeClock> =
+            Arc::new(FakeClock::new("2020-01-01T00:00:00Z".parse().unwrap()));
+        let store = fake_store::open(&state, clock.clone()).await;
+        let ctx = SpawnCtx {
+            store: store.clone(),
+            term: Arc::new(term),
+            notifier: Arc::new(RecordingNotifier::default()),
+            clock: clock.clone(),
+            paths,
+            cfg_for: Arc::new(move |_| cfg2.clone()),
+            hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
+            trust_poll: Duration::from_millis(1),
+            tracker_opener: Default::default(),
+        };
+        let tracker = Arc::new(FakeTracker::with(vec![ticket("T-1")]));
+        let opener = FixedOpener(tracker.clone());
+        let project = Project {
+            name: "demo".into(),
+            root,
+        };
+        store.upsert_project(&project).await.unwrap();
+        Fx {
+            _dir: dir,
+            ctx,
+            store,
+            project,
+            cfg,
+            clock,
+            forge: FakeForge::new(),
+            tracker,
+            opener,
+        }
+    }
+
+    fn head(&self) -> String {
+        git(&self.project.root, &["rev-parse", "HEAD"])
+    }
+
+    fn params(&self) -> SpawnParams {
+        SpawnParams {
+            project_root: self.project.root.display().to_string(),
+            ticket: "T-1".into(),
+            runtime: None,
+            persona: None,
+            model: None,
+            effort: None,
+            exec: None,
+            brief_path: None,
+            goal: None,
+            worktree: None,
+            cwd: Some(self.project.root.display().to_string()),
+            rex_session: Some("S-test".into()),
+            force: false,
+        }
+    }
+
+    /// T-1 enqueued and started.
+    async fn work(&self) -> RunRow {
+        let run = spawn::prepare_run(&self.ctx, &self.project, &self.cfg, &self.params())
+            .await
+            .unwrap();
+        if let Some(t) = spawn::start(&self.ctx, run.id).await.unwrap() {
+            t.await.unwrap();
+        }
+        self.store.get_run(run.id).await.unwrap()
+    }
+
+    async fn set(&self, run: &RunRow, state: WorkerState) {
+        let rd = PathBuf::from(&run.run_dir);
+        fs::write(rd.join("report.md"), REPORT).unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(rd.join("meta.json")).unwrap()).unwrap();
+        let p = SetParams {
+            run_dir: run.run_dir.clone(),
+            launch_id: meta["launch_id"].as_str().unwrap().into(),
+            state,
+            note: Some("x".into()),
+            verdict: None,
+            entry: uuid::Uuid::new_v4().to_string(),
+        };
+        let was = self.store.get_run(run.id).await.unwrap().state;
+        let r = self
+            .store
+            .apply_spool_once(&p.entry, SpoolOp::Set(p.clone()))
+            .await
+            .unwrap();
+        assert_eq!(r, ApplyResult::Applied);
+        review::after_set(&self.ctx, &self.cfg, &p, was)
+            .await
+            .unwrap();
+    }
+
+    fn pr(&self, sha: &str) {
+        self.forge.set_pr(Some(PrInfo {
+            number: 7,
+            head_sha: sha.into(),
+            base: "main".into(),
+            merged: false,
+            open: true,
+        }));
+    }
+
+    async fn rows(&self) -> Vec<OutboxRow> {
+        self.store.outbox_due(i64::MAX, 100).await.unwrap()
+    }
+
+    /// Open rows as `op payload`.
+    async fn queued(&self) -> Vec<String> {
+        self.rows()
+            .await
+            .iter()
+            .map(|r| format!("{} {}", r.op, r.payload))
+            .collect()
+    }
+
+    async fn drain(&self) -> DrainReport {
+        outbox::drain(&self.ctx, &self.opener, 50).await.unwrap()
+    }
+
+    fn run_ref(&self) -> RunRef {
+        RunRef {
+            project: "demo".into(),
+            ticket: "T-1".into(),
+            kind: RunKind::Work,
+        }
+    }
+
+    async fn push(&self, op: OutboxOp) -> i64 {
+        outbox::enqueue(&*self.store, &*self.clock, "demo", "T-1", op)
+            .await
+            .unwrap()
+    }
+
+    async fn items(&self) -> Vec<fleet_orchestrator::store::ReviewItem> {
+        self.store
+            .list_review_items(Default::default())
+            .await
+            .unwrap()
+    }
+}
+
+#[test]
+fn op_round_trips_through_the_row() {
+    for op in [
+        OutboxOp::SetState(TicketState::InProgress),
+        OutboxOp::LinkPr("https://x/pull/1".into()),
+        OutboxOp::Comment("a \"quoted\" note".into()),
+    ] {
+        let (name, payload) = op.to_row();
+        assert_eq!(OutboxOp::from_row(&name, &payload).unwrap(), op);
+    }
+    assert_eq!(
+        OutboxOp::SetState(TicketState::InProgress).to_row(),
+        ("set_state".into(), "\"in_progress\"".into())
+    );
+    assert!(OutboxOp::from_row("nope", "{}").is_err());
+}
+
+#[tokio::test]
+async fn spawn_enqueues_in_progress() {
+    let fx = Fx::new().await;
+    fx.work().await;
+    assert_eq!(fx.queued().await, ["set_state \"in_progress\""]);
+    let rep = fx.drain().await;
+    assert_eq!(rep.done, 1);
+    assert_eq!(fx.tracker.writes(), ["set_state T-1 in_progress"]);
+    assert!(fx.rows().await.is_empty());
+}
+
+#[tokio::test]
+async fn spawn_reads_the_title_through_the_opener() {
+    let fx = Fx::new().await;
+    fx.ctx
+        .tracker_opener
+        .set(Arc::new(FixedOpener(fx.tracker.clone())))
+        .ok()
+        .unwrap();
+    let mut p = fx.params();
+    p.ticket = "T-1".into();
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+        .await
+        .unwrap();
+    let brief = fs::read_to_string(Path::new(&run.run_dir).join("brief.md")).unwrap();
+    assert!(
+        brief.contains("tracked T-1") && brief.contains("from the tracker"),
+        "{brief}"
+    );
+}
+
+#[tokio::test]
+async fn review_enqueues_review() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review).await;
+    assert_eq!(
+        fx.queued().await,
+        ["set_state \"in_progress\"", "set_state \"review\""]
+    );
+}
+
+#[tokio::test]
+async fn close_pass_without_pr_enqueues_done() {
+    let fx = Fx::new().await;
+    fx.work().await;
+    ops::close(&fx.ctx, &fx.run_ref(), Verdict::Pass, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.queued().await,
+        ["set_state \"in_progress\"", "set_state \"done\""]
+    );
+}
+
+#[tokio::test]
+async fn close_pass_with_open_pr_waits_for_merge() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.store
+        .set_checks(work.id, Some(7), None, Some("abc"))
+        .await
+        .unwrap();
+    ops::close(&fx.ctx, &fx.run_ref(), Verdict::Pass, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.queued().await, ["set_state \"in_progress\""]);
+}
+
+#[tokio::test]
+async fn merge_enqueues_done() {
+    let fx = Fx::with(|c| c.merge = Merge::OnGreen).await;
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review).await;
+    fx.store
+        .set_run_verdict(work.id, Some(Verdict::Pass))
+        .await
+        .unwrap();
+    fx.store
+        .set_review_sha(work.id, Some(&fx.head()))
+        .await
+        .unwrap();
+    fx.pr(&fx.head());
+    fx.forge.set_checks(vec![CheckRun {
+        id: 1,
+        name: "build".into(),
+        state: CheckRun::classify("completed", Some("success")),
+        conclusion: Some("success".into()),
+        job_id: Some(1),
+        workflow_run_id: Some(1001),
+    }]);
+    let rep = checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert_eq!(rep.merged, 1);
+    let q = fx.queued().await;
+    assert_eq!(
+        q.iter().filter(|r| *r == "set_state \"done\"").count(),
+        1,
+        "one done even though checks and close both queue it: {q:?}"
+    );
+}
+
+#[tokio::test]
+async fn close_abandoned_enqueues_cancelled() {
+    let fx = Fx::new().await;
+    fx.work().await;
+    ops::close(&fx.ctx, &fx.run_ref(), Verdict::Abandoned, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.queued().await,
+        ["set_state \"in_progress\"", "set_state \"cancelled\""]
+    );
+}
+
+#[tokio::test]
+async fn close_fail_leaves_the_ticket_alone() {
+    let fx = Fx::new().await;
+    fx.work().await;
+    ops::close(&fx.ctx, &fx.run_ref(), Verdict::Fail, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.queued().await, ["set_state \"in_progress\""]);
+}
+
+#[tokio::test]
+async fn pr_found_enqueues_link() {
+    let fx = Fx::new().await;
+    fx.work().await;
+    fx.pr(&fx.head());
+    fx.forge.set_checks(vec![]);
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    let q = fx.queued().await;
+    assert_eq!(
+        q.iter()
+            .filter(|r| *r == "link_pr \"https://github.com/demo/side/pull/7\"")
+            .count(),
+        1,
+        "{q:?}"
+    );
+}
+
+#[tokio::test]
+async fn outage_never_blocks_spawn() {
+    let fx = Fx::new().await;
+    fx.ctx
+        .tracker_opener
+        .set(Arc::new(FixedOpener(fx.tracker.clone())))
+        .ok()
+        .unwrap();
+    fx.tracker.fail_next(TrackerError::Network("down".into()));
+    let run = fx.work().await;
+    assert_eq!(run.state, fleet_orchestrator::state::RunState::Running);
+    // the write waits in the outbox; the tracker is down for the drain too
+    fx.tracker.fail_next(TrackerError::Network("down".into()));
+    let rep = fx.drain().await;
+    assert_eq!((rep.done, rep.retried), (0, 1));
+    assert_eq!(fx.rows().await.len(), 1);
+}
+
+#[tokio::test]
+async fn order_kept_per_ticket() {
+    let fx = Fx::new().await;
+    fx.push(OutboxOp::SetState(TicketState::InProgress)).await;
+    fx.push(OutboxOp::SetState(TicketState::Review)).await;
+    fx.tracker.fail_next(http());
+    let rep = fx.drain().await;
+    assert_eq!(rep.retried, 1);
+    assert!(fx.tracker.writes().is_empty(), "the second write waits");
+    // the retry is not due yet
+    assert_eq!(fx.drain().await, DrainReport::default());
+    fx.clock.advance(Duration::from_secs(31));
+    // the second write goes in the same pass, after the first
+    assert_eq!(fx.drain().await.done, 2);
+    assert_eq!(
+        fx.tracker.writes(),
+        ["set_state T-1 in_progress", "set_state T-1 review"]
+    );
+}
+
+#[tokio::test]
+async fn gives_up_with_one_review_item() {
+    let fx = Fx::with(|c| c.tracker.write_retries = 2).await;
+    fx.push(OutboxOp::SetState(TicketState::Done)).await;
+    fx.tracker.fail_next(http());
+    assert_eq!(fx.drain().await.retried, 1);
+    fx.clock.advance(Duration::from_secs(61));
+    fx.tracker.fail_next(http());
+    let rep = fx.drain().await;
+    assert_eq!(rep.failed, 1);
+    assert!(fx.rows().await.is_empty());
+    let items = fx.items().await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].reason, "tracker-write-failed");
+    assert!(items[0].note.contains("set_state T-1"), "{}", items[0].note);
+    // a later write of the same ticket that also gives up adds no second item
+    fx.push(OutboxOp::Comment("again".into())).await;
+    fx.tracker.fail_next(http());
+    fx.drain().await;
+    fx.clock.advance(Duration::from_secs(61));
+    fx.tracker.fail_next(http());
+    assert_eq!(fx.drain().await.failed, 1);
+    assert_eq!(fx.items().await.len(), 1);
+}
+
+#[tokio::test]
+async fn unknown_ticket_dropped_quietly() {
+    let fx = Fx::new().await;
+    outbox::enqueue(
+        &*fx.store,
+        &*fx.clock,
+        "demo",
+        "T-404",
+        OutboxOp::SetState(TicketState::Done),
+    )
+    .await
+    .unwrap();
+    let rep = fx.drain().await;
+    assert_eq!(rep.dropped, 1);
+    assert!(fx.rows().await.is_empty());
+    assert!(fx.items().await.is_empty());
+}
+
+#[tokio::test]
+async fn rate_limit_does_not_count_attempt() {
+    let fx = Fx::new().await;
+    let id = fx.push(OutboxOp::SetState(TicketState::Done)).await;
+    let now = fx.clock.now().as_second();
+    fx.tracker.fail_next(TrackerError::RateLimited {
+        retry_at: now + 100,
+    });
+    assert_eq!(fx.drain().await.retried, 1);
+    let row = fx.rows().await.remove(0);
+    assert_eq!((row.id, row.attempts, row.next_at), (id, 0, now + 100));
+    assert_eq!(fx.drain().await, DrainReport::default());
+    fx.clock.advance(Duration::from_secs(101));
+    assert_eq!(fx.drain().await.done, 1);
+}
+
+#[tokio::test]
+async fn locked_stops_the_pass_without_an_attempt() {
+    let fx = Fx::new().await;
+    fx.push(OutboxOp::SetState(TicketState::Done)).await;
+    fx.tracker.fail_next(TrackerError::Locked);
+    assert_eq!(fx.drain().await, DrainReport::default());
+    let row = fx.rows().await.remove(0);
+    assert_eq!(row.attempts, 0);
+    assert!(fx.items().await.is_empty());
+    assert_eq!(fx.drain().await.done, 1);
+}
+
+#[tokio::test]
+async fn enqueue_is_idempotent_while_open() {
+    let fx = Fx::new().await;
+    let a = fx.push(OutboxOp::SetState(TicketState::Done)).await;
+    let b = fx.push(OutboxOp::SetState(TicketState::Done)).await;
+    assert_eq!(a, b);
+    assert_eq!(fx.rows().await.len(), 1);
+}
+
+#[tokio::test]
+async fn hand_merge_of_an_open_run_enqueues_done_once() {
+    let fx = Fx::new().await; // merge = never
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review).await;
+    fx.store
+        .set_run_verdict(work.id, Some(Verdict::Pass))
+        .await
+        .unwrap();
+    fx.forge.set_pr(Some(PrInfo {
+        number: 7,
+        head_sha: fx.head(),
+        base: "main".into(),
+        merged: true,
+        open: false,
+    }));
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert_eq!(fx.drain().await.done, 3);
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert_eq!(
+        fx.tracker
+            .writes()
+            .iter()
+            .filter(|w| w.ends_with("done"))
+            .count(),
+        1
+    );
+    assert!(fx.rows().await.is_empty(), "no second done after delivery");
+}
+
+#[tokio::test]
+async fn hand_merge_after_close_enqueues_done() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.store
+        .set_checks(work.id, Some(7), None, Some("abc"))
+        .await
+        .unwrap();
+    ops::close(&fx.ctx, &fx.run_ref(), Verdict::Pass, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.queued().await, ["set_state \"in_progress\""]);
+    fx.forge.set_pr(Some(PrInfo {
+        number: 7,
+        head_sha: fx.head(),
+        base: "main".into(),
+        merged: true,
+        open: false,
+    }));
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert_eq!(
+        fx.queued().await,
+        ["set_state \"in_progress\"", "set_state \"done\""]
+    );
+    // seen once: the run is marked merged and not watched again
+    fx.drain().await;
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert!(fx.rows().await.is_empty());
+}
+
+#[tokio::test]
+async fn respawn_keeps_write_order() {
+    let fx = Fx::new().await;
+    fx.push(OutboxOp::SetState(TicketState::InProgress)).await;
+    fx.push(OutboxOp::SetState(TicketState::Cancelled)).await;
+    fx.push(OutboxOp::SetState(TicketState::InProgress)).await;
+    assert_eq!(fx.rows().await.len(), 3, "not folded onto the older row");
+    fx.drain().await;
+    assert_eq!(
+        fx.tracker.writes(),
+        [
+            "set_state T-1 in_progress",
+            "set_state T-1 cancelled",
+            "set_state T-1 in_progress"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn offline_never_gives_up() {
+    let fx = Fx::with(|c| c.tracker.write_retries = 2).await;
+    fx.push(OutboxOp::SetState(TicketState::Done)).await;
+    // the daemon skips the pass while the network is down
+    let rep = outbox::tick(&fx.ctx, &fx.opener, Some(false), 50)
+        .await
+        .unwrap();
+    assert_eq!(rep, DrainReport::default());
+    // transport errors that get through wait without counting
+    for _ in 0..5 {
+        fx.tracker.fail_next(TrackerError::Network("down".into()));
+        assert_eq!(fx.drain().await.retried, 1);
+        fx.clock.advance(Duration::from_secs(61));
+    }
+    let row = fx.rows().await.remove(0);
+    assert_eq!(row.attempts, 0);
+    assert!(fx.items().await.is_empty());
+    assert_eq!(fx.drain().await.done, 1);
+}
+
+#[tokio::test]
+async fn spawn_does_not_wait_for_a_hung_opener() {
+    // SAFETY: nextest runs each test in its own process
+    unsafe { std::env::set_var("FLEET_TRACKER_TIMEOUT_MS", "200") };
+    let fx = Fx::new().await;
+    fx.ctx
+        .tracker_opener
+        .set(Arc::new(HangOpener))
+        .ok()
+        .unwrap();
+    let run = fx.work().await;
+    assert_eq!(run.state, fleet_orchestrator::state::RunState::Running);
+    let brief = fs::read_to_string(Path::new(&run.run_dir).join("brief.md")).unwrap();
+    assert!(brief.contains("Fix the thing"), "local fallback: {brief}");
+}
+
+#[tokio::test]
+async fn old_merged_pr_on_a_reused_branch_does_not_close_the_new_run() {
+    // A-I1: the branch's newest PR is an older attempt's merged PR
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review).await;
+    fx.store
+        .set_run_verdict(work.id, Some(Verdict::Pass))
+        .await
+        .unwrap();
+    fx.forge.set_pr(Some(PrInfo {
+        number: 7,
+        head_sha: "0000000old".into(),
+        base: "main".into(),
+        merged: true,
+        open: false,
+    }));
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert!(fx.store.get_run(work.id).await.unwrap().merged_at.is_none());
+    assert!(
+        !fx.queued().await.iter().any(|q| q.contains("done")),
+        "{:?}",
+        fx.queued().await
+    );
+}
+
+#[tokio::test]
+async fn hand_merge_then_close_queues_one_done() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review).await;
+    fx.store
+        .set_run_verdict(work.id, Some(Verdict::Pass))
+        .await
+        .unwrap();
+    fx.forge.set_pr(Some(PrInfo {
+        number: 7,
+        head_sha: fx.head(),
+        base: "main".into(),
+        merged: true,
+        open: false,
+    }));
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert!(fx.store.get_run(work.id).await.unwrap().merged_at.is_some());
+    // the first done is delivered before the close
+    assert_eq!(fx.drain().await.done, 3);
+    ops::close(&fx.ctx, &fx.run_ref(), Verdict::Pass, None)
+        .await
+        .unwrap();
+    fx.store
+        .set_checks(work.id, Some(7), None, Some("abc"))
+        .await
+        .unwrap();
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    fx.drain().await;
+    let dones = fx
+        .tracker
+        .writes()
+        .iter()
+        .filter(|w| w.ends_with("done"))
+        .count();
+    assert_eq!(dones, 1, "{:?}", fx.tracker.writes());
+}

@@ -58,7 +58,7 @@ pub struct RecentSpawns {
 const HOST_SPAWN_KEEP: Duration = Duration::from_secs(900);
 
 impl RecentSpawns {
-    fn counts(&self, now: Timestamp, window: Duration) -> (u32, u32) {
+    pub fn counts(&self, now: Timestamp, window: Duration) -> (u32, u32) {
         let mut g = self.spawns.lock().unwrap();
         g.retain(|(t, _)| now.duration_since(*t).unsigned_abs() < window);
         let n = |c| g.iter().filter(|(_, k)| *k == c).count() as u32;
@@ -79,6 +79,34 @@ impl RecentSpawns {
         g.retain(|(t, _)| now.duration_since(*t).unsigned_abs() < HOST_SPAWN_KEEP);
         g.iter().filter(|(t, h)| h == host && *t >= since).count() as u32
     }
+}
+
+/// Free slots of `class` on this machine, from the live runs in `open` and the spawns
+/// placed in the last `recent_spawn_secs` (`recent`: local, light). Same formula as the queue.
+pub fn class_slots_free(
+    sample: &crate::probe::SystemSample,
+    machine: &CapacityCfg,
+    open: &[crate::store::RunRow],
+    recent: (u32, u32),
+    class: SlotClass,
+) -> u32 {
+    let (live, light_live) = live_counts(open);
+    let cap = capacity::compute(sample, machine, live, light_live, recent.0, recent.1);
+    match class {
+        SlotClass::Local => cap.slots,
+        SlotClass::Light => cap.light_slots,
+    }
+}
+
+/// Whether a slot of `class` is free: the `capacity::compute` the queue pass uses, without
+/// recent spawns (see [`class_slots_free`] for those).
+pub fn class_slot_free(
+    sample: &crate::probe::SystemSample,
+    machine: &CapacityCfg,
+    open: &[crate::store::RunRow],
+    class: SlotClass,
+) -> bool {
+    class_slots_free(sample, machine, open, (0, 0), class) > 0
 }
 
 /// Live runs hold a worker; used for machine and per-project counts.

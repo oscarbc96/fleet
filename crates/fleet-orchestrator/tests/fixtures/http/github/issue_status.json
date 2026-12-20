@@ -1,0 +1,17 @@
+{
+  "number": 3,
+  "title": "Open ready and in progress",
+  "body": "Body of Open ready and in progress",
+  "state": "open",
+  "state_reason": null,
+  "labels": [
+    {
+      "name": "fleet"
+    },
+    {
+      "name": "status:in-progress"
+    }
+  ],
+  "html_url": "https://github.com/example-org/demo/issues/3",
+  "updated_at": "2026-01-03T00:00:00Z"
+}

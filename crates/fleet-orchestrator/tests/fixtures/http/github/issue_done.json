@@ -1,0 +1,10 @@
+{
+  "number": 4,
+  "title": "Closed done",
+  "body": "Body of Closed done",
+  "state": "closed",
+  "state_reason": "completed",
+  "labels": [],
+  "html_url": "https://github.com/example-org/demo/issues/4",
+  "updated_at": "2026-01-04T00:00:00Z"
+}

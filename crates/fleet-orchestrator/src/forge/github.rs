@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use octocrab::Octocrab;
 use serde::Deserialize;
 
-use super::{CheckRun, CheckState, Forge, PrInfo, RepoRef};
+use super::{CheckRun, CheckState, Forge, PrInfo, PrState, RepoRef};
 use crate::{Error, Result};
 
 pub struct GithubForge {
@@ -22,7 +22,13 @@ fn fail(what: &str, e: octocrab::Error) -> Error {
         }
         other => other.to_string(),
     };
-    Error::Other(format!("github {what}: {detail}"))
+    let msg = format!("github {what}: {detail}");
+    match &e {
+        octocrab::Error::GitHub { source, .. } if source.status_code.as_u16() == 401 => {
+            Error::Unauthorized(msg)
+        }
+        _ => Error::Other(msg),
+    }
 }
 
 fn is_not_found(e: &octocrab::Error) -> bool {
@@ -59,6 +65,21 @@ struct Pull {
     merged_at: Option<String>,
     head: PullHead,
     base: PullBase,
+}
+
+#[derive(Deserialize)]
+struct PullView {
+    #[serde(default)]
+    title: String,
+    state: String,
+    #[serde(default)]
+    merged_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RepoView {
+    #[serde(default)]
+    private: bool,
 }
 
 #[derive(Deserialize)]
@@ -322,5 +343,38 @@ impl Forge for GithubForge {
             }
         }
         Ok(())
+    }
+
+    async fn pr_title(&self, repo: &RepoRef, pr: u64) -> Result<String> {
+        let p: PullView = self
+            .api
+            .get(Self::path(repo, &format!("pulls/{pr}")), None::<&()>)
+            .await
+            .map_err(|e| fail("pull request", e))?;
+        Ok(p.title)
+    }
+
+    async fn pr_state(&self, repo: &RepoRef, pr: u64) -> Result<PrState> {
+        let p: PullView = self
+            .api
+            .get(Self::path(repo, &format!("pulls/{pr}")), None::<&()>)
+            .await
+            .map_err(|e| fail("pull request", e))?;
+        Ok(if p.merged_at.is_some() {
+            PrState::Merged
+        } else if p.state == "open" {
+            PrState::Open
+        } else {
+            PrState::Closed
+        })
+    }
+
+    async fn repo_is_public(&self, repo: &RepoRef) -> Result<bool> {
+        let r: RepoView = self
+            .api
+            .get(format!("/repos/{}/{}", repo.owner, repo.name), None::<&()>)
+            .await
+            .map_err(|e| fail("repository", e))?;
+        Ok(!r.private)
     }
 }

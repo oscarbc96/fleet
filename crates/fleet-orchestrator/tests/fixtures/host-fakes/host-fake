@@ -1,12 +1,12 @@
 #!/bin/sh
 # One logging stand-in for every host tool a test fleetd can reach (osascript, mise, lsof, pmset,
-# route, caffeinate); the tool is the name it was invoked as. It lives at a stable path so the OS
+# route, caffeinate, open); the tool is the name it was invoked as. It lives at a stable path so the OS
 # vets it once, not once per test (a fresh script's first exec is slow under load). Calls go to
 # $FLEET_TEST_HOST_LOG.
 name=${0##*/}
 echo "$name $*" >> "$FLEET_TEST_HOST_LOG"
 case "$name" in
-mise | osascript) ;;
+mise | osascript | open) ;;
 lsof)
     case "$1" in -t) exit 1 ;; esac
     printf 'p1\nfcwd\nn/zz-live\n'

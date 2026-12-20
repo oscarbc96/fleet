@@ -121,7 +121,7 @@ fn nc_style_line() {
         &d.socket,
         r#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"client_version":"nc","protocol":[1,0]}}"#,
     );
-    assert_eq!(v["result"]["protocol"], json!([1, 1]));
+    assert_eq!(v["result"]["protocol"], json!([1, 2]));
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn wire_shapes_are_pinned() {
     let mut keys: Vec<_> = r.keys().cloned().collect();
     keys.sort();
     assert_eq!(keys, ["daemon_version", "pid", "protocol", "socket"]);
-    assert_eq!(r["protocol"], json!([1, 1]));
+    assert_eq!(r["protocol"], json!([1, 2]));
     assert_eq!(
         serde_json::to_value(ShutdownParams { restart: true }).unwrap(),
         json!({"restart": true})
@@ -560,4 +560,21 @@ fn hook_status_is_spooled_for_a_1_0_daemon() {
         ["hello"],
         "no hook_status sent to a 1.0 daemon"
     );
+}
+
+#[test]
+fn outcomes_rpc_answers_with_an_empty_list() {
+    let env = TestEnv::new();
+    let _d = env.start_fleetd();
+    let mut c = Client::connect(&paths(&env)).unwrap();
+    let v: Vec<OutcomeView> = c
+        .call(
+            "outcomes",
+            &OutcomesParams {
+                project: Some("demo".into()),
+                limit: 5,
+            },
+        )
+        .unwrap();
+    assert!(v.is_empty());
 }

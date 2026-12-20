@@ -53,6 +53,9 @@ pub struct SpawnCtx {
     pub cfg_for: Arc<dyn Fn(&str) -> Config + Send + Sync>,
     /// Pause between screen polls while the folder-trust prompt may show (1 s in the daemon).
     pub trust_poll: Duration,
+    /// Builds the project's tracker (title and brief of a tracked ticket). Set once by the
+    /// daemon; empty means the local folder tracker.
+    pub tracker_opener: std::sync::OnceLock<Arc<dyn crate::tracker::TrackerOpener>>,
 }
 
 /// What `prepare_run` records for `launch`: the store has no columns for these.
@@ -273,8 +276,7 @@ pub async fn prepare_run(
         });
     let effort = p.effort.clone().or_else(|| cfg.defaults.effort.clone());
 
-    let tracker = LocalTracker::new(project.root.join(&cfg.tracker.dir));
-    let tracked = tracker.get(ticket).ok();
+    let tracked = tracked_ticket(ctx, project, cfg, ticket).await;
     let title = tracked
         .as_ref()
         .map(|t| t.title.clone())
@@ -327,7 +329,52 @@ pub async fn prepare_run(
         project_root: project.root.display().to_string(),
         worktree: p.worktree.clone(),
     };
-    enqueue_run(ctx, new, &brief, &spec, &sf).await
+    let run = enqueue_run(ctx, new, &brief, &spec, &sf).await?;
+    crate::tracker::outbox::enqueue_logged(
+        &*ctx.store,
+        &*ctx.clock,
+        &project.name,
+        ticket,
+        crate::tracker::outbox::OutboxOp::SetState(crate::tracker::TicketState::InProgress),
+    )
+    .await;
+    Ok(run)
+}
+
+/// Longest a spawn waits for the tracker (open plus read).
+const TRACKER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `FLEET_TRACKER_TIMEOUT_MS` overrides the wait (tests).
+fn tracker_timeout() -> Duration {
+    std::env::var("FLEET_TRACKER_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(TRACKER_READ_TIMEOUT, Duration::from_millis)
+}
+
+/// The tracked ticket (title and body) from the project's tracker. When the tracker cannot
+/// be opened or does not answer, the local folder tracker is tried; `None` when neither knows
+/// the ticket. The spawn never fails on a tracker outage.
+async fn tracked_ticket(
+    ctx: &SpawnCtx,
+    project: &Project,
+    cfg: &Config,
+    ticket: &str,
+) -> Option<crate::tracker::Ticket> {
+    if let Some(opener) = ctx.tracker_opener.get() {
+        // opening can wait on a 1Password prompt: bound it together with the read
+        let read = async {
+            let tracker = opener.open(&cfg.tracker, &project.root).await.ok()?;
+            tracker.get(ticket).await.ok()
+        };
+        if let Ok(Some(t)) = tokio::time::timeout(tracker_timeout(), read).await {
+            return Some(t);
+        }
+    }
+    LocalTracker::new(project.root.join(&cfg.tracker.dir))
+        .get(ticket)
+        .await
+        .ok()
 }
 
 /// Insert the run `queued`, then create its run dir and files; the dir is removed and the run

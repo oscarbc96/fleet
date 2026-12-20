@@ -1,0 +1,10 @@
+{
+  "number": 1,
+  "title": "Open plain",
+  "body": "Body of Open plain",
+  "state": "open",
+  "state_reason": null,
+  "labels": [],
+  "html_url": "https://github.com/example-org/demo/issues/1",
+  "updated_at": "2026-01-01T00:00:00Z"
+}

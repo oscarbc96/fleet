@@ -1,0 +1,4 @@
+{"data":{"issues":{"nodes":[
+ {"identifier":"ENG-1","title":"Plain todo","description":"","url":"https://linear.example/ENG-1","updatedAt":"2026-12-18T08:00:00.000Z","state":{"name":"Todo","type":"unstarted"},"labels":{"nodes":[]}},
+ {"identifier":"ENG-4","title":"In review","description":"","url":"https://linear.example/ENG-4","updatedAt":"2026-12-17T08:00:00.000Z","state":{"name":"In Review","type":"started"},"labels":{"nodes":[]}}],
+ "pageInfo":{"hasNextPage":false,"endCursor":null}}}}

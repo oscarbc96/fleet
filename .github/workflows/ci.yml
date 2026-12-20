@@ -26,6 +26,30 @@ jobs:
           sha256: cc98a038f7c1cc65842e94f2f6640c030f992482163f50cdb86f38232b6a7a7b
       - run: actionlint
       - run: cargo fmt --all --check
+      - name: Leak guard
+        env:
+          LEAK_PATTERNS: ${{ secrets.LEAK_PATTERNS }}
+        run: |
+          if [ -z "$LEAK_PATTERNS" ]; then
+            echo "::warning::LEAK_PATTERNS is not set, leak guard skipped"
+            exit 0
+          fi
+          printf '%s\n' "$LEAK_PATTERNS" > /tmp/p
+          # git grep: 0 = a match (fail), 1 = none (pass), anything else is an error (fail).
+          # File names only, so the public log never shows a matching line.
+          set +e
+          git grep -l -i -f /tmp/p 2>/dev/null
+          code=$?
+          set -e
+          if [ "$code" -eq 1 ]; then
+            exit 0
+          fi
+          if [ "$code" -eq 0 ]; then
+            echo "::error::leak guard: patterns matched the files above"
+          else
+            echo "::error::leak guard: git grep failed (check the LEAK_PATTERNS secret)"
+          fi
+          exit 1
 
   test:
     runs-on: macos-latest

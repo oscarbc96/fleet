@@ -110,6 +110,7 @@ async fn fleetd_watches_pr_and_says_on_red() {
             cfg_for: Arc::new(move |_| cfg2.clone()),
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock),
             trust_poll: Duration::from_millis(1),
+            tracker_opener: Default::default(),
         };
         let project = Project {
             name: "demo".into(),
@@ -292,4 +293,112 @@ async fn refused_merge_is_a_lasting_refusal() {
         matches!(e, Error::MergeRefused(ref m) if m.contains("not mergeable")),
         "{e:?}"
     );
+}
+
+#[tokio::test]
+async fn pr_state_and_title_and_visibility() {
+    use fleet_orchestrator::forge::{Forge, GithubForge, PrState};
+    let gh = MockServer::start().await;
+    let pull = |n: u64, state: &str, merged: Option<&str>| {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/demo/side/pulls/{n}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"number": n, "title": format!("title {n}"), "state": state, "merged_at": merged}),
+            ))
+    };
+    pull(1, "open", None).mount(&gh).await;
+    pull(2, "closed", Some("2026-12-19T10:00:00Z"))
+        .mount(&gh)
+        .await;
+    pull(3, "closed", None).mount(&gh).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/demo/side"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"private": false})))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/demo/hidden"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"private": true})))
+        .mount(&gh)
+        .await;
+    let forge = GithubForge::new(Some(&gh.uri()), "t").unwrap();
+    assert_eq!(forge.pr_state(&side(), 1).await.unwrap(), PrState::Open);
+    assert_eq!(forge.pr_state(&side(), 2).await.unwrap(), PrState::Merged);
+    assert_eq!(forge.pr_state(&side(), 3).await.unwrap(), PrState::Closed);
+    assert_eq!(forge.pr_title(&side(), 2).await.unwrap(), "title 2");
+    assert!(forge.repo_is_public(&side()).await.unwrap());
+    let hidden =
+        fleet_orchestrator::forge::RepoRef::from_remote("git@github.com:demo/hidden.git").unwrap();
+    assert!(!forge.repo_is_public(&hidden).await.unwrap());
+}
+
+#[tokio::test]
+async fn review_sync_runs_without_open_run_and_is_throttled() {
+    use fleet_orchestrator::checks::Runner;
+    use fleet_orchestrator::clock::FakeClock;
+    use fleet_orchestrator::store::{NewReviewItem, ReviewKind, ReviewState};
+    let env = TestEnv::new();
+    let gh = MockServer::start().await;
+    for n in [1u64, 2] {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/demo/side/pulls/{n}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"number": n, "title": "t", "state": "open", "merged_at": null}),
+            ))
+            .mount(&gh)
+            .await;
+    }
+    // SAFETY: nextest runs each test in its own process, before the runner starts threads.
+    unsafe {
+        std::env::set_var("FLEET_GITHUB_TOKEN", "t");
+        std::env::set_var("FLEET_GITHUB_API", gh.uri());
+    }
+    let t = env.temp.path().to_path_buf();
+    let clock = Arc::new(FakeClock::new("2026-12-19T10:00:00Z".parse().unwrap()));
+    let store = fake_store::open(&t, clock.clone()).await;
+    for n in [1u64, 2] {
+        store
+            .add_review_item(NewReviewItem {
+                project: "demo".into(),
+                run_id: None,
+                ticket: format!("T-{n}"),
+                kind: ReviewKind::Pr,
+                url: format!("https://github.com/demo/side/pull/{n}"),
+                title: "t".into(),
+                note: String::new(),
+                state: ReviewState::Pending,
+                reason: String::new(),
+            })
+            .await
+            .unwrap();
+    }
+    let vars = env.env_vars();
+    let paths = Paths::from_lookup(|k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()));
+    let cfg = config::embedded_default().unwrap();
+    let ctx = SpawnCtx {
+        store: store.clone(),
+        term: Arc::new(RexCli::new(PathBuf::from("/nonexistent/rex"))),
+        notifier: Arc::new(RecordingNotifier::default()),
+        clock: clock.clone(),
+        paths,
+        cfg_for: Arc::new(move |_| cfg.clone()),
+        hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
+        trust_poll: Duration::from_millis(1),
+        tracker_opener: Default::default(),
+    };
+    let runner = Runner::new();
+    async fn calls(gh: &MockServer) -> usize {
+        gh.received_requests().await.unwrap().len()
+    }
+    // no open run, two queued PRs: the sync runs (C21), one call per item
+    runner.run_once(&ctx).await;
+    assert_eq!(calls(&gh).await, 2);
+    // 5 s later: throttled, no new call
+    clock.advance(Duration::from_secs(5));
+    runner.run_once(&ctx).await;
+    assert_eq!(calls(&gh).await, 2);
+    // past 300 s: another pass
+    clock.advance(Duration::from_secs(300));
+    runner.run_once(&ctx).await;
+    assert_eq!(calls(&gh).await, 4);
 }

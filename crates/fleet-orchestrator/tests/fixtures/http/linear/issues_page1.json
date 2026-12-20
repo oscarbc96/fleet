@@ -1,0 +1,4 @@
+{"data":{"issues":{"nodes":[
+ {"identifier":"ENG-3","title":"Ready one","description":"body three","url":"https://linear.example/ENG-3","updatedAt":"2026-12-19T10:00:00.000Z","state":{"name":"Todo","type":"unstarted"},"labels":{"nodes":[{"name":"fleet"}]}},
+ {"identifier":"ENG-2","title":"Backlog labelled","description":null,"url":"https://linear.example/ENG-2","updatedAt":"2026-12-19T09:00:00.000Z","state":{"name":"Backlog","type":"backlog"},"labels":{"nodes":[{"name":"fleet"}]}}],
+ "pageInfo":{"hasNextPage":true,"endCursor":"cur-1"}}}}

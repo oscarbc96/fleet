@@ -44,6 +44,7 @@ pub fn init_logging(paths: &Paths) -> anyhow::Result<()> {
 }
 
 struct DaemonHandler {
+    ntfy: Arc<crate::ntfy::Ntfy>,
     exit: mpsc::UnboundedSender<i32>,
     pending: std::sync::Mutex<Option<i32>>,
     store: Arc<TursoStore>,
@@ -52,6 +53,8 @@ struct DaemonHandler {
     locks: Arc<std::sync::Mutex<HashMap<u32, LockHold>>>,
     hub: Arc<Hub>,
     spawn: Arc<SpawnCtx>,
+    /// The checks runner: owns the shared GitHub client the review RPCs use too.
+    checks: Arc<crate::checks::Runner>,
     sched: Arc<Sched>,
     roots: Roots,
     /// Runs enqueued by `spawn` whose reply is still being written.
@@ -60,6 +63,9 @@ struct DaemonHandler {
     /// Set once the first Rex reconcile finished: until then a queue pass could spawn over a
     /// tab not matched yet, so `spawn` leaves the pass to the first tick.
     reconciled_once: Arc<std::sync::atomic::AtomicBool>,
+    /// `ticket.*` and `tracker.*` RPCs.
+    tracker_opener: Arc<dyn crate::tracker::TrackerOpener>,
+    sync_runner: Arc<crate::tracker::sync::SyncRunner>,
 }
 
 /// Spool replay, one at a time: on start, on client connect and on a timer.
@@ -312,6 +318,23 @@ impl Handler for DaemonHandler {
                     .map_err(op_err)?;
                 serde_json::to_value(out).map_err(internal)
             }
+            "notify.test" => {
+                let p: NotifyTestParams = serde_json::from_value(params).map_err(bad)?;
+                let mut out: Vec<(String, String)> = Vec::new();
+                if !p.ntfy_only {
+                    let r = self
+                        .spawn
+                        .notifier
+                        .notify("fleet", "fleet: test notification");
+                    out.push((
+                        "rex".into(),
+                        r.map_or_else(|e| e.to_string(), |()| "ok".into()),
+                    ));
+                }
+                let r = self.ntfy.test().await;
+                out.push(("ntfy".into(), r.map_or_else(|e| e, |()| "ok".into())));
+                serde_json::to_value(out).map_err(internal)
+            }
             "peek" => {
                 let p: PeekParams = serde_json::from_value(params).map_err(bad)?;
                 let text = ops::peek(&self.spawn, &p.run, p.lines)
@@ -339,6 +362,16 @@ impl Handler for DaemonHandler {
                     .map_err(op_err)?;
                 Ok(json!({}))
             }
+            "outcomes" => {
+                let p: OutcomesParams = serde_json::from_value(params).map_err(bad)?;
+                let outs = self
+                    .store
+                    .list_outcomes_by_project(p.project.as_deref(), p.limit)
+                    .await
+                    .map_err(internal)?;
+                let views: Vec<OutcomeView> = outs.iter().map(OutcomeView::from).collect();
+                serde_json::to_value(views).map_err(internal)
+            }
             "lock" => {
                 let p: LockParams = serde_json::from_value(params).map_err(bad)?;
                 self.lock_event(p).await
@@ -354,6 +387,11 @@ impl Handler for DaemonHandler {
                 let report = crate::adopt::handle(&*self.store, &self.paths.bash_home, &project)
                     .await
                     .map_err(internal)?;
+                // the next tracker sync reads this project's own `.fleet.toml`, not the defaults
+                self.roots
+                    .lock()
+                    .expect("roots lock")
+                    .insert(project.name.clone(), project.root.clone());
                 serde_json::to_value(report).map_err(internal)
             }
             "spawn" => {
@@ -385,6 +423,9 @@ impl Handler for DaemonHandler {
                 let hook = ReviewHook(self.spawn.clone());
                 crate::worker::handle_rpc_with(&*self.store, method, params, Some(&hook)).await
             }
+            m if crate::reviewq::rpc::METHODS.contains(&m) => {
+                crate::reviewq::rpc::handle(&self.spawn, &self.checks, m, params).await
+            }
             "janitor" => {
                 let p: crate::protocol::JanitorParams =
                     serde_json::from_value(params).map_err(bad)?;
@@ -399,6 +440,22 @@ impl Handler for DaemonHandler {
                         .map_err(internal)?;
                 serde_json::to_value(reply).map_err(internal)
             }
+            m if crate::ticket_rpc::serves(m) => {
+                let note = |name: &str, root: &std::path::Path| {
+                    self.roots
+                        .lock()
+                        .expect("roots lock")
+                        .insert(name.to_owned(), root.to_path_buf());
+                };
+                let ctx = crate::ticket_rpc::Ctx {
+                    spawn: &self.spawn,
+                    paths: &self.paths,
+                    opener: &*self.tracker_opener,
+                    runner: &self.sync_runner,
+                    note_root: &note,
+                };
+                crate::ticket_rpc::handle(&ctx, m, params).await
+            }
             "capacity" => {
                 let mut reply = capacity_now(&self.store, &self.paths)
                     .await
@@ -408,6 +465,21 @@ impl Handler for DaemonHandler {
                         .await
                         .map_err(internal)?;
                 serde_json::to_value(reply).map_err(internal)
+            }
+            "auto_start.run" => {
+                let p: crate::protocol::AutoStartRunParams =
+                    serde_json::from_value(params).map_err(bad)?;
+                let opts = crate::autostart::AutoOpts {
+                    dry_run: p.dry_run,
+                    now_even_if_not_due: true,
+                };
+                let _one = self.sched.auto_gate.lock().await;
+                let rep = self
+                    .sched
+                    .auto_start(p.project.as_deref(), opts)
+                    .await
+                    .map_err(internal)?;
+                serde_json::to_value(rep).map_err(internal)
             }
             _ => Err(RpcError::new(
                 ERR_UNKNOWN_METHOD,
@@ -592,6 +664,8 @@ struct Sched {
     clock: Arc<dyn Clock>,
     roots: Roots,
     gate: tokio::sync::Mutex<()>,
+    /// Auto start passes never overlap (the tick skips one while another runs).
+    auto_gate: tokio::sync::Mutex<()>,
     caffeinate: crate::power::Caffeinate,
     /// Cached samples of the configured remote hosts; the queue only reads it.
     hosts: Arc<crate::remote::hostcache::HostCache>,
@@ -610,6 +684,72 @@ impl Sched {
             free_gb_fn(&self.paths),
             crate::janitor::default_probe(),
         );
+    }
+
+    /// One auto start pass over `only` (or every adopted project), merged into one report.
+    /// The caller holds `auto_gate`.
+    async fn auto_start(
+        &self,
+        only: Option<&str>,
+        opts: crate::autostart::AutoOpts,
+    ) -> crate::Result<crate::autostart::AutoReport> {
+        let ctx = &self.spawner.0;
+        let Some(opener) = ctx.tracker_opener.get() else {
+            return Ok(crate::autostart::AutoReport::default());
+        };
+        let mut sample = None;
+        let mut all = crate::autostart::AutoReport::default();
+        for p in self.store.list_projects().await? {
+            if only.is_some_and(|n| n != p.name) {
+                continue;
+            }
+            self.roots
+                .lock()
+                .expect("roots lock")
+                .insert(p.name.clone(), p.root.clone());
+            if !crate::autostart::wants_pass(ctx, &p, opts).await? {
+                continue;
+            }
+            // sampled once, and only when a project is enabled and due
+            if sample.is_none() {
+                sample = Some(
+                    tokio::task::spawn_blocking(|| {
+                        MacSampler.sample(&std::env::current_dir().unwrap_or_else(|_| "/".into()))
+                    })
+                    .await
+                    .map_err(|e| crate::Error::Other(e.to_string()))??,
+                );
+            }
+            let sample = sample.as_ref().expect("sampled above");
+            let rep =
+                crate::autostart::pass(ctx, &**opener, sample, &self.recent, &p, opts).await?;
+            all.started.extend(rep.started);
+            all.queued.extend(rep.queued);
+            all.failed.extend(rep.failed);
+            all.would.extend(rep.would);
+            if let Some(why) = rep.skipped_reason {
+                let note = format!("{}: {why}", p.name);
+                all.skipped_reason = Some(match all.skipped_reason.take() {
+                    Some(prev) => format!("{prev}; {note}"),
+                    None => note,
+                });
+            }
+        }
+        Ok(all)
+    }
+
+    /// The tick's pass: skipped while another one runs.
+    async fn auto_start_tick(&self) {
+        let Ok(_one) = self.auto_gate.try_lock() else {
+            return;
+        };
+        match self.auto_start(None, Default::default()).await {
+            Ok(r) if !r.started.is_empty() || !r.queued.is_empty() || !r.failed.is_empty() => {
+                tracing::info!(started = ?r.started, queued = ?r.queued, failed = ?r.failed, "auto start pass");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "auto start pass failed"),
+        }
     }
 
     async fn pass(&self) {
@@ -707,6 +847,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     };
     let tick = global.timers.tick;
     let hub = Hub::new(store.clone(), clock.clone());
+    hub.set_state_dir(paths.state_dir.clone());
     let notifier: Arc<dyn Notifier> = match global.notifications.backend {
         config::NotifyBackend::Rex => Arc::new(Rex::new(
             hub.dashes.clone(),
@@ -750,6 +891,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
             }
         }),
         trust_poll: Duration::from_secs(1),
+        tracker_opener: Default::default(),
     });
     let sched = Arc::new(Sched {
         store: store.clone(),
@@ -760,11 +902,27 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         clock: clock.clone(),
         roots: roots.clone(),
         gate: tokio::sync::Mutex::new(()),
+        auto_gate: tokio::sync::Mutex::new(()),
         caffeinate: crate::power::Caffeinate::default(),
         hosts: Arc::new(crate::remote::hostcache::HostCache::new(clock.clone())),
         janitor_running: Arc::default(),
     });
-    let checks_runner = Arc::new(crate::checks::Runner::new());
+    // one 1Password alert for the checks runner and the tracker sync
+    let op_alert = Arc::new(crate::tracker::sync::OpLockAlert::from_ctx(&spawn_ctx));
+    // one 1Password cache too: two caches could disagree about the lock and raise it twice
+    let op_cache = Arc::new(crate::secrets::Cached::new(
+        crate::secrets::OpCli::from_env().with_sink(Arc::new(op_alert.clone())),
+    ));
+    let checks_runner = Arc::new(
+        crate::checks::Runner::new()
+            .with_shared_secrets(op_cache.clone(), Arc::new(op_alert.clone())),
+    );
+    let sync_runner = Arc::new(crate::tracker::sync::SyncRunner::new(op_alert.clone()));
+    let tracker_opener: Arc<dyn crate::tracker::TrackerOpener> = Arc::new(
+        crate::tracker::sync::RealOpener::new(op_cache.clone())
+            .with_github_ref(global.github.token.clone()),
+    );
+    let _ = spawn_ctx.tracker_opener.set(tracker_opener.clone());
     let replayer = Arc::new(Replayer {
         store: store.clone(),
         paths: paths.clone(),
@@ -800,7 +958,15 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         })
     };
     let locks: Arc<std::sync::Mutex<HashMap<u32, LockHold>>> = Arc::default();
+    let ntfy = Arc::new(crate::ntfy::Ntfy::new(
+        global.ntfy.clone(),
+        Arc::new(crate::secrets::Cached::new(
+            crate::secrets::OpCli::from_env(),
+        )),
+        Arc::new(crate::ntfy::IoregAway::from_env()),
+    ));
     let handler: Arc<dyn Handler> = Arc::new(DaemonHandler {
+        ntfy: ntfy.clone(),
         exit: tx,
         pending: std::sync::Mutex::new(None),
         store: store.clone(),
@@ -808,11 +974,14 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         locks: locks.clone(),
         hub: hub.clone(),
         spawn: spawn_ctx.clone(),
+        checks: checks_runner.clone(),
         sched: sched.clone(),
         roots,
         enqueued: std::sync::Mutex::new(0),
         replayer: replayer.clone(),
         reconciled_once,
+        tracker_opener: tracker_opener.clone(),
+        sync_runner: sync_runner.clone(),
     });
     let replay_every = crate::spool::replay_interval_env(global.timers.spool_replay)
         .max(Duration::from_millis(20));
@@ -842,6 +1011,16 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
             }
         })
     };
+    // Own task: the Rex/osascript path never waits on ntfy.
+    let ntfy_task = global.ntfy.enabled.then(|| {
+        tokio::spawn(crate::ntfy::run_listener(
+            ntfy.clone(),
+            store.clone(),
+            clock.clone(),
+            Duration::from_secs(1),
+            stop_rx.clone(),
+        ))
+    });
     let tick_task = {
         let (ctx, sched, hub, mut stop) = (
             spawn_ctx.clone(),
@@ -851,12 +1030,14 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         );
         let (store, db_path, clock) = (store.clone(), paths.db_path.clone(), clock.clone());
         let (locks, liveness) = (locks.clone(), liveness.clone());
+        let (sync_runner, tracker_opener) = (sync_runner.clone(), tracker_opener.clone());
         let idle_every = global.timers.idle_every;
         tokio::spawn(async move {
             tokio::select! {
                 _ = reconciled.notified() => {}
                 _ = stop.changed() => return,
             }
+            let manage_gate = Arc::new(tokio::sync::Mutex::new(()));
             let mut interval = tokio::time::interval(tick_every);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -880,6 +1061,40 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                 {
                     let (r, c) = (checks_runner.clone(), ctx.clone());
                     tokio::spawn(async move { r.run_once(&c).await });
+                }
+                {
+                    let (r, c, o) = (sync_runner.clone(), ctx.clone(), tracker_opener.clone());
+                    tokio::spawn(async move {
+                        let net = tokio::task::spawn_blocking(|| {
+                            crate::power::network_up(&crate::power::route_bin())
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        r.tick(&c, &*o, net).await;
+                        if let Err(e) = crate::tracker::outbox::tick(&c, &*o, net, 50).await {
+                            tracing::warn!(error = %e, "tracker outbox drain failed");
+                        }
+                    });
+                }
+                {
+                    // auto start reads the mirror the sync keeps; its own task, never the tick
+                    let s = sched.clone();
+                    tokio::spawn(async move { s.auto_start_tick().await });
+                }
+                {
+                    // reads the store and may open a tab: its own task, never the tick
+                    let c = ctx.clone();
+                    let gate = manage_gate.clone();
+                    tokio::spawn(async move {
+                        // one pass at a time: a slow Rex must not stack passes
+                        let Ok(_one) = gate.try_lock_owned() else {
+                            return;
+                        };
+                        if let Err(e) = crate::automanage::pass(&c).await {
+                            tracing::warn!(error = %e, "auto manage pass failed");
+                        }
+                    });
                 }
                 if let Err(e) = hub.idle_tick(&idle, idle_every).await {
                     tracing::warn!(error = %e, "idle tick failed");
@@ -930,6 +1145,9 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     };
     rex_task.abort();
     hosts_task.abort();
+    if let Some(t) = &ntfy_task {
+        t.abort();
+    }
     let _ = stop_tx.send(true);
     // Let a pass that is mid-spawn finish (a tab opened but not recorded is what startup then
     // has to untangle); a pass stuck beyond the grace is dropped.

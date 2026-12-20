@@ -48,6 +48,7 @@ impl TestEnv {
     /// Dirs the host fakes need; the fakes themselves are the checked-in fixtures.
     fn write_host_fakes(&self) {
         std::fs::create_dir_all(self.temp.path().join("tmp")).expect("tmp dir");
+        std::fs::create_dir_all(self.temp.path().join("op/items")).expect("op dir");
     }
 
     pub fn env_vars(&self) -> Vec<(String, String)> {
@@ -65,11 +66,14 @@ impl TestEnv {
             ("FLEET_PMSET_BIN", "pmset"),
             ("FLEET_ROUTE_BIN", "route"),
             ("FLEET_CAFFEINATE_BIN", "caffeinate"),
+            ("FLEET_OP_BIN", "op"),
+            ("FLEET_OPEN_BIN", "open"),
         ]
         .into_iter()
         .map(|(k, n)| (k.to_string(), fake(n)))
         .collect();
         v.push(("TMPDIR".into(), p("tmp")));
+        v.push(("FAKE_OP_DIR".into(), p("op")));
         // hooks must never write badge sequences to the developer's real terminal
         v.push(("FLEET_BADGE_TTY".into(), "/dev/null".into()));
         v.push(("FLEET_TEST_HOST_LOG".into(), p("host-calls.log")));

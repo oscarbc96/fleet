@@ -47,6 +47,12 @@ pub enum EventKind {
     Merged,
     Janitor,
     Failover,
+    ReviewAdded,
+    TicketClosed,
+    TrackerSync,
+    AutoStartFailed,
+    /// The review queue changed (no alert of its own): the dash refreshes its review rows.
+    ReviewChanged,
 }
 
 impl EventKind {
@@ -77,6 +83,11 @@ impl EventKind {
             EventKind::Merged => "MERGED",
             EventKind::Janitor => "JANITOR",
             EventKind::Failover => "FAILOVER",
+            EventKind::ReviewAdded => "review_added",
+            EventKind::TicketClosed => "TICKET_CLOSED",
+            EventKind::TrackerSync => "tracker_sync",
+            EventKind::AutoStartFailed => "auto_start_failed",
+            EventKind::ReviewChanged => "review_changed",
         }
     }
 
@@ -95,6 +106,7 @@ impl EventKind {
                 | EventKind::AutoQueued
                 | EventKind::Undelivered
                 | EventKind::Merged
+                | EventKind::TicketClosed
         )
     }
 
@@ -198,6 +210,7 @@ pub struct Hub {
     last_idle: Mutex<HashMap<String, i64>>,
     next_sub: Mutex<u64>,
     wake: watch::Sender<u64>,
+    state_dir: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 fn is_dash(consumer: &Option<String>) -> bool {
@@ -222,7 +235,22 @@ impl Hub {
             last_idle: Mutex::new(HashMap::new()),
             next_sub: Mutex::new(0),
             wake: watch::channel(0).0,
+            state_dir: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Where REVIEW.md lives (the state dir); set once by the daemon so the review queue's
+    /// render seam can reach it.
+    pub fn set_state_dir(&self, dir: std::path::PathBuf) {
+        let _ = self.state_dir.set(dir);
+    }
+
+    pub fn state_dir(&self) -> Option<&std::path::Path> {
+        self.state_dir.get().map(|p| p.as_path())
+    }
+
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
     }
 
     pub fn store(&self) -> &Arc<dyn Store> {
@@ -416,6 +444,15 @@ impl Hub {
         }
     }
 
+    /// True while a live subscription is registered under `consumer`.
+    pub fn is_attached(&self, consumer: &str) -> bool {
+        self.named
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.name == consumer && !s.sink.is_closed())
+    }
+
     /// IDLE timer. Call on every daemon tick.
     pub async fn idle_tick(&self, probe: &dyn IdleProbe, idle_every: Duration) -> Result<()> {
         let now = self.clock.now().as_second();
@@ -461,6 +498,15 @@ impl Hub {
         now: i64,
         every: i64,
     ) -> Result<()> {
+        // auto start took a ticket within `idle_every`: the project is not idle
+        let started = self
+            .store
+            .meta_get(&format!("autostart.started_at.{project}"))
+            .await?
+            .and_then(|v| v.parse::<i64>().ok());
+        if started.is_some_and(|t| now - t < every) {
+            return Ok(());
+        }
         let (queued, free) = probe.state(project).await?;
         if queued > 0 || free == 0 {
             // The condition stopped holding: the next time it holds IDLE fires at once.
@@ -530,6 +576,20 @@ pub async fn raise_needs_owner(
         &detail,
     ))
     .await?;
+    if crate::reviewq::DECISION_REASONS.contains(&reason)
+        && let Err(e) = crate::reviewq::daemon_item(
+            hub,
+            Some(run),
+            &run.project,
+            &run.ticket,
+            reason,
+            text,
+            None,
+        )
+        .await
+    {
+        tracing::warn!(error = %e, reason, "filing the decision item failed");
+    }
     // The slot is consumed only after the notifier handed the alert off, so a failure retries.
     if hub.store.was_notified(run.id, reason).await? {
         return Ok(());

@@ -7,7 +7,7 @@ use crate::state::{RunState, WorkerState};
 use crate::store::{Uuid, Verdict};
 
 /// (major, minor). A major mismatch is refused by `hello`.
-pub const PROTOCOL_VERSION: (u32, u32) = (1, 1);
+pub const PROTOCOL_VERSION: (u32, u32) = (1, 2);
 
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
@@ -18,6 +18,14 @@ pub const ERR_REPORT_GATE: i64 = 1002;
 pub const ERR_STALE_LAUNCH: i64 = 1003;
 pub const ERR_NOT_FOUND: i64 = 1004;
 pub const ERR_VERSION_MISMATCH: i64 = 1005;
+/// 1Password is locked (a tracker call needed a secret).
+pub const ERR_TRACKER_LOCKED: i64 = 1006;
+/// A tracker call took longer than fleetd allows.
+pub const ERR_TRACKER_TIMEOUT: i64 = 1007;
+/// Network, HTTP or rate-limit failure talking to the tracker: retry later.
+pub const ERR_TRACKER_UNAVAILABLE: i64 = 1008;
+/// The tracker refused the credentials.
+pub const ERR_TRACKER_AUTH: i64 = 1009;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
@@ -149,7 +157,7 @@ pub struct ListParams {
     pub all: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRef {
     pub project: String,
     pub ticket: String,
@@ -197,6 +205,13 @@ pub struct HookStatusParams {
 pub struct SayParams {
     pub run: RunRef,
     pub text: String,
+}
+
+/// `notify.test`: send a test notification; the result is `Vec<(channel, "ok" | error)>`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NotifyTestParams {
+    #[serde(default)]
+    pub ntfy_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,4 +383,235 @@ pub struct JanitorReply {
     /// Why nothing ran, when it did not.
     #[serde(default)]
     pub note: String,
+}
+
+// ---- ticket and tracker RPCs (`ticket.*`, `tracker.*`) ----
+
+/// Params of `ticket.new|get|list|comment|status|ready`. Each method reads the fields it needs
+/// (`new`: title, body, kind, priority; `get`: id; `list`: status; `comment`: id, text;
+/// `status`: id, status).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TicketParams {
+    pub project_root: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub priority: Option<u8>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+/// One ticket as the CLI shows it. `state` is the canonical spelling (`in_progress`); on a
+/// local tracker a ready ticket reads `todo`, as in the bash fleet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TicketView {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub url: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TicketReply {
+    pub tickets: Vec<TicketView>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackerStatusParams {
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackerStatusView {
+    pub project: String,
+    pub backend: String,
+    #[serde(default)]
+    pub last_ok: Option<i64>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub last_err: Option<String>,
+    #[serde(default)]
+    pub next_at: Option<i64>,
+    pub outbox: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackerSyncParams {
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub full: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrackerSyncReply {
+    pub synced: Vec<String>,
+    /// `(project, reason)`.
+    pub skipped: Vec<(String, String)>,
+}
+
+// ---- review queue (`review.*`) ----
+
+/// Params of `review.add`. `fyi` files the item as FYI instead of pending.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReviewAddParams {
+    #[serde(default)]
+    pub project_root: Option<String>,
+    pub ticket: String,
+    pub url: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub fyi: bool,
+}
+
+/// One review item on the wire: the store row with the enums as words.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewItemView {
+    pub id: i64,
+    pub project: String,
+    pub ticket: String,
+    pub kind: String,
+    pub url: String,
+    pub title: String,
+    pub note: String,
+    pub state: String,
+    pub review_note: String,
+    pub reason: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl From<&crate::store::ReviewItem> for ReviewItemView {
+    fn from(i: &crate::store::ReviewItem) -> Self {
+        ReviewItemView {
+            id: i.id,
+            project: i.project.clone(),
+            ticket: i.ticket.clone(),
+            kind: i.kind.as_str().into(),
+            url: i.url.clone(),
+            title: i.title.clone(),
+            note: i.note.clone(),
+            state: i.state.as_str().into(),
+            review_note: i.review_note.clone(),
+            reason: i.reason.clone(),
+            created_at: i.created_at,
+            updated_at: i.updated_at,
+        }
+    }
+}
+
+/// Reply of `review.add`: `outcome` is `added`, `duplicate` or `changes`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewAddReply {
+    pub outcome: String,
+    pub item: ReviewItemView,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReviewLsParams {
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReviewLsReply {
+    pub items: Vec<ReviewItemView>,
+    /// Pending plus changes items of the bash ledger; `None` when it is missing.
+    #[serde(default)]
+    pub bash_pending: Option<usize>,
+}
+
+/// Params of `review.set`. `op` is `done`, `changes`, `seen`, `seen_all` or `reopen`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewSetParams {
+    #[serde(default)]
+    pub reference: Option<String>,
+    pub op: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewRenderReply {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewSyncReply {
+    pub moved: u32,
+}
+
+/// Params of the `auto_start.run` RPC; the reply is `autostart::AutoReport`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutoStartRunParams {
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Params of `outcomes`: the booked launch outcomes, newest first.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutcomesParams {
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default = "default_outcomes_limit")]
+    pub limit: u32,
+}
+
+fn default_outcomes_limit() -> u32 {
+    50
+}
+
+/// One row of the `outcomes` reply (a `Vec<OutcomeView>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutcomeView {
+    pub ticket: String,
+    pub project: String,
+    #[serde(default)]
+    pub persona: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub verdict: Option<Verdict>,
+    pub duration_s: i64,
+    /// Unix seconds the launch closed.
+    pub closed: i64,
+}
+
+impl From<&crate::store::Outcome> for OutcomeView {
+    fn from(o: &crate::store::Outcome) -> Self {
+        OutcomeView {
+            ticket: o.ticket.clone(),
+            project: o.project.clone(),
+            persona: o.persona.clone(),
+            model: o.model.clone(),
+            verdict: o.verdict,
+            duration_s: o.duration_s,
+            closed: o.closed,
+        }
+    }
 }

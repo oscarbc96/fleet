@@ -1,0 +1,10 @@
+{
+  "number": 5,
+  "title": "Closed not planned",
+  "body": "Body of Closed not planned",
+  "state": "closed",
+  "state_reason": "not_planned",
+  "labels": [],
+  "html_url": "https://github.com/example-org/demo/issues/5",
+  "updated_at": "2026-01-05T00:00:00Z"
+}

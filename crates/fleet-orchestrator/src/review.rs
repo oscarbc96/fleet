@@ -25,7 +25,7 @@ fn read(path: &Path) -> String {
 }
 
 /// Fill `{name}` placeholders in one pass, so text inside a value is never expanded again.
-fn render(tpl: &str, vars: &[(&str, &str)]) -> String {
+pub(crate) fn render(tpl: &str, vars: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(tpl.len());
     let mut rest = tpl;
     'scan: while let Some(i) = rest.find('{') {
@@ -471,6 +471,14 @@ pub async fn after_set(ctx: &SpawnCtx, cfg: &Config, p: &SetParams, was: RunStat
     };
     match (run.kind, p.state) {
         (RunKind::Work, WorkerState::Review) if was != RunState::Review => {
+            crate::tracker::outbox::enqueue_logged(
+                &*ctx.store,
+                &*ctx.clock,
+                &run.project,
+                &run.ticket,
+                crate::tracker::outbox::OutboxOp::SetState(crate::tracker::TicketState::Review),
+            )
+            .await;
             if let Err(e) = on_worker_review(ctx, cfg, run.id).await {
                 tracing::warn!(ticket = %run.ticket, error = %e, "could not queue the reviewer");
                 raise_needs_owner(

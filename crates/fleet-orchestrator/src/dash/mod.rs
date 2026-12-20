@@ -1,4 +1,5 @@
 //! `fleet dash`: read-only dashboard over the daemon, plus OSC 7501 owner alerts.
+pub mod actions;
 pub mod osc;
 
 use std::io::{BufRead, BufReader, Write};
@@ -15,11 +16,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+pub use actions::{
+    CTRL_P, Keyed, OutcomeStats, PaletteState, RunCall, SayPrompt, Ui, VERDICTS, call_footer,
+    fetch_outcomes, handle_key, key_code, outcome_stats, palette_items, palette_sel,
+    render_outcomes, render_ui, run_ref, run_run_call,
+};
 pub use osc::{Alerts, OscRecord, osc7501, record_for_row};
 
 use crate::capacity::Capacity;
 use crate::paths::{Paths, RunKind};
-use crate::protocol::{ListParams, PROTOCOL_VERSION, RunView};
+use crate::protocol::{
+    ListParams, PROTOCOL_VERSION, ReviewItemView, ReviewLsParams, ReviewLsReply, ReviewSetParams,
+    RunView,
+};
 use crate::rex::Terminal;
 use crate::rpc::client::Client;
 use crate::store::EventRow;
@@ -56,6 +65,18 @@ pub struct Row {
     /// The state the open NEEDS_OWNER flag was raised in; the flag ends when the run leaves
     /// `failed` or `blocked` that it was raised in, not before.
     pub owner_state: String,
+    /// Set for a review queue item (`#<n> <ticket> <kind> <title>`), not a run.
+    pub review: Option<ReviewRow>,
+}
+
+/// What a review queue row carries beyond the shared columns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReviewRow {
+    pub id: i64,
+    pub url: String,
+    pub kind: String,
+    /// `pending` or `changes`.
+    pub state: String,
 }
 
 /// Input plus output tokens, compact (`950`, `12.3k`, `1.2M`).
@@ -104,7 +125,24 @@ impl Row {
             stalled: false,
             review_auto: true,
             owner_state: String::new(),
+            review: None,
         }
+    }
+
+    /// A pending or changes review item as a NEEDS YOU row; it sorts with runs by `since`.
+    pub fn from_review(i: &ReviewItemView) -> Row {
+        let mut r = Row::new(&i.project, &i.ticket);
+        r.state = i.state.clone();
+        r.since = i.created_at;
+        r.signal = i.created_at;
+        r.text = i.title.clone();
+        r.review = Some(ReviewRow {
+            id: i.id,
+            url: i.url.clone(),
+            kind: i.kind.clone(),
+            state: i.state.clone(),
+        });
+        r
     }
 
     fn from_view(v: &RunView) -> Row {
@@ -160,6 +198,7 @@ impl Row {
             } else {
                 String::new()
             },
+            review: None,
         }
     }
 }
@@ -215,9 +254,78 @@ pub struct Model {
     pub auto_review: bool,
     /// Remote hosts from `capacity`.
     pub hosts: Vec<crate::capacity::HostCapacity>,
+    /// Review items filed as FYI: shown as a `FYI <n>` line under the NEEDS YOU header.
+    pub fyi: usize,
+}
+
+/// Identity of a selected line, stable across resyncs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelKey {
+    Fyi,
+    Review(i64),
+    Run(i64),
+    Named(String, String),
+}
+
+/// What a selection index points at.
+#[derive(Debug, Clone, Copy)]
+pub enum Target<'a> {
+    Fyi,
+    Row(&'a Row),
 }
 
 impl Model {
+    /// Replace the review rows with the items of a `review.ls`: pending and changes items
+    /// join NEEDS YOU (sorted by age with the runs), FYI items are only counted.
+    pub fn set_review(&mut self, items: &[ReviewItemView]) {
+        self.needs_you.retain(|r| r.review.is_none());
+        self.fyi = items.iter().filter(|i| i.state == "fyi").count();
+        for i in items {
+            if matches!(i.state.as_str(), "pending" | "changes") {
+                self.needs_you.push(Row::from_review(i));
+            }
+        }
+        self.needs_you.sort_by_key(|r| r.since);
+    }
+
+    /// 1 when the FYI line takes the first selection slot.
+    fn fyi_slots(&self) -> usize {
+        usize::from(self.fyi > 0)
+    }
+
+    /// The identity of what `sel` points at, to keep the highlight on it across a resync.
+    pub fn sel_key(&self, sel: usize) -> Option<SelKey> {
+        Some(match self.target(sel)? {
+            Target::Fyi => SelKey::Fyi,
+            Target::Row(r) => match (&r.review, r.run_id) {
+                (Some(rv), _) => SelKey::Review(rv.id),
+                (None, id) if id != 0 => SelKey::Run(id),
+                _ => SelKey::Named(r.project.clone(), r.ticket.clone()),
+            },
+        })
+    }
+
+    /// The index `key` has now.
+    pub fn index_of(&self, key: &SelKey) -> Option<usize> {
+        if *key == SelKey::Fyi {
+            return (self.fyi > 0).then_some(0);
+        }
+        let i = self.rows().position(|r| match (key, &r.review) {
+            (SelKey::Review(id), Some(rv)) => rv.id == *id,
+            (SelKey::Run(id), None) => r.run_id == *id,
+            (SelKey::Named(p, t), None) => r.run_id == 0 && r.project == *p && r.ticket == *t,
+            _ => false,
+        })?;
+        Some(i + self.fyi_slots())
+    }
+
+    pub fn target(&self, sel: usize) -> Option<Target<'_>> {
+        if self.fyi > 0 && sel == 0 {
+            return Some(Target::Fyi);
+        }
+        self.selected(sel).map(Target::Row)
+    }
+
     /// Build from a daemon `ls`. Texts already known for a run survive a resync.
     pub fn from_runs(views: &[RunView], old: &Model) -> Model {
         let mut m = Model {
@@ -226,8 +334,11 @@ impl Model {
             now: old.now,
             auto_review: old.auto_review,
             hosts: old.hosts.clone(),
+            fyi: old.fyi,
             ..Model::default()
         };
+        m.needs_you
+            .extend(old.needs_you.iter().filter(|r| r.review.is_some()).cloned());
         for v in views {
             let mut row = Row::from_view(v);
             let section = if row.owner {
@@ -251,6 +362,7 @@ impl Model {
     /// `review.auto` of the run's project: the row's own value, else the global default.
     fn auto_for(&self, project: &str, ticket: &str, run_id: Option<i64>) -> bool {
         self.rows()
+            .filter(|r| r.review.is_none())
             .find(|r| match run_id {
                 Some(id) if id != 0 && r.run_id != 0 => r.run_id == id,
                 _ => r.ticket == ticket && r.project == project,
@@ -274,7 +386,7 @@ impl Model {
     }
 
     pub fn len(&self) -> usize {
-        self.needs_you.len() + self.running.len() + self.queue.len()
+        self.fyi_slots() + self.needs_you.len() + self.running.len() + self.queue.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -282,7 +394,7 @@ impl Model {
     }
 
     pub fn selected(&self, sel: usize) -> Option<&Row> {
-        self.rows().nth(sel)
+        self.rows().nth(sel.checked_sub(self.fyi_slots())?)
     }
 
     fn put(&mut self, section: Section, row: Row) {
@@ -302,11 +414,20 @@ impl Model {
         // ticket); by project and ticket for events without a run id, and for rows an
         // earlier id-less event created (id 0), which then adopt the id.
         let probes: [&dyn Fn(&Row) -> bool; 2] = [
-            &|r| match run_id {
-                Some(id) => r.run_id == id,
-                None => r.ticket == ticket && r.project == project,
+            &|r| {
+                r.review.is_none()
+                    && match run_id {
+                        Some(id) => r.run_id == id,
+                        None => r.ticket == ticket && r.project == project,
+                    }
             },
-            &|r| run_id.is_some() && r.run_id == 0 && r.ticket == ticket && r.project == project,
+            &|r| {
+                r.review.is_none()
+                    && run_id.is_some()
+                    && r.run_id == 0
+                    && r.ticket == ticket
+                    && r.project == project
+            },
         ];
         for probe in probes {
             for list in [&mut self.needs_you, &mut self.running, &mut self.queue] {
@@ -330,6 +451,10 @@ impl Model {
     /// Apply one daemon event: moves the run to the section its new state belongs to.
     /// Returns true for kinds that change the layout (the caller resyncs), false for noise.
     pub fn apply(&mut self, ev: &EventRow) -> bool {
+        // The queue changed (filed, resolved, synced): refetch the review rows.
+        if matches!(ev.kind.as_str(), "review_added" | "review_changed") {
+            return true;
+        }
         let Some(ticket) = ev.ticket.as_deref() else {
             return false;
         };
@@ -365,7 +490,7 @@ impl Model {
                 };
                 for list in [&mut self.needs_you, &mut self.running, &mut self.queue] {
                     for r in list.iter_mut() {
-                        if r.ticket == ticket && r.project == project {
+                        if r.review.is_none() && r.ticket == ticket && r.project == project {
                             r.signal = ev.ts;
                             if let Some(c) = checks {
                                 r.checks = c.into();
@@ -514,7 +639,23 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
     }
     let mut idx = 0usize;
     lines.push(header(&format!("NEEDS YOU ({})", model.needs_you.len())));
+    if model.fyi > 0 {
+        lines.push(row_line(format!("FYI {}", model.fyi), idx == sel));
+        idx += 1;
+    }
     for r in &model.needs_you {
+        if let Some(rv) = &r.review {
+            let mut text = format!("#{} {} {} {}", rv.id, r.ticket, rv.kind, r.text);
+            if rv.state == "changes" {
+                text.push_str(" (changes)");
+            }
+            lines.push(row_line(
+                format!("{text}  {}", age(model.now, r.since)),
+                idx == sel,
+            ));
+            idx += 1;
+            continue;
+        }
         lines.push(row_line(
             format!(
                 "{} {} {} {} {} {} {}  {}",
@@ -578,10 +719,15 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
         idx += 1;
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "up/down select  enter jump  p peek  q quit",
-        Style::default().fg(Color::DarkGray),
-    )));
+    for hint in [
+        "up/down select  enter jump  p peek  s say  r relaunch  x close  q quit",
+        "/ filter  : palette  tab outcomes  d done  c changes  o open  S seen",
+    ] {
+        lines.push(Line::from(Span::styled(
+            hint,
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
     frame.render_widget(Paragraph::new(lines), frame.area());
 }
 
@@ -669,6 +815,147 @@ pub fn action_for(code: KeyCode, popup_open: bool) -> Action {
     }
 }
 
+/// One `review.set` call a key asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewCall {
+    pub op: &'static str,
+    /// `#<id>`, or `None` for `seen_all`.
+    pub reference: Option<String>,
+    pub note: Option<String>,
+}
+
+/// Run a `review.set` over the daemon socket (blocking: call it off the event loop).
+pub fn run_review_call(paths: &Paths, call: &ReviewCall) -> Result<(), String> {
+    let mut c = Client::connect(paths).map_err(|e| e.to_string())?;
+    c.call::<_, Value>(
+        "review.set",
+        &ReviewSetParams {
+            reference: call.reference.clone(),
+            op: call.op.into(),
+            note: call.note.clone(),
+        },
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// Open `url` with `$FLEET_OPEN_BIN` (default `open`).
+pub fn open_url(url: &str) -> bool {
+    let bin = std::env::var_os("FLEET_OPEN_BIN").unwrap_or_else(|| "open".into());
+    std::process::Command::new(bin)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// The one-line note prompt of the `c` key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prompt {
+    pub reference: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReviewInput {
+    pub prompt: Option<Prompt>,
+}
+
+/// Result of offering a key to the review handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Handled {
+    /// Not a review key here: fall through to the run keys.
+    No,
+    /// Consumed, nothing to send.
+    Yes,
+    /// Consumed; the caller runs this call off the event loop, then resyncs.
+    Set(ReviewCall),
+}
+
+/// Review keys: `d` done, `c` changes (note prompt), `o` open, `S` seen (seen all on the
+/// FYI line). Only on a review row (or the FYI line); everything else falls through.
+/// While the prompt is open every key goes to it.
+pub fn handle_review_key(
+    model: &Model,
+    sel: usize,
+    code: KeyCode,
+    input: &mut ReviewInput,
+    open: &dyn Fn(&str) -> bool,
+) -> Handled {
+    if let Some(p) = input.prompt.as_mut() {
+        match code {
+            KeyCode::Esc => input.prompt = None,
+            KeyCode::Enter => {
+                let note = p.text.trim().to_string();
+                // the daemon rejects an empty note: keep the prompt open
+                if !note.is_empty() {
+                    let reference = Some(p.reference.clone());
+                    input.prompt = None;
+                    return Handled::Set(ReviewCall {
+                        op: "changes",
+                        reference,
+                        note: Some(note),
+                    });
+                }
+            }
+            KeyCode::Backspace => {
+                p.text.pop();
+            }
+            KeyCode::Char(c) if !c.is_control() => p.text.push(c),
+            _ => {}
+        }
+        return Handled::Yes;
+    }
+    let call = |op, reference: Option<String>| {
+        Handled::Set(ReviewCall {
+            op,
+            reference,
+            note: None,
+        })
+    };
+    match model.target(sel) {
+        Some(Target::Fyi) if code == KeyCode::Char('S') => call("seen_all", None),
+        Some(Target::Row(Row {
+            review: Some(rv), ..
+        })) => {
+            let reference = format!("#{}", rv.id);
+            match code {
+                KeyCode::Char('d') => call("done", Some(reference)),
+                KeyCode::Char('S') => call("seen", Some(reference)),
+                KeyCode::Char('c') => {
+                    input.prompt = Some(Prompt {
+                        reference,
+                        text: String::new(),
+                    });
+                    Handled::Yes
+                }
+                KeyCode::Char('o') => {
+                    open(&rv.url);
+                    Handled::Yes
+                }
+                _ => Handled::No,
+            }
+        }
+        _ => Handled::No,
+    }
+}
+
+/// Bottom-line prompt of the `c` key.
+pub fn render_prompt(frame: &mut Frame, p: &Prompt) {
+    let area = frame.area();
+    let line = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
+    frame.render_widget(Clear, line);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "changes {}: {}_  (enter send, esc cancel; a note is required)",
+            p.reference, p.text
+        )),
+        line,
+    );
+}
+
 #[derive(Deserialize)]
 struct CapacityReply {
     #[serde(flatten)]
@@ -687,6 +974,12 @@ enum Msg {
     Restart,
     /// A background resync finished.
     Synced(Sync, Box<Model>),
+    /// A `review.set` from a key finished.
+    ReviewSet(Result<(), String>),
+    /// A run call (say, relaunch, close) finished: its label and result.
+    RunCall(&'static str, Result<Option<String>, String>),
+    /// The outcomes list for the `tab` view.
+    Outcomes(Result<Vec<crate::protocol::OutcomeView>, String>),
 }
 
 #[derive(PartialEq)]
@@ -712,7 +1005,13 @@ fn resync(paths: &Paths, model: &mut Model) -> Sync {
         return Sync::Down;
     };
     let cap = client.call::<_, CapacityReply>("capacity", &json!({})).ok();
+    let review = client
+        .call::<_, ReviewLsReply>("review.ls", &ReviewLsParams::default())
+        .ok();
     let mut fresh = Model::from_runs(&views, model);
+    if let Some(r) = review {
+        fresh.set_review(&r.items);
+    }
     fresh.now = jiff::Timestamp::now().as_second();
     if let Some(c) = cap {
         fresh.capacity = c.cap;
@@ -771,7 +1070,7 @@ fn reply_error(line: &str) -> Option<i64> {
 }
 
 /// Apply one pushed line. True when the layout changed and a (debounced) resync is due.
-fn handle_line(
+pub fn handle_line(
     line: &str,
     model: &mut Model,
     alerts: &mut Alerts<impl Write>,
@@ -823,7 +1122,7 @@ pub fn run(paths: &Paths, term: &dyn Terminal) -> anyhow::Result<()> {
             while let Ok(ev) = event::read() {
                 if let Event::Key(k) = ev
                     && k.kind == KeyEventKind::Press
-                    && keys.send(Msg::Key(k.code)).is_err()
+                    && keys.send(Msg::Key(key_code(&k))).is_err()
                 {
                     return;
                 }
@@ -840,6 +1139,10 @@ pub fn run(paths: &Paths, term: &dyn Terminal) -> anyhow::Result<()> {
         };
         let mut sel = 0usize;
         let mut popup: Option<(String, String)> = None;
+        let mut review_input = ReviewInput::default();
+        let mut ui = Ui::default();
+        let mut outcomes: Vec<crate::protocol::OutcomeView> = Vec::new();
+        let mut outcomes_err: Option<String> = None;
         let mut connected = false;
         let mut resync_due: Option<tokio::time::Instant> = None;
         let mut inflight = false;
@@ -850,11 +1153,20 @@ pub fn run(paths: &Paths, term: &dyn Terminal) -> anyhow::Result<()> {
             loop {
                 model.now = jiff::Timestamp::now().as_second();
                 model.down = !connected;
-                sel = sel.min(model.len().saturating_sub(1));
+                let view = model.filtered(&ui.filter);
+                sel = sel.min(view.len().saturating_sub(1));
                 terminal.draw(|f| {
-                    render(f, &model, sel);
+                    if ui.outcomes {
+                        render_outcomes(f, &outcomes, outcomes_err.as_deref());
+                    } else {
+                        render(f, &view, sel);
+                    }
                     if let Some((t, body)) = &popup {
                         render_popup(f, t, body);
+                    }
+                    render_ui(f, &view, sel, &ui);
+                    if let Some(p) = &review_input.prompt {
+                        render_prompt(f, p);
                     }
                 })?;
                 let due = resync_due;
@@ -877,8 +1189,22 @@ pub fn run(paths: &Paths, term: &dyn Terminal) -> anyhow::Result<()> {
                         }
                     }
                     Some(msg) = rx.recv() => match msg {
+                        Msg::ReviewSet(Ok(())) => resync_due = Some(tokio::time::Instant::now()),
+                        Msg::ReviewSet(Err(e)) => model.notice = Some(format!("review: {e}")),
+                        Msg::RunCall(label, res) => {
+                            ui.flash = call_footer(label, &res);
+                            if res.is_ok() {
+                                resync_due = Some(tokio::time::Instant::now());
+                            }
+                        }
+                        Msg::Outcomes(Ok(list)) => {
+                            outcomes = list;
+                            outcomes_err = None;
+                        }
+                        Msg::Outcomes(Err(e)) => outcomes_err = Some(e),
                         Msg::Synced(status, fresh) => {
                             inflight = false;
+                            let keep = model.filtered(&ui.filter).sel_key(sel);
                             match status {
                                 Sync::Ok => {
                                     model = Model::merge_resync(*fresh, &pending);
@@ -890,6 +1216,9 @@ pub fn run(paths: &Paths, term: &dyn Terminal) -> anyhow::Result<()> {
                                     }
                                     // Vanished items get their `clear` here.
                                     alerts.sync(&model)?;
+                                    if let Some(i) = keep.and_then(|k| model.filtered(&ui.filter).index_of(&k)) {
+                                        sel = i;
+                                    }
                                 }
                                 Sync::Restart => model.notice = Some("restart fleetd".into()),
                                 Sync::Down => {}
@@ -901,24 +1230,64 @@ pub fn run(paths: &Paths, term: &dyn Terminal) -> anyhow::Result<()> {
                             model.notice = Some("restart fleetd".into());
                         }
                         Msg::Line(l) => {
+                            let keep = model.filtered(&ui.filter).sel_key(sel);
                             if handle_line(&l, &mut model, &mut alerts, inflight.then_some(&mut pending))
                                 && resync_due.is_none() {
                                 resync_due = Some(tokio::time::Instant::now() + DEBOUNCE);
                             }
+                            if let Some(i) = keep.and_then(|k| model.filtered(&ui.filter).index_of(&k)) {
+                                sel = i;
+                            }
                         }
-                        Msg::Key(code) => match action_for(code, popup.is_some()) {
+                        Msg::Key(code) => match if popup.is_none() {
+                            ui.flash = None;
+                            handle_key(&view, sel, code, &mut ui, &mut review_input, &open_url)
+                        } else {
+                            Keyed::No
+                        } {
+                            Keyed::Yes => {}
+                            Keyed::Outcomes(on) => {
+                                if on {
+                                    let (p, tx) = (paths.clone(), tx.clone());
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = tx.send(Msg::Outcomes(fetch_outcomes(&p, None)));
+                                    });
+                                }
+                            }
+                            Keyed::Review(call) => {
+                                let (p, tx) = (paths.clone(), tx.clone());
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = tx.send(Msg::ReviewSet(run_review_call(&p, &call)));
+                                });
+                            }
+                            Keyed::Run(RunCall::Focus) => { focus_selected(&view, sel, term).await; }
+                            Keyed::Run(RunCall::Peek) => {
+                                if let Some(text) = peek_selected(&view, sel, term).await {
+                                    let t = view.selected(sel).map(|r| r.ticket.clone()).unwrap_or_default();
+                                    popup = Some((t, text));
+                                }
+                            }
+                            Keyed::Run(call) => {
+                                let (p, tx) = (paths.clone(), tx.clone());
+                                tokio::task::spawn_blocking(move || {
+                                    let label = call.label();
+                                    let _ = tx.send(Msg::RunCall(label, run_run_call(&p, &call)));
+                                });
+                            }
+                            Keyed::No => match action_for(code, popup.is_some()) {
                             Action::Quit => break,
                             Action::Up => sel = sel.saturating_sub(1),
                             Action::Down => sel += 1,
                             Action::ClosePopup => popup = None,
-                            Action::Focus => { focus_selected(&model, sel, term).await; }
+                            Action::Focus => { focus_selected(&view, sel, term).await; }
                             Action::Peek => {
-                                if let Some(text) = peek_selected(&model, sel, term).await {
-                                    let t = model.selected(sel).map(|r| r.ticket.clone()).unwrap_or_default();
+                                if let Some(text) = peek_selected(&view, sel, term).await {
+                                    let t = view.selected(sel).map(|r| r.ticket.clone()).unwrap_or_default();
                                     popup = Some((t, text));
                                 }
                             }
                             Action::None => {}
+                            },
                         },
                     },
                 }

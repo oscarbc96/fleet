@@ -104,6 +104,15 @@ pub fn record_for_row(row: &Row) -> OscRecord {
     } else {
         (state, kind)
     };
+    if let Some(rv) = &row.review {
+        return OscRecord {
+            id: format!("fleet/review-{}", rv.id),
+            state: "done",
+            kind: None,
+            title: row.ticket.clone(),
+            msg: row.text.clone(),
+        };
+    }
     let id = row_id(row);
     OscRecord {
         id: format!("fleet/{id}"),
@@ -129,10 +138,14 @@ fn row_id(row: &Row) -> String {
     run_id(&row.project, row.kind.as_str(), &row.ticket)
 }
 
-type Key = (String, String, &'static str);
+type Key = (String, String, String);
 
 fn key_of(r: &Row) -> Key {
-    (r.project.clone(), r.ticket.clone(), r.kind.as_str())
+    let kind = match &r.review {
+        Some(rv) => format!("review-{}", rv.id),
+        None => r.kind.as_str().to_string(),
+    };
+    (r.project.clone(), r.ticket.clone(), kind)
 }
 
 fn clear_record(id: &str) -> OscRecord {
@@ -178,6 +191,10 @@ impl<W: Write> Alerts<W> {
     pub fn sync(&mut self, model: &Model) -> std::io::Result<()> {
         let mut now: BTreeMap<Key, &Row> = BTreeMap::new();
         for r in &model.needs_you {
+            // Only a pending item alerts; one sent back for changes is cleared.
+            if r.review.as_ref().is_some_and(|v| v.state != "pending") {
+                continue;
+            }
             now.insert(key_of(r), r);
         }
         let gone: Vec<Key> = self

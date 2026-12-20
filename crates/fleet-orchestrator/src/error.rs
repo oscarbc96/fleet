@@ -24,6 +24,11 @@ pub enum Error {
     /// The forge refused a merge for a lasting reason (not mergeable, head moved).
     #[error("{0}")]
     MergeRefused(String),
+    /// The forge answered 401: the token is stale.
+    #[error("{0}")]
+    Unauthorized(String),
+    #[error(transparent)]
+    Tracker(#[from] crate::tracker::TrackerError),
     #[error("{0}")]
     Other(String),
 }

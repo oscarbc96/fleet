@@ -8,6 +8,7 @@
 mod run;
 mod safety;
 
+pub(crate) use run::reserved_run;
 pub use run::{
     Kick, Mode, default_probe, disk_refused, kick, preview, queue_pass, run_once, run_with, tick,
 };

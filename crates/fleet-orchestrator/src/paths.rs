@@ -24,6 +24,8 @@ pub struct Paths {
     pub db_path: PathBuf,
     pub socket_path: PathBuf,
     pub spool_path: PathBuf,
+    /// The rendered owner review queue, `<state_dir>/REVIEW.md`.
+    pub review_md: PathBuf,
     pub runs_dir: PathBuf,
     pub config_dir: PathBuf,
     pub buildlock_dir: PathBuf,
@@ -32,6 +34,8 @@ pub struct Paths {
     /// Where the janitor writes `fleet-janitor.log` (`FLEET_LOG_DIR`, default `~/Library/Logs`).
     pub log_dir: PathBuf,
     pub fleet_bin: PathBuf,
+    /// Rex's config directory (`FLEET_REX_CONFIG_DIR`, default `~/.config/rex`).
+    pub rex_config_dir: PathBuf,
     pub rex_bin: PathBuf,
     /// `FLEET_STATE_DIR`, `FLEET_CONFIG_DIR` and `FLEET_LOG_DIR` as set (non-empty) when these
     /// paths were resolved; a worker gets the same values so it reaches this daemon.
@@ -66,6 +70,7 @@ impl Paths {
             db_path: state_dir.join("fleet.db"),
             socket_path: state_dir.join("fleetd.sock"),
             spool_path: state_dir.join("spool.jsonl"),
+            review_md: state_dir.join("REVIEW.md"),
             runs_dir: state_dir.join("runs"),
             config_dir: path("FLEET_CONFIG_DIR", home.join(".config/fleet")),
             buildlock_dir: path("FLEET_BUILDLOCK_DIR", home.join(".cache")),
@@ -73,6 +78,7 @@ impl Paths {
             claude_home: path("FLEET_CLAUDE_HOME", home.join(".claude")),
             log_dir: path("FLEET_LOG_DIR", home.join("Library/Logs")),
             fleet_bin,
+            rex_config_dir: path("FLEET_REX_CONFIG_DIR", home.join(".config/rex")),
             rex_bin: path("FLEET_REX_BIN", PathBuf::from("rex")),
             state_dir,
         }

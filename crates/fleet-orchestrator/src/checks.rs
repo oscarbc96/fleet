@@ -15,6 +15,7 @@ use crate::paths::RunKind;
 use crate::protocol::RunRef;
 use crate::redact::redact;
 use crate::review::{self, Carry};
+use crate::secrets::{self, Cached, LockSink, OpCli, SecretError};
 use crate::spawn::{SpawnCtx, SpawnFile};
 use crate::state::{Cause, RunState};
 use crate::store::{RunFilter, RunRow, Verdict};
@@ -31,6 +32,8 @@ pub struct TickReport {
     pub reruns: u32,
     pub fixes: u32,
     pub merged: u32,
+    /// A poll failed with HTTP 401: the cached token is stale.
+    pub auth_failed: bool,
 }
 
 /// Keeps the per-run poll times between ticks.
@@ -130,8 +133,14 @@ impl Checker {
                 Ok(()) => {}
                 Err(e) => {
                     tracing::warn!(ticket = %run.ticket, error = %e, "checks poll failed");
+                    if matches!(e, crate::Error::Unauthorized(_)) {
+                        rep.auth_failed = true;
+                    }
                 }
             }
+        }
+        if let Err(e) = watch_closed(ctx, forge, &self.last_poll).await {
+            tracing::warn!(error = %e, "watching closed runs failed");
         }
         Ok(rep)
     }
@@ -164,7 +173,23 @@ async fn watch(
     let Some(pr) = forge.pr_for_branch(&repo, &branch).await? else {
         return Ok(());
     };
-    if !pr.open || pr.merged {
+    if pr.merged {
+        // the branch's newest PR may be an older attempt's: it must be this run's
+        if pr.head_sha != local_head && Some(pr.number) != run.pr {
+            return Ok(());
+        }
+        // merged by hand: the ticket is done once (a pass verdict is the worker's word)
+        if run.verdict.as_deref().and_then(Verdict::parse) == Some(Verdict::Pass) {
+            if run.merged_at.is_none() {
+                ctx.store.set_merged_at(run.id).await?;
+            }
+            if ctx.store.notify_once(run.id, "merged-done").await? {
+                queue_done(ctx, run).await;
+            }
+        }
+        return Ok(());
+    }
+    if !pr.open {
         return Ok(());
     }
     // a small CI fix that was not pushed when the worker set review: finish the carry over
@@ -185,6 +210,17 @@ async fn watch(
 
     // re-read: the carry over may have changed the row
     let run = ctx.store.get_run(run.id).await?;
+    if run.pr.is_none() {
+        // first sight of the PR: record it on the ticket
+        crate::tracker::outbox::enqueue_logged(
+            &*ctx.store,
+            &*ctx.clock,
+            &run.project,
+            &run.ticket,
+            crate::tracker::outbox::OutboxOp::LinkPr(crate::reviewq::pr_url(&repo, pr.number)),
+        )
+        .await;
+    }
     let changed = run.checks.as_deref() != Some(state.as_str())
         || run.checks_sha.as_deref() != Some(&pr.head_sha)
         || run.pr != Some(pr.number);
@@ -234,6 +270,74 @@ async fn watch(
             .await
         }
     }
+}
+
+async fn queue_done(ctx: &SpawnCtx, run: &RunRow) {
+    crate::tracker::outbox::enqueue_logged(
+        &*ctx.store,
+        &*ctx.clock,
+        &run.project,
+        &run.ticket,
+        crate::tracker::outbox::OutboxOp::SetState(crate::tracker::TicketState::Done),
+    )
+    .await;
+}
+
+/// Closed runs that passed with a PR nobody saw merged yet are still watched for a week:
+/// a merge by hand after the close is the usual way a ticket gets done.
+const CLOSED_WATCH_SECS: i64 = 7 * 24 * 3600;
+
+async fn watch_closed(
+    ctx: &SpawnCtx,
+    forge: &dyn Forge,
+    last_poll: &Mutex<HashMap<i64, i64>>,
+) -> Result<()> {
+    let now = ctx.clock.now().as_second();
+    let runs = ctx
+        .store
+        .list_runs(RunFilter {
+            kind: Some(RunKind::Work),
+            state: Some(RunState::Closed),
+            ..Default::default()
+        })
+        .await?;
+    for run in runs {
+        let fresh = run.updated_at.is_some_and(|t| now - t < CLOSED_WATCH_SECS);
+        if run.pr.is_none()
+            || run.merged_at.is_some()
+            || !fresh
+            || run.verdict.as_deref().and_then(Verdict::parse) != Some(Verdict::Pass)
+        {
+            continue;
+        }
+        let cfg = (ctx.cfg_for)(&run.project);
+        if !cfg.checks.enabled {
+            continue;
+        }
+        {
+            let mut g = last_poll.lock().unwrap();
+            if g.get(&run.id)
+                .is_some_and(|t| now - t < cfg.checks.poll.as_secs() as i64)
+            {
+                continue;
+            }
+            g.insert(run.id, now);
+        }
+        let Some((repo, branch, _)) = locate(&run).await else {
+            continue;
+        };
+        let merged = forge
+            .pr_for_branch(&repo, &branch)
+            .await?
+            .is_some_and(|pr| pr.merged && Some(pr.number) == run.pr);
+        if merged {
+            ctx.store.set_merged_at(run.id).await?;
+            if ctx.store.notify_once(run.id, "merged-done").await? {
+                queue_done(ctx, &run).await;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn update_label(ctx: &SpawnCtx, run: &RunRow, state: CheckState) {
@@ -455,9 +559,16 @@ async fn green(
                 .await?
             {
                 let text = format!("ready to merge: PR #{}", pr.number);
-                ctx.store
-                    .add_review_item(&run.project, run.id, "ready-to-merge", &text)
-                    .await?;
+                crate::reviewq::daemon_item(
+                    &ctx.hub,
+                    Some(run),
+                    &run.project,
+                    &run.ticket,
+                    "ready-to-merge",
+                    &text,
+                    Some(crate::reviewq::pr_url(repo, pr.number)),
+                )
+                .await?;
                 if let Err(e) = ctx
                     .notifier
                     .notify(&format!("fleet: {} ready to merge", run.ticket), &text)
@@ -490,6 +601,11 @@ async fn green(
             }
             ctx.store.set_merged_at(run.id).await?;
             rep.merged += 1;
+            if run.verdict.as_deref().and_then(Verdict::parse) == Some(Verdict::Pass)
+                && ctx.store.notify_once(run.id, "merged-done").await?
+            {
+                queue_done(ctx, run).await;
+            }
             ctx.hub
                 .emit(EventKind::Merged.new_event(
                     Some(&run.project),
@@ -514,66 +630,128 @@ enum ForgeState {
     Disabled,
 }
 
-enum Token {
+/// What one token resolution means for the checks task.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TokenStep {
     Found(String),
-    Locked,
-    Missing,
-}
-
-async fn command_out(bin: &str, args: &[&str]) -> Option<String> {
-    let out = tokio::process::Command::new(bin)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!t.is_empty()).then_some(t)
-}
-
-/// `FLEET_GITHUB_TOKEN`, else `op read` of the configured `op://` reference, else
-/// `gh auth token`. The token is never logged or stored.
-async fn resolve_token(cfg: &Config) -> Token {
-    if let Ok(t) = std::env::var("FLEET_GITHUB_TOKEN")
-        && !t.is_empty()
-    {
-        return Token::Found(t);
-    }
-    if let Some(r) = &cfg.github.token {
-        return match command_out("op", &["read", r]).await {
-            Some(t) => Token::Found(t),
-            None => Token::Locked,
-        };
-    }
-    match command_out("gh", &["auth", "token"]).await {
-        Some(t) => Token::Found(t),
-        None => Token::Missing,
-    }
+    /// 1Password is locked (or `op` is missing): ask again at `retry_at`.
+    Locked {
+        retry_at: i64,
+    },
+    /// A transient failure: ask again at `retry_at`.
+    Retry {
+        retry_at: i64,
+    },
+    /// No usable token source: checks stay off.
+    Disabled,
 }
 
 /// The daemon's checks task: resolves the forge once, then ticks gated by `checks.poll`.
 pub struct Runner {
+    secrets: std::sync::Arc<Cached<OpCli>>,
+    lock_sink: Option<std::sync::Arc<dyn LockSink>>,
     checker: Checker,
     forge: tokio::sync::Mutex<ForgeState>,
     busy: tokio::sync::Mutex<()>,
+    /// Clock seconds of the last review queue sync (throttle).
+    last_sync: std::sync::Mutex<Option<i64>>,
 }
 
 impl Default for Runner {
     fn default() -> Self {
         Runner {
+            secrets: std::sync::Arc::new(Cached::new(OpCli::from_env())),
+            lock_sink: None,
             checker: Checker::default(),
             forge: tokio::sync::Mutex::new(ForgeState::Unresolved { retry_at: 0 }),
             busy: tokio::sync::Mutex::new(()),
+            last_sync: std::sync::Mutex::new(None),
         }
     }
 }
 
+/// At most one review queue sync per this many seconds: it costs one GitHub call per queued PR.
+const REVIEW_SYNC_EVERY: i64 = 300;
+
 impl Runner {
     pub fn new() -> Runner {
         Runner::default()
+    }
+
+    /// Route "1Password is locked" to a daemon-wide sink (the single `op_locked` alert)
+    /// instead of one `1password` needs-owner alert per run.
+    pub fn with_lock_sink(mut self, sink: std::sync::Arc<dyn LockSink>) -> Runner {
+        // the secrets layer reports every answer from `op`, which is what clears the alert
+        self.secrets = std::sync::Arc::new(Cached::new(OpCli::from_env().with_sink(sink.clone())));
+        self.lock_sink = Some(sink);
+        self
+    }
+
+    /// Use the daemon-wide 1Password cache (also read by the tracker opener) and report locks
+    /// to `sink`: one cache means one lock verdict, so an unlock cannot flap back into a
+    /// second alert.
+    pub fn with_shared_secrets(
+        mut self,
+        secrets: std::sync::Arc<Cached<OpCli>>,
+        sink: std::sync::Arc<dyn LockSink>,
+    ) -> Runner {
+        self.secrets = secrets;
+        self.lock_sink = Some(sink);
+        self
+    }
+
+    /// Drop the cached token so the next resolve asks 1Password again; call after a GitHub
+    /// auth error so a cached value or lock cannot outlive the real state.
+    pub fn invalidate_token(&self) {
+        self.secrets.invalidate_all();
+    }
+
+    /// Drop the cached token and the client: the next `forge` call resolves them again. Call
+    /// after a GitHub auth error.
+    pub async fn invalidate_forge(&self) {
+        self.invalidate_token();
+        *self.forge.lock().await = ForgeState::Unresolved { retry_at: 0 };
+    }
+
+    /// Resolve the GitHub token and say what to do next. Only a malformed or missing
+    /// configured reference (or no source at all) disables checks; a lock or a transient
+    /// failure retries after `poll`. Tells the lock sink when the vault is locked; unlock news comes
+    /// from the secrets layer (`OpCli::with_sink`).
+    pub async fn token_step(&self, cfg: &Config, now: i64) -> TokenStep {
+        let retry_at = now + (cfg.checks.poll.as_secs() as i64).max(1);
+        let reference = cfg.github.token.clone();
+        let configured = reference.is_some();
+        let src = self.secrets.clone();
+        let r =
+            tokio::task::spawn_blocking(move || secrets::github_token(&*src, reference.as_deref()))
+                .await;
+        match r {
+            Ok(Ok(t)) => TokenStep::Found(t),
+            Ok(Err(SecretError::Locked)) => {
+                if let Some(sink) = &self.lock_sink {
+                    sink.op_locked();
+                }
+                TokenStep::Locked { retry_at }
+            }
+            Ok(Err(e @ (SecretError::NotARef(_) | SecretError::Missing(_)))) => {
+                if configured {
+                    tracing::warn!(error = %e, "PR checks disabled: the configured [github] token reference failed");
+                } else {
+                    tracing::warn!(
+                        "PR checks disabled: no GitHub token (set [github] token or run gh auth login)"
+                    );
+                }
+                TokenStep::Disabled
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "PR checks: could not resolve the GitHub token, will retry");
+                TokenStep::Retry { retry_at }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "PR checks: token lookup task failed, will retry");
+                TokenStep::Retry { retry_at }
+            }
+        }
     }
 
     /// One pass; skipped when the previous one still runs.
@@ -596,24 +774,78 @@ impl Runner {
                 return;
             }
         };
-        let Some(first) = runs.iter().find(|r| {
+        let first = runs.iter().find(|r| {
             matches!(
                 r.state,
                 RunState::Running | RunState::Review | RunState::Closing
             ) && (ctx.cfg_for)(&r.project).checks.enabled
-        }) else {
-            return;
+        });
+        // the review queue sync needs a forge even when no run is open (C21)
+        let now = ctx.clock.now().as_second();
+        let sync_due = self
+            .last_sync
+            .lock()
+            .expect("last_sync lock")
+            .is_none_or(|t| now - t >= REVIEW_SYNC_EVERY);
+        let sync_project =
+            if sync_due && first.is_none() && crate::reviewq::sync::has_work(&*ctx.store).await {
+                ctx.store
+                    .list_review_items(crate::store::ReviewFilter {
+                        states: vec![
+                            crate::store::ReviewState::Pending,
+                            crate::store::ReviewState::Changes,
+                        ],
+                        ..Default::default()
+                    })
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.into_iter()
+                            .find(|i| i.kind == crate::store::ReviewKind::Pr)
+                    })
+                    .map(|i| i.project)
+            } else {
+                None
+            };
+        let project = match (first, &sync_project) {
+            (Some(r), _) => r.project.clone(),
+            (None, Some(p)) => p.clone(),
+            (None, None) => return,
         };
-        let forge = match self.forge(ctx, first).await {
+        let forge = match self.forge(ctx, &project, first).await {
             Some(f) => f,
             None => return,
         };
-        if let Err(e) = self.checker.tick(ctx, forge.as_ref()).await {
-            tracing::warn!(error = %e, "checks tick failed");
+        if first.is_some() {
+            match self.checker.tick(ctx, forge.as_ref()).await {
+                Ok(rep) if rep.auth_failed => {
+                    // re-read the token from 1Password and rebuild the client on the next pass
+                    self.invalidate_forge().await;
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "checks tick failed"),
+            }
+        }
+        if !sync_due {
+            return;
+        }
+        *self.last_sync.lock().expect("last_sync lock") = Some(now);
+        match crate::reviewq::sync::pass(&*ctx.store, forge.as_ref()).await {
+            Ok(0) => {}
+            Ok(_) => crate::reviewq::changed(&ctx.hub, "").await,
+            Err(e) => tracing::warn!(error = %e, "review sync failed"),
         }
     }
 
-    async fn forge(&self, ctx: &SpawnCtx, first: &RunRow) -> Option<std::sync::Arc<dyn Forge>> {
+    /// The shared GitHub client: resolved once from the project's effective config and kept,
+    /// so the checks tick, `review add` and `review sync` read the token (and ask 1Password)
+    /// once. `first` only names the run to alert for when no daemon-wide lock sink is set.
+    pub async fn forge(
+        &self,
+        ctx: &SpawnCtx,
+        project: &str,
+        first: Option<&RunRow>,
+    ) -> Option<std::sync::Arc<dyn Forge>> {
         let mut g = self.forge.lock().await;
         let now = ctx.clock.now().as_second();
         match &*g {
@@ -622,10 +854,9 @@ impl Runner {
             ForgeState::Unresolved { retry_at } if now < *retry_at => return None,
             ForgeState::Unresolved { .. } => {}
         }
-        let cfg = (ctx.cfg_for)(&first.project);
-        let poll = cfg.checks.poll.as_secs() as i64;
-        match resolve_token(&cfg).await {
-            Token::Found(t) => {
+        let cfg = (ctx.cfg_for)(project);
+        match self.token_step(&cfg, now).await {
+            TokenStep::Found(t) => {
                 let api = std::env::var("FLEET_GITHUB_API").ok();
                 match crate::forge::GithubForge::new(api.as_deref(), &t) {
                     Ok(f) => {
@@ -640,15 +871,15 @@ impl Runner {
                     }
                 }
             }
-            Token::Locked => {
-                *g = ForgeState::Unresolved {
-                    retry_at: now + poll.max(1),
-                };
-                if !ctx
-                    .store
-                    .was_notified(first.id, "1password")
-                    .await
-                    .unwrap_or(true)
+            TokenStep::Locked { retry_at } => {
+                *g = ForgeState::Unresolved { retry_at };
+                if self.lock_sink.is_none()
+                    && let Some(first) = first
+                    && !ctx
+                        .store
+                        .was_notified(first.id, "1password")
+                        .await
+                        .unwrap_or(true)
                     && let Err(e) = raise_needs_owner(
                         &ctx.hub,
                         ctx.notifier.as_ref(),
@@ -662,10 +893,11 @@ impl Runner {
                 }
                 None
             }
-            Token::Missing => {
-                tracing::warn!(
-                    "PR checks disabled: no GitHub token (set [github] token or run gh auth login)"
-                );
+            TokenStep::Retry { retry_at } => {
+                *g = ForgeState::Unresolved { retry_at };
+                None
+            }
+            TokenStep::Disabled => {
                 *g = ForgeState::Disabled;
                 None
             }

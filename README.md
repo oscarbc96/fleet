@@ -24,3 +24,19 @@ When free disk drops below a threshold, fleetd removes what is safe to delete: w
 ## Remote hosts
 
 A project can set `exec = "remote:<host>"` to run its builds and tests on another machine reached through Rex, while the tab, git, signing and secrets stay on your Mac. An unreachable host keeps runs queued; nothing falls back to local. See [docs/hosts.md](docs/hosts.md).
+
+## Trackers and auto start
+
+A project can mirror its tickets from GitHub issues, Jira or Linear (`[tracker]` in `.fleet.toml`). Sync is a poll with an outbox for writes, so a locked vault or a lost connection never drops a status change. With `[auto_start] enabled = true`, a ticket that carries the project label starts on its own with a templated brief, up to `max` at a time. See [docs/trackers.md](docs/trackers.md).
+
+## Review queue
+
+Finished runs land in a queue (`fleet-next review ls`, rendered to `REVIEW.md`) as pull requests, tickets and decisions that need you. You mark them reviewed, ask for changes, or mark them seen; a pass close adds an FYI item. See [docs/review.md](docs/review.md).
+
+## Notifications
+
+`NEEDS_OWNER` events go to macOS notifications and, with `[ntfy]` enabled, to an ntfy topic that lives in 1Password. Priority, an away rule and an hourly cap are configurable. See [docs/notifications.md](docs/notifications.md).
+
+## Palette
+
+Rex gets a fleet palette (focus, peek, say, needs you, dashboard, review queue) through `fleet-next setup rex`, and the dash has the same list under `:`. See [docs/palette.md](docs/palette.md).

@@ -1,0 +1,29 @@
+[
+  {
+    "number": 1,
+    "title": "Open plain",
+    "body": "Body of Open plain",
+    "state": "open",
+    "state_reason": null,
+    "labels": [],
+    "html_url": "https://github.com/example-org/demo/issues/1",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "number": 2,
+    "title": "Open ready",
+    "body": "Body of Open ready",
+    "state": "open",
+    "state_reason": null,
+    "labels": [
+      {
+        "name": "fleet"
+      },
+      {
+        "name": "bug"
+      }
+    ],
+    "html_url": "https://github.com/example-org/demo/issues/2",
+    "updated_at": "2026-01-02T00:00:00Z"
+  }
+]

@@ -1,0 +1,79 @@
+[
+  {
+    "number": 1,
+    "title": "Open plain",
+    "body": "Body of Open plain",
+    "state": "open",
+    "state_reason": null,
+    "labels": [],
+    "html_url": "https://github.com/example-org/demo/issues/1",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "number": 2,
+    "title": "Open ready",
+    "body": "Body of Open ready",
+    "state": "open",
+    "state_reason": null,
+    "labels": [
+      {
+        "name": "fleet"
+      },
+      {
+        "name": "bug"
+      }
+    ],
+    "html_url": "https://github.com/example-org/demo/issues/2",
+    "updated_at": "2026-01-02T00:00:00Z"
+  },
+  {
+    "number": 3,
+    "title": "Open ready and in progress",
+    "body": "Body of Open ready and in progress",
+    "state": "open",
+    "state_reason": null,
+    "labels": [
+      {
+        "name": "fleet"
+      },
+      {
+        "name": "status:in-progress"
+      }
+    ],
+    "html_url": "https://github.com/example-org/demo/issues/3",
+    "updated_at": "2026-01-03T00:00:00Z"
+  },
+  {
+    "number": 4,
+    "title": "Closed done",
+    "body": "Body of Closed done",
+    "state": "closed",
+    "state_reason": "completed",
+    "labels": [],
+    "html_url": "https://github.com/example-org/demo/issues/4",
+    "updated_at": "2026-01-04T00:00:00Z"
+  },
+  {
+    "number": 5,
+    "title": "Closed not planned",
+    "body": "Body of Closed not planned",
+    "state": "closed",
+    "state_reason": "not_planned",
+    "labels": [],
+    "html_url": "https://github.com/example-org/demo/issues/5",
+    "updated_at": "2026-01-05T00:00:00Z"
+  },
+  {
+    "number": 6,
+    "title": "A pull request",
+    "body": "Body of Open plain",
+    "state": "open",
+    "state_reason": null,
+    "labels": [],
+    "html_url": "https://github.com/example-org/demo/pull/6",
+    "updated_at": "2026-01-06T00:00:00Z",
+    "pull_request": {
+      "url": "https://api.github.com/repos/example-org/demo/pulls/6"
+    }
+  }
+]

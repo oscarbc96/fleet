@@ -132,6 +132,14 @@ pub struct PrInfo {
     pub open: bool,
 }
 
+/// Where a pull request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrState {
+    Open,
+    Merged,
+    Closed,
+}
+
 #[async_trait]
 pub trait Forge: Send + Sync {
     async fn pr_for_branch(&self, repo: &RepoRef, branch: &str) -> Result<Option<PrInfo>>;
@@ -145,6 +153,9 @@ pub trait Forge: Send + Sync {
     /// Squash-merge `pr`; the forge sends `sha` so GitHub refuses a moved head. The head branch
     /// is deleted afterwards unless it is the base.
     async fn merge(&self, repo: &RepoRef, pr: u64, sha: &str) -> Result<()>;
+    async fn pr_title(&self, repo: &RepoRef, pr: u64) -> Result<String>;
+    async fn pr_state(&self, repo: &RepoRef, pr: u64) -> Result<PrState>;
+    async fn repo_is_public(&self, repo: &RepoRef) -> Result<bool>;
 }
 
 /// Pick the final summary of a set of checks. `ignore` applies only to checks that are not

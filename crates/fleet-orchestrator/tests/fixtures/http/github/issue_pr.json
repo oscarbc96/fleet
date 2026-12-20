@@ -1,0 +1,13 @@
+{
+  "number": 6,
+  "title": "A pull request",
+  "body": "Body of Open plain",
+  "state": "open",
+  "state_reason": null,
+  "labels": [],
+  "html_url": "https://github.com/example-org/demo/pull/6",
+  "updated_at": "2026-01-06T00:00:00Z",
+  "pull_request": {
+    "url": "https://api.github.com/repos/example-org/demo/pulls/6"
+  }
+}

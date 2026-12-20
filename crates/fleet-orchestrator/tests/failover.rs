@@ -119,6 +119,7 @@ impl Fx {
             cfg_for: Arc::new(move |_| cfg2.clone()),
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
             trust_poll: Duration::from_millis(1),
+            tracker_opener: Default::default(),
         });
         Fx {
             dir,

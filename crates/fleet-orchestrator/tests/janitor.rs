@@ -990,6 +990,7 @@ mod daemon_side {
                 paths,
                 cfg_for: Arc::new(|_| embedded_default().unwrap()),
                 trust_poll: Duration::from_millis(1),
+                tracker_opener: Default::default(),
             };
             Rx {
                 _t: t,
@@ -1273,6 +1274,7 @@ mod daemon_side {
             paths: rx.ctx.paths.clone(),
             cfg_for: rx.ctx.cfg_for.clone(),
             trust_poll: rx.ctx.trust_poll,
+            tracker_opener: Default::default(),
         });
         let running = Arc::new(AtomicBool::new(false));
         let free: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(|| 10.0);

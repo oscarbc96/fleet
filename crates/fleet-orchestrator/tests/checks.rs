@@ -115,6 +115,7 @@ impl Fx {
             cfg_for: Arc::new(move |_| cfg2.clone()),
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
             trust_poll: Duration::from_millis(1),
+            tracker_opener: Default::default(),
         };
         Fx {
             dir,
@@ -461,9 +462,19 @@ async fn green_pass_never_merge_adds_review_item() {
         .set_checks(vec![cr(1, "build", "completed", Some("success"))]);
     fx.tick().await;
     fx.tick().await;
-    let items = fx.store.list_review_items(None).await.unwrap();
+    let items = fx
+        .store
+        .list_review_items(Default::default())
+        .await
+        .unwrap();
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].text, "ready to merge: PR #7");
+    assert_eq!(items[0].note, "ready to merge: PR #7");
+    assert_eq!(items[0].reason, "ready-to-merge");
+    assert_eq!(
+        items[0].kind,
+        fleet_orchestrator::store::ReviewKind::Decision
+    );
+    assert_eq!(items[0].url, "https://github.com/demo/side/pull/7");
     assert_eq!(fx.forge.count("merge"), 0);
     assert_eq!(fx.run(work.id).await.state, RunState::Review);
     assert_eq!(fx.events("CI_GREEN").await.len(), 1);
@@ -516,7 +527,13 @@ async fn running_run_with_stale_pass_is_left_alone() {
         .set_checks(vec![cr(1, "build", "completed", Some("success"))]);
     fx.tick().await;
     assert_eq!(fx.forge.count("merge"), 0);
-    assert!(fx.store.list_review_items(None).await.unwrap().is_empty());
+    assert!(
+        fx.store
+            .list_review_items(Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(fx.run(work.id).await.state, RunState::Running);
 }
 
@@ -567,6 +584,18 @@ async fn forge_error_changes_nothing() {
     assert_eq!(run.checks, None);
     assert_eq!(fx.n_events().await, before);
     assert!(fx.sent().is_empty());
+}
+
+#[tokio::test]
+async fn only_a_typed_401_flags_a_stale_token() {
+    let fx = Fx::new().await;
+    fx.work().await;
+    fx.pr(&fx.head());
+    fx.forge.set_failing(true);
+    assert!(!fx.tick().await.auth_failed);
+    fx.forge.set_failing(false);
+    fx.forge.set_unauthorized(true);
+    assert!(fx.tick().await.auth_failed);
 }
 
 fn commit_lines(fx: &Fx, n: usize) {

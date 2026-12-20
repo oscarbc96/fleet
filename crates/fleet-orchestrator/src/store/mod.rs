@@ -135,16 +135,139 @@ pub struct RunRow {
     pub fail_kind: Option<String>,
 }
 
+macro_rules! str_enum {
+    ($name:ident { $($var:ident => $s:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        pub enum $name { $($var),+ }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $($name::$var => $s),+ }
+            }
+
+            pub fn parse(s: &str) -> Option<$name> {
+                match s { $($s => Some($name::$var),)+ _ => None }
+            }
+        }
+    };
+}
+
+str_enum!(ReviewKind { Pr => "pr", Ticket => "ticket", Decision => "decision", Doc => "doc" });
+str_enum!(ReviewState {
+    Pending => "pending",
+    Changes => "changes",
+    Fyi => "fyi",
+    Seen => "seen",
+    Reviewed => "reviewed",
+    Merged => "merged",
+    Closed => "closed",
+});
+
 /// One owner-queue row (`review_items`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReviewItem {
     pub id: i64,
     pub project: String,
-    pub run_id: RunId,
+    pub run_id: Option<RunId>,
+    pub ticket: String,
+    pub kind: ReviewKind,
+    pub url: String,
+    pub title: String,
+    pub note: String,
+    pub state: ReviewState,
+    pub review_note: String,
     pub reason: String,
-    pub text: String,
-    pub created_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewReviewItem {
+    pub project: String,
+    pub run_id: Option<RunId>,
+    pub ticket: String,
+    pub kind: ReviewKind,
+    pub url: String,
+    pub title: String,
+    pub note: String,
+    pub state: ReviewState,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReviewFilter {
+    pub project: Option<String>,
+    /// Empty matches every state.
+    pub states: Vec<ReviewState>,
+    pub url: Option<String>,
+    pub ticket: Option<String>,
+    pub run_id: Option<RunId>,
+}
+
+/// `None` keeps a column.
+#[derive(Debug, Clone, Default)]
+pub struct ReviewUpdate {
+    pub state: Option<ReviewState>,
+    pub note: Option<String>,
+    pub review_note: Option<String>,
+}
+
+/// One tracker ticket as last seen (`ticket_mirror`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirrorTicket {
+    pub project: String,
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub labels: Vec<String>,
+    pub url: String,
+    pub updated_at: Option<i64>,
+    pub synced_at: i64,
+    pub first_seen: i64,
+    pub new_issue_at: Option<i64>,
+    pub auto_fail_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirrorChange {
+    New,
+    Changed { old_state: String },
+    Same,
+}
+
+/// Per-project tracker sync bookkeeping (`tracker_sync`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SyncRow {
+    pub project: String,
+    pub cursor: Option<String>,
+    pub etag: Option<String>,
+    pub last_ok: Option<i64>,
+    pub last_err: Option<String>,
+    pub next_at: Option<i64>,
+    pub failures: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewOutbox {
+    pub project: String,
+    pub ticket: String,
+    pub op: String,
+    pub payload: String,
+    pub next_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutboxRow {
+    pub id: i64,
+    pub project: String,
+    pub ticket: String,
+    pub op: String,
+    pub payload: String,
+    pub attempts: u32,
+    pub next_at: i64,
     pub done_at: Option<i64>,
+    pub error: Option<String>,
 }
 
 /// Launch parameters a relaunch may change; `None` keeps the stored value.
@@ -351,14 +474,11 @@ pub trait Store: Send + Sync {
     async fn bump_ci_rerun(&self, id: RunId, sha: &str) -> Result<u32>;
     async fn set_merged_at(&self, id: RunId) -> Result<()>;
     /// Add an owner-queue row; returns its id.
-    async fn add_review_item(
-        &self,
-        project: &str,
-        run: RunId,
-        reason: &str,
-        text: &str,
-    ) -> Result<i64>;
-    async fn list_review_items(&self, project: Option<&str>) -> Result<Vec<ReviewItem>>;
+    async fn add_review_item(&self, item: NewReviewItem) -> Result<i64>;
+    /// Ordered by id.
+    async fn list_review_items(&self, f: ReviewFilter) -> Result<Vec<ReviewItem>>;
+    /// Applies the set fields and stamps `updated_at`.
+    async fn update_review_item(&self, id: i64, u: ReviewUpdate) -> Result<ReviewItem>;
     /// Store the verdict on the run itself (`runs.verdict`).
     async fn set_run_verdict(&self, id: RunId, verdict: Option<Verdict>) -> Result<()>;
     /// Overwrite the launch parameters of a run (relaunch overrides). `None` keeps the column.
@@ -378,6 +498,12 @@ pub trait Store: Send + Sync {
     async fn insert_outcome(&self, outcome: Outcome) -> Result<bool>;
     /// Outcome rows of a run, oldest first.
     async fn list_outcomes(&self, run: RunId) -> Result<Vec<Outcome>>;
+    /// Outcome rows of one project (every project for `None`), newest first, at most `limit`.
+    async fn list_outcomes_by_project(
+        &self,
+        project: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Outcome>>;
     /// Apply a worker op once per `uuid` (live or replayed).
     async fn apply_spool_once(&self, uuid: &str, op: SpoolOp) -> Result<ApplyResult> {
         self.apply_spool_at(uuid, op, None).await
@@ -394,6 +520,10 @@ pub trait Store: Send + Sync {
     async fn was_notified(&self, run: RunId, reason: &str) -> Result<bool>;
     /// True the first time `(run, reason)` is seen.
     async fn notify_once(&self, run: RunId, reason: &str) -> Result<bool>;
+    /// [`Store::notify_once`] for another delivery channel (`rex`, `ntfy`, ...).
+    async fn notify_once_on(&self, run: RunId, reason: &str, channel: &str) -> Result<bool>;
+    /// Notifications recorded on `channel` at or after `ts`.
+    async fn count_notified_since(&self, channel: &str, ts: i64) -> Result<u32>;
     /// Forget a `notify_once` slot, so the next alert for `(run, reason)` is delivered again.
     async fn clear_notified(&self, run: RunId, reason: &str) -> Result<()>;
     /// Set the program status shown for a run. All `None` clears it.
@@ -429,6 +559,40 @@ pub trait Store: Send + Sync {
     async fn insert_janitor_action(&self, a: JanitorAction) -> Result<i64>;
     /// Newest first.
     async fn list_janitor_actions(&self, limit: u32) -> Result<Vec<JanitorAction>>;
+    /// Insert or update by `(project, id)`. `first_seen`, `new_issue_at` and `auto_fail_at`
+    /// of an existing row are kept.
+    async fn upsert_mirror(&self, t: MirrorTicket) -> Result<MirrorChange>;
+    /// Ordered by `first_seen, id`; `state` filters when given.
+    async fn list_mirror(&self, project: &str, state: Option<&str>) -> Result<Vec<MirrorTicket>>;
+    async fn get_mirror(&self, project: &str, id: &str) -> Result<Option<MirrorTicket>>;
+    /// Stamp `new_issue_at`; true only when it was unset.
+    async fn mark_new_issue(&self, project: &str, id: &str, ts: i64) -> Result<bool>;
+    async fn set_auto_fail(&self, project: &str, id: &str, at: Option<i64>) -> Result<()>;
+    async fn get_sync(&self, project: &str) -> Result<Option<SyncRow>>;
+    async fn put_sync(&self, row: SyncRow) -> Result<()>;
+    /// Queue a tracker write; returns the outbox id.
+    async fn outbox_push(&self, o: NewOutbox) -> Result<i64>;
+    /// Open rows with `next_at <= now`, by id.
+    async fn outbox_due(&self, now: i64, limit: u32) -> Result<Vec<OutboxRow>>;
+    /// Lowest open outbox id of the ticket (per-ticket order).
+    async fn outbox_first_open(&self, project: &str, ticket: &str) -> Result<Option<i64>>;
+    /// Record a failed attempt and reschedule; returns the new attempt count.
+    async fn outbox_retry(&self, id: i64, error: &str, next_at: i64) -> Result<u32>;
+    /// Reschedule a row and record `error` without counting an attempt (a rate limit).
+    async fn outbox_defer(&self, id: i64, error: &str, next_at: i64) -> Result<()>;
+    /// Close the row (`error` set means it gave up).
+    async fn outbox_finish(&self, id: i64, now: i64, error: Option<&str>) -> Result<()>;
+    /// Close the open rows of one op kind for a ticket as superseded; returns how many.
+    async fn outbox_supersede(
+        &self,
+        project: &str,
+        ticket: &str,
+        op: &str,
+        now: i64,
+        note: &str,
+    ) -> Result<u32>;
+    /// Open rows, optionally of one project.
+    async fn outbox_depth(&self, project: Option<&str>) -> Result<u32>;
     /// Consistent copy via `VACUUM INTO`. Fails if `dest` already exists.
     async fn backup(&self, dest: &Path) -> Result<()>;
 }

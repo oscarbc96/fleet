@@ -20,6 +20,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v2.sql"),
     include_str!("schema_v3.sql"),
     include_str!("schema_v4.sql"),
+    include_str!("schema_v5.sql"),
 ];
 
 const RUN_COLS: &str = "id, project, ticket, kind, attempt, parent_run, state, exec, runtime, persona, model, effort, \
@@ -207,6 +208,38 @@ fn launch_row(r: &R) -> Result<LaunchRow> {
     })
 }
 
+const OUTCOME_SELECT: &str = "SELECT launch_id, run_id, ts, project, ticket, runtime, persona, model, effort, started, closed, \
+     duration_s, final_state, verdict, launches, messages, note, tokens FROM outcomes";
+
+fn outcome_from_row(r: &R) -> Result<Outcome> {
+    Ok(Outcome {
+        launch_id: r.s(0)?,
+        run_id: r.i(1)?,
+        ts: r.i(2)?,
+        project: r.s(3)?,
+        ticket: r.s(4)?,
+        runtime: r.os(5)?,
+        persona: r.os(6)?,
+        model: r.os(7)?,
+        effort: r.os(8)?,
+        started: r.i(9)?,
+        closed: r.i(10)?,
+        duration_s: r.i(11)?,
+        final_state: r.s(12)?,
+        verdict: r
+            .os(13)?
+            .map(|v| Verdict::parse(&v).ok_or_else(|| bad("verdict", &v)))
+            .transpose()?,
+        launches: r.i(14)?,
+        messages: r.i(15)?,
+        note: r.os(16)?,
+        tokens: r
+            .os(17)?
+            .map(|t| serde_json::from_str(&t).map_err(|e| Error::Db(e.to_string())))
+            .transpose()?,
+    })
+}
+
 async fn all(c: &Connection, sql: &str, params: Vec<Value>) -> Result<Vec<R>> {
     let mut rows = c.query(sql, ::turso::params_from_iter(params)).await?;
     let mut out = Vec::new();
@@ -222,6 +255,74 @@ async fn one(c: &Connection, sql: &str, params: Vec<Value>) -> Result<Option<R>>
 
 async fn exec(c: &Connection, sql: &str, params: Vec<Value>) -> Result<u64> {
     Ok(c.execute(sql, ::turso::params_from_iter(params)).await?)
+}
+
+const REVIEW_COLS: &str = "id, project, run_id, COALESCE(ticket, ''), COALESCE(kind, 'decision'), COALESCE(url, ''), \
+COALESCE(title, ''), COALESCE(note, text, ''), COALESCE(state, 'pending'), COALESCE(review_note, ''), \
+COALESCE(reason, ''), COALESCE(created_at, 0), COALESCE(updated_at, created_at, 0)";
+
+fn review_row(r: &R) -> Result<ReviewItem> {
+    let kind = r.s(4)?;
+    let state = r.s(8)?;
+    Ok(ReviewItem {
+        id: r.i(0)?,
+        project: r.os(1)?.unwrap_or_default(),
+        run_id: r.oi(2)?,
+        ticket: r.s(3)?,
+        kind: ReviewKind::parse(&kind).ok_or_else(|| bad("review kind", &kind))?,
+        url: r.s(5)?,
+        title: r.s(6)?,
+        note: r.s(7)?,
+        state: ReviewState::parse(&state).ok_or_else(|| bad("review state", &state))?,
+        review_note: r.s(9)?,
+        reason: r.s(10)?,
+        created_at: r.i(11)?,
+        updated_at: r.i(12)?,
+    })
+}
+
+const MIRROR_COLS: &str = "project, id, title, state, labels, url, updated_at, synced_at, first_seen, new_issue_at, auto_fail_at";
+
+fn mirror_row(r: &R) -> Result<MirrorTicket> {
+    let labels: Vec<String> = serde_json::from_str(&r.s(4)?)
+        .map_err(|e| Error::Db(format!("ticket_mirror labels: {e}")))?;
+    Ok(MirrorTicket {
+        project: r.s(0)?,
+        id: r.s(1)?,
+        title: r.s(2)?,
+        state: r.s(3)?,
+        labels,
+        url: r.s(5)?,
+        updated_at: r.oi(6)?,
+        synced_at: r.i(7)?,
+        first_seen: r.i(8)?,
+        new_issue_at: r.oi(9)?,
+        auto_fail_at: r.oi(10)?,
+    })
+}
+
+fn outbox_row(r: &R) -> Result<OutboxRow> {
+    Ok(OutboxRow {
+        id: r.i(0)?,
+        project: r.s(1)?,
+        ticket: r.s(2)?,
+        op: r.s(3)?,
+        payload: r.s(4)?,
+        attempts: u32::try_from(r.i(5)?).unwrap_or(0),
+        next_at: r.i(6)?,
+        done_at: r.oi(7)?,
+        error: r.os(8)?,
+    })
+}
+
+const OUTBOX_COLS: &str = "id, project, ticket, op, payload, attempts, next_at, done_at, error";
+
+fn opt_text(v: Option<String>) -> Value {
+    v.map_or(Value::Null, Value::Text)
+}
+
+fn opt_int(v: Option<i64>) -> Value {
+    v.map_or(Value::Null, Value::Integer)
 }
 
 async fn get_run_on(c: &Connection, id: RunId) -> Result<RunRow> {
@@ -1152,41 +1253,35 @@ impl Store for TursoStore {
         let c = self.lock().await?;
         all(
             &c,
-            "SELECT launch_id, run_id, ts, project, ticket, runtime, persona, model, effort, started, closed, \
-             duration_s, final_state, verdict, launches, messages, note, tokens \
-             FROM outcomes WHERE run_id=?1 ORDER BY ts ASC, launches ASC",
+            &format!("{OUTCOME_SELECT} WHERE run_id=?1 ORDER BY ts ASC, launches ASC"),
             vec![Value::Integer(run)],
         )
         .await?
         .iter()
-        .map(|r| {
-            Ok(Outcome {
-                launch_id: r.s(0)?,
-                run_id: r.i(1)?,
-                ts: r.i(2)?,
-                project: r.s(3)?,
-                ticket: r.s(4)?,
-                runtime: r.os(5)?,
-                persona: r.os(6)?,
-                model: r.os(7)?,
-                effort: r.os(8)?,
-                started: r.i(9)?,
-                closed: r.i(10)?,
-                duration_s: r.i(11)?,
-                final_state: r.s(12)?,
-                verdict: r
-                    .os(13)?
-                    .map(|v| Verdict::parse(&v).ok_or_else(|| bad("verdict", &v)))
-                    .transpose()?,
-                launches: r.i(14)?,
-                messages: r.i(15)?,
-                note: r.os(16)?,
-                tokens: r
-                    .os(17)?
-                    .map(|t| serde_json::from_str(&t).map_err(|e| Error::Db(e.to_string())))
-                    .transpose()?,
-            })
-        })
+        .map(outcome_from_row)
+        .collect()
+    }
+
+    async fn list_outcomes_by_project(
+        &self,
+        project: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Outcome>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            &format!(
+                "{OUTCOME_SELECT} WHERE (?1 IS NULL OR project=?1) \
+                 ORDER BY ts DESC, launches DESC LIMIT ?2"
+            ),
+            vec![
+                project.map_or(Value::Null, |p| Value::Text(p.into())),
+                Value::Integer(i64::from(limit)),
+            ],
+        )
+        .await?
+        .iter()
+        .map(outcome_from_row)
         .collect()
     }
 
@@ -1237,7 +1332,7 @@ impl Store for TursoStore {
         let c = self.lock().await?;
         Ok(one(
             &c,
-            "SELECT 1 FROM notified WHERE run_id=?1 AND reason=?2",
+            "SELECT 1 FROM notified WHERE run_id=?1 AND reason=?2 AND channel='rex'",
             vec![Value::Integer(run), Value::Text(reason.into())],
         )
         .await?
@@ -1245,13 +1340,21 @@ impl Store for TursoStore {
     }
 
     async fn notify_once(&self, run: RunId, reason: &str) -> Result<bool> {
+        self.notify_once_on(run, reason, "rex").await
+    }
+
+    async fn notify_once_on(&self, run: RunId, reason: &str, channel: &str) -> Result<bool> {
         let c = self.begin().await?;
         let now = self.now();
         let r = async {
-            let key = vec![Value::Integer(run), Value::Text(reason.into())];
+            let key = vec![
+                Value::Integer(run),
+                Value::Text(reason.into()),
+                Value::Text(channel.into()),
+            ];
             if one(
                 &c,
-                "SELECT 1 FROM notified WHERE run_id=?1 AND reason=?2",
+                "SELECT 1 FROM notified WHERE run_id=?1 AND reason=?2 AND channel=?3",
                 key,
             )
             .await?
@@ -1261,10 +1364,11 @@ impl Store for TursoStore {
             }
             exec(
                 &c,
-                "INSERT INTO notified(run_id, reason, ts) VALUES (?1,?2,?3)",
+                "INSERT INTO notified(run_id, reason, channel, ts) VALUES (?1,?2,?3,?4)",
                 vec![
                     Value::Integer(run),
                     Value::Text(reason.into()),
+                    Value::Text(channel.into()),
                     Value::Integer(now),
                 ],
             )
@@ -1275,11 +1379,26 @@ impl Store for TursoStore {
         finish(&c, r).await
     }
 
+    async fn count_notified_since(&self, channel: &str, ts: i64) -> Result<u32> {
+        let c = self.lock().await?;
+        let n = match one(
+            &c,
+            "SELECT COUNT(*) FROM notified WHERE channel=?1 AND ts>=?2",
+            vec![Value::Text(channel.into()), Value::Integer(ts)],
+        )
+        .await?
+        {
+            Some(r) => r.i(0)?,
+            None => 0,
+        };
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
     async fn clear_notified(&self, run: RunId, reason: &str) -> Result<()> {
         let c = self.begin().await?;
         let r = exec(
             &c,
-            "DELETE FROM notified WHERE run_id=?1 AND reason=?2",
+            "DELETE FROM notified WHERE run_id=?1 AND reason=?2 AND channel IN ('rex','ntfy')",
             vec![Value::Integer(run), Value::Text(reason.into())],
         )
         .await
@@ -1518,60 +1637,107 @@ impl Store for TursoStore {
         finish(&c, r).await
     }
 
-    async fn add_review_item(
-        &self,
-        project: &str,
-        run: RunId,
-        reason: &str,
-        text: &str,
-    ) -> Result<i64> {
+    async fn add_review_item(&self, item: NewReviewItem) -> Result<i64> {
         let c = self.begin().await?;
         let now = self.now();
         let r = async {
             exec(
                 &c,
-                "INSERT INTO review_items(project, run_id, reason, text, created_at) VALUES (?1,?2,?3,?4,?5)",
+                "INSERT INTO review_items(project, run_id, reason, text, created_at, ticket, kind, url, title, \
+                 note, state, review_note, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'',?5)",
                 vec![
-                    Value::Text(project.into()),
-                    Value::Integer(run),
-                    Value::Text(reason.into()),
-                    Value::Text(text.into()),
+                    Value::Text(item.project),
+                    item.run_id.map_or(Value::Null, Value::Integer),
+                    Value::Text(item.reason),
+                    Value::Text(item.note.clone()),
                     Value::Integer(now),
+                    Value::Text(item.ticket),
+                    Value::Text(item.kind.as_str().into()),
+                    Value::Text(item.url),
+                    Value::Text(item.title),
+                    Value::Text(item.note),
+                    Value::Text(item.state.as_str().into()),
                 ],
             )
             .await?;
-            let row = one(&c, "SELECT MAX(id) FROM review_items", vec![]).await?;
-            row.map_or(Ok(0), |r| r.i(0))
+            Ok(c.last_insert_rowid())
         }
         .await;
         finish(&c, r).await
     }
 
-    async fn list_review_items(&self, project: Option<&str>) -> Result<Vec<ReviewItem>> {
+    async fn list_review_items(&self, f: ReviewFilter) -> Result<Vec<ReviewItem>> {
         let c = self.lock().await?;
-        let rows = all(
-            &c,
-            "SELECT id, project, run_id, reason, text, created_at, done_at FROM review_items \
-             ORDER BY id",
-            vec![],
-        )
-        .await?;
-        let mut out = Vec::new();
-        for r in rows {
-            let item = ReviewItem {
-                id: r.i(0)?,
-                project: r.s(1)?,
-                run_id: r.i(2)?,
-                reason: r.s(3)?,
-                text: r.s(4)?,
-                created_at: r.oi(5)?,
-                done_at: r.oi(6)?,
-            };
-            if project.is_none_or(|p| p == item.project) {
-                out.push(item);
-            }
+        let mut sql = format!("SELECT {REVIEW_COLS} FROM review_items WHERE 1=1");
+        let mut params = Vec::new();
+        let arg = |params: &mut Vec<Value>, v: Value| {
+            params.push(v);
+            params.len()
+        };
+        if let Some(p) = f.project {
+            let n = arg(&mut params, Value::Text(p));
+            sql.push_str(&format!(" AND project=?{n}"));
         }
-        Ok(out)
+        if let Some(u) = f.url {
+            let n = arg(&mut params, Value::Text(u));
+            sql.push_str(&format!(" AND url=?{n}"));
+        }
+        if let Some(t) = f.ticket {
+            let n = arg(&mut params, Value::Text(t));
+            sql.push_str(&format!(" AND ticket=?{n}"));
+        }
+        if let Some(r) = f.run_id {
+            let n = arg(&mut params, Value::Integer(r));
+            sql.push_str(&format!(" AND run_id=?{n}"));
+        }
+        if !f.states.is_empty() {
+            let marks: Vec<String> = f
+                .states
+                .iter()
+                .map(|st| format!("?{}", arg(&mut params, Value::Text(st.as_str().into()))))
+                .collect();
+            sql.push_str(&format!(" AND state IN ({})", marks.join(",")));
+        }
+        sql.push_str(" ORDER BY id");
+        all(&c, &sql, params)
+            .await?
+            .iter()
+            .map(review_row)
+            .collect()
+    }
+
+    async fn update_review_item(&self, id: i64, u: ReviewUpdate) -> Result<ReviewItem> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = async {
+            let n = exec(
+                &c,
+                "UPDATE review_items SET state=COALESCE(?1, state), note=COALESCE(?2, note), \
+                 review_note=COALESCE(?3, review_note), updated_at=?4 WHERE id=?5",
+                vec![
+                    u.state
+                        .map_or(Value::Null, |s| Value::Text(s.as_str().into())),
+                    u.note.map_or(Value::Null, Value::Text),
+                    u.review_note.map_or(Value::Null, Value::Text),
+                    Value::Integer(now),
+                    Value::Integer(id),
+                ],
+            )
+            .await?;
+            if n == 0 {
+                return Err(Error::NotFound(format!("review item {id}")));
+            }
+            let row = one(
+                &c,
+                &format!("SELECT {REVIEW_COLS} FROM review_items WHERE id=?1"),
+                vec![Value::Integer(id)],
+            )
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("review item {id}")))?;
+            review_row(&row)
+        }
+        .await;
+        finish(&c, r).await
     }
 
     async fn set_run_verdict(&self, id: RunId, verdict: Option<Verdict>) -> Result<()> {
@@ -1789,6 +1955,325 @@ impl Store for TursoStore {
             })
         })
         .collect()
+    }
+
+    async fn upsert_mirror(&self, t: MirrorTicket) -> Result<MirrorChange> {
+        let c = self.begin().await?;
+        let r = async {
+            let old = one(
+                &c,
+                "SELECT state FROM ticket_mirror WHERE project=?1 AND id=?2",
+                vec![Value::Text(t.project.clone()), Value::Text(t.id.clone())],
+            )
+            .await?;
+            let labels = serde_json::to_string(&t.labels)
+                .map_err(|e| Error::Db(format!("ticket_mirror labels: {e}")))?;
+            let Some(old) = old else {
+                exec(
+                    &c,
+                    "INSERT INTO ticket_mirror(project, id, title, state, labels, url, updated_at, synced_at, \
+                     first_seen, new_issue_at, auto_fail_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,NULL,NULL)",
+                    vec![
+                        Value::Text(t.project),
+                        Value::Text(t.id),
+                        Value::Text(t.title),
+                        Value::Text(t.state),
+                        Value::Text(labels),
+                        Value::Text(t.url),
+                        opt_int(t.updated_at),
+                        Value::Integer(t.synced_at),
+                    ],
+                )
+                .await?;
+                return Ok(MirrorChange::New);
+            };
+            let old_state = old.s(0)?;
+            exec(
+                &c,
+                "UPDATE ticket_mirror SET title=?3, state=?4, labels=?5, url=?6, updated_at=?7, synced_at=?8 \
+                 WHERE project=?1 AND id=?2",
+                vec![
+                    Value::Text(t.project),
+                    Value::Text(t.id),
+                    Value::Text(t.title),
+                    Value::Text(t.state.clone()),
+                    Value::Text(labels),
+                    Value::Text(t.url),
+                    opt_int(t.updated_at),
+                    Value::Integer(t.synced_at),
+                ],
+            )
+            .await?;
+            Ok(if old_state == t.state {
+                MirrorChange::Same
+            } else {
+                MirrorChange::Changed { old_state }
+            })
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn list_mirror(&self, project: &str, state: Option<&str>) -> Result<Vec<MirrorTicket>> {
+        let c = self.lock().await?;
+        let mut params = vec![Value::Text(project.into())];
+        let mut sql = format!("SELECT {MIRROR_COLS} FROM ticket_mirror WHERE project=?1");
+        if let Some(st) = state {
+            params.push(Value::Text(st.into()));
+            sql.push_str(" AND state=?2");
+        }
+        sql.push_str(" ORDER BY first_seen, id");
+        all(&c, &sql, params)
+            .await?
+            .iter()
+            .map(mirror_row)
+            .collect()
+    }
+
+    async fn get_mirror(&self, project: &str, id: &str) -> Result<Option<MirrorTicket>> {
+        let c = self.lock().await?;
+        one(
+            &c,
+            &format!("SELECT {MIRROR_COLS} FROM ticket_mirror WHERE project=?1 AND id=?2"),
+            vec![Value::Text(project.into()), Value::Text(id.into())],
+        )
+        .await?
+        .map(|r| mirror_row(&r))
+        .transpose()
+    }
+
+    async fn mark_new_issue(&self, project: &str, id: &str, ts: i64) -> Result<bool> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "UPDATE ticket_mirror SET new_issue_at=?3 WHERE project=?1 AND id=?2 AND new_issue_at IS NULL",
+            vec![
+                Value::Text(project.into()),
+                Value::Text(id.into()),
+                Value::Integer(ts),
+            ],
+        )
+        .await
+        .map(|n| n > 0);
+        finish(&c, r).await
+    }
+
+    async fn set_auto_fail(&self, project: &str, id: &str, at: Option<i64>) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "UPDATE ticket_mirror SET auto_fail_at=?3 WHERE project=?1 AND id=?2",
+            vec![
+                Value::Text(project.into()),
+                Value::Text(id.into()),
+                opt_int(at),
+            ],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
+    async fn get_sync(&self, project: &str) -> Result<Option<SyncRow>> {
+        let c = self.lock().await?;
+        one(
+            &c,
+            "SELECT project, cursor, etag, last_ok, last_err, next_at, failures FROM tracker_sync WHERE project=?1",
+            vec![Value::Text(project.into())],
+        )
+        .await?
+        .map(|r| {
+            Ok(SyncRow {
+                project: r.s(0)?,
+                cursor: r.os(1)?,
+                etag: r.os(2)?,
+                last_ok: r.oi(3)?,
+                last_err: r.os(4)?,
+                next_at: r.oi(5)?,
+                failures: u32::try_from(r.i(6)?).unwrap_or(0),
+            })
+        })
+        .transpose()
+    }
+
+    async fn put_sync(&self, row: SyncRow) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "INSERT INTO tracker_sync(project, cursor, etag, last_ok, last_err, next_at, failures) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(project) DO UPDATE SET cursor=excluded.cursor, \
+             etag=excluded.etag, last_ok=excluded.last_ok, last_err=excluded.last_err, \
+             next_at=excluded.next_at, failures=excluded.failures",
+            vec![
+                Value::Text(row.project),
+                opt_text(row.cursor),
+                opt_text(row.etag),
+                opt_int(row.last_ok),
+                opt_text(row.last_err),
+                opt_int(row.next_at),
+                Value::Integer(i64::from(row.failures)),
+            ],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
+    async fn outbox_push(&self, o: NewOutbox) -> Result<i64> {
+        let c = self.begin().await?;
+        let r = async {
+            exec(
+                &c,
+                "INSERT INTO tracker_outbox(project, ticket, op, payload, next_at) VALUES (?1,?2,?3,?4,?5)",
+                vec![
+                    Value::Text(o.project),
+                    Value::Text(o.ticket),
+                    Value::Text(o.op),
+                    Value::Text(o.payload),
+                    Value::Integer(o.next_at),
+                ],
+            )
+            .await?;
+            Ok(c.last_insert_rowid())
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn outbox_due(&self, now: i64, limit: u32) -> Result<Vec<OutboxRow>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            &format!(
+                "SELECT {OUTBOX_COLS} FROM tracker_outbox WHERE done_at IS NULL AND next_at<=?1 \
+                 ORDER BY id LIMIT ?2"
+            ),
+            vec![Value::Integer(now), Value::Integer(i64::from(limit))],
+        )
+        .await?
+        .iter()
+        .map(outbox_row)
+        .collect()
+    }
+
+    async fn outbox_first_open(&self, project: &str, ticket: &str) -> Result<Option<i64>> {
+        let c = self.lock().await?;
+        one(
+            &c,
+            "SELECT MIN(id) FROM tracker_outbox WHERE project=?1 AND ticket=?2 AND done_at IS NULL",
+            vec![Value::Text(project.into()), Value::Text(ticket.into())],
+        )
+        .await?
+        .map_or(Ok(None), |r| r.oi(0))
+    }
+
+    async fn outbox_retry(&self, id: i64, error: &str, next_at: i64) -> Result<u32> {
+        let c = self.begin().await?;
+        let r = async {
+            let n = exec(
+                &c,
+                "UPDATE tracker_outbox SET attempts=attempts+1, error=?2, next_at=?3 WHERE id=?1",
+                vec![
+                    Value::Integer(id),
+                    Value::Text(error.into()),
+                    Value::Integer(next_at),
+                ],
+            )
+            .await?;
+            if n == 0 {
+                return Err(Error::NotFound(format!("outbox row {id}")));
+            }
+            let row = one(
+                &c,
+                "SELECT attempts FROM tracker_outbox WHERE id=?1",
+                vec![Value::Integer(id)],
+            )
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("outbox row {id}")))?;
+            Ok(u32::try_from(row.i(0)?).unwrap_or(0))
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn outbox_defer(&self, id: i64, error: &str, next_at: i64) -> Result<()> {
+        let c = self.begin().await?;
+        let r = async {
+            let n = exec(
+                &c,
+                "UPDATE tracker_outbox SET error=?2, next_at=?3 WHERE id=?1 AND done_at IS NULL",
+                vec![
+                    Value::Integer(id),
+                    Value::Text(error.into()),
+                    Value::Integer(next_at),
+                ],
+            )
+            .await?;
+            if n == 0 {
+                return Err(Error::NotFound(format!("outbox row {id}")));
+            }
+            Ok(())
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn outbox_finish(&self, id: i64, now: i64, error: Option<&str>) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "UPDATE tracker_outbox SET done_at=?2, error=?3 WHERE id=?1",
+            vec![
+                Value::Integer(id),
+                Value::Integer(now),
+                opt_text(error.map(str::to_owned)),
+            ],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
+    async fn outbox_supersede(
+        &self,
+        project: &str,
+        ticket: &str,
+        op: &str,
+        now: i64,
+        note: &str,
+    ) -> Result<u32> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "UPDATE tracker_outbox SET done_at=?4, error=?5 \
+             WHERE project=?1 AND ticket=?2 AND op=?3 AND done_at IS NULL",
+            vec![
+                Value::Text(project.into()),
+                Value::Text(ticket.into()),
+                Value::Text(op.into()),
+                Value::Integer(now),
+                Value::Text(note.into()),
+            ],
+        )
+        .await
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        finish(&c, r).await
+    }
+
+    async fn outbox_depth(&self, project: Option<&str>) -> Result<u32> {
+        let c = self.lock().await?;
+        let (sql, params) = match project {
+            Some(p) => (
+                "SELECT COUNT(*) FROM tracker_outbox WHERE done_at IS NULL AND project=?1",
+                vec![Value::Text(p.into())],
+            ),
+            None => (
+                "SELECT COUNT(*) FROM tracker_outbox WHERE done_at IS NULL",
+                vec![],
+            ),
+        };
+        let n = one(&c, sql, params).await?.map_or(Ok(0), |r| r.i(0))?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
     }
 
     async fn backup(&self, dest: &Path) -> Result<()> {

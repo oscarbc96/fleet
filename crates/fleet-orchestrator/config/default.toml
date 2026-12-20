@@ -43,6 +43,10 @@ backend = "rex"
 [tracker]
 backend = "local"
 dir = ".fleet/tickets"
+prefix = "T"
+ready_label = "fleet"
+poll = "2m"
+write_retries = 5
 
 [checks]
 enabled = true
@@ -94,3 +98,24 @@ roots = []
 extra_paths = []
 keep_run_logs = "30d"
 mise_prune = "weekly"
+
+[auto_start]
+enabled = false
+max = 2
+every = "5m"
+retry_after = "1h"
+
+[auto_manage]
+enabled = false
+after = "10m"
+command = ["claude", "-n", "{project} manager"]
+
+[ntfy]
+enabled = false
+server = "https://ntfy.sh"
+topic = ""
+token = ""
+when = "always"
+away_after = "15m"
+events = ["NEEDS_OWNER", "BLOCKED", "review"]
+max_per_hour = 20

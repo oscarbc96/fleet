@@ -3,16 +3,20 @@ use std::path::{Path, PathBuf};
 
 use fleet_orchestrator::capacity::Capacity;
 use fleet_orchestrator::dash::{
-    Alerts, Model, OscRecord, Row, focus_selected, osc7501, record_for_row, render,
+    Alerts, Handled, Model, OscRecord, ReviewCall, ReviewInput, Row, SelKey, focus_selected,
+    handle_line, handle_review_key, osc7501, record_for_row, render,
 };
 use fleet_orchestrator::paths::RunKind;
+use fleet_orchestrator::protocol::ReviewItemView;
 use fleet_orchestrator::protocol::RunView;
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::state::RunState;
 use fleet_orchestrator::store::EventRow;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::KeyCode;
 use serde_json::json;
+use std::cell::RefCell;
 
 fn row(ticket: &str, state: &str, since: i64, text: &str) -> Row {
     let mut r = Row::new("demo", ticket);
@@ -45,6 +49,7 @@ fn sample() -> Model {
         notice: None,
         auto_review: false,
         hosts: Vec::new(),
+        fyi: 0,
     }
 }
 
@@ -838,4 +843,627 @@ fn textless_state_changed_then_blocked_leaves_one_row() {
     ));
     assert_eq!(m.needs_you.len(), 1);
     assert_eq!(m.needs_you[0].text, "which region?");
+}
+
+fn item(id: i64, ticket: &str, state: &str, created: i64) -> ReviewItemView {
+    ReviewItemView {
+        id,
+        project: "demo".into(),
+        ticket: ticket.into(),
+        kind: "pr".into(),
+        url: format!("https://example.test/pr/{id}"),
+        title: format!("title {id}"),
+        note: String::new(),
+        state: state.into(),
+        review_note: String::new(),
+        reason: String::new(),
+        created_at: created,
+        updated_at: created,
+    }
+}
+
+fn key(
+    m: &Model,
+    sel: usize,
+    c: KeyCode,
+    input: &mut ReviewInput,
+    opened: &RefCell<Vec<String>>,
+) -> Handled {
+    handle_review_key(m, sel, c, input, &|u| {
+        opened.borrow_mut().push(u.into());
+        true
+    })
+}
+
+fn set(op: &'static str, r: Option<&str>, n: Option<&str>) -> Handled {
+    Handled::Set(ReviewCall {
+        op,
+        reference: r.map(Into::into),
+        note: n.map(Into::into),
+    })
+}
+
+fn review_model() -> Model {
+    let mut m = sample();
+    m.set_review(&[
+        item(7, "T-9", "pending", 800),
+        item(8, "T-10", "changes", 950),
+        item(9, "T-11", "fyi", 700),
+    ]);
+    m
+}
+
+#[test]
+fn pending_items_in_needs_you() {
+    let s = draw(&review_model(), 0);
+    assert!(s.contains("NEEDS YOU (3)"), "{s}");
+    assert!(s.contains("#7 T-9 pr title 7"), "{s}");
+    assert!(s.contains("#8 T-10 pr title 8"), "{s}");
+    assert!(!s.contains("T-11"), "{s}");
+    // sorted by age with the run row: #7 (800) before T-1 (900) before #8 (950)
+    let (a, b, c) = (
+        s.find("#7").unwrap(),
+        s.find("T-1 ").unwrap(),
+        s.find("#8").unwrap(),
+    );
+    assert!(a < b && b < c, "{s}");
+    assert!(s.contains("3m"), "{s}");
+}
+
+#[test]
+fn fyi_count_line() {
+    let s = draw(&review_model(), 0);
+    let lines: Vec<&str> = s.lines().collect();
+    assert!(lines[0].contains("NEEDS YOU"), "{s}");
+    assert!(lines[1].contains("FYI 1"), "{s}");
+    assert!(!draw(&sample(), 0).contains("FYI"));
+}
+
+#[test]
+fn d_marks_done() {
+    let m = review_model();
+    let (opened, mut input) = (RefCell::default(), ReviewInput::default());
+    // slot 0 is the FYI line, 1 is #7
+    assert_eq!(
+        key(&m, 1, KeyCode::Char('d'), &mut input, &opened),
+        set("done", Some("#7"), None)
+    );
+    // a run row is not ours
+    assert_eq!(
+        key(&m, 2, KeyCode::Char('d'), &mut input, &opened),
+        Handled::No
+    );
+}
+
+#[test]
+fn c_prompts_and_sends_note() {
+    let m = review_model();
+    let (opened, mut input) = (RefCell::default(), ReviewInput::default());
+    key(&m, 1, KeyCode::Char('c'), &mut input, &opened);
+    assert!(input.prompt.is_some());
+    // empty note: the prompt stays open
+    assert_eq!(
+        key(&m, 1, KeyCode::Enter, &mut input, &opened),
+        Handled::Yes
+    );
+    assert!(input.prompt.is_some());
+    // while prompting, `d` is text, not done
+    for c in "fix d".chars() {
+        assert_eq!(
+            key(&m, 1, KeyCode::Char(c), &mut input, &opened),
+            Handled::Yes
+        );
+    }
+    assert_eq!(
+        key(&m, 1, KeyCode::Enter, &mut input, &opened),
+        set("changes", Some("#7"), Some("fix d"))
+    );
+    assert!(input.prompt.is_none());
+}
+
+#[test]
+fn esc_cancels_prompt() {
+    let m = review_model();
+    let (opened, mut input) = (RefCell::default(), ReviewInput::default());
+    key(&m, 1, KeyCode::Char('c'), &mut input, &opened);
+    key(&m, 1, KeyCode::Char('x'), &mut input, &opened);
+    assert_eq!(key(&m, 1, KeyCode::Esc, &mut input, &opened), Handled::Yes);
+    assert!(input.prompt.is_none());
+}
+
+#[test]
+fn o_opens_url() {
+    let m = review_model();
+    let (opened, mut input) = (RefCell::default(), ReviewInput::default());
+    key(&m, 1, KeyCode::Char('o'), &mut input, &opened);
+    assert_eq!(opened.borrow().as_slice(), ["https://example.test/pr/7"]);
+}
+
+#[test]
+fn shift_s_on_fyi_line_seen_all() {
+    let m = review_model();
+    let (opened, mut input) = (RefCell::default(), ReviewInput::default());
+    assert_eq!(
+        key(&m, 0, KeyCode::Char('S'), &mut input, &opened),
+        set("seen_all", None, None)
+    );
+    assert_eq!(
+        key(&m, 1, KeyCode::Char('S'), &mut input, &opened),
+        set("seen", Some("#7"), None)
+    );
+}
+
+#[test]
+fn review_events_schedule_a_resync_and_close_clears() {
+    for kind in ["review_added", "review_changed"] {
+        let mut m = sample();
+        let mut a = Alerts::new(Vec::new());
+        m.set_review(&[item(7, "T-9", "pending", 800)]);
+        a.sync(&m).unwrap();
+        let mut e = ev(kind, "T-9", 1000, json!({"detail": "x"}));
+        e.ticket = None;
+        e.judgment = false;
+        let line = json!({"jsonrpc":"2.0","method":"event","params":e}).to_string();
+        assert!(handle_line(&line, &mut m, &mut a, None), "{kind}");
+        // the resync finds the item closed from outside
+        m.set_review(&[]);
+        a.sync(&m).unwrap();
+        let out = String::from_utf8(a.into_inner()).unwrap();
+        assert_eq!(
+            out.matches("state=clear:id=fleet/review-7").count(),
+            1,
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn selection_follows_identity_when_fyi_line_appears() {
+    let mut m = sample();
+    m.set_review(&[item(7, "T-9", "pending", 800)]);
+    let key = m.sel_key(0).unwrap();
+    assert_eq!(key, SelKey::Review(7));
+    m.set_review(&[item(7, "T-9", "pending", 800), item(9, "T-11", "fyi", 700)]);
+    assert_eq!(m.index_of(&key), Some(1));
+    m.set_review(&[]);
+    assert_eq!(m.index_of(&key), None);
+}
+
+#[test]
+fn osc_done_then_clear_once() {
+    let mut m = sample();
+    let mut a = Alerts::new(Vec::new());
+    m.set_review(&[item(7, "T-9", "pending", 800)]);
+    a.sync(&m).unwrap();
+    a.sync(&m).unwrap();
+    m.set_review(&[item(7, "T-9", "done", 800)]);
+    a.sync(&m).unwrap();
+    a.sync(&m).unwrap();
+    let out = String::from_utf8(a.into_inner()).unwrap();
+    let done = "\x1b]7501;state=done:id=fleet/review-7:app=fleet";
+    assert_eq!(out.matches(done).count(), 1, "{out:?}");
+    let clear = "\x1b]7501;state=clear:id=fleet/review-7:app=fleet";
+    assert_eq!(out.matches(clear).count(), 1, "{out:?}");
+    assert!(out.find(done) < out.find(clear));
+}
+
+// ---- Task 21: palette, say, relaunch, close, filter, outcomes ----
+
+use fleet_orchestrator::dash::{
+    Keyed, RunCall, Ui, call_footer, handle_key, outcome_stats, palette_items, render_outcomes,
+    render_ui,
+};
+use fleet_orchestrator::protocol::{OutcomeView, RunRef};
+use fleet_orchestrator::store::Verdict;
+
+/// A model whose rows carry run ids, so run keys apply: T-1 blocked (sel 0), T-2, T-3.
+fn run_model() -> Model {
+    let mut m = sample();
+    for (i, r) in m
+        .needs_you
+        .iter_mut()
+        .chain(m.running.iter_mut())
+        .chain(m.queue.iter_mut())
+        .enumerate()
+    {
+        r.run_id = i as i64 + 1;
+    }
+    m
+}
+
+fn run_ref_of(ticket: &str) -> RunRef {
+    RunRef {
+        project: "demo".into(),
+        ticket: ticket.into(),
+        kind: RunKind::Work,
+    }
+}
+
+fn press(m: &Model, sel: usize, code: KeyCode, ui: &mut Ui, ri: &mut ReviewInput) -> Keyed {
+    handle_key(m, sel, code, ui, ri, &|_| true)
+}
+
+fn type_str(m: &Model, sel: usize, s: &str, ui: &mut Ui, ri: &mut ReviewInput) {
+    for c in s.chars() {
+        assert_eq!(press(m, sel, KeyCode::Char(c), ui, ri), Keyed::Yes, "{c}");
+    }
+}
+
+#[test]
+fn palette_lists_run_actions() {
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    assert_eq!(
+        press(&m, 0, KeyCode::Char(':'), &mut ui, &mut ri),
+        Keyed::Yes
+    );
+    assert!(ui.palette.is_some());
+    let ids: Vec<_> = palette_items(&m, 0, "").iter().map(|a| a.id).collect();
+    for want in ["focus", "peek", "say", "relaunch", "close"] {
+        assert!(ids.contains(&want), "{ids:?}");
+    }
+    assert!(!ids.contains(&"review-done"), "{ids:?}");
+    // actions that need no row do nothing here and are not listed
+    assert!(
+        !ids.contains(&"dashboard") && !ids.contains(&"needs-you"),
+        "{ids:?}"
+    );
+    let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    t.draw(|f| render_ui(f, &m, 0, &ui)).unwrap();
+    let s: String = t
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(s.contains("close with verdict"), "{s}");
+    // ctrl+p opens it too, esc closes
+    press(&m, 0, KeyCode::Esc, &mut ui, &mut ri);
+    assert!(ui.palette.is_none());
+    press(&m, 0, fleet_orchestrator::dash::CTRL_P, &mut ui, &mut ri);
+    assert!(ui.palette.is_some());
+}
+
+#[test]
+fn palette_filter_narrows() {
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    press(&m, 0, KeyCode::Char(':'), &mut ui, &mut ri);
+    type_str(&m, 0, "rel", &mut ui, &mut ri);
+    let ids: Vec<_> = palette_items(&m, 0, &ui.palette.as_ref().unwrap().filter)
+        .iter()
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(ids, ["relaunch"]);
+    // enter runs it: the y/n confirm opens
+    assert_eq!(press(&m, 0, KeyCode::Enter, &mut ui, &mut ri), Keyed::Yes);
+    assert!(ui.palette.is_none());
+    assert_eq!(ui.confirm, Some((run_ref_of("T-1"), true)));
+}
+
+#[test]
+fn palette_runs_peek() {
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    press(&m, 0, KeyCode::Char(':'), &mut ui, &mut ri);
+    type_str(&m, 0, "peek", &mut ui, &mut ri);
+    assert_eq!(
+        press(&m, 0, KeyCode::Enter, &mut ui, &mut ri),
+        Keyed::Run(RunCall::Peek)
+    );
+    // a review row gets the review actions, not the run ones
+    let mut r = run_model();
+    r.set_review(&[item(7, "T-9", "pending", 800)]);
+    let ids: Vec<_> = palette_items(&r, 0, "").iter().map(|a| a.id).collect();
+    assert!(
+        ids.contains(&"review-done") && !ids.contains(&"peek"),
+        "{ids:?}"
+    );
+    press(&r, 0, KeyCode::Char(':'), &mut ui, &mut ri);
+    type_str(&r, 0, "review: done", &mut ui, &mut ri);
+    match press(&r, 0, KeyCode::Enter, &mut ui, &mut ri) {
+        Keyed::Review(c) => assert_eq!((c.op, c.reference.as_deref()), ("done", Some("#7"))),
+        k => panic!("{k:?}"),
+    }
+}
+
+#[test]
+fn s_prompts_and_says() {
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    assert_eq!(
+        press(&m, 1, KeyCode::Char('s'), &mut ui, &mut ri),
+        Keyed::Yes
+    );
+    // an empty message keeps the prompt open
+    assert_eq!(press(&m, 1, KeyCode::Enter, &mut ui, &mut ri), Keyed::Yes);
+    assert!(ui.say.is_some());
+    // while prompting, keys are text, not commands
+    type_str(&m, 1, "go on x", &mut ui, &mut ri);
+    assert_eq!(
+        press(&m, 1, KeyCode::Enter, &mut ui, &mut ri),
+        Keyed::Run(RunCall::Say {
+            run: run_ref_of("T-2"),
+            text: "go on x".into()
+        })
+    );
+    assert!(ui.say.is_none());
+    // esc cancels
+    press(&m, 1, KeyCode::Char('s'), &mut ui, &mut ri);
+    assert_eq!(press(&m, 1, KeyCode::Esc, &mut ui, &mut ri), Keyed::Yes);
+    assert!(ui.say.is_none());
+    // no run under the selection: not ours
+    let mut r = run_model();
+    r.set_review(&[item(7, "T-9", "pending", 800)]);
+    assert_eq!(
+        press(&r, 0, KeyCode::Char('s'), &mut ui, &mut ri),
+        Keyed::No
+    );
+}
+
+#[test]
+fn r_confirms_relaunch() {
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    press(&m, 1, KeyCode::Char('r'), &mut ui, &mut ri);
+    assert_eq!(
+        press(&m, 1, KeyCode::Char('y'), &mut ui, &mut ri),
+        Keyed::Run(RunCall::Relaunch {
+            run: run_ref_of("T-2"),
+            replace: true
+        })
+    );
+    // n cancels, nothing sent
+    press(&m, 1, KeyCode::Char('r'), &mut ui, &mut ri);
+    assert_eq!(
+        press(&m, 1, KeyCode::Char('n'), &mut ui, &mut ri),
+        Keyed::Yes
+    );
+    assert!(ui.confirm.is_none());
+}
+
+#[test]
+fn x_picks_verdict_and_closes() {
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    press(&m, 2, KeyCode::Char('x'), &mut ui, &mut ri);
+    assert_eq!(
+        press(&m, 2, KeyCode::Char('f'), &mut ui, &mut ri),
+        Keyed::Run(RunCall::Close {
+            run: run_ref_of("T-3"),
+            verdict: Verdict::Fail
+        })
+    );
+    // arrows then enter
+    press(&m, 2, KeyCode::Char('x'), &mut ui, &mut ri);
+    press(&m, 2, KeyCode::Down, &mut ui, &mut ri);
+    press(&m, 2, KeyCode::Down, &mut ui, &mut ri);
+    assert_eq!(
+        press(&m, 2, KeyCode::Enter, &mut ui, &mut ri),
+        Keyed::Run(RunCall::Close {
+            run: run_ref_of("T-3"),
+            verdict: Verdict::Abandoned
+        })
+    );
+    // esc closes the picker without a call
+    press(&m, 2, KeyCode::Char('x'), &mut ui, &mut ri);
+    assert_eq!(press(&m, 2, KeyCode::Esc, &mut ui, &mut ri), Keyed::Yes);
+    assert!(ui.verdict.is_none());
+}
+
+#[test]
+fn slash_filters_rows() {
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    press(&m, 0, KeyCode::Char('/'), &mut ui, &mut ri);
+    type_str(&m, 0, "t-3", &mut ui, &mut ri);
+    press(&m, 0, KeyCode::Enter, &mut ui, &mut ri);
+    assert!(!ui.filtering);
+    let v = m.filtered(&ui.filter);
+    let s = draw(&v, 0);
+    assert!(
+        s.contains("T-3") && !s.contains("T-2") && !s.contains("T-1 "),
+        "{s}"
+    );
+    assert_eq!(v.len(), 1);
+    // project substring matches every row; a miss shows none
+    assert_eq!(m.filtered("dem").len(), m.len());
+    assert_eq!(m.filtered("zzz").len(), 0);
+    // esc while typing clears the filter
+    press(&m, 0, KeyCode::Char('/'), &mut ui, &mut ri);
+    press(&m, 0, KeyCode::Esc, &mut ui, &mut ri);
+    assert!(ui.filter.is_empty());
+}
+
+fn outc(ticket: &str, verdict: Option<Verdict>, dur: i64) -> OutcomeView {
+    OutcomeView {
+        ticket: ticket.into(),
+        project: "demo".into(),
+        persona: Some("coder".into()),
+        model: Some("m1".into()),
+        verdict,
+        duration_s: dur,
+        closed: 1000,
+    }
+}
+
+#[test]
+fn tab_shows_outcomes_and_stats() {
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    assert_eq!(
+        press(&m, 0, KeyCode::Tab, &mut ui, &mut ri),
+        Keyed::Outcomes(true)
+    );
+    assert!(ui.outcomes);
+    // run keys do nothing in the outcomes view
+    assert_eq!(
+        press(&m, 0, KeyCode::Char('s'), &mut ui, &mut ri),
+        Keyed::Yes
+    );
+    assert!(ui.say.is_none());
+    let list = vec![
+        outc("T-1", Some(Verdict::Pass), 60),
+        outc("T-2", Some(Verdict::Pass), 600),
+        outc("T-3", Some(Verdict::Fail), 120),
+        outc("T-4", None, 300),
+    ];
+    let st = outcome_stats(&list);
+    assert_eq!(st.total, 4);
+    assert_eq!(st.by_verdict["pass"], 2);
+    assert_eq!(st.by_verdict["fail"], 1);
+    assert_eq!(st.median_s, 210);
+    let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    t.draw(|f| render_outcomes(f, &list, None)).unwrap();
+    let s: String = t
+        .backend()
+        .buffer()
+        .content()
+        .chunks(100)
+        .map(|r| r.iter().map(|c| c.symbol()).collect::<String>() + "\n")
+        .collect();
+    assert!(s.contains("OUTCOMES (4)"), "{s}");
+    assert!(s.contains("pass 2") && s.contains("fail 1"), "{s}");
+    assert!(s.contains("median 3m"), "{s}");
+    assert!(
+        s.contains("T-3") && s.contains("coder") && s.contains("m1"),
+        "{s}"
+    );
+    // tab goes back
+    assert_eq!(
+        press(&m, 0, KeyCode::Tab, &mut ui, &mut ri),
+        Keyed::Outcomes(false)
+    );
+    assert!(!ui.outcomes);
+}
+
+fn bottom_line(m: &Model, ui: &Ui) -> String {
+    let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    t.draw(|f| render_ui(f, m, 0, ui)).unwrap();
+    t.backend()
+        .buffer()
+        .content()
+        .chunks(100)
+        .last()
+        .unwrap()
+        .iter()
+        .map(|c| c.symbol())
+        .collect()
+}
+
+#[test]
+fn relaunch_confirm_depends_on_liveness() {
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    // running row: the confirm says it replaces the worker and sends replace
+    press(&m, 1, KeyCode::Char('r'), &mut ui, &mut ri);
+    assert!(bottom_line(&m, &ui).contains("replaces the live worker (y/n)"));
+    // queued row: plain confirm, no replace
+    press(&m, 1, KeyCode::Esc, &mut ui, &mut ri);
+    press(&m, 3, KeyCode::Char('r'), &mut ui, &mut ri);
+    let b = bottom_line(&m, &ui);
+    assert!(
+        b.contains("relaunch T-4? (y/n)") && !b.contains("replaces"),
+        "{b}"
+    );
+    assert_eq!(
+        press(&m, 3, KeyCode::Char('y'), &mut ui, &mut ri),
+        Keyed::Run(RunCall::Relaunch {
+            run: run_ref_of("T-4"),
+            replace: false
+        })
+    );
+}
+
+#[test]
+fn run_call_reply_reaches_the_footer() {
+    let busy = call_footer("say", &Ok(Some("busy: message saved to inbox".into())));
+    assert_eq!(busy.as_deref(), Some("say: busy: message saved to inbox"));
+    let err = call_footer("relaunch", &Err("T-2 is running".into()));
+    assert_eq!(err.as_deref(), Some("relaunch: T-2 is running"));
+    assert_eq!(call_footer("close", &Ok(None)), None);
+    let m = run_model();
+    let ui = Ui {
+        flash: busy,
+        ..Ui::default()
+    };
+    assert!(bottom_line(&m, &ui).contains("say: busy: message saved to inbox"));
+}
+
+#[test]
+fn outcomes_error_is_shown_in_the_tab_view() {
+    let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    t.draw(|f| render_outcomes(f, &[], Some("unknown method")))
+        .unwrap();
+    let s: String = t
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        s.contains("outcomes: unknown method") && !s.contains("none"),
+        "{s}"
+    );
+}
+
+#[test]
+fn esc_clears_a_kept_filter_before_quitting() {
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    press(&m, 0, KeyCode::Char('/'), &mut ui, &mut ri);
+    type_str(&m, 0, "t-3", &mut ui, &mut ri);
+    press(&m, 0, KeyCode::Enter, &mut ui, &mut ri);
+    assert_eq!(press(&m, 0, KeyCode::Esc, &mut ui, &mut ri), Keyed::Yes);
+    assert!(ui.filter.is_empty());
+    assert_eq!(press(&m, 0, KeyCode::Esc, &mut ui, &mut ri), Keyed::No);
+}
+
+#[test]
+fn control_chars_never_enter_text_and_ctrl_chords_are_inert() {
+    use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+    let ctrl = |c| {
+        fleet_orchestrator::dash::key_code(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    };
+    assert_eq!(ctrl('p'), fleet_orchestrator::dash::CTRL_P);
+    assert_eq!(ctrl('s'), KeyCode::Null);
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    assert_eq!(press(&m, 0, KeyCode::Null, &mut ui, &mut ri), Keyed::No);
+    press(&m, 1, KeyCode::Char('s'), &mut ui, &mut ri);
+    press(&m, 1, fleet_orchestrator::dash::CTRL_P, &mut ui, &mut ri);
+    assert_eq!(ui.say.as_ref().unwrap().text, "");
+}
+
+#[test]
+fn palette_keeps_the_row_it_opened_on() {
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    press(&m, 2, KeyCode::Char(':'), &mut ui, &mut ri);
+    // a resync moved the row: T-3 is now at index 0, and the selection index points elsewhere
+    let mut moved = run_model();
+    moved.running.retain(|r| r.ticket == "T-3");
+    type_str(&moved, 0, "close", &mut ui, &mut ri);
+    press(&moved, 0, KeyCode::Enter, &mut ui, &mut ri);
+    assert_eq!(ui.verdict.as_ref().unwrap().0, run_ref_of("T-3"));
+    // when the row is gone the palette just closes
+    press(&m, 2, KeyCode::Esc, &mut ui, &mut ri);
+    ui.verdict = None;
+    press(&m, 2, KeyCode::Char(':'), &mut ui, &mut ri);
+    let mut gone = run_model();
+    gone.running.retain(|r| r.ticket != "T-3");
+    assert_eq!(
+        press(&gone, 2, KeyCode::Enter, &mut ui, &mut ri),
+        Keyed::Yes
+    );
+    assert!(ui.palette.is_none() && ui.verdict.is_none());
+}
+
+#[test]
+fn outcomes_params_limit_defaults() {
+    let p: fleet_orchestrator::protocol::OutcomesParams =
+        serde_json::from_value(json!({"project": "demo"})).unwrap();
+    assert_eq!(p.limit, 50);
 }

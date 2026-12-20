@@ -1,0 +1,1 @@
+{"id":"1","key":"DEMO-12","fields":{"summary":"Summary of DEMO-12","labels":["fleet"],"updated":"2026-12-19T10:00:00.000+0000","status":{"name":"To Do","statusCategory":{"key":"new"}},"description":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"First line"}]},{"type":"paragraph","content":[{"type":"text","text":"Second line"}]}]}}}

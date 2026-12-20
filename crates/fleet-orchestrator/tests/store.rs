@@ -194,6 +194,28 @@ async fn outcome_booked_once() {
 }
 
 #[tokio::test]
+async fn outcomes_by_project_newest_first_and_limited() {
+    let (_d, s, _) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    for (i, (launch, project)) in [("l1", "demo"), ("l2", "other"), ("l3", "demo")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut o = outcome(launch, r.id);
+        o.project = project.into();
+        o.ts = 10 + i as i64;
+        assert!(s.insert_outcome(o).await.unwrap());
+    }
+    let all = s.list_outcomes_by_project(None, 10).await.unwrap();
+    let ids: Vec<_> = all.iter().map(|o| o.launch_id.as_str()).collect();
+    assert_eq!(ids, ["l3", "l2", "l1"]);
+    let demo = s.list_outcomes_by_project(Some("demo"), 10).await.unwrap();
+    let ids: Vec<_> = demo.iter().map(|o| o.launch_id.as_str()).collect();
+    assert_eq!(ids, ["l3", "l1"]);
+    assert_eq!(s.list_outcomes_by_project(None, 2).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn cursor_roundtrip() {
     let (_d, s, _) = open().await;
     assert_eq!(s.cursor("dash").await.unwrap(), 0);
@@ -1209,14 +1231,18 @@ async fn set_checks_and_counters() {
 async fn review_items_listed_per_project() {
     let (_d, s, _c) = open().await;
     let run = s.insert_run(new_run("T-1")).await.unwrap();
-    s.add_review_item("demo", run.id, "ready-to-merge", "ready to merge: PR #7")
+    s.add_review_item(new_item("demo", Some(run.id), "ready to merge: PR #7"))
         .await
         .unwrap();
-    let all = s.list_review_items(None).await.unwrap();
+    let all = s.list_review_items(ReviewFilter::default()).await.unwrap();
     assert_eq!(all.len(), 1);
-    assert_eq!(all[0].text, "ready to merge: PR #7");
-    assert_eq!(all[0].run_id, run.id);
-    assert!(s.list_review_items(Some("other")).await.unwrap().is_empty());
+    assert_eq!(all[0].note, "ready to merge: PR #7");
+    assert_eq!(all[0].run_id, Some(run.id));
+    let other = ReviewFilter {
+        project: Some("other".into()),
+        ..Default::default()
+    };
+    assert!(s.list_review_items(other).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1413,7 +1439,7 @@ async fn migrates_v3_to_v4() {
     assert_eq!(user_version(&p).await, 3);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 4);
+    assert_eq!(user_version(&p).await, 5);
     // the pre-migration copy is what a downgrade restores
     let bak = dir.path().join("fleet.db.v3.bak");
     assert!(bak.exists(), "backup of the v3 file");
@@ -1708,4 +1734,441 @@ async fn scheduler_relaunch_count_uses_stable_cause_and_skips_null() {
         .unwrap();
     // u4 keeps a NULL cause: it must not count
     assert_eq!(s.count_scheduler_relaunches(r.id, 0).await.unwrap(), 1);
+}
+
+// ---- schema v5 ----
+
+fn new_item(project: &str, run: Option<RunId>, note: &str) -> NewReviewItem {
+    NewReviewItem {
+        project: project.into(),
+        run_id: run,
+        ticket: "T-1".into(),
+        kind: ReviewKind::Decision,
+        url: "https://example.test/pull/7".into(),
+        title: "ready to merge".into(),
+        note: note.into(),
+        state: ReviewState::Pending,
+        reason: "ready-to-merge".into(),
+    }
+}
+
+fn mirror(id: &str, state: &str, at: i64) -> MirrorTicket {
+    MirrorTicket {
+        project: "demo".into(),
+        id: id.into(),
+        title: format!("title {id}"),
+        state: state.into(),
+        labels: vec!["a".into(), "b".into()],
+        url: format!("https://example.test/{id}"),
+        updated_at: Some(at),
+        synced_at: at,
+        first_seen: at,
+        new_issue_at: None,
+        auto_fail_at: None,
+    }
+}
+
+/// A populated v4 database: runs, a launch, two review items (one done), notified rows.
+async fn make_v4(p: &std::path::Path) {
+    let db = ::turso::Builder::new_local(&p.to_string_lossy())
+        .build()
+        .await
+        .unwrap();
+    let c = db.connect().unwrap();
+    for sql in [
+        include_str!("../src/store/schema.sql"),
+        include_str!("../src/store/schema_v2.sql"),
+        include_str!("../src/store/schema_v3.sql"),
+        include_str!("../src/store/schema_v4.sql"),
+    ] {
+        for stmt in sql.split(";\n").map(str::trim).filter(|s| !s.is_empty()) {
+            c.execute(stmt, ()).await.unwrap();
+        }
+    }
+    c.execute("PRAGMA user_version = 4", ()).await.unwrap();
+    for sql in [
+        "INSERT INTO projects(name, root) VALUES ('demo', '/x')",
+        "INSERT INTO runs(project, ticket, kind, attempt, state, exec, run_dir, priority) \
+         VALUES ('demo', 'T-1', 'work', 1, 'review', 'local', '/x/run', 0)",
+        "INSERT INTO launches(id, run_id, n, started_at) VALUES ('l0', 1, 1, 5)",
+        "INSERT INTO review_items(project, run_id, reason, text, created_at, done_at) \
+         VALUES ('demo', 1, 'ready-to-merge', 'open item', 10, NULL)",
+        "INSERT INTO review_items(project, run_id, reason, text, created_at, done_at) \
+         VALUES ('demo', 1, 'other', 'done item', 11, 20)",
+        "INSERT INTO notified(run_id, reason, ts) VALUES (1, 'ready:abc', 12)",
+        "INSERT INTO notified(run_id, reason, ts) VALUES (1, 'stalled', 13)",
+    ] {
+        c.execute(sql, ()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn migrates_v4_to_v5_with_review_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("fleet.db");
+    make_v4(&p).await;
+    assert_eq!(user_version(&p).await, 4);
+    let s = TursoStore::open(&p, clock()).await.unwrap();
+    drop(s);
+    assert_eq!(user_version(&p).await, 5);
+    let bak = dir.path().join("fleet.db.v4.bak");
+    assert_eq!(user_version(&bak).await, 4, "downgrade copy");
+    // reopening a v5 file is a no-op
+    let s = TursoStore::open(&p, clock()).await.unwrap();
+    let items = s.list_review_items(Default::default()).await.unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].kind, ReviewKind::Decision);
+    assert_eq!(items[0].state, ReviewState::Pending);
+    assert_eq!(items[0].note, "open item");
+    assert_eq!(items[0].ticket, "T-1");
+    assert_eq!(items[0].title, "ready-to-merge");
+    assert_eq!(items[0].url, "");
+    assert_eq!(items[0].run_id, Some(1));
+    assert_eq!((items[0].created_at, items[0].updated_at), (10, 10));
+    assert_eq!(items[1].state, ReviewState::Reviewed);
+    assert_eq!(items[1].updated_at, 20);
+    // the rest of the data survived
+    let r = s.list_runs(RunFilter::default()).await.unwrap().remove(0);
+    assert_eq!(r.ticket, "T-1");
+    assert_eq!(s.list_launches(r.id).await.unwrap().len(), 1);
+    // new tables are usable
+    assert!(s.list_mirror("demo", None).await.unwrap().is_empty());
+    assert_eq!(s.get_sync("demo").await.unwrap(), None);
+    assert_eq!(s.outbox_depth(None).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn notified_rows_keep_rex_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("fleet.db");
+    make_v4(&p).await;
+    let s = TursoStore::open(&p, clock()).await.unwrap();
+    assert!(s.was_notified(1, "ready:abc").await.unwrap());
+    assert!(
+        !s.notify_once(1, "stalled").await.unwrap(),
+        "already sent on rex"
+    );
+    assert!(s.notify_once_on(1, "stalled", "ntfy").await.unwrap());
+    assert_eq!(s.count_notified_since("rex", 0).await.unwrap(), 2);
+    assert_eq!(s.count_notified_since("rex", 13).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn notify_once_per_channel() {
+    let (_d, s, _) = open().await;
+    assert!(s.notify_once_on(1, "r", "rex").await.unwrap());
+    assert!(s.notify_once_on(1, "r", "ntfy").await.unwrap());
+    assert!(!s.notify_once_on(1, "r", "ntfy").await.unwrap());
+    assert!(!s.notify_once(1, "r").await.unwrap());
+    assert_eq!(s.count_notified_since("ntfy", 0).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn mirror_upsert_new_changed_same() {
+    let (_d, s, _) = open().await;
+    assert_eq!(
+        s.upsert_mirror(mirror("A", "open", 5)).await.unwrap(),
+        MirrorChange::New
+    );
+    assert_eq!(
+        s.upsert_mirror(mirror("A", "open", 6)).await.unwrap(),
+        MirrorChange::Same
+    );
+    assert_eq!(
+        s.upsert_mirror(mirror("A", "closed", 7)).await.unwrap(),
+        MirrorChange::Changed {
+            old_state: "open".into()
+        }
+    );
+    let got = s.get_mirror("demo", "A").await.unwrap().unwrap();
+    assert_eq!(
+        (got.state.as_str(), got.synced_at, got.labels.len()),
+        ("closed", 7, 2)
+    );
+    assert_eq!(s.get_mirror("demo", "nope").await.unwrap(), None);
+    s.upsert_mirror(mirror("B", "open", 3)).await.unwrap();
+    let ids: Vec<String> = s
+        .list_mirror("demo", None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(ids, ["B", "A"], "by first_seen");
+    assert_eq!(s.list_mirror("demo", Some("open")).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn mirror_keeps_flags_on_update() {
+    let (_d, s, _) = open().await;
+    s.upsert_mirror(mirror("A", "open", 5)).await.unwrap();
+    s.mark_new_issue("demo", "A", 9).await.unwrap();
+    s.set_auto_fail("demo", "A", Some(11)).await.unwrap();
+    s.upsert_mirror(mirror("A", "closed", 20)).await.unwrap();
+    let got = s.get_mirror("demo", "A").await.unwrap().unwrap();
+    assert_eq!(
+        (got.first_seen, got.new_issue_at, got.auto_fail_at),
+        (5, Some(9), Some(11))
+    );
+    s.set_auto_fail("demo", "A", None).await.unwrap();
+    assert_eq!(
+        s.get_mirror("demo", "A")
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_fail_at,
+        None
+    );
+}
+
+#[tokio::test]
+async fn mark_new_issue_only_once() {
+    let (_d, s, _) = open().await;
+    s.upsert_mirror(mirror("A", "open", 5)).await.unwrap();
+    assert!(s.mark_new_issue("demo", "A", 9).await.unwrap());
+    assert!(!s.mark_new_issue("demo", "A", 10).await.unwrap());
+    assert!(!s.mark_new_issue("demo", "missing", 10).await.unwrap());
+    assert_eq!(
+        s.get_mirror("demo", "A")
+            .await
+            .unwrap()
+            .unwrap()
+            .new_issue_at,
+        Some(9)
+    );
+}
+
+#[tokio::test]
+async fn sync_row_round_trip() {
+    let (_d, s, _) = open().await;
+    let row = SyncRow {
+        project: "demo".into(),
+        cursor: Some("c1".into()),
+        etag: Some("e1".into()),
+        last_ok: Some(5),
+        last_err: Some("boom".into()),
+        next_at: Some(9),
+        failures: 3,
+    };
+    s.put_sync(row.clone()).await.unwrap();
+    assert_eq!(s.get_sync("demo").await.unwrap(), Some(row));
+    let row2 = SyncRow {
+        project: "demo".into(),
+        ..Default::default()
+    };
+    s.put_sync(row2.clone()).await.unwrap();
+    assert_eq!(s.get_sync("demo").await.unwrap(), Some(row2));
+}
+
+fn ob(ticket: &str, next_at: i64) -> NewOutbox {
+    NewOutbox {
+        project: "demo".into(),
+        ticket: ticket.into(),
+        op: "comment".into(),
+        payload: "{}".into(),
+        next_at,
+    }
+}
+
+#[tokio::test]
+async fn outbox_due_order_and_retry() {
+    let (_d, s, _) = open().await;
+    let a = s.outbox_push(ob("T-1", 10)).await.unwrap();
+    let b = s.outbox_push(ob("T-1", 5)).await.unwrap();
+    let c = s.outbox_push(ob("T-2", 100)).await.unwrap();
+    assert!(a < b && b < c);
+    let due: Vec<i64> = s
+        .outbox_due(10, 10)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(due, [a, b], "by id, not yet due excluded");
+    assert_eq!(s.outbox_due(10, 1).await.unwrap().len(), 1, "limit");
+    assert_eq!(s.outbox_first_open("demo", "T-1").await.unwrap(), Some(a));
+    assert_eq!(s.outbox_retry(a, "net", 50).await.unwrap(), 1);
+    assert_eq!(s.outbox_retry(a, "net", 60).await.unwrap(), 2);
+    let due = s.outbox_due(10, 10).await.unwrap();
+    assert_eq!(due.iter().map(|r| r.id).collect::<Vec<_>>(), [b]);
+    let row = s.outbox_due(60, 10).await.unwrap().remove(0);
+    assert_eq!(
+        (row.id, row.attempts, row.error.as_deref()),
+        (a, 2, Some("net"))
+    );
+    assert_eq!(s.outbox_depth(None).await.unwrap(), 3);
+    assert_eq!(s.outbox_depth(Some("other")).await.unwrap(), 0);
+    s.outbox_finish(b, 70, None).await.unwrap();
+    assert_eq!(s.outbox_depth(Some("demo")).await.unwrap(), 2);
+    assert_eq!(s.outbox_first_open("demo", "T-1").await.unwrap(), Some(a));
+    s.outbox_finish(a, 71, None).await.unwrap();
+    assert_eq!(s.outbox_first_open("demo", "T-1").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn outbox_finish_with_error() {
+    let (_d, s, _) = open().await;
+    let a = s.outbox_push(ob("T-1", 0)).await.unwrap();
+    s.outbox_finish(a, 9, Some("gave up")).await.unwrap();
+    assert!(s.outbox_due(100, 10).await.unwrap().is_empty());
+    assert_eq!(s.outbox_depth(None).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn review_item_update_sets_updated_at() {
+    let (_d, s, c) = open().await;
+    let id = s
+        .add_review_item(new_item("demo", None, "n"))
+        .await
+        .unwrap();
+    let before = s
+        .list_review_items(Default::default())
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(before.run_id, None);
+    c.advance(Duration::from_secs(30));
+    let after = s
+        .update_review_item(
+            id,
+            ReviewUpdate {
+                state: Some(ReviewState::Changes),
+                review_note: Some("fix x".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after.state, ReviewState::Changes);
+    assert_eq!(
+        (after.note.as_str(), after.review_note.as_str()),
+        ("n", "fix x")
+    );
+    assert_eq!(after.updated_at, before.updated_at + 30);
+    assert_eq!(after.created_at, before.created_at);
+    let missing = s.update_review_item(999, ReviewUpdate::default()).await;
+    assert!(matches!(missing, Err(Error::NotFound(_))));
+}
+
+#[tokio::test]
+async fn review_filter_by_url_and_states() {
+    let (_d, s, _) = open().await;
+    let run = s.insert_run(new_run("T-1")).await.unwrap();
+    let a = s
+        .add_review_item(new_item("demo", Some(run.id), "a"))
+        .await
+        .unwrap();
+    let mut other = new_item("demo", None, "b");
+    other.url = "https://example.test/pull/8".into();
+    other.state = ReviewState::Fyi;
+    other.ticket = "T-2".into();
+    let b = s.add_review_item(other).await.unwrap();
+    let ids = |f: ReviewFilter| {
+        let s = s.clone();
+        async move {
+            s.list_review_items(f)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(ids(ReviewFilter::default()).await, [a, b]);
+    let f = ReviewFilter {
+        url: Some("https://example.test/pull/8".into()),
+        ..Default::default()
+    };
+    assert_eq!(ids(f).await, [b]);
+    let f = ReviewFilter {
+        states: vec![ReviewState::Pending, ReviewState::Changes],
+        ..Default::default()
+    };
+    assert_eq!(ids(f).await, [a]);
+    let f = ReviewFilter {
+        ticket: Some("T-2".into()),
+        ..Default::default()
+    };
+    assert_eq!(ids(f).await, [b]);
+    let f = ReviewFilter {
+        run_id: Some(run.id),
+        ..Default::default()
+    };
+    assert_eq!(ids(f).await, [a]);
+}
+
+#[test]
+fn review_enums_round_trip() {
+    for k in [
+        ReviewKind::Pr,
+        ReviewKind::Ticket,
+        ReviewKind::Decision,
+        ReviewKind::Doc,
+    ] {
+        assert_eq!(ReviewKind::parse(k.as_str()), Some(k));
+    }
+    for st in [
+        ReviewState::Pending,
+        ReviewState::Changes,
+        ReviewState::Fyi,
+        ReviewState::Seen,
+        ReviewState::Reviewed,
+        ReviewState::Merged,
+        ReviewState::Closed,
+    ] {
+        assert_eq!(ReviewState::parse(st.as_str()), Some(st));
+    }
+    assert_eq!(serde_json::to_string(&ReviewState::Fyi).unwrap(), "\"fyi\"");
+    assert_eq!(ReviewKind::parse("nope"), None);
+}
+
+#[test]
+fn protocol_is_1_2() {
+    assert_eq!(fleet_orchestrator::protocol::PROTOCOL_VERSION, (1, 2));
+}
+
+#[tokio::test]
+async fn outbox_finish_success_clears_earlier_retry_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("fleet.db");
+    let s = TursoStore::open(&p, clock()).await.unwrap();
+    let a = s.outbox_push(ob("T-1", 0)).await.unwrap();
+    s.outbox_retry(a, "net down", 5).await.unwrap();
+    s.outbox_finish(a, 9, None).await.unwrap();
+    assert_eq!(s.outbox_depth(None).await.unwrap(), 0);
+    let db = ::turso::Builder::new_local(&p.to_string_lossy())
+        .build()
+        .await
+        .unwrap();
+    let c = db.connect().unwrap();
+    let mut rows = c
+        .query("SELECT done_at, error FROM tracker_outbox WHERE id=1", ())
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get_value(0).unwrap().as_integer().copied(), Some(9));
+    assert!(
+        row.get_value(1).unwrap().is_null(),
+        "error cleared on success"
+    );
+}
+
+#[tokio::test]
+async fn outbox_defer_keeps_attempts() {
+    let (_d, s, _) = open().await;
+    let a = s.outbox_push(ob("T-1", 0)).await.unwrap();
+    assert_eq!(s.outbox_retry(a, "net", 5).await.unwrap(), 1);
+    s.outbox_defer(a, "rate limited", 500).await.unwrap();
+    assert!(s.outbox_due(499, 10).await.unwrap().is_empty());
+    let row = s.outbox_due(500, 10).await.unwrap().remove(0);
+    assert_eq!(
+        (row.attempts, row.next_at, row.error.as_deref()),
+        (1, 500, Some("rate limited"))
+    );
+    assert!(s.outbox_defer(999, "x", 1).await.is_err());
+    s.outbox_finish(a, 600, None).await.unwrap();
+    assert!(
+        s.outbox_defer(a, "x", 1).await.is_err(),
+        "a finished row is not rescheduled"
+    );
 }

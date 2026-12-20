@@ -236,7 +236,7 @@ async fn finish(ctx: &SpawnCtx, cfg: &JanitorCfg, reply: &JanitorReply) -> Resul
 }
 
 /// The reserved run id 0: alerts that belong to no run.
-fn reserved_run() -> RunRow {
+pub(crate) fn reserved_run() -> RunRow {
     RunRow {
         id: 0,
         project: "fleet".into(),

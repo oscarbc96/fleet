@@ -73,6 +73,7 @@ impl Fx {
             cfg_for: Arc::new(move |_| cfg2.lock().unwrap().clone()),
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
             trust_poll: std::time::Duration::from_millis(1),
+            tracker_opener: Default::default(),
         };
         Fx {
             dir,
@@ -813,6 +814,7 @@ fn echo_ctx_probe(fx: &Fx) -> (SpawnCtx, Arc<std::sync::Mutex<Vec<RunState>>>) {
         cfg_for: fx.ctx.cfg_for.clone(),
         hub: fx.ctx.hub.clone(),
         trust_poll: fx.ctx.trust_poll,
+        tracker_opener: Default::default(),
     };
     (ctx, states)
 }
