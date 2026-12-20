@@ -34,6 +34,7 @@ fn every_spec_transition_is_allowed() {
     ok(Review, Closing, Close);
     ok(Review, Failed, Daemon);
     ok(Failed, Spawning, Relaunch);
+    ok(Failed, Queued, Relaunch);
     ok(Failed, Closing, Close);
     ok(Closing, Closed, Close);
     ok(Running, Spawning, RelaunchReplace);
@@ -117,7 +118,38 @@ fn nothing_else_is_allowed() {
             }
         }
     }
-    // table rows expanded: 5 (queued, spawning) + 5 (running) + 5 (blocked) + 5 (review) + 2 (failed)
+    // table rows expanded: 5 (queued, spawning) + 5 (running) + 5 (blocked) + 5 (review) + 3 (failed)
     // + 1 (closing) + 2 (relaunch replace) + 5 (stop)
-    assert_eq!(allowed, 30);
+    assert_eq!(allowed, 31);
+}
+
+#[test]
+fn cause_as_str_matches_the_serde_name_of_every_variant() {
+    use fleet_orchestrator::state::Cause;
+    // the match has no wildcard: a new variant fails to compile until it is listed here
+    fn listed(c: Cause) -> Cause {
+        match c {
+            Scheduler | SpawnOk | SpawnAborted | SpawnFailed | Worker | Answered | ChangesAsked
+            | Relaunch | RelaunchReplace | Stop | Cancel | Close | Daemon => c,
+        }
+    }
+    let all = [
+        Scheduler,
+        SpawnOk,
+        SpawnAborted,
+        SpawnFailed,
+        Worker,
+        Answered,
+        ChangesAsked,
+        Relaunch,
+        RelaunchReplace,
+        Stop,
+        Cancel,
+        Close,
+        Daemon,
+    ];
+    for c in all {
+        let json = serde_json::to_string(&listed(c)).unwrap();
+        assert_eq!(json, format!("\"{}\"", c.as_str()), "{c:?}");
+    }
 }

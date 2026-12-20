@@ -7,7 +7,7 @@ use fleet_orchestrator::clock::{Clock, FakeClock};
 use fleet_orchestrator::config::ExecLevel;
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::project::Project;
-use fleet_orchestrator::protocol::{AskParams, ReportParams, SetParams};
+use fleet_orchestrator::protocol::{AskParams, HookStatusParams, ReportParams, SetParams};
 use fleet_orchestrator::state::{Cause, RunState, WorkerState};
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::*;
@@ -38,6 +38,7 @@ fn new_run(ticket: &str) -> NewRun {
         kind: RunKind::Work,
         parent_run: None,
         exec: ExecLevel::Local,
+        exec_host: None,
         runtime: Some("claude".into()),
         persona: None,
         model: None,
@@ -234,6 +235,17 @@ async fn notify_once_dedupes() {
 }
 
 #[tokio::test]
+async fn clear_notified_reopens_the_slot() {
+    let (_d, s, _) = open().await;
+    assert!(s.notify_once(0, "disk_low").await.unwrap());
+    s.clear_notified(0, "disk_low").await.unwrap();
+    assert!(!s.was_notified(0, "disk_low").await.unwrap());
+    assert!(s.notify_once(0, "disk_low").await.unwrap());
+    // clearing a slot that is not there is fine
+    s.clear_notified(0, "nope").await.unwrap();
+}
+
+#[tokio::test]
 async fn launch_lifecycle() {
     let (_d, s, _) = open().await;
     let r = s.insert_run(new_run("T-1")).await.unwrap();
@@ -242,6 +254,8 @@ async fn launch_lifecycle() {
             id: "u1".into(),
             run_id: r.id,
             account: None,
+            runtime: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -264,6 +278,8 @@ async fn launch_lifecycle() {
             id: "u2".into(),
             run_id: r.id,
             account: None,
+            runtime: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -310,6 +326,8 @@ async fn running(
         id: launch.into(),
         run_id: r.id,
         account: None,
+        runtime: None,
+        model: None,
     })
     .await
     .unwrap();
@@ -402,6 +420,8 @@ async fn spool_refusals_are_stored_and_replayed() {
         id: "l2".into(),
         run_id: r.id,
         account: None,
+        runtime: None,
+        model: None,
     })
     .await
     .unwrap();
@@ -498,6 +518,8 @@ async fn spool_report_gate_refuses() {
         id: "l2".into(),
         run_id: r.id,
         account: None,
+        runtime: None,
+        model: None,
     })
     .await
     .unwrap();
@@ -712,6 +734,8 @@ async fn f9_readers_and_setters() {
         id: "l2".into(),
         run_id: r.id,
         account: None,
+        runtime: None,
+        model: None,
     })
     .await
     .unwrap();
@@ -805,6 +829,13 @@ async fn reopen_keeps_data_and_schema_version() {
     }
     let s = TursoStore::open(&p, clock()).await.unwrap();
     assert_eq!(s.list_runs(RunFilter::default()).await.unwrap().len(), 1);
+    // a fresh database and an up to date one need no backup
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.iter().any(|n| n.ends_with(".bak")), "{names:?}");
 }
 
 #[tokio::test]
@@ -843,6 +874,13 @@ async fn vacuum_into_during_open_write_tx() {
     let tx_open = Arc::new(AtomicBool::new(false));
     let tx_gen = Arc::new(AtomicI64::new(0));
     let (to, tg) = (tx_open.clone(), tx_gen.clone());
+    // `hold` asks the writer to park inside its next transaction (two of its three rows
+    // written, uncommitted); it sets `parked` there and waits until `hold` is cleared. The
+    // backup then runs inside an open write transaction by construction, however long it
+    // takes: a fixed window (three 30 ms sleeps) was outlasted by the backup under load.
+    let hold = Arc::new(AtomicBool::new(false));
+    let parked = Arc::new(AtomicBool::new(false));
+    let (ho, pa) = (hold.clone(), parked.clone());
     // Each transaction inserts exactly 3 rows with sleeps in between, so a snapshot
     // that is not a multiple of 3 would mean a partial transaction was copied.
     let writer = tokio::spawn(async move {
@@ -854,9 +892,16 @@ async fn vacuum_into_during_open_write_tx() {
                 wc.execute("BEGIN", ()).await?;
                 tg.fetch_add(1, Ordering::SeqCst);
                 to.store(true, Ordering::SeqCst);
-                for _ in 0..3 {
+                for i in 0..3 {
                     wc.execute("INSERT INTO scratch(grp) VALUES (?1)", ::turso::params!(g))
                         .await?;
+                    if i == 1 && ho.load(Ordering::SeqCst) {
+                        pa.store(true, Ordering::SeqCst);
+                        while ho.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        pa.store(false, Ordering::SeqCst);
+                    }
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
                 wc.execute("COMMIT", ()).await?;
@@ -877,16 +922,26 @@ async fn vacuum_into_during_open_write_tx() {
         errors
     });
     // Start the backup while a write transaction is open and still open when it returns.
-    while !(tx_open.load(Ordering::SeqCst) && committed.load(Ordering::SeqCst) >= 1) {
+    while committed.load(Ordering::SeqCst) < 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    hold.store(true, Ordering::SeqCst);
+    while !parked.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let gen_before = tx_gen.load(Ordering::SeqCst);
     let dest = d.path().join("snap.db");
-    s.backup(&dest).await.unwrap();
+    // the writer stays parked until the backup returns: a backup that waited for the open
+    // transaction to finish would never return, so the timeout only turns that into a failure
+    tokio::time::timeout(Duration::from_secs(60), s.backup(&dest))
+        .await
+        .expect("backup waited for the open write transaction")
+        .unwrap();
     assert!(
         tx_open.load(Ordering::SeqCst) && tx_gen.load(Ordering::SeqCst) == gen_before,
         "the writer transaction was not open for the whole backup"
     );
+    hold.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(200)).await;
     stop.store(true, Ordering::SeqCst);
     let errors = writer.await.unwrap();
@@ -1013,6 +1068,8 @@ async fn latest_launch_is_highest_n() {
             id: id.into(),
             run_id: r.id,
             account: None,
+            runtime: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1207,7 +1264,7 @@ async fn replayed_op_older_than_the_last_state_change_is_refused() {
         .apply_spool_at(
             "old-1",
             set_op(&r, "l1", WorkerState::Blocked, None),
-            Some(t0 + 15),
+            Some((t0 + 15) * 1000),
         )
         .await
         .unwrap();
@@ -1219,7 +1276,7 @@ async fn replayed_op_older_than_the_last_state_change_is_refused() {
         entry: "old-2".into(),
     });
     let stale_ask = s
-        .apply_spool_at("old-2", stale_ask, Some(t0 + 15))
+        .apply_spool_at("old-2", stale_ask, Some((t0 + 15) * 1000))
         .await
         .unwrap();
     assert!(refused(stale_ask).starts_with("stale op"), "stale ask");
@@ -1229,7 +1286,7 @@ async fn replayed_op_older_than_the_last_state_change_is_refused() {
         s.apply_spool_at(
             "old-1",
             set_op(&r, "l1", WorkerState::Blocked, None),
-            Some(t0 + 15)
+            Some((t0 + 15) * 1000)
         )
         .await
         .unwrap(),
@@ -1248,7 +1305,7 @@ async fn replay_in_file_order_keeps_every_entry_that_followed_the_last_change() 
         .apply_spool_at(
             "e-1",
             set_op(&r, "l1", WorkerState::Blocked, None),
-            Some(t0 + 5),
+            Some((t0 + 5) * 1000),
         )
         .await
         .unwrap();
@@ -1257,7 +1314,7 @@ async fn replay_in_file_order_keeps_every_entry_that_followed_the_last_change() 
         .apply_spool_at(
             "e-2",
             set_op(&r, "l1", WorkerState::Working, None),
-            Some(t0 + 9),
+            Some((t0 + 9) * 1000),
         )
         .await
         .unwrap();
@@ -1300,4 +1357,355 @@ async fn hook_lost_to_a_crash_runs_when_the_entry_is_replayed() {
         .await
         .unwrap();
     assert_eq!(hook.0.lock().unwrap().len(), 1);
+}
+
+// ---- schema v4 ----
+
+async fn user_version(p: &std::path::Path) -> i64 {
+    let db = ::turso::Builder::new_local(&p.to_string_lossy())
+        .build()
+        .await
+        .unwrap();
+    let c = db.connect().unwrap();
+    let mut rows = c.query("PRAGMA user_version", ()).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    row.get_value(0).unwrap().as_integer().copied().unwrap()
+}
+
+#[tokio::test]
+async fn migrates_v3_to_v4() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("fleet.db");
+    {
+        // a v3 file: the three M1 migrations applied by hand
+        let db = ::turso::Builder::new_local(&p.to_string_lossy())
+            .build()
+            .await
+            .unwrap();
+        let c = db.connect().unwrap();
+        for sql in [
+            include_str!("../src/store/schema.sql"),
+            include_str!("../src/store/schema_v2.sql"),
+            include_str!("../src/store/schema_v3.sql"),
+        ] {
+            for stmt in sql.split(";\n").map(str::trim).filter(|s| !s.is_empty()) {
+                c.execute(stmt, ()).await.unwrap();
+            }
+        }
+        c.execute("PRAGMA user_version = 3", ()).await.unwrap();
+        c.execute("INSERT INTO projects(name, root) VALUES ('demo', '/x')", ())
+            .await
+            .unwrap();
+        c.execute(
+            "INSERT INTO runs(project, ticket, kind, attempt, state, exec, run_dir, priority) \
+             VALUES ('demo', 'T-1', 'work', 1, 'queued', 'local', '/x/run', 0)",
+            (),
+        )
+        .await
+        .unwrap();
+        c.execute(
+            "INSERT INTO launches(id, run_id, n, started_at) VALUES ('l0', 1, 1, 5)",
+            (),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(user_version(&p).await, 3);
+    let s = TursoStore::open(&p, clock()).await.unwrap();
+    drop(s);
+    assert_eq!(user_version(&p).await, 4);
+    // the pre-migration copy is what a downgrade restores
+    let bak = dir.path().join("fleet.db.v3.bak");
+    assert!(bak.exists(), "backup of the v3 file");
+    assert_eq!(user_version(&bak).await, 3);
+    let s = TursoStore::open(&p, clock()).await.unwrap();
+    let r = s.list_runs(RunFilter::default()).await.unwrap().remove(0);
+    assert_eq!(
+        (r.exec_host, r.stalled_at, r.limited_until, r.fail_kind),
+        (None, None, None, None)
+    );
+    let l = s.list_launches(r.id).await.unwrap().remove(0);
+    assert_eq!((l.runtime, l.model), (None, None));
+    assert!(s.list_janitor_actions(10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn remote_exec_round_trip() {
+    let (_d, s, _) = open().await;
+    let mut nr = new_run("T-1");
+    nr.exec = ExecLevel::Remote;
+    nr.exec_host = Some("vm".into());
+    let r = s.insert_run(nr).await.unwrap();
+    assert_eq!(
+        (r.exec, r.exec_host.as_deref()),
+        (ExecLevel::Remote, Some("vm"))
+    );
+    let back = s.get_run(r.id).await.unwrap();
+    assert_eq!(back.exec, ExecLevel::Remote);
+    assert_eq!(back.exec_host.as_deref(), Some("vm"));
+}
+
+#[tokio::test]
+async fn stalled_and_limited_set_and_clear() {
+    let (_d, s, _) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    s.set_stalled(r.id, Some(111)).await.unwrap();
+    s.set_limited_until(r.id, Some(222)).await.unwrap();
+    s.set_fail_kind(r.id, Some("billing_error")).await.unwrap();
+    let g = s.get_run(r.id).await.unwrap();
+    assert_eq!(
+        (g.stalled_at, g.limited_until, g.fail_kind.as_deref()),
+        (Some(111), Some(222), Some("billing_error"))
+    );
+    s.set_stalled(r.id, None).await.unwrap();
+    s.set_limited_until(r.id, None).await.unwrap();
+    s.set_fail_kind(r.id, None).await.unwrap();
+    let g = s.get_run(r.id).await.unwrap();
+    assert_eq!(
+        (g.stalled_at, g.limited_until, g.fail_kind),
+        (None, None, None)
+    );
+    assert!(s.set_stalled(999, Some(1)).await.is_err());
+}
+
+#[tokio::test]
+async fn launch_books_runtime_and_model() {
+    let (_d, s, _) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    let l = s
+        .insert_launch(NewLaunch {
+            id: "u1".into(),
+            run_id: r.id,
+            account: None,
+            runtime: Some("claude".into()),
+            model: Some("opus".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (l.runtime.as_deref(), l.model.as_deref()),
+        (Some("claude"), Some("opus"))
+    );
+    let again = s.list_launches(r.id).await.unwrap().remove(0);
+    assert_eq!(again, l);
+}
+
+#[tokio::test]
+async fn janitor_actions_newest_first() {
+    let (_d, s, _) = open().await;
+    for (i, kind) in ["worktree", "target", "log"].into_iter().enumerate() {
+        let id = s
+            .insert_janitor_action(JanitorAction {
+                id: 0,
+                ts: 100 + i as i64,
+                kind: kind.into(),
+                path: format!("/x/{kind}"),
+                bytes: 1000 * (i as u64 + 1),
+                dry_run: i == 1,
+                result: "ok".into(),
+            })
+            .await
+            .unwrap();
+        assert!(id > 0);
+    }
+    let all = s.list_janitor_actions(10).await.unwrap();
+    assert_eq!(
+        all.iter().map(|a| a.kind.as_str()).collect::<Vec<_>>(),
+        ["log", "target", "worktree"]
+    );
+    assert!(all[1].dry_run && !all[0].dry_run);
+    assert_eq!(all[0].bytes, 3000);
+    assert_eq!(s.list_janitor_actions(2).await.unwrap().len(), 2);
+}
+
+fn status_op(r: &RunRow, launch: &str, entry: &str, msg: Option<&str>) -> SpoolOp {
+    SpoolOp::Status(HookStatusParams {
+        run_dir: r.run_dir.clone(),
+        launch_id: launch.into(),
+        state: "error".into(),
+        kind: Some("billing_error".into()),
+        msg: msg.map(Into::into),
+        entry: entry.into(),
+    })
+}
+
+#[tokio::test]
+async fn status_op_sets_program_status() {
+    let (d, s, _) = open_at("2020-01-01T00:00:00Z").await;
+    let r = running(&d, &s, "T-1", RunKind::Work, "l1").await;
+    let op = status_op(
+        &r,
+        "l1",
+        "e1",
+        Some("key sk-abcdefghijklmnopqrstuvwxyz0123456789 rejected"),
+    );
+    assert_eq!(
+        s.apply_spool_once("e1", op).await.unwrap(),
+        ApplyResult::Applied
+    );
+    let g = s.get_run(r.id).await.unwrap();
+    assert_eq!(g.state, RunState::Running, "no run transition");
+    assert_eq!(g.prog_state.as_deref(), Some("error"));
+    assert_eq!(g.prog_kind.as_deref(), Some("billing_error"));
+    let msg = g.prog_msg.unwrap();
+    assert!(
+        msg.contains("[redacted]") && !msg.contains("sk-abc"),
+        "{msg}"
+    );
+}
+
+#[tokio::test]
+async fn status_op_from_stale_launch_refused() {
+    let (d, s, _) = open_at("2020-01-01T00:00:00Z").await;
+    let r = running(&d, &s, "T-1", RunKind::Work, "l1").await;
+    s.insert_launch(NewLaunch {
+        id: "l2".into(),
+        run_id: r.id,
+        account: None,
+        runtime: None,
+        model: None,
+    })
+    .await
+    .unwrap();
+    let res = s
+        .apply_spool_once("e1", status_op(&r, "l1", "e1", None))
+        .await
+        .unwrap();
+    assert!(refused(res).starts_with("stale launch"));
+    assert_eq!(s.get_run(r.id).await.unwrap().prog_state, None);
+}
+
+#[tokio::test]
+async fn status_op_replayed_once() {
+    let (d, s, _) = open_at("2020-01-01T00:00:00Z").await;
+    let r = running(&d, &s, "T-1", RunKind::Work, "l1").await;
+    let op = status_op(&r, "l1", "e1", Some("one"));
+    assert_eq!(
+        s.apply_spool_once("e1", op.clone()).await.unwrap(),
+        ApplyResult::Applied
+    );
+    s.set_program_status(r.id, None, None, None).await.unwrap();
+    assert_eq!(
+        s.apply_spool_once("e1", op).await.unwrap(),
+        ApplyResult::AlreadyApplied
+    );
+    assert_eq!(
+        s.get_run(r.id).await.unwrap().prog_state,
+        None,
+        "not re-applied"
+    );
+}
+
+#[tokio::test]
+async fn close_failed_single_transaction() {
+    let (_d, s, _) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    s.transition(r.id, RunState::Spawning, Cause::Scheduler, None)
+        .await
+        .unwrap();
+    s.transition(r.id, RunState::Failed, Cause::SpawnFailed, None)
+        .await
+        .unwrap();
+    // a second step that is refused rolls the first back: never stuck on `closing`
+    let bad = s
+        .transition_chain(
+            r.id,
+            &[
+                (RunState::Closing, Cause::Close),
+                (RunState::Running, Cause::Close),
+            ],
+            None,
+        )
+        .await;
+    assert!(bad.is_err());
+    assert_eq!(s.get_run(r.id).await.unwrap().state, RunState::Failed);
+    let done = s
+        .transition_chain(
+            r.id,
+            &[
+                (RunState::Closing, Cause::Close),
+                (RunState::Closed, Cause::Close),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.state, RunState::Closed);
+}
+
+#[tokio::test]
+async fn replayed_op_in_the_same_second_as_a_newer_change_is_refused() {
+    let (d, s, c) = open_at("2020-01-01T00:00:00Z").await;
+    let r = running(&d, &s, "T-1", RunKind::Work, "l1").await;
+    c.advance(Duration::from_secs(10));
+    let t_ms = c.now().as_millisecond();
+    c.advance(Duration::from_millis(300));
+    s.apply_spool_once("live-1", set_op(&r, "l1", WorkerState::Blocked, None))
+        .await
+        .unwrap();
+    c.advance(Duration::from_secs(5));
+    // spooled 200 ms before the live change, inside the same wall-clock second
+    let stale = s
+        .apply_spool_at(
+            "old-1",
+            set_op(&r, "l1", WorkerState::Working, None),
+            Some(t_ms + 100),
+        )
+        .await
+        .unwrap();
+    assert!(refused(stale).starts_with("stale op"));
+    assert_eq!(s.get_run(r.id).await.unwrap().state, RunState::Blocked);
+}
+
+struct NoHook(std::sync::Mutex<u32>);
+
+#[async_trait::async_trait]
+impl fleet_orchestrator::spool::SetHook for NoHook {
+    async fn after_set(&self, _p: &SetParams, _was: RunState) -> bool {
+        *self.0.lock().unwrap() += 1;
+        true
+    }
+}
+
+#[tokio::test]
+async fn set_review_refused_by_the_report_gate_never_reaches_the_hook() {
+    use fleet_orchestrator::spool::apply_op_at;
+    let (d, s, _) = open_at("2020-01-01T00:00:00Z").await;
+    let r = running(&d, &s, "T-1", RunKind::Work, "l1").await;
+    let hook = NoHook(Default::default());
+    // no report.md: the gate refuses, so no reviewer is queued and nothing is marked done
+    let op = set_op(&r, "l1", WorkerState::Review, None);
+    let res = apply_op_at(&*s, "gate-1", op, None, Some(&hook))
+        .await
+        .unwrap();
+    assert!(refused(res).starts_with("cannot set review: "));
+    assert_eq!(*hook.0.lock().unwrap(), 0);
+    assert_eq!(s.get_run(r.id).await.unwrap().state, RunState::Running);
+    assert!(s.meta_get("set_hook_done/gate-1").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn scheduler_relaunch_count_uses_stable_cause_and_skips_null() {
+    let (_d, s, _) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    for id in ["u1", "u2", "u3", "u4"] {
+        s.insert_launch(NewLaunch {
+            id: id.into(),
+            run_id: r.id,
+            account: None,
+            runtime: None,
+            model: None,
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(Cause::Scheduler.as_str(), "scheduler");
+    s.set_launch_cause("u2", Cause::Scheduler.as_str())
+        .await
+        .unwrap();
+    s.set_launch_cause("u3", Cause::Relaunch.as_str())
+        .await
+        .unwrap();
+    // u4 keeps a NULL cause: it must not count
+    assert_eq!(s.count_scheduler_relaunches(r.id, 0).await.unwrap(), 1);
 }

@@ -6,7 +6,7 @@ Add this to the global mise config, `~/.config/mise/config.toml`. It must be the
 
 ```toml
 [tools]
-"github:oscarbc96/fleet" = { version = "latest", postinstall = "fleet-next daemon restart || true" }
+"github:oscarbc96/fleet" = { version = "0.2.0", postinstall = "fleet-next daemon restart || true" }
 
 [bootstrap.services.fleetd]
 scope = "user"
@@ -16,6 +16,8 @@ environment = { PATH = "<HOME>/.local/share/mise/shims:/usr/bin:/bin:/usr/sbin:/
 ```
 
 Replace `<HOME>` with your absolute home directory: mise passes `environment` through unexpanded, so `~` would not resolve. `FLEET_BIN` is the path workers use to call back; it must be the stable shim, because the versioned install directory is removed after an upgrade (fleetd also defaults to the shim when it runs from a mise install directory). `PATH` must let fleetd find `rex`, `git`, `gh` and `op`; add the directories where those live on your machine.
+
+On a first install pin the version instead of `latest`: mise's `minimum_release_age` hides a release for its first 24 hours. Run `mise install` before `mise bootstrap services apply`, because apply hangs in kickstart when the shim is missing.
 
 Then:
 
@@ -36,3 +38,11 @@ fleet-next daemon restart
 ## Why a user service and not a LaunchDaemon
 
 `fleetd` needs your login session: it talks to Rex, uses your git and `gh` credentials and reads secrets through `op`. A LaunchDaemon runs outside that session, so it could not reach any of them. A mise user service runs inside it.
+
+## Downgrading
+
+The state database upgrades itself the first time a newer build opens it. Before applying a
+migration to an existing database, fleet copies it to `<state dir>/fleet.db.v<old>.bak`
+(for example `fleet.db.v3.bak`); only the latest copy is kept. An older build refuses a
+newer database, so to downgrade: stop `fleetd`, restore that file over `fleet.db`, then
+install the older version. Changes made after the upgrade are lost.

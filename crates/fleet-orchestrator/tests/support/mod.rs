@@ -13,17 +13,67 @@ pub struct TestEnv {
     pub temp: TempDir,
 }
 
+/// Run `fleetd` and `fleet-next` once, untimed, before any test starts a clock. macOS vets a
+/// freshly linked binary on its first exec (about 2 s for these at a load of 12, far more
+/// when many tests exec them at once), so without this the first spawn in a test pays the
+/// vetting inside its deadline. Later execs, from any process, start in milliseconds.
+pub fn warm_binaries() {
+    static WARM: std::sync::Once = std::sync::Once::new();
+    WARM.call_once(|| {
+        for bin in [
+            env!("CARGO_BIN_EXE_fleetd"),
+            env!("CARGO_BIN_EXE_fleet-next"),
+        ] {
+            let _ = std::process::Command::new(bin)
+                .arg("--version")
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    });
+}
+
 impl TestEnv {
     pub fn new() -> TestEnv {
-        TestEnv {
+        warm_binaries();
+        let env = TestEnv {
             temp: TempDir::new().expect("tempdir"),
-        }
+        };
+        env.write_host_fakes();
+        env
+    }
+
+    /// Dirs the host fakes need; the fakes themselves are the checked-in fixtures.
+    fn write_host_fakes(&self) {
+        std::fs::create_dir_all(self.temp.path().join("tmp")).expect("tmp dir");
     }
 
     pub fn env_vars(&self) -> Vec<(String, String)> {
         let t = self.temp.path();
         let p = |s: &str| t.join(s).to_string_lossy().into_owned();
-        vec![
+        // Stable fixture paths, not per-test scripts: the OS vets a script on its first exec, which
+        // is slow under load and made fleetd's capacity probe miss the CLI's 2 s read timeout.
+        let fake = |n: &str| {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/host-fakes/").to_owned() + n
+        };
+        let mut v: Vec<(String, String)> = [
+            ("FLEET_OSASCRIPT", "osascript"),
+            ("FLEET_MISE_BIN", "mise"),
+            ("FLEET_LSOF_BIN", "lsof"),
+            ("FLEET_PMSET_BIN", "pmset"),
+            ("FLEET_ROUTE_BIN", "route"),
+            ("FLEET_CAFFEINATE_BIN", "caffeinate"),
+        ]
+        .into_iter()
+        .map(|(k, n)| (k.to_string(), fake(n)))
+        .collect();
+        v.push(("TMPDIR".into(), p("tmp")));
+        // hooks must never write badge sequences to the developer's real terminal
+        v.push(("FLEET_BADGE_TTY".into(), "/dev/null".into()));
+        v.push(("FLEET_TEST_HOST_LOG".into(), p("host-calls.log")));
+        v.extend([
             ("HOME".into(), p("home")),
             ("FLEET_STATE_DIR".into(), p("state")),
             ("FLEET_CONFIG_DIR".into(), p("config")),
@@ -31,7 +81,9 @@ impl TestEnv {
             ("FLEET_BASH_HOME".into(), p("bash")),
             ("FLEET_CLAUDE_HOME".into(), p("claude")),
             ("FLEET_REX_BIN".into(), p("rex")),
-        ]
+            ("FLEET_LOG_DIR".into(), p("logs")),
+        ]);
+        v
     }
 
     /// Build a `fleet-next` command. The environment is cleared (`env_clear`), so PATH is

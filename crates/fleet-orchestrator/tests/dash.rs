@@ -44,6 +44,7 @@ fn sample() -> Model {
         down: false,
         notice: None,
         auto_review: false,
+        hosts: Vec::new(),
     }
 }
 
@@ -435,6 +436,11 @@ fn view(id: i64, ticket: &str, kind: RunKind, state: RunState) -> RunView {
         checks: None,
         pr: None,
         merged: false,
+        stalled: false,
+        host: None,
+        review_auto: false,
+        badge: None,
+        fail_kind: None,
     }
 }
 
@@ -666,7 +672,8 @@ fn resync_keeps_pending_review_running() {
         auto_review: true,
         ..Model::default()
     };
-    let v = view(1, "T-1", RunKind::Work, RunState::Review);
+    let mut v = view(1, "T-1", RunKind::Work, RunState::Review);
+    v.review_auto = true;
     let m = Model::from_runs(std::slice::from_ref(&v), &m);
     assert!(m.needs_you.is_empty() && m.running.len() == 1);
     let mut done = v;
@@ -693,4 +700,142 @@ fn dash_peek_text_is_redacted() {
     let out = fleet_orchestrator::ops::tail_redacted(screen, 40);
     assert!(!out.contains("ghp_abcdefghij"), "{out}");
     assert!(out.starts_with("ok\n"), "{out}");
+}
+
+#[test]
+fn dash_shows_remote_tag_and_stall() {
+    let mut v = view(1, "T-1", RunKind::Work, RunState::Running);
+    v.exec = "remote".into();
+    v.host = Some("vm".into());
+    v.stalled = true;
+    let m = Model::from_runs(&[v], &Model::default());
+    // a stalled run needs the owner
+    assert_eq!(m.needs_you.len(), 1);
+    let s = draw(&m, 0);
+    assert!(s.contains("remote:vm"), "{s}");
+    assert!(s.contains("running STALL"), "{s}");
+    assert!(s.contains("stalled"), "{s}");
+    // a healthy remote run stays in RUNNING with the tag
+    let mut v = view(2, "T-2", RunKind::Work, RunState::Running);
+    v.exec = "remote".into();
+    v.host = Some("vm".into());
+    let m = Model::from_runs(&[v], &Model::default());
+    assert_eq!(m.running.len(), 1);
+    assert!(draw(&m, 0).contains("remote:vm"));
+}
+
+#[test]
+fn dash_needs_you_has_relaunch_cap_and_failover_end() {
+    for (kind, want) in [
+        ("relaunch_cap", "relaunch cap reached"),
+        ("failover_end", "failover chain exhausted"),
+    ] {
+        let mut v = view(1, "T-1", RunKind::Work, RunState::Failed);
+        v.fail_kind = Some(kind.into());
+        let m = Model::from_runs(&[v], &Model::default());
+        assert_eq!(m.needs_you.len(), 1, "{kind}");
+        assert_eq!(m.needs_you[0].text, want);
+    }
+    // a plain dead-worker failure is the liveness pass's to relaunch, not the owner's
+    let mut v = view(1, "T-1", RunKind::Work, RunState::Failed);
+    v.fail_kind = Some("process_exited".into());
+    assert!(
+        Model::from_runs(&[v], &Model::default())
+            .needs_you
+            .is_empty()
+    );
+}
+
+#[test]
+fn dash_review_auto_per_project() {
+    let mut manual = view(1, "T-1", RunKind::Work, RunState::Review);
+    manual.review_auto = false;
+    let mut auto = view(2, "T-2", RunKind::Work, RunState::Review);
+    auto.project = "side".into();
+    auto.review_auto = true;
+    // the global default says auto, the project of T-1 says manual
+    let old = Model {
+        auto_review: true,
+        ..Model::default()
+    };
+    let mut live = view(3, "T-3", RunKind::Work, RunState::Running);
+    live.review_auto = false;
+    let m = Model::from_runs(&[manual, auto, live], &old);
+    assert_eq!(m.needs_you.len(), 1);
+    assert_eq!(m.needs_you[0].ticket, "T-1");
+    assert_eq!(m.needs_you[0].text, "review: manual");
+    assert_eq!(m.running.len(), 2);
+    // a live state change keeps each project's own setting: T-2 (auto) stays out of NEEDS YOU,
+    // T-3 (demo, manual) enters it although the global default says auto
+    let mut m = m;
+    m.apply(&ev("state_changed", "T-3", 5, json!({"to":"review"})));
+    assert!(m.needs_you.iter().any(|r| r.ticket == "T-3"));
+    assert!(m.needs_you.iter().all(|r| r.ticket != "T-2"));
+}
+
+#[test]
+fn dash_header_shows_hosts_and_battery_warning() {
+    use fleet_orchestrator::capacity::HostCapacity;
+    let mut m = sample();
+    m.hosts = vec![HostCapacity {
+        name: "vm".into(),
+        state: "up".into(),
+        runs: 1,
+        max_runs: 2,
+        free_gb: Some(30.0),
+        disk_free_gb: Some(150.0),
+    }];
+    m.capacity.battery_warn = Some("on battery, 18% left".into());
+    let s = draw(&m, 0);
+    assert!(s.contains("host vm: runs 1/2"), "{s}");
+    assert!(s.contains("on battery, 18% left"), "{s}");
+}
+
+#[test]
+fn blocked_to_running_keeps_owner_flag() {
+    let mut m = Model::default();
+    m.running.push({
+        let mut r = row("T-1", "running", 1, "");
+        r.run_id = 7;
+        r
+    });
+    m.apply(&with_run(
+        ev("NEEDS_OWNER", "T-1", 2, json!({"detail": "program_error"})),
+        7,
+    ));
+    // the worker asks a question, gets an answer, goes back to work
+    m.apply(&with_run(
+        ev("BLOCKED", "T-1", 3, json!({"detail": "q?"})),
+        7,
+    ));
+    m.apply(&with_run(
+        ev(
+            "state_changed",
+            "T-1",
+            4,
+            json!({"from":"blocked","to":"running"}),
+        ),
+        7,
+    ));
+    assert_eq!(
+        m.needs_you.len(),
+        1,
+        "the flag raised while running survives"
+    );
+    assert!(m.needs_you[0].owner);
+}
+
+#[test]
+fn textless_state_changed_then_blocked_leaves_one_row() {
+    let mut m = Model::default();
+    m.apply(&with_run(
+        ev("state_changed", "T-1", 1, json!({"to":"blocked"})),
+        4,
+    ));
+    m.apply(&with_run(
+        ev("BLOCKED", "T-1", 2, json!({"detail": "which region?"})),
+        4,
+    ));
+    assert_eq!(m.needs_you.len(), 1);
+    assert_eq!(m.needs_you[0].text, "which region?");
 }

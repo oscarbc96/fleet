@@ -14,6 +14,12 @@ use crate::{Error, Result};
 
 pub const SLOTS: [&str; 2] = ["buildlock.d", "buildlock.d.2"];
 
+/// Build slot directories of a remote host: `<buildlock_dir>/hosts/<host>/slot.<i>`.
+pub fn host_slot_dirs(paths: &Paths, host: &str, slots: u32) -> Vec<PathBuf> {
+    let base = paths.buildlock_dir.join("hosts").join(host);
+    (0..slots).map(|i| base.join(format!("slot.{i}"))).collect()
+}
+
 fn io(path: &Path, source: std::io::Error) -> Error {
     Error::Io {
         path: path.to_path_buf(),
@@ -21,7 +27,7 @@ fn io(path: &Path, source: std::io::Error) -> Error {
     }
 }
 
-fn pid_alive(pid: u32) -> bool {
+pub fn pid_alive(pid: u32) -> bool {
     let Ok(p) = i32::try_from(pid) else {
         return false;
     };
@@ -137,6 +143,20 @@ pub fn release(dir: &Path, pid: u32) {
     }
 }
 
+/// Host of a remote run: `FLEET_HOST`, else the `host` of the run's `guard.json`.
+fn remote_host() -> String {
+    std::env::var("FLEET_HOST")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .or_else(|| {
+            let run = std::env::var("FLEET_RUN").ok()?;
+            let t = std::fs::read_to_string(PathBuf::from(run).join("guard.json")).ok()?;
+            let v: serde_json::Value = serde_json::from_str(&t).ok()?;
+            v["host"].as_str().map(str::to_owned)
+        })
+        .unwrap_or_else(|| "host".into())
+}
+
 /// Exec level that forbids local builds for the current run, if any.
 pub fn refusal() -> Option<ExecLevel> {
     refusal_with(|k| std::env::var(k).ok())
@@ -146,6 +166,7 @@ pub fn refusal_with(get: impl Fn(&str) -> Option<String>) -> Option<ExecLevel> {
     let level = |s: &str| match s {
         "light" => Some(ExecLevel::Light),
         "ci" => Some(ExecLevel::Ci),
+        "remote" => Some(ExecLevel::Remote),
         _ => None,
     };
     if let Some(run) = get("FLEET_RUN").filter(|r| !r.is_empty()) {
@@ -223,7 +244,12 @@ impl Drop for Held {
 /// Take a slot (waiting while both are busy), run `argv` under the build caps, return its exit code.
 pub fn run_locked(paths: &Paths, argv: &[String], clock: &dyn Clock) -> Result<i32> {
     if let Some(exec) = refusal() {
-        eprintln!("fleet lock: {}", crate::guard::exec_deny_reason(exec));
+        let reason = if exec == ExecLevel::Remote {
+            crate::guard::remote_deny_reason(&remote_host())
+        } else {
+            crate::guard::exec_deny_reason(exec)
+        };
+        eprintln!("fleet lock: {reason}");
         return Ok(3);
     }
     if argv.is_empty() {

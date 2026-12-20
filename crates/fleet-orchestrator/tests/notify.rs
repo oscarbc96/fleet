@@ -55,6 +55,10 @@ fn run() -> RunRow {
         ci_reruns: 0,
         fix_rounds: 0,
         merged_at: None,
+        exec_host: None,
+        stalled_at: None,
+        limited_until: None,
+        fail_kind: None,
     }
 }
 
@@ -118,6 +122,7 @@ async fn notify_goes_to_dash_when_attached() {
         consumer: Some("dash".into()),
         project: None,
         judgment_only: true,
+        tail: None,
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     let n = Rex::new(h.dashes.clone(), Osascript::new(bin), true);
@@ -164,6 +169,7 @@ async fn handled_item_sends_clear() {
         consumer: Some("dash".into()),
         project: None,
         judgment_only: true,
+        tail: None,
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     let n = Rex::new(h.dashes.clone(), Osascript::new(bin), true);

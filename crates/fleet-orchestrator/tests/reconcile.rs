@@ -147,6 +147,7 @@ async fn add_run(
             kind: RunKind::Work,
             parent_run: None,
             exec: ExecLevel::Local,
+            exec_host: None,
             runtime: None,
             persona: None,
             model: None,
@@ -164,6 +165,8 @@ async fn add_run(
         id: launch.into(),
         run_id: run.id,
         account: None,
+        runtime: None,
+        model: None,
     })
     .await
     .unwrap();
@@ -301,8 +304,23 @@ async fn untrusted_record_is_stray() {
     assert_eq!(r.strays.len(), 1);
     assert_eq!(r.strays[0].block_id, "b7");
     assert_eq!(fx.store.count(EventKind::NeedsOwner).await, 1);
+    assert_eq!(fx.store.0.get_run(1).await.unwrap().fail_kind, None);
     assert_eq!(fx.store.count(EventKind::Stray).await, 1);
     assert_eq!(fx.store.launch().await.block_id.as_deref(), Some("b1"));
+}
+
+#[tokio::test]
+async fn tab_gone_without_lookalike_is_relaunchable() {
+    let fx = Fx::new(RunState::Running).await;
+    fx.kill(1);
+    let r = fx.start().await;
+    assert_eq!(fx.store.state(1).await, RunState::Failed);
+    assert_eq!(r.missing, vec![1]);
+    assert_eq!(
+        fx.store.0.get_run(1).await.unwrap().fail_kind.as_deref(),
+        Some("process_exited")
+    );
+    assert_eq!(fx.store.count(EventKind::NeedsOwner).await, 0);
 }
 
 #[tokio::test]
@@ -314,6 +332,7 @@ async fn label_only_is_stray() {
     assert_eq!(fx.store.state(1).await, RunState::Failed);
     assert_eq!(r.strays.len(), 1);
     assert_eq!(fx.store.count(EventKind::NeedsOwner).await, 1);
+    assert_eq!(fx.store.0.get_run(1).await.unwrap().fail_kind, None);
     assert_eq!(fx.store.launch().await.block_id.as_deref(), Some("b1"));
 }
 
@@ -405,6 +424,31 @@ async fn program_status_stored() {
 }
 
 #[tokio::test]
+async fn fleet_badge_status_event_changes_nothing() {
+    let fx = Fx::new(RunState::Running).await;
+    let RexEvent::ProgramStatus {
+        session, block_id, ..
+    } = status(ProgStatus::Blocked, "b")
+    else {
+        unreachable!()
+    };
+    fx.ev(RexEvent::ProgramStatus {
+        session,
+        block_id,
+        id: None,
+        state: ProgStatus::Error,
+        kind: Some("question".into()),
+        app: Some("fleet".into()),
+        msg: Some("badge".into()),
+    })
+    .await;
+    assert_eq!(fx.store.state(1).await, RunState::Running);
+    assert!(fx.store.0.get_run(1).await.unwrap().prog_state.is_none());
+    assert_eq!(fx.store.count(EventKind::ProgramStatus).await, 0);
+    assert_eq!(fx.store.count(EventKind::NeedsOwner).await, 0);
+}
+
+#[tokio::test]
 async fn sub_id_status_ignored() {
     let fx = Fx::new(RunState::Running).await;
     let RexEvent::ProgramStatus {
@@ -460,8 +504,32 @@ async fn block_exit_fails_run() {
     let pump = run_events(&fx.hub, &*fx.rec, &cli, &clock);
     let _ = tokio::time::timeout(Duration::from_secs(3), pump).await;
     assert_eq!(fx.store.state(1).await, RunState::Failed);
-    assert_eq!(fx.notifications(), 1);
-    assert_eq!(fx.store.count(EventKind::NeedsOwner).await, 1);
+    assert_eq!(fx.notifications(), 0);
+}
+
+#[tokio::test]
+async fn reconcile_eligible_exit_does_not_notify() {
+    let fx = Fx::new(RunState::Running).await;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(fx.p().join("events.jsonl"))
+        .unwrap();
+    let l = json!({"type":"session_event","payload":{"session_id":"S-test","event":{"type":"block_event","payload":{
+        "block_id":"b1","creator_name":"com.superlogical.terminal","name":"child_exited","payload":{"exit_code":1}}}}});
+    writeln!(f, "{l}").unwrap();
+    drop(f);
+    let clock = FakeClock::new(jiff::Timestamp::UNIX_EPOCH);
+    let cli = fx.cli();
+    let pump = run_events(&fx.hub, &*fx.rec, &cli, &clock);
+    let _ = tokio::time::timeout(Duration::from_secs(3), pump).await;
+    assert_eq!(fx.store.state(1).await, RunState::Failed);
+    assert_eq!(
+        fx.store.0.get_run(1).await.unwrap().fail_kind.as_deref(),
+        Some("process_exited")
+    );
+    assert_eq!(fx.notifications(), 0);
+    assert_eq!(fx.store.count(EventKind::NeedsOwner).await, 0);
 }
 
 #[tokio::test]
@@ -496,7 +564,7 @@ async fn process_changed_confirms_with_process() {
     fs::remove_file(fx.p().join("alive/b1")).unwrap();
     fx.ev(e()).await;
     assert_eq!(fx.store.state(1).await, RunState::Failed);
-    assert_eq!(fx.store.count(EventKind::NeedsOwner).await, 1);
+    assert_eq!(fx.store.count(EventKind::NeedsOwner).await, 0);
 }
 
 #[tokio::test]
@@ -562,9 +630,12 @@ async fn own_block_exited_at_restart_is_process_exited() {
     assert_eq!(fx.store.state(1).await, RunState::Failed);
     assert!(r.strays.is_empty());
     assert_eq!(fx.store.count(EventKind::Stray).await, 0);
-    let p = fx.store.details(EventKind::NeedsOwner).await;
-    assert_eq!(p.len(), 1);
-    assert!(p[0].starts_with("process_exited"), "{p:?}");
+    assert_eq!(
+        fx.store.0.get_run(1).await.unwrap().fail_kind.as_deref(),
+        Some("process_exited"),
+        "liveness relaunches it, capped"
+    );
+    assert_eq!(fx.store.count(EventKind::NeedsOwner).await, 0);
 }
 
 #[tokio::test]
@@ -706,6 +777,7 @@ async fn add_unlinked_spawning(s: &TursoStore, ticket: &str) -> RunId {
             kind: RunKind::Work,
             parent_run: None,
             exec: ExecLevel::Local,
+            exec_host: None,
             runtime: None,
             persona: None,
             model: None,
@@ -723,6 +795,8 @@ async fn add_unlinked_spawning(s: &TursoStore, ticket: &str) -> RunId {
         id: format!("L-{ticket}"),
         run_id: run.id,
         account: None,
+        runtime: None,
+        model: None,
     })
     .await
     .unwrap();

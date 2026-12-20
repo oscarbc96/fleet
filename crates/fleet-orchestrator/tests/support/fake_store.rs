@@ -39,6 +39,7 @@ impl FakeStore {
                 kind: RunKind::Work,
                 parent_run: None,
                 exec: ExecLevel::Local,
+                exec_host: None,
                 runtime: None,
                 persona: None,
                 model: None,
@@ -57,6 +58,8 @@ impl FakeStore {
             id: launch.into(),
             run_id: run.id,
             account: None,
+            runtime: None,
+            model: None,
         })
         .await
         .unwrap();

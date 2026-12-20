@@ -22,6 +22,27 @@ pub struct SystemSample {
     pub pressure: Pressure,
     #[serde(serialize_with = "ser_debug")]
     pub thermal: Thermal,
+    /// `None` = unknown; an unknown value never refuses a run.
+    pub on_ac: Option<bool>,
+    pub battery_pct: Option<f64>,
+    pub network_up: Option<bool>,
+}
+
+impl Default for SystemSample {
+    fn default() -> Self {
+        Self {
+            free_gb: 0.0,
+            load1: 0.0,
+            ncpu: 0,
+            disk_free_gb: 0.0,
+            swap_used_gb: 0.0,
+            pressure: Pressure::Normal,
+            thermal: Thermal::Nominal,
+            on_ac: None,
+            battery_pct: None,
+            network_up: None,
+        }
+    }
 }
 
 fn ser_debug<T: std::fmt::Debug, S: serde::Serializer>(
@@ -53,6 +74,8 @@ struct Disk;
 struct Swap;
 struct PressureProbe;
 struct ThermalProbe;
+struct Ac;
+struct Network;
 struct Window;
 struct MaxWorkersProbe;
 
@@ -178,6 +201,42 @@ impl Probe for ThermalProbe {
     }
 }
 
+impl Probe for Ac {
+    fn name(&self) -> &'static str {
+        "ac"
+    }
+    fn check(
+        &self,
+        s: &SystemSample,
+        req: &Requires,
+        _: jiff::ZonedDateTime,
+        _: u32,
+    ) -> std::result::Result<(), String> {
+        if req.on_ac == Some(true) && s.on_ac == Some(false) {
+            return Err("on battery".into());
+        }
+        Ok(())
+    }
+}
+
+impl Probe for Network {
+    fn name(&self) -> &'static str {
+        "network"
+    }
+    fn check(
+        &self,
+        s: &SystemSample,
+        req: &Requires,
+        _: jiff::ZonedDateTime,
+        _: u32,
+    ) -> std::result::Result<(), String> {
+        if req.network != Some(false) && s.network_up == Some(false) {
+            return Err("network down".into());
+        }
+        Ok(())
+    }
+}
+
 impl Probe for Window {
     fn name(&self) -> &'static str {
         "window"
@@ -236,6 +295,8 @@ pub fn all() -> Vec<Box<dyn Probe>> {
         Box::new(Swap),
         Box::new(PressureProbe),
         Box::new(ThermalProbe),
+        Box::new(Ac),
+        Box::new(Network),
         Box::new(Window),
     ]
 }
@@ -382,6 +443,7 @@ impl Sampler for MacSampler {
             .and_then(|t| parse_swap_used_gb(&t))
             .unwrap_or(0.0);
         let level: i32 = sysctl_raw(c"kern.memorystatus_vm_pressure_level").unwrap_or(1);
+        let (on_ac, battery_pct) = crate::power::read_power_cached(&crate::power::pmset_bin());
         Ok(SystemSample {
             free_gb: free_bytes / GB,
             load1,
@@ -390,11 +452,15 @@ impl Sampler for MacSampler {
             swap_used_gb: swap,
             pressure: pressure_from_level(level),
             thermal: thermal_state(),
+            on_ac,
+            battery_pct,
+            network_up: crate::power::network_up(&crate::power::route_bin()),
         })
     }
 }
 
-fn disk_free_gb(path: &Path) -> Result<f64> {
+/// Free space of the volume holding `path`, in GiB.
+pub fn disk_free_gb(path: &Path) -> Result<f64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| other("disk path has a NUL byte"))?;

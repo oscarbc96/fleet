@@ -29,8 +29,13 @@ pub struct Paths {
     pub buildlock_dir: PathBuf,
     pub bash_home: PathBuf,
     pub claude_home: PathBuf,
+    /// Where the janitor writes `fleet-janitor.log` (`FLEET_LOG_DIR`, default `~/Library/Logs`).
+    pub log_dir: PathBuf,
     pub fleet_bin: PathBuf,
     pub rex_bin: PathBuf,
+    /// `FLEET_STATE_DIR`, `FLEET_CONFIG_DIR` and `FLEET_LOG_DIR` as set (non-empty) when these
+    /// paths were resolved; a worker gets the same values so it reaches this daemon.
+    pub overrides: Vec<(String, String)>,
 }
 
 impl Paths {
@@ -52,7 +57,12 @@ impl Paths {
             "FLEET_BIN",
             stable_bin(std::env::current_exe().ok().as_deref(), &home),
         );
+        let overrides = ["FLEET_STATE_DIR", "FLEET_CONFIG_DIR", "FLEET_LOG_DIR"]
+            .iter()
+            .filter_map(|k| get(k).map(|v| (k.to_string(), v)))
+            .collect();
         Paths {
+            overrides,
             db_path: state_dir.join("fleet.db"),
             socket_path: state_dir.join("fleetd.sock"),
             spool_path: state_dir.join("spool.jsonl"),
@@ -61,6 +71,7 @@ impl Paths {
             buildlock_dir: path("FLEET_BUILDLOCK_DIR", home.join(".cache")),
             bash_home: path("FLEET_BASH_HOME", home.join(".claude/fleet")),
             claude_home: path("FLEET_CLAUDE_HOME", home.join(".claude")),
+            log_dir: path("FLEET_LOG_DIR", home.join("Library/Logs")),
             fleet_bin,
             rex_bin: path("FLEET_REX_BIN", PathBuf::from("rex")),
             state_dir,

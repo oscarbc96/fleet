@@ -2,6 +2,7 @@ exec = "local"
 on_limit = "wait"
 failover = ["account", "model", "runtime"]
 merge = "never"
+weight = 1.0
 
 [capacity]
 reserve_gb = 3.0
@@ -63,6 +64,9 @@ block = [
   "pnpm test", "pnpm build", "yarn test", "yarn build", "xcodebuild", "gradle", "gradlew", "mise run", "docker build", "docker buildx", "fleet lock", "buildlock",
 ]
 
+[guards.exec.remote]
+block = ["@light"]
+
 [guards.exec.ci]
 block = ["@light", "cargo doc", "cargo install", "go install", "swift build", "swift test"]
 
@@ -71,3 +75,22 @@ command = "claude"
 args = ["--agent", "{persona}", "--permission-mode", "bypassPermissions", "-n", "{project}-{ticket}", "--session-id", "{launch_id}", "--settings", "{run_dir}/settings.json"]
 model_flag = "--model"
 effort_flag = "--effort"
+
+[liveness]
+stale_after = "10m"
+tool_max = "60m"
+relaunch_max = 3
+relaunch_window = "1h"
+limit_wait = "30m"
+
+[power]
+battery_warn_pct = 20
+caffeinate = true
+
+[janitor]
+free_gb_min = 50
+min_interval = "1h"
+roots = []
+extra_paths = []
+keep_run_logs = "30d"
+mise_prune = "weekly"

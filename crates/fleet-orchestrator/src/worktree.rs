@@ -63,6 +63,18 @@ pub fn slug(branch: &str) -> String {
     out.chars().take(40).collect()
 }
 
+/// Name of a `vm sync` mirror: the worktree slug plus eight hex digits of a hash of the full
+/// branch name, so `m2/t1` and `m3/t1` (same slug) never share a directory or a ref. The hash is
+/// FNV-1a, written out here because it must stay the same across toolchains.
+pub fn sync_slug(branch: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in branch.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}-{:08x}", slug(branch), (h >> 32) as u32 ^ h as u32)
+}
+
 /// Sibling directory `<clone>-wt-<slug>`. `clone` is the main clone or bare repository directory.
 pub fn sibling(clone: &Path, branch: &str) -> PathBuf {
     let name = clone

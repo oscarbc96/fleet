@@ -7,7 +7,7 @@ use crate::state::{RunState, WorkerState};
 use crate::store::{Uuid, Verdict};
 
 /// (major, minor). A major mismatch is refused by `hello`.
-pub const PROTOCOL_VERSION: (u32, u32) = (1, 0);
+pub const PROTOCOL_VERSION: (u32, u32) = (1, 1);
 
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
@@ -181,6 +181,18 @@ pub struct ReportParams {
     pub entry: Uuid,
 }
 
+/// A runtime hook reporting program status (`working|idle|blocked|done|error`). Changes the
+/// status line shown for the run, never its state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookStatusParams {
+    pub run_dir: String,
+    pub launch_id: String,
+    pub state: String,
+    pub kind: Option<String>,
+    pub msg: Option<String>,
+    pub entry: Uuid,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SayParams {
     pub run: RunRef,
@@ -239,6 +251,10 @@ pub struct SubscribeParams {
     pub project: Option<String>,
     #[serde(default)]
     pub judgment_only: bool,
+    /// A read-only look (`fleet events` without `--follow`): start at the last N events, store
+    /// no cursor and register no consumer.
+    #[serde(default)]
+    pub tail: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,6 +294,44 @@ pub struct RunView {
     pub merged: bool,
     pub run_dir: String,
     pub updated_at: i64,
+    /// Liveness flagged the run as stalled (`stalled_at`); not a state.
+    #[serde(default)]
+    pub stalled: bool,
+    /// The remote host of a `remote` run.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// `review.auto` of the run's project.
+    #[serde(default = "yes")]
+    pub review_auto: bool,
+    /// Tab badge from the last hook status: `running`, `blocked`, `review` or `failed`.
+    #[serde(default)]
+    pub badge: Option<String>,
+    /// Why a failed run failed (`process_exited`, `relaunch_cap`, `failover_end`).
+    #[serde(default)]
+    pub fail_kind: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl RunView {
+    /// Exec column: `local`, `light`, `ci`, or `remote:<host>`.
+    pub fn exec_tag(&self) -> String {
+        match (self.exec.as_str(), &self.host) {
+            ("remote", Some(h)) => format!("remote:{h}"),
+            _ => self.exec.clone(),
+        }
+    }
+
+    /// The run needs the owner although its state alone would not say so.
+    pub fn needs_attention(&self) -> bool {
+        self.stalled
+            || matches!(
+                self.fail_kind.as_deref(),
+                Some("relaunch_cap" | "failover_end")
+            )
+    }
 }
 
 /// Reply of the `capacity` RPC: the slot computation plus the sampled free memory.
@@ -286,4 +340,32 @@ pub struct CapacityReply {
     #[serde(flatten)]
     pub capacity: crate::capacity::Capacity,
     pub free_gb: f64,
+    #[serde(default)]
+    pub hosts: Vec<crate::capacity::HostCapacity>,
+}
+
+/// Params of the `janitor` RPC.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct JanitorParams {
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Reply of the `janitor` RPC.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JanitorReply {
+    pub freed_gb: f64,
+    /// `"<kind> <path> <size>"` per action (planned ones in a dry run).
+    pub actions: Vec<String>,
+    /// Candidates left alone, `"<path>: <reason>"`.
+    pub skipped: Vec<String>,
+    /// Actions that failed, `"<kind> <path> <size>: <why>"`.
+    #[serde(default)]
+    pub failed: Vec<String>,
+    pub free_gb_after: f64,
+    /// Why nothing ran, when it did not.
+    #[serde(default)]
+    pub note: String,
 }

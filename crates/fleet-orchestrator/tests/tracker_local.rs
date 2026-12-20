@@ -189,3 +189,26 @@ fn create_and_link_reject_unsafe_values() {
     assert!(tr.link_pr("T-1", "u\nstate: done").is_err());
     assert_eq!(tr.get("T-1").unwrap().state, TicketState::Ready);
 }
+
+#[test]
+fn local_ticket_create_race_gives_distinct_ids() {
+    let d = TempDir::new().unwrap();
+    let dir = d.path().to_path_buf();
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let (dir, gate) = (dir.clone(), gate.clone());
+            std::thread::spawn(move || {
+                gate.wait();
+                LocalTracker::new(dir)
+                    .create("race", "b", &[])
+                    .map(|t| t.id)
+            })
+        })
+        .collect();
+    let ids: BTreeSet<String> = handles
+        .into_iter()
+        .map(|h| h.join().unwrap().expect("create must retry, not fail"))
+        .collect();
+    assert_eq!(ids.len(), 8);
+}

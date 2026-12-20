@@ -1,0 +1,359 @@
+//! Remote host transport over `rex -S <host>`: run, cp and sample.
+
+pub mod doctor;
+pub mod sync;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::config::HostCfg;
+use crate::probe::SystemSample;
+
+pub mod hostcache;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteError {
+    #[error("{0}")]
+    Unreachable(String),
+    #[error("{0}")]
+    NoOutput(String),
+    #[error("{0}")]
+    Io(String),
+}
+
+impl RemoteError {
+    /// Process exit code the CLI uses for every transport failure.
+    pub fn exit_code(&self) -> i32 {
+        125
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteHost {
+    pub name: String,
+    pub rex: String,
+    pub session: String,
+    pub tmp: String,
+    rex_bin: PathBuf,
+    root: String,
+    /// When set, every `rex` child that is still running at this instant is killed.
+    deadline: Option<Instant>,
+}
+
+/// A `rex` command that honours the host's deadline: a child still running at the deadline is
+/// killed and the call fails with `TimedOut`.
+struct TimedCmd {
+    cmd: Command,
+    deadline: Option<Instant>,
+}
+
+impl TimedCmd {
+    fn arg(mut self, a: impl AsRef<std::ffi::OsStr>) -> Self {
+        self.cmd.arg(a);
+        self
+    }
+    fn args<I, A>(mut self, a: I) -> Self
+    where
+        I: IntoIterator<Item = A>,
+        A: AsRef<std::ffi::OsStr>,
+    {
+        self.cmd.args(a);
+        self
+    }
+    fn stdout(mut self, s: Stdio) -> Self {
+        self.cmd.stdout(s);
+        self
+    }
+    fn stderr(mut self, s: Stdio) -> Self {
+        self.cmd.stderr(s);
+        self
+    }
+    fn status(mut self) -> std::io::Result<ExitStatus> {
+        let mut child = self.cmd.spawn()?;
+        wait_deadline(&mut child, self.deadline)
+    }
+    /// stdout is read after exit: only used for the short `ls` listing.
+    fn output(mut self) -> std::io::Result<Output> {
+        self.cmd.stdout(Stdio::piped());
+        let mut child = self.cmd.spawn()?;
+        let status = wait_deadline(&mut child, self.deadline)?;
+        let mut stdout = Vec::new();
+        if let Some(mut o) = child.stdout.take() {
+            std::io::Read::read_to_end(&mut o, &mut stdout)?;
+        }
+        Ok(Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        })
+    }
+}
+
+fn wait_deadline(
+    child: &mut std::process::Child,
+    deadline: Option<Instant>,
+) -> std::io::Result<ExitStatus> {
+    let Some(deadline) = deadline else {
+        return child.wait();
+    };
+    loop {
+        if let Some(st) = child.try_wait()? {
+            return Ok(st);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Quotes a remote path; a leading `~` or `~/` expands through `$HOME`.
+fn quote_path(p: &str) -> String {
+    if p == "~" {
+        "\"$HOME\"".into()
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        format!("\"$HOME\"/{}", quote(rest))
+    } else {
+        quote(p)
+    }
+}
+
+/// POSIX single-quote escaping of one word.
+fn quote(w: &str) -> String {
+    format!("'{}'", w.replace('\'', "'\\''"))
+}
+
+const SAMPLER: &str = r#"export LC_ALL=C LANG=C
+ps=$(vm_stat | sed -n 's/.*page size of \([0-9]*\).*/\1/p')
+vm_stat | awk -v ps="$ps" '/^Pages free/{f=$3} /^Pages inactive/{i=$3} END{printf "free_gb=%.2f\n", (f+i)*ps/1073741824}'
+sysctl -n vm.loadavg | awk '{print "load1=" $2}'
+echo "ncpu=$(sysctl -n hw.ncpu)"
+df -k __ROOT__ | awk 'NR==2{printf "disk_free_gb=%.2f\n", $4/1048576}'"#;
+
+impl RemoteHost {
+    pub fn new(h: &HostCfg, rex_bin: &Path) -> Self {
+        RemoteHost {
+            name: h.name.clone(),
+            rex: h.rex.clone(),
+            session: h.session.clone(),
+            tmp: h.tmp.clone(),
+            rex_bin: rex_bin.to_path_buf(),
+            root: h.root.clone(),
+            deadline: None,
+        }
+    }
+
+    fn rex(&self) -> TimedCmd {
+        let mut c = Command::new(&self.rex_bin);
+        c.arg("-S").arg(&self.rex).stdin(Stdio::null());
+        TimedCmd {
+            cmd: c,
+            deadline: self.deadline,
+        }
+    }
+
+    fn has_session(&self) -> bool {
+        let out = self.rex().arg("ls").stderr(Stdio::null()).output();
+        let Ok(out) = out else { return false };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .skip(1)
+            .any(|l| l.split_whitespace().next() == Some(self.session.as_str()))
+    }
+
+    /// The remote session dies with its last window; keep one alive with a sleep window.
+    pub fn ensure_session(&self) -> Result<(), RemoteError> {
+        if self.has_session() {
+            return Ok(());
+        }
+        let _ = self
+            .rex()
+            .args(["new", &self.session, "--", "sleep", "604800"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if self.has_session() {
+            Ok(())
+        } else {
+            Err(RemoteError::Unreachable(format!(
+                "cannot open session {} on {}",
+                self.session, self.rex
+            )))
+        }
+    }
+
+    /// Runs `argv` in `dir` on the host; output goes to `out`, the remote exit code is returned.
+    pub fn run(&self, dir: &str, argv: &[String], out: &mut dyn Write) -> Result<i32, RemoteError> {
+        self.ensure_session()?;
+        let q = argv.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
+        let remote_out = format!("{}/fleet-vm-{}.out", self.tmp, uuid::Uuid::new_v4());
+        let nodir = quote(&format!(
+            "vm: no such directory on the host: {dir} (run vm sync first)"
+        ));
+        let dir = quote_path(dir);
+        let remote_out_q = quote_path(&remote_out);
+        let script = format!(
+            "{{ {{ cd {dir} 2>/dev/null || {{ echo {nodir} >&2; false; }}; }} \
+             && export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\" MISE_DISABLE_TOOLS=github:oscarbc96/fleet \
+             && {{ if command -v mise >/dev/null 2>&1; then mise exec -- {q}; else {q}; fi; }}; }} > {remote_out_q} 2>&1; \
+             echo \"[exit $?]\" >> {remote_out_q}"
+        );
+        // The exit status of `rex run` is not the command's; a missing file below is the failure signal.
+        let _ = self
+            .rex()
+            .args([
+                "run",
+                "-s",
+                &self.session,
+                "--focus=false",
+                "--wait",
+                "--",
+                "bash",
+                "-lc",
+            ])
+            .arg(&script)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let local = std::env::temp_dir().join(format!("fleet-vm-{}.out", uuid::Uuid::new_v4()));
+        let copied = self
+            .rex()
+            .arg("cp")
+            .arg(format!(":{remote_out}"))
+            .arg(&local)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let text = if copied {
+            std::fs::read(&local).ok()
+        } else {
+            None
+        };
+        let _ = std::fs::remove_file(&local);
+        let parsed = text.and_then(|t| split_exit(&t));
+        let _ = self
+            .rex()
+            .args([
+                "run",
+                "-s",
+                &self.session,
+                "--focus=false",
+                "--wait",
+                "--",
+                "rm",
+                "-f",
+                &remote_out,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let Some((body, code)) = parsed else {
+            return Err(RemoteError::NoOutput(format!(
+                "vm: no output from {}",
+                self.name
+            )));
+        };
+        out.write_all(&body)
+            .map_err(|e| RemoteError::Io(e.to_string()))?;
+        Ok(code)
+    }
+
+    fn cp(&self, a: String, b: String) -> Result<(), RemoteError> {
+        self.ensure_session()?;
+        let st = self
+            .rex()
+            .arg("cp")
+            .arg(a)
+            .arg(b)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| RemoteError::Io(e.to_string()))?;
+        if st.success() {
+            Ok(())
+        } else {
+            Err(RemoteError::Io(format!("cp failed on {}", self.name)))
+        }
+    }
+
+    pub fn get(&self, remote: &str, local: &Path) -> Result<(), RemoteError> {
+        self.cp(format!(":{remote}"), local.display().to_string())
+    }
+
+    pub fn put(&self, local: &Path, remote: &str) -> Result<(), RemoteError> {
+        self.cp(local.display().to_string(), format!(":{remote}"))
+    }
+
+    /// [`sample`](Self::sample) that gives up after `limit`: running `rex` children are killed
+    /// and the host reads `Unreachable("timeout")`.
+    pub fn sample_within(&self, limit: Duration) -> Result<SystemSample, RemoteError> {
+        let deadline = Instant::now() + limit;
+        let timed = RemoteHost {
+            deadline: Some(deadline),
+            ..self.clone()
+        };
+        timed.sample().map_err(|e| {
+            if Instant::now() >= deadline {
+                RemoteError::Unreachable("timeout".into())
+            } else {
+                e
+            }
+        })
+    }
+
+    pub fn sample(&self) -> Result<SystemSample, RemoteError> {
+        let script = SAMPLER.replace("__ROOT__", &quote_path(&self.root));
+        let mut buf = Vec::new();
+        self.run("~", &["sh".into(), "-c".into(), script], &mut buf)?;
+        parse_sample(&String::from_utf8_lossy(&buf))
+            .ok_or_else(|| RemoteError::Io(format!("cannot parse sample from {}", self.name)))
+    }
+}
+
+/// Splits captured output into the body and the code of the trailing `[exit N]` marker.
+fn split_exit(t: &[u8]) -> Option<(Vec<u8>, i32)> {
+    let t = t.strip_suffix(b"\n").unwrap_or(t);
+    let tag = b"[exit ";
+    let at = t.windows(tag.len()).rposition(|w| w == tag)?;
+    let code = std::str::from_utf8(t[at + tag.len()..].strip_suffix(b"]")?)
+        .ok()?
+        .parse()
+        .ok()?;
+    Some((t[..at].to_vec(), code))
+}
+
+/// Parses the `key=value` lines printed by the sampler script.
+pub fn parse_sample(text: &str) -> Option<SystemSample> {
+    let (mut free, mut load, mut ncpu, mut disk) = (None, None, None, None);
+    for l in text.lines() {
+        let Some((k, v)) = l.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "free_gb" => free = v.parse().ok(),
+            "load1" => load = v.parse().ok(),
+            "ncpu" => ncpu = v.parse().ok(),
+            "disk_free_gb" => disk = v.parse().ok(),
+            _ => {}
+        }
+    }
+    Some(SystemSample {
+        free_gb: free?,
+        load1: load?,
+        ncpu: ncpu?,
+        disk_free_gb: disk?,
+        swap_used_gb: 0.0,
+        pressure: crate::probe::Pressure::Normal,
+        thermal: crate::probe::Thermal::Nominal,
+        on_ac: None,
+        battery_pct: None,
+        network_up: None,
+    })
+}

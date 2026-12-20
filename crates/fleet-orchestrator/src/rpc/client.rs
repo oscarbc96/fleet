@@ -75,7 +75,17 @@ impl Client {
         });
         let stream = match rx.recv_timeout(DEFAULT_TIMEOUT) {
             Ok(Ok(s)) => s,
-            _ => return Err(ConnectError::Down),
+            // no socket, or nobody listening on it: fleetd is not running
+            Ok(Err(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Err(ConnectError::Down);
+            }
+            Ok(Err(e)) => return Err(ConnectError::Other(format!("fleetd socket: {e}"))),
+            Err(_) => return Err(ConnectError::Other("fleetd socket: timed out".into())),
         };
         let _ = stream.set_read_timeout(Some(DEFAULT_TIMEOUT));
         let _ = stream.set_write_timeout(Some(DEFAULT_TIMEOUT));

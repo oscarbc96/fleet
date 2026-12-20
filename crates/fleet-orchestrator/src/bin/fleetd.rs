@@ -13,6 +13,9 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let code = rt.block_on(fleet_orchestrator::daemon::run(paths))?;
+    // An in-flight janitor run (blocking filesystem work) must not hold up a stop or restart:
+    // give blocking tasks a moment, then leave them behind. The next run empties the trash dir.
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
     if code != 0 {
         std::process::exit(code);
     }

@@ -21,6 +21,9 @@ pub struct GuardSpec {
     pub secrets_allow: Vec<String>,
     #[serde(default)]
     pub block: Vec<String>,
+    /// Host name when `exec` is `Remote`.
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 impl Default for GuardSpec {
@@ -29,6 +32,7 @@ impl Default for GuardSpec {
             exec: ExecLevel::Local,
             secrets_allow: Vec::new(),
             block: Vec::new(),
+            host: None,
         }
     }
 }
@@ -46,6 +50,25 @@ pub fn exec_deny_reason(exec: ExecLevel) -> String {
         "{} worker: no local builds or tests; push and let CI run them",
         exec.as_str()
     )
+}
+
+/// Refusal text for a blocked local build or test of a `remote:<host>` worker.
+pub fn remote_deny_reason(host: &str) -> String {
+    format!(
+        "remote:{host} worker: run builds and tests on the host: \"$FLEET_BIN vm sync\" then \"$FLEET_BIN vm run -- <cmd>\""
+    )
+}
+
+fn deny_reason(spec: &GuardSpec) -> String {
+    match spec.exec {
+        ExecLevel::Remote => remote_deny_reason(spec.host.as_deref().unwrap_or("host")),
+        e => exec_deny_reason(e),
+    }
+}
+
+/// `fleet vm ...` (any spelling of the fleet binary) is how a remote worker builds: never blocked.
+fn is_vm_command(w: &[String]) -> bool {
+    canon(&w[0]) == "fleet" && w.get(1).map(String::as_str) == Some("vm")
 }
 
 fn op_deny(detail: &str) -> Deny {
@@ -426,9 +449,12 @@ fn check_text(
         if w.is_empty() {
             continue;
         }
+        if is_vm_command(w) {
+            continue;
+        }
         if spec.block.iter().any(|r| rule_matches(w, r)) {
             return Err(Deny {
-                reason: exec_deny_reason(spec.exec),
+                reason: deny_reason(spec),
                 segment: w.join(" "),
             });
         }
@@ -489,7 +515,7 @@ fn io_err(path: &Path, source: std::io::Error) -> Error {
 }
 
 /// Escape `'` for use inside a single-quoted shell string.
-fn sh_quote(s: &str) -> String {
+pub(crate) fn sh_quote(s: &str) -> String {
     s.replace('\'', "'\\''")
 }
 
@@ -497,15 +523,14 @@ fn sh_quote(s: &str) -> String {
 pub fn write_run_files(run_dir: &Path, spec: &GuardSpec, fleet_bin: &Path) -> FleetResult<()> {
     std::fs::create_dir_all(run_dir).map_err(|e| io_err(run_dir, e))?;
     let deny: Vec<String> = OP_DENY.iter().map(|s| format!("Bash(op {s}:*)")).collect();
-    let command = format!(
-        "'{}' hook guard --run '{}'",
-        sh_quote(&fleet_bin.display().to_string()),
-        sh_quote(&run_dir.display().to_string())
-    );
+    let mut env = serde_json::json!({"FLEET_EXEC": spec.exec.as_str()});
+    if let (ExecLevel::Remote, Some(h)) = (spec.exec, &spec.host) {
+        env["FLEET_HOST"] = serde_json::Value::String(h.clone());
+    }
     let settings = serde_json::json!({
-        "env": {"FLEET_EXEC": spec.exec.as_str()},
+        "env": env,
         "permissions": {"deny": deny},
-        "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]},
+        "hooks": crate::hooks::settings_hooks(fleet_bin, run_dir),
     });
     let write = |name: &str, v: &serde_json::Value| -> FleetResult<()> {
         let p = run_dir.join(name);
@@ -527,7 +552,11 @@ thread_local! {
 /// the exec level in `FLEET_EXEC` (set by `settings.json`, else the default config level) with the
 /// compiled-in block lists, and warn on stderr.
 pub fn load(run_dir: &Path) -> GuardSpec {
-    load_with(run_dir, std::env::var("FLEET_EXEC").ok().as_deref())
+    let mut spec = load_with(run_dir, std::env::var("FLEET_EXEC").ok().as_deref());
+    if spec.exec == ExecLevel::Remote && spec.host.is_none() {
+        spec.host = std::env::var("FLEET_HOST").ok().filter(|h| !h.is_empty());
+    }
+    spec
 }
 
 pub fn load_with(run_dir: &Path, env_exec: Option<&str>) -> GuardSpec {
@@ -541,9 +570,10 @@ pub fn load_with(run_dir: &Path, env_exec: Option<&str>) -> GuardSpec {
     let cfg = crate::config::embedded_default().ok();
     let exec = match env_exec {
         Some("local") => ExecLevel::Local,
+        Some("remote") => ExecLevel::Remote,
         Some("light") => ExecLevel::Light,
         Some("ci") => ExecLevel::Ci,
-        _ => cfg.as_ref().map_or(ExecLevel::Light, |c| c.exec),
+        _ => cfg.as_ref().map_or(ExecLevel::Light, |c| c.exec.level),
     };
     let block = cfg
         .and_then(|c| c.guards.exec.get(&exec).map(|g| g.block.clone()))
@@ -559,11 +589,14 @@ pub fn load_with(run_dir: &Path, env_exec: Option<&str>) -> GuardSpec {
         exec,
         secrets_allow: Vec::new(),
         block,
+        host: None,
     }
 }
 
 /// Entry point for `hook guard --run DIR`: returns the process exit code.
 pub fn hook(run_dir: &Path, stdin: &str) -> i32 {
+    // The guard runs before every Bash call, so it doubles as a heartbeat.
+    let _ = crate::hooks::touch(run_dir, std::time::SystemTime::now());
     let Ok(v) = serde_json::from_str::<serde_json::Value>(stdin) else {
         return 0;
     };

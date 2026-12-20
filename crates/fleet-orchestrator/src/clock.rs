@@ -6,6 +6,11 @@ use jiff::Timestamp;
 pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
     fn boot_time(&self) -> Timestamp;
+    /// A monotonic reading that does not advance while the machine sleeps. Compared with the
+    /// wall clock it tells a real sleep from a slow tick. The default never shows a sleep.
+    fn monotonic(&self) -> Duration {
+        Duration::from_secs(self.now().as_second().max(0) as u64)
+    }
 }
 
 pub struct SystemClock;
@@ -43,6 +48,12 @@ impl Clock for SystemClock {
     fn boot_time(&self) -> Timestamp {
         Self::boot_time_with(std::env::var("FLEET_BOOT_TIME").ok().as_deref())
     }
+
+    fn monotonic(&self) -> Duration {
+        // `Instant` is CLOCK_UPTIME_RAW on macOS: it stops while the machine sleeps.
+        static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        ORIGIN.get_or_init(std::time::Instant::now).elapsed()
+    }
 }
 
 fn kernel_boot_time() -> Option<Timestamp> {
@@ -70,6 +81,7 @@ fn kernel_boot_time() -> Option<Timestamp> {
 
 pub struct FakeClock {
     now: Mutex<Timestamp>,
+    mono: Mutex<Duration>,
     boot: Timestamp,
 }
 
@@ -77,11 +89,19 @@ impl FakeClock {
     pub fn new(ts: Timestamp) -> Self {
         Self {
             now: Mutex::new(ts),
+            mono: Mutex::new(Duration::ZERO),
             boot: ts,
         }
     }
 
     pub fn advance(&self, d: Duration) {
+        let mut g = self.now.lock().unwrap();
+        *g = g.checked_add(d).expect("fake clock overflow");
+        *self.mono.lock().unwrap() += d;
+    }
+
+    /// The machine slept for `d`: the wall clock moves, the monotonic clock does not.
+    pub fn sleep(&self, d: Duration) {
         let mut g = self.now.lock().unwrap();
         *g = g.checked_add(d).expect("fake clock overflow");
     }
@@ -94,5 +114,9 @@ impl Clock for FakeClock {
 
     fn boot_time(&self) -> Timestamp {
         self.boot
+    }
+
+    fn monotonic(&self) -> Duration {
+        *self.mono.lock().unwrap()
     }
 }

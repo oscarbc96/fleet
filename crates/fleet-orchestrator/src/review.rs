@@ -5,9 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
+use crate::config::{Config, ExecLevel};
 use crate::events::{EventKind, raise_needs_owner};
-use crate::guard::GuardSpec;
 use crate::paths::RunKind;
 use crate::protocol::SetParams;
 use crate::spawn::{SpawnCtx, SpawnFile, enqueue_run};
@@ -257,20 +256,14 @@ pub async fn on_worker_review(
             ("verdict_cmd", verdict_cmd),
         ],
     );
-    let exec = cfg.exec.tighten(cfg.review.exec)?;
+    let exec = cfg.exec.level.tighten(cfg.review.exec)?;
     let run_dir = ctx
         .paths
         .run_dir(&work.project, &work.ticket, RunKind::Review, attempt);
-    let spec = GuardSpec {
-        exec,
-        secrets_allow: cfg.guards.secrets_allow.clone(),
-        block: cfg
-            .guards
-            .exec
-            .get(&exec)
-            .map(|g| g.block.clone())
-            .unwrap_or_default(),
-    };
+    let exec_host = (exec == ExecLevel::Remote)
+        .then(|| work.exec_host.clone().or_else(|| cfg.exec.host.clone()))
+        .flatten();
+    let spec = crate::spawn::guard_spec(cfg, exec, exec_host.clone());
     let sf = SpawnFile {
         title: format!("review: {title}"),
         goal: Some(format!(
@@ -286,6 +279,7 @@ pub async fn on_worker_review(
         kind: RunKind::Review,
         parent_run: Some(work.id),
         exec,
+        exec_host,
         runtime: Some(cfg.review.runtime.clone()),
         persona: Some(cfg.review.persona.clone()),
         model: Some(cfg.review.model.clone()),
@@ -302,11 +296,16 @@ pub async fn on_worker_review(
 
 /// Close a `failed` review run (`failed -> closing -> closed`, both `Close`).
 async fn close_failed(ctx: &SpawnCtx, run: &RunRow) -> Result<RunRow> {
+    // One transaction: a crash between the two writes must not leave the run `closing`.
     ctx.store
-        .transition(run.id, RunState::Closing, Cause::Close, None)
-        .await?;
-    ctx.store
-        .transition(run.id, RunState::Closed, Cause::Close, None)
+        .transition_chain(
+            run.id,
+            &[
+                (RunState::Closing, Cause::Close),
+                (RunState::Closed, Cause::Close),
+            ],
+            None,
+        )
         .await
 }
 

@@ -19,14 +19,15 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("schema_v2.sql"),
     include_str!("schema_v3.sql"),
+    include_str!("schema_v4.sql"),
 ];
 
 const RUN_COLS: &str = "id, project, ticket, kind, attempt, parent_run, state, exec, runtime, persona, model, effort, \
 cwd, run_dir, rex_session, priority, enqueued_at, waiting_reason, review_sha, verdict, created_at, updated_at, \
-prog_state, prog_kind, prog_msg, prog_at, pr, checks, checks_sha, ci_reruns, fix_rounds, merged_at";
+prog_state, prog_kind, prog_msg, prog_at, pr, checks, checks_sha, ci_reruns, fix_rounds, merged_at, exec_host, stalled_at, limited_until, fail_kind";
 
 const LAUNCH_COLS: &str = "id, run_id, n, window_id, block_id, started_at, ended_at, verdict, messages, \
-tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, account";
+tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, account, runtime, model";
 
 impl From<::turso::Error> for Error {
     fn from(e: ::turso::Error) -> Self {
@@ -88,6 +89,7 @@ fn bad(what: &str, v: &str) -> Error {
 fn exec_str(e: ExecLevel) -> &'static str {
     match e {
         ExecLevel::Local => "local",
+        ExecLevel::Remote => "remote",
         ExecLevel::Light => "light",
         ExecLevel::Ci => "ci",
     }
@@ -96,6 +98,7 @@ fn exec_str(e: ExecLevel) -> &'static str {
 fn parse_exec(s: &str) -> Result<ExecLevel> {
     Ok(match s {
         "local" => ExecLevel::Local,
+        "remote" => ExecLevel::Remote,
         "light" => ExecLevel::Light,
         "ci" => ExecLevel::Ci,
         _ => return Err(bad("exec level", s)),
@@ -155,6 +158,10 @@ fn run_row(r: &R) -> Result<RunRow> {
         ci_reruns: u32::try_from(r.i(29)?).unwrap_or(0),
         fix_rounds: u32::try_from(r.i(30)?).unwrap_or(0),
         merged_at: r.oi(31)?,
+        exec_host: r.os(32)?,
+        stalled_at: r.oi(33)?,
+        limited_until: r.oi(34)?,
+        fail_kind: r.os(35)?,
     })
 }
 
@@ -195,6 +202,8 @@ fn launch_row(r: &R) -> Result<LaunchRow> {
         messages: r.oi(8)?.unwrap_or(0),
         tokens,
         account: r.os(13)?,
+        runtime: r.os(14)?,
+        model: r.os(15)?,
     })
 }
 
@@ -230,7 +239,7 @@ async fn get_run_on(c: &Connection, id: RunId) -> Result<RunRow> {
 
 async fn transition_on(
     c: &Connection,
-    now: i64,
+    (now, now_ms): (i64, i64),
     id: RunId,
     to: RunState,
     cause: Cause,
@@ -265,10 +274,11 @@ async fn transition_on(
             payload: Some(match at {
                 Some(at) => serde_json::json!({
                     "from": cur.state.as_str(), "to": to.as_str(), "cause": cause, "note": note,
-                    "at": at,
+                    "at": at / 1000, "ms": at,
                 }),
                 None => serde_json::json!({
                     "from": cur.state.as_str(), "to": to.as_str(), "cause": cause, "note": note,
+                    "ms": now_ms,
                 }),
             }),
         },
@@ -277,8 +287,9 @@ async fn transition_on(
     get_run_on(c, id).await
 }
 
-/// When the run last changed state, as the worker saw it: the event time, or for a replayed
-/// worker op the instant the op happened (`at`), since replay writes the event later.
+/// When the run last changed state, in milliseconds, as the worker saw it: the event time, or
+/// for a replayed worker op the instant the op happened (`ms`), since replay writes the event
+/// later. Events from before `ms` existed fall back to their whole second.
 async fn last_change(c: &Connection, run: RunId) -> Result<i64> {
     let Some(r) = one(
         c,
@@ -291,22 +302,36 @@ async fn last_change(c: &Connection, run: RunId) -> Result<i64> {
         return Ok(0);
     };
     let ts = r.i(0)?;
-    let at = r
+    let payload = r
         .os(1)?
-        .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
-        .and_then(|v| v.get("at").and_then(serde_json::Value::as_i64));
-    Ok(at.unwrap_or(ts))
+        .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok());
+    let field = |k: &str| {
+        payload
+            .as_ref()
+            .and_then(|v| v.get(k))
+            .and_then(serde_json::Value::as_i64)
+    };
+    Ok(field("ms")
+        .or_else(|| field("at").map(|a| a * 1000))
+        .unwrap_or(ts * 1000))
 }
 
 /// Apply a spooled op inside the caller's transaction. Refusals are decided before
 /// any write, so they leave nothing behind.
-async fn apply_op(c: &Connection, now: i64, op: &SpoolOp, ts: Option<i64>) -> Result<ApplyResult> {
+async fn apply_op(
+    c: &Connection,
+    now: i64,
+    now_ms: i64,
+    op: &SpoolOp,
+    ts_ms: Option<i64>,
+) -> Result<ApplyResult> {
     use super::gate::report_gate;
     let refuse = |why: String| Ok(ApplyResult::Refused(why));
     let (run_dir, launch_id) = match op {
         SpoolOp::Set(p) => (&p.run_dir, &p.launch_id),
         SpoolOp::Ask(p) => (&p.run_dir, &p.launch_id),
         SpoolOp::Report(p) => (&p.run_dir, &p.launch_id),
+        SpoolOp::Status(p) => (&p.run_dir, &p.launch_id),
     };
     let Some(l) = one(
         c,
@@ -340,7 +365,7 @@ async fn apply_op(c: &Connection, now: i64, op: &SpoolOp, ts: Option<i64>) -> Re
     // A replayed op older than the run's last state change describes a past the run has left
     // (a spooled `blocked` the owner already answered): it must not move the run back.
     // A report adds an event only and carries no state.
-    let at = ts.map(|t| t.min(now));
+    let at = ts_ms.map(|t| t.min(now_ms));
     if let Some(t) = at
         && !matches!(op, SpoolOp::Report(_))
     {
@@ -357,6 +382,22 @@ async fn apply_op(c: &Connection, now: i64, op: &SpoolOp, ts: Option<i64>) -> Re
     let (to, note, question, verdict, wstate) = match op {
         SpoolOp::Report(_) => {
             insert_event_on(c, now, &ev(EventKind::Report, "")).await?;
+            return Ok(ApplyResult::Applied);
+        }
+        SpoolOp::Status(p) => {
+            let msg = p.msg.as_deref().map(crate::redact::redact);
+            exec(
+                c,
+                "UPDATE runs SET prog_state=?1, prog_kind=?2, prog_msg=?3, prog_at=?4 WHERE id=?5",
+                vec![
+                    Value::Text(p.state.clone()),
+                    text(&p.kind),
+                    text(&msg),
+                    Value::Integer(now),
+                    Value::Integer(run_id),
+                ],
+            )
+            .await?;
             return Ok(ApplyResult::Applied);
         }
         SpoolOp::Set(p) => (
@@ -432,7 +473,16 @@ async fn apply_op(c: &Connection, now: i64, op: &SpoolOp, ts: Option<i64>) -> Re
         )
         .await?;
     }
-    transition_on(c, now, run_id, to, Cause::Worker, note.clone(), at).await?;
+    transition_on(
+        c,
+        (now, now_ms),
+        run_id,
+        to,
+        Cause::Worker,
+        note.clone(),
+        at,
+    )
+    .await?;
     if to == RunState::Blocked && (changed || new_question.is_some()) {
         let detail = question.clone().or(note).unwrap_or_default();
         insert_event_on(c, now, &ev(EventKind::Blocked, &detail)).await?;
@@ -489,7 +539,7 @@ impl TursoStore {
             .build()
             .await?;
         let conn = db.connect()?;
-        migrate(&conn).await?;
+        migrate(&conn, path).await?;
         Ok(TursoStore {
             db,
             conn: Mutex::new(conn),
@@ -542,6 +592,10 @@ impl TursoStore {
         self.clock.now().as_second()
     }
 
+    fn now_ms(&self) -> i64 {
+        self.clock.now().as_millisecond()
+    }
+
     /// Lock the connection. A future dropped between BEGIN and COMMIT leaves the
     /// transaction open, so roll it back before anyone else uses the connection.
     async fn lock(&self) -> Result<tokio::sync::MutexGuard<'_, Connection>> {
@@ -552,6 +606,25 @@ impl TursoStore {
         Ok(g)
     }
 
+    /// Set one nullable run column (a fixed name from this module), not touching `updated_at`.
+    async fn set_run_col(&self, id: RunId, col: &str, v: Value) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            &format!("UPDATE runs SET {col}=?1 WHERE id=?2"),
+            vec![v, Value::Integer(id)],
+        )
+        .await
+        .and_then(|n| {
+            if n == 0 {
+                Err(Error::NotFound(format!("run {id}")))
+            } else {
+                Ok(())
+            }
+        });
+        finish(&c, r).await
+    }
+
     async fn begin(&self) -> Result<tokio::sync::MutexGuard<'_, Connection>> {
         let g = self.lock().await?;
         g.execute("BEGIN IMMEDIATE", ()).await?;
@@ -559,7 +632,7 @@ impl TursoStore {
     }
 }
 
-async fn migrate(c: &Connection) -> Result<()> {
+async fn migrate(c: &Connection, path: &Path) -> Result<()> {
     let version = match one(c, "PRAGMA user_version", vec![]).await? {
         Some(r) => usize::try_from(r.i(0)?).map_err(|e| Error::Db(e.to_string()))?,
         None => 0,
@@ -569,6 +642,25 @@ async fn migrate(c: &Connection) -> Result<()> {
             "database schema version {version} is newer than this build ({})",
             MIGRATIONS.len()
         )));
+    }
+    if version > 0 && version < MIGRATIONS.len() {
+        // A build that predates the migration refuses the upgraded file. Downgrading means
+        // restoring this copy (`<db>.v<old>.bak`); it is rewritten, so the latest one stays.
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".v{version}.bak"));
+        let bak = std::path::PathBuf::from(name);
+        match std::fs::remove_file(&bak) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Error::Io {
+                    path: bak,
+                    source: e,
+                });
+            }
+        }
+        let quoted = bak.to_string_lossy().replace('\'', "''");
+        c.execute(&format!("VACUUM INTO '{quoted}'"), ()).await?;
     }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
         c.execute("BEGIN IMMEDIATE", ()).await?;
@@ -643,8 +735,8 @@ impl Store for TursoStore {
             let ins = exec(
                 &c,
                 "INSERT INTO runs(project, ticket, kind, attempt, parent_run, state, exec, runtime, persona, model, effort, \
-                 cwd, run_dir, priority, enqueued_at, created_at, updated_at, rex_session, review_sha) \
-                 VALUES (?1,?2,?3,?4,?5,'queued',?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?14,?15,?16)",
+                 cwd, run_dir, priority, enqueued_at, created_at, updated_at, rex_session, review_sha, exec_host) \
+                 VALUES (?1,?2,?3,?4,?5,'queued',?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?14,?15,?16,?17)",
                 vec![
                     Value::Text(run.project.clone()),
                     Value::Text(run.ticket.clone()),
@@ -662,6 +754,7 @@ impl Store for TursoStore {
                     Value::Integer(now),
                     text(&run.rex_session),
                     text(&run.review_sha),
+                    text(&run.exec_host),
                 ],
             )
             .await;
@@ -750,7 +843,35 @@ impl Store for TursoStore {
     ) -> Result<RunRow> {
         let c = self.begin().await?;
         let now = self.now();
-        let r = transition_on(&c, now, id, to, cause, note, None).await;
+        let r = transition_on(&c, (now, self.now_ms()), id, to, cause, note, None).await;
+        finish(&c, r).await
+    }
+
+    async fn transition_chain(
+        &self,
+        id: RunId,
+        steps: &[(RunState, Cause)],
+        note: Option<String>,
+    ) -> Result<RunRow> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = async {
+            let mut last = get_run_on(&c, id).await?;
+            for (to, cause) in steps {
+                last = transition_on(
+                    &c,
+                    (now, self.now_ms()),
+                    id,
+                    *to,
+                    *cause,
+                    note.clone(),
+                    None,
+                )
+                .await?;
+            }
+            Ok(last)
+        }
+        .await;
         finish(&c, r).await
     }
 
@@ -803,13 +924,15 @@ impl Store for TursoStore {
             };
             exec(
                 &c,
-                "INSERT INTO launches(id, run_id, n, started_at, account) VALUES (?1,?2,?3,?4,?5)",
+                "INSERT INTO launches(id, run_id, n, started_at, account, runtime, model) VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 vec![
                     Value::Text(l.id.clone()),
                     Value::Integer(l.run_id),
                     Value::Integer(n),
                     Value::Integer(now),
                     text(&l.account),
+                    text(&l.runtime),
+                    text(&l.model),
                 ],
             )
             .await?;
@@ -1071,7 +1194,7 @@ impl Store for TursoStore {
         &self,
         uuid: &str,
         op: SpoolOp,
-        ts: Option<i64>,
+        ts_ms: Option<i64>,
     ) -> Result<ApplyResult> {
         let c = self.begin().await?;
         let now = self.now();
@@ -1089,7 +1212,7 @@ impl Store for TursoStore {
                     None => ApplyResult::AlreadyApplied,
                 });
             }
-            let res = apply_op(&c, now, &op, ts).await?;
+            let res = apply_op(&c, now, self.now_ms(), &op, ts_ms).await?;
             let stored = match &res {
                 ApplyResult::Refused(why) => format!("refused:{why}"),
                 _ => "applied".to_string(),
@@ -1152,6 +1275,18 @@ impl Store for TursoStore {
         finish(&c, r).await
     }
 
+    async fn clear_notified(&self, run: RunId, reason: &str) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "DELETE FROM notified WHERE run_id=?1 AND reason=?2",
+            vec![Value::Integer(run), Value::Text(reason.into())],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
     async fn set_program_status(
         &self,
         id: RunId,
@@ -1171,6 +1306,29 @@ impl Store for TursoStore {
             &c,
             "UPDATE runs SET prog_state=?1, prog_kind=?2, prog_msg=?3, prog_at=?4 WHERE id=?5",
             vec![o(state), o(kind), o(msg), at, Value::Integer(id)],
+        )
+        .await
+        .and_then(|n| {
+            if n == 0 {
+                Err(Error::NotFound(format!("run {id}")))
+            } else {
+                Ok(())
+            }
+        });
+        finish(&c, r).await
+    }
+
+    async fn set_run_cwd(&self, id: RunId, cwd: &str) -> Result<()> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = exec(
+            &c,
+            "UPDATE runs SET cwd=?1, updated_at=?2 WHERE id=?3",
+            vec![
+                Value::Text(cwd.to_owned()),
+                Value::Integer(now),
+                Value::Integer(id),
+            ],
         )
         .await
         .and_then(|n| {
@@ -1443,12 +1601,14 @@ impl Store for TursoStore {
         let c = self.begin().await?;
         let now = self.now();
         let text = |v: Option<String>| v.map_or(Value::Null, Value::Text);
+        let exec_host = text(p.exec_host);
         let r = async {
             let n = exec(
                 &c,
                 "UPDATE runs SET exec=COALESCE(?1, exec), runtime=COALESCE(?2, runtime), \
                  persona=COALESCE(?3, persona), model=COALESCE(?4, model), \
-                 effort=COALESCE(?5, effort), updated_at=?6 WHERE id=?7",
+                 effort=COALESCE(?5, effort), priority=COALESCE(?9, priority), updated_at=?6, \
+                 exec_host=CASE WHEN ?1 IS NULL THEN exec_host ELSE ?8 END WHERE id=?7",
                 vec![
                     text(p.exec.map(|e| e.as_str().to_owned())),
                     text(p.runtime),
@@ -1457,6 +1617,8 @@ impl Store for TursoStore {
                     text(p.effort),
                     Value::Integer(now),
                     Value::Integer(id),
+                    exec_host,
+                    p.priority.map_or(Value::Null, Value::Integer),
                 ],
             )
             .await?;
@@ -1541,6 +1703,92 @@ impl Store for TursoStore {
         )
         .await?;
         row.map(|r| launch_row(&r)).transpose()
+    }
+
+    async fn set_stalled(&self, id: RunId, at: Option<i64>) -> Result<()> {
+        self.set_run_col(id, "stalled_at", int(at)).await
+    }
+
+    async fn set_limited_until(&self, id: RunId, until: Option<i64>) -> Result<()> {
+        self.set_run_col(id, "limited_until", int(until)).await
+    }
+
+    async fn set_fail_kind(&self, id: RunId, kind: Option<&str>) -> Result<()> {
+        let v = kind.map_or(Value::Null, |k| Value::Text(k.into()));
+        self.set_run_col(id, "fail_kind", v).await
+    }
+
+    async fn set_launch_cause(&self, launch: &str, cause: &str) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "UPDATE launches SET cause=?1 WHERE id=?2",
+            vec![Value::Text(cause.into()), Value::Text(launch.into())],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
+    async fn count_scheduler_relaunches(&self, run: RunId, since: i64) -> Result<u32> {
+        let c = self.lock().await?;
+        let n = one(
+            &c,
+            "SELECT count(*) FROM launches WHERE run_id=?1 AND n>1 AND started_at>=?2 \
+             AND cause='scheduler'",
+            vec![Value::Integer(run), Value::Integer(since)],
+        )
+        .await?
+        .map(|r| r.i(0))
+        .transpose()?
+        .unwrap_or(0);
+        u32::try_from(n).map_err(|e| Error::Db(e.to_string()))
+    }
+
+    async fn insert_janitor_action(&self, a: JanitorAction) -> Result<i64> {
+        let c = self.begin().await?;
+        let r = async {
+            exec(
+                &c,
+                "INSERT INTO janitor_actions(ts, kind, path, bytes, dry_run, result) VALUES (?1,?2,?3,?4,?5,?6)",
+                vec![
+                    Value::Integer(a.ts),
+                    Value::Text(a.kind),
+                    Value::Text(a.path),
+                    Value::Integer(i64::try_from(a.bytes).unwrap_or(i64::MAX)),
+                    Value::Integer(i64::from(a.dry_run)),
+                    Value::Text(a.result),
+                ],
+            )
+            .await?;
+            Ok(c.last_insert_rowid())
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn list_janitor_actions(&self, limit: u32) -> Result<Vec<JanitorAction>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            "SELECT id, ts, kind, path, bytes, dry_run, result FROM janitor_actions \
+             ORDER BY id DESC LIMIT ?1",
+            vec![Value::Integer(i64::from(limit))],
+        )
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(JanitorAction {
+                id: r.i(0)?,
+                ts: r.i(1)?,
+                kind: r.s(2)?,
+                path: r.s(3)?,
+                bytes: to_u64(r.i(4)?)?,
+                dry_run: r.i(5)? != 0,
+                result: r.s(6)?,
+            })
+        })
+        .collect()
     }
 
     async fn backup(&self, dest: &Path) -> Result<()> {

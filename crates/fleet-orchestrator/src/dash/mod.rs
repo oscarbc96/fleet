@@ -1,5 +1,5 @@
 //! `fleet dash`: read-only dashboard over the daemon, plus OSC 7501 owner alerts.
-mod osc;
+pub mod osc;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -47,6 +47,15 @@ pub struct Row {
     pub checks: String,
     pub window_id: Option<String>,
     pub block_id: Option<String>,
+    /// Exec tag when not local: `light`, `ci` or `remote:<host>`.
+    pub exec: String,
+    /// Liveness flagged the run as stalled: shown as `STALL` in the state column.
+    pub stalled: bool,
+    /// `review.auto` of the run's project (`true` until a resync says otherwise).
+    pub review_auto: bool,
+    /// The state the open NEEDS_OWNER flag was raised in; the flag ends when the run leaves
+    /// `failed` or `blocked` that it was raised in, not before.
+    pub owner_state: String,
 }
 
 /// Input plus output tokens, compact (`950`, `12.3k`, `1.2M`).
@@ -91,24 +100,36 @@ impl Row {
             checks: "-".into(),
             window_id: None,
             block_id: None,
+            exec: String::new(),
+            stalled: false,
+            review_auto: true,
+            owner_state: String::new(),
         }
     }
 
-    fn from_view(v: &RunView, auto_review: bool) -> Row {
+    fn from_view(v: &RunView) -> Row {
         let state = v.state.as_str();
         let reason = v
             .question
             .clone()
             .or_else(|| v.waiting_reason.clone())
             .filter(|t| !t.is_empty());
-        let pending = review_pending(state, auto_review, v.verdict.is_some());
-        let needs = !pending && section_of(state, reason.is_some()) == Section::Needs;
+        let pending = review_pending(state, v.review_auto, v.verdict.is_some());
+        // A stalled run and a run that gave up (relaunch cap, failover chain end) need the
+        // owner whatever their state says; a closed or queued run does not.
+        let attention = v.needs_attention() && !matches!(state, "closed" | "queued");
+        let needs =
+            !pending && (section_of(state, reason.is_some()) == Section::Needs || attention);
         let owner = needs && !matches!(state, "blocked" | "review");
         let text = if needs {
             v.question
                 .clone()
                 .or_else(|| v.verdict.map(|d| d.as_str().to_string()))
                 .or_else(|| v.waiting_reason.clone())
+                .or_else(|| attention_text(v))
+                .or_else(|| {
+                    (state == "review" && !v.review_auto).then(|| "review: manual".to_string())
+                })
         } else {
             v.waiting_reason.clone()
         };
@@ -128,7 +149,28 @@ impl Row {
             checks: fmt_checks(v),
             window_id: v.window_id.clone(),
             block_id: v.block_id.clone(),
+            exec: match v.exec.as_str() {
+                "local" => String::new(),
+                _ => v.exec_tag(),
+            },
+            stalled: v.stalled,
+            review_auto: v.review_auto,
+            owner_state: if owner {
+                state.to_string()
+            } else {
+                String::new()
+            },
         }
+    }
+}
+
+/// Why a run needs the owner when nothing else says: a stall or a fail kind.
+fn attention_text(v: &RunView) -> Option<String> {
+    match v.fail_kind.as_deref() {
+        Some("relaunch_cap") => Some("relaunch cap reached".into()),
+        Some("failover_end") => Some("failover chain exhausted".into()),
+        _ if v.stalled => Some("stalled".into()),
+        _ => None,
     }
 }
 
@@ -171,6 +213,8 @@ pub struct Model {
     /// `review.auto`: a run in `review` without a verdict is still being reviewed, so it
     /// is RUNNING until the verdict lands.
     pub auto_review: bool,
+    /// Remote hosts from `capacity`.
+    pub hosts: Vec<crate::capacity::HostCapacity>,
 }
 
 impl Model {
@@ -181,13 +225,14 @@ impl Model {
             free_gb: old.free_gb,
             now: old.now,
             auto_review: old.auto_review,
+            hosts: old.hosts.clone(),
             ..Model::default()
         };
         for v in views {
-            let mut row = Row::from_view(v, old.auto_review);
+            let mut row = Row::from_view(v);
             let section = if row.owner {
                 Section::Needs
-            } else if review_pending(&row.state, old.auto_review, v.verdict.is_some()) {
+            } else if review_pending(&row.state, v.review_auto, v.verdict.is_some()) {
                 Section::Running
             } else {
                 section_of(&row.state, false)
@@ -201,6 +246,16 @@ impl Model {
             m.put(section, row);
         }
         m
+    }
+
+    /// `review.auto` of the run's project: the row's own value, else the global default.
+    fn auto_for(&self, project: &str, ticket: &str, run_id: Option<i64>) -> bool {
+        self.rows()
+            .find(|r| match run_id {
+                Some(id) if id != 0 && r.run_id != 0 => r.run_id == id,
+                _ => r.ticket == ticket && r.project == project,
+            })
+            .map_or(self.auto_review, |r| r.review_auto)
     }
 
     fn find(&self, run_id: i64) -> Option<&Row> {
@@ -292,11 +347,12 @@ impl Model {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 // Judgment events carry the text; a bare failed transition is not NEEDS YOU.
-                let section = if review_pending(to, self.auto_review, false) {
-                    Section::Running
-                } else {
-                    section_of(to, false)
-                };
+                let section =
+                    if review_pending(to, self.auto_for(&project, ticket, ev.run_id), false) {
+                        Section::Running
+                    } else {
+                        section_of(to, false)
+                    };
                 (to.to_string(), section)
             }
             _ => {
@@ -320,15 +376,19 @@ impl Model {
                 return false;
             }
         };
+        let auto = self.auto_for(&project, ticket, ev.run_id);
         let old = self.take(&project, ticket, ev.run_id);
         let mut section = section;
-        // The owner flag ends when the run leaves failed or blocked for another state.
+        // The owner flag ends when the run leaves the `failed` or `blocked` it was raised in.
+        // One raised on a running run is not tied to a state: a pass through `blocked` (a
+        // question, then the answer) must not drop it.
         let mut old = old;
         if let Some(o) = old.as_mut()
             && o.owner
             && ev.kind != "NEEDS_OWNER"
-            && matches!(o.state.as_str(), "failed" | "blocked")
+            && matches!(o.owner_state.as_str(), "failed" | "blocked")
             && !state.is_empty()
+            && state != o.owner_state
             && state != o.state
         {
             o.owner = false;
@@ -343,14 +403,20 @@ impl Model {
         if section == Section::Gone {
             return true;
         }
-        let mut row = old.unwrap_or_else(|| Row::new(&project, ticket));
+        let mut row = old.unwrap_or_else(|| {
+            let mut r = Row::new(&project, ticket);
+            r.review_auto = auto;
+            r
+        });
         let state = if ev.kind == "NEEDS_OWNER" {
             row.owner = true;
-            if row.state.is_empty() {
+            let s = if row.state.is_empty() {
                 "failed".to_string()
             } else {
                 row.state.clone()
-            }
+            };
+            row.owner_state = s.clone();
+            s
         } else {
             state
         };
@@ -414,6 +480,24 @@ fn row_line(text: String, selected: bool) -> Line<'static> {
     ))
 }
 
+/// State column text: the state, with `STALL` after it for a stalled run.
+fn state_col(r: &Row) -> String {
+    if r.stalled {
+        format!("{} STALL", r.state)
+    } else {
+        r.state.clone()
+    }
+}
+
+/// Worker column text: the worker, with its non-local exec tag.
+fn worker_col(r: &Row) -> String {
+    if r.exec.is_empty() {
+        r.worker.clone()
+    } else {
+        format!("{} {}", r.worker, r.exec)
+    }
+}
+
 /// Pure draw of the three sections. `sel` indexes needs_you, running, queue in order.
 pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
     let mut lines: Vec<Line> = Vec::new();
@@ -436,8 +520,8 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
                 "{} {} {} {} {} {} {}  {}",
                 r.project,
                 r.ticket,
-                r.worker,
-                r.state,
+                worker_col(r),
+                state_col(r),
                 age(model.now, r.since),
                 r.checks,
                 r.tokens,
@@ -457,14 +541,26 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
         c.light_live + c.light_slots,
         model.free_gb
     )));
+    for h in &model.hosts {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", crate::capacity::render_host(h)),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    if let Some(w) = &c.battery_warn {
+        lines.push(Line::from(Span::styled(
+            format!("  {w}"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
     for r in &model.running {
         lines.push(row_line(
             format!(
                 "{} {} {} {} {} {} {}",
                 r.project,
                 r.ticket,
-                r.worker,
-                r.state,
+                worker_col(r),
+                state_col(r),
                 age(model.now, r.signal),
                 r.checks,
                 r.tokens
@@ -579,6 +675,8 @@ struct CapacityReply {
     cap: Capacity,
     #[serde(default)]
     free_gb: f64,
+    #[serde(default)]
+    hosts: Vec<crate::capacity::HostCapacity>,
 }
 
 enum Msg {
@@ -619,6 +717,7 @@ fn resync(paths: &Paths, model: &mut Model) -> Sync {
     if let Some(c) = cap {
         fresh.capacity = c.cap;
         fresh.free_gb = c.free_gb;
+        fresh.hosts = c.hosts;
     }
     *model = fresh;
     Sync::Ok

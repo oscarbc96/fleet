@@ -154,6 +154,7 @@ async fn dash_consumer_stores_no_cursor() {
             consumer,
             project: None,
             judgment_only: true,
+            tail: None,
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         let id = h
@@ -200,6 +201,7 @@ async fn idle_repeats_every_idle_every() {
         consumer: Some("manager:demo".into()),
         project: Some("demo".into()),
         judgment_only: true,
+        tail: None,
     });
     let probe = Probe(std::sync::Mutex::new((0, 3)));
     let every = Duration::from_secs(30 * 60);
@@ -289,6 +291,7 @@ async fn acks_are_applied_while_the_backlog_is_blocked() {
         consumer: Some("manager:demo".into()),
         project: Some("demo".into()),
         judgment_only: true,
+        tail: None,
     });
     // Take one message and stop reading: the output channel fills and the sender blocks.
     rx.recv().await.unwrap();
@@ -305,6 +308,7 @@ async fn subscribed_manager_is_listed_without_an_ack() {
         consumer: Some("manager:demo".into()),
         project: Some("demo".into()),
         judgment_only: true,
+        tail: None,
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
@@ -352,6 +356,7 @@ async fn idle_fires_at_once_after_the_condition_returns() {
         consumer: Some("manager:demo".into()),
         project: Some("demo".into()),
         judgment_only: true,
+        tail: None,
     });
     let probe = Probe(std::sync::Mutex::new((0, 2)));
     let every = Duration::from_secs(30 * 60);
@@ -402,4 +407,53 @@ fn events_garbled_or_empty_hello_reply_is_an_error() {
             .code(1);
         t.join().unwrap();
     }
+}
+
+#[tokio::test]
+async fn events_without_follow_starts_at_tail() {
+    let store = mem().await;
+    let h = hub(&store);
+    for i in 1..=10 {
+        // a noise event between every judgment event
+        h.emit(EventKind::Spawned.new_event(Some("demo"), None, Some("T-1"), "n"))
+            .await
+            .unwrap();
+        h.emit(EventKind::Blocked.new_event(Some("demo"), None, Some("T-1"), &format!("q{i}")))
+            .await
+            .unwrap();
+    }
+    let (mut rx, _acks) = h.subscribe(SubscribeParams {
+        consumer: Some("manager:demo".into()),
+        project: None,
+        judgment_only: true,
+        tail: Some(3),
+    });
+    let mut got = Vec::new();
+    while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+        got.push(
+            m["params"]["payload"]["detail"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    assert_eq!(got, ["q8", "q9", "q10"]);
+    // a look is read-only: no cursor, no consumer row (no write racing a real follower's ack)
+    assert_eq!(store.cursor("manager:demo").await.unwrap(), 0);
+    assert!(store.list_consumers().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hub_seen_ignores_throwaway_consumers() {
+    let store = mem().await;
+    let h = hub(&store);
+    for i in 0..50 {
+        let _s = h.subscribe(SubscribeParams {
+            consumer: Some(format!("look:{i}")),
+            project: None,
+            judgment_only: true,
+            tail: None,
+        });
+    }
+    assert_eq!(h.seen_len(), 0);
 }

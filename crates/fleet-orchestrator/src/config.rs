@@ -17,6 +17,7 @@ const DEFAULT_TOML: &str = include_str!("../config/default.toml");
 #[serde(rename_all = "lowercase")]
 pub enum ExecLevel {
     Local,
+    Remote,
     Light,
     Ci,
 }
@@ -25,14 +26,23 @@ impl ExecLevel {
     pub fn as_str(self) -> &'static str {
         match self {
             ExecLevel::Local => "local",
+            ExecLevel::Remote => "remote",
             ExecLevel::Light => "light",
             ExecLevel::Ci => "ci",
         }
     }
 
-    /// Exec levels only tighten: `Local < Light < Ci`. A looser request is an error.
+    fn rank(self) -> u8 {
+        match self {
+            ExecLevel::Local | ExecLevel::Remote => 0,
+            ExecLevel::Light => 1,
+            ExecLevel::Ci => 2,
+        }
+    }
+
+    /// Exec levels only tighten: `Local == Remote < Light < Ci`. A looser request is an error.
     pub fn tighten(self, req: ExecLevel) -> Result<ExecLevel> {
-        if req >= self {
+        if req.rank() >= self.rank() {
             Ok(req)
         } else {
             Err(Error::Other(format!(
@@ -40,6 +50,132 @@ impl ExecLevel {
             )))
         }
     }
+}
+
+/// An exec request: a level plus the host for `remote:<name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecSpec {
+    pub level: ExecLevel,
+    pub host: Option<String>,
+}
+
+impl std::str::FromStr for ExecSpec {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        let plain = |level| Ok(ExecSpec { level, host: None });
+        match s {
+            "local" => plain(ExecLevel::Local),
+            "light" => plain(ExecLevel::Light),
+            "ci" => plain(ExecLevel::Ci),
+            _ => match s.strip_prefix("remote:") {
+                Some(h) if !h.is_empty() => Ok(ExecSpec {
+                    level: ExecLevel::Remote,
+                    host: Some(h.to_string()),
+                }),
+                _ => Err(format!(
+                    "bad exec {s:?}: expected local, light, ci or remote:<host>"
+                )),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for ExecSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.host {
+            Some(h) => write!(f, "remote:{h}"),
+            None => f.write_str(self.level.as_str()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ExecSpec {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+fn default_root() -> String {
+    "~/work".into()
+}
+fn default_slots() -> u32 {
+    2
+}
+fn default_session() -> String {
+    "fleet".into()
+}
+fn default_run_gb() -> f64 {
+    4.0
+}
+
+fn default_tmp() -> String {
+    "/tmp".into()
+}
+
+/// A remote machine reachable through Rex.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostCfg {
+    pub name: String,
+    pub rex: String,
+    #[serde(default = "default_root")]
+    pub root: String,
+    #[serde(default = "default_slots")]
+    pub slots: u32,
+    pub max_runs: Option<u32>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "default_session")]
+    pub session: String,
+    #[serde(default = "default_tmp")]
+    pub tmp: String,
+    /// Memory estimate per run placed on the host (GB), used until the next sample shows it.
+    #[serde(default = "default_run_gb")]
+    pub run_gb: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LivenessCfg {
+    #[serde(deserialize_with = "duration")]
+    pub stale_after: Duration,
+    #[serde(deserialize_with = "duration")]
+    pub tool_max: Duration,
+    pub relaunch_max: u32,
+    #[serde(deserialize_with = "duration")]
+    pub relaunch_window: Duration,
+    #[serde(deserialize_with = "duration")]
+    pub limit_wait: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PowerCfg {
+    pub battery_warn_pct: f64,
+    pub caffeinate: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MisePrune {
+    Weekly,
+    Never,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JanitorCfg {
+    pub free_gb_min: f64,
+    #[serde(deserialize_with = "duration")]
+    pub min_interval: Duration,
+    #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default)]
+    pub extra_paths: Vec<String>,
+    #[serde(deserialize_with = "duration")]
+    pub keep_run_logs: Duration,
+    pub mise_prune: MisePrune,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -127,6 +263,31 @@ pub struct Requires {
     pub disk_min_gb: Option<f64>,
     pub swap_max_gb: Option<f64>,
     pub window: Option<String>,
+    pub hosts: Option<Vec<String>>,
+    #[serde(default)]
+    pub not_hosts: Vec<String>,
+    pub on_ac: Option<bool>,
+    pub network: Option<bool>,
+}
+
+/// Whether `req` lets a run use `host`. Entries match the host name or any of its tags.
+pub fn host_allowed(req: &Requires, host: &HostCfg) -> std::result::Result<(), String> {
+    let matches = |list: &[String]| {
+        list.iter()
+            .any(|e| *e == host.name || host.tags.iter().any(|t| t == e))
+    };
+    if matches(&req.not_hosts) {
+        return Err(format!(
+            "host {} is excluded by requires.not_hosts",
+            host.name
+        ));
+    }
+    if let Some(list) = &req.hosts
+        && !matches(list)
+    {
+        return Err(format!("host {} is not in requires.hosts", host.name));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -147,6 +308,14 @@ pub struct RuntimeCfg {
     pub args: Vec<String>,
     pub model_flag: Option<String>,
     pub effort_flag: Option<String>,
+    /// Whether the runtime loads the `settings.json` hooks that send beats. Liveness does not
+    /// flag a quiet run of a runtime without hooks as stalled.
+    #[serde(default = "yes")]
+    pub hooks: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -260,7 +429,7 @@ pub struct Config {
     pub capacity: CapacityCfg,
     #[serde(default)]
     pub requires: Requires,
-    pub exec: ExecLevel,
+    pub exec: ExecSpec,
     pub review: ReviewCfg,
     #[serde(default)]
     pub runtimes: BTreeMap<String, RuntimeCfg>,
@@ -279,6 +448,20 @@ pub struct Config {
     pub merge: Merge,
     #[serde(default)]
     pub github: GithubCfg,
+    #[serde(default)]
+    pub hosts: Vec<HostCfg>,
+    pub liveness: LivenessCfg,
+    pub power: PowerCfg,
+    pub janitor: JanitorCfg,
+    #[serde(default)]
+    pub failover_chain: BTreeMap<String, Vec<String>>,
+    pub weight: f64,
+}
+
+impl Config {
+    pub fn host(&self, name: &str) -> Option<&HostCfg> {
+        self.hosts.iter().find(|h| h.name == name)
+    }
 }
 
 fn merge_into(base: &mut toml::Table, over: toml::Table) {
@@ -288,6 +471,15 @@ fn merge_into(base: &mut toml::Table, over: toml::Table) {
             (_, v) => {
                 base.insert(k, v);
             }
+        }
+    }
+}
+
+/// `[janitor]` and `[[hosts]]` belong to the machine, not a project.
+fn drop_global_only(t: &mut toml::Table, file: &str, warnings: &mut Vec<String>) {
+    for (key, shown) in [("janitor", "[janitor]"), ("hosts", "[[hosts]]")] {
+        if t.remove(key).is_some() {
+            warnings.push(format!("{file}: {shown} is global only; ignored"));
         }
     }
 }
@@ -365,16 +557,22 @@ pub fn merged_table(
         let in_repo = read_layer(&in_repo_path)?;
         let personal = read_layer(&personal_path)?;
         match (in_repo, personal) {
-            (Some(t), other) => {
+            (Some(mut t), other) => {
                 if other.is_some() {
                     warnings.push(format!(
                         "both .fleet.toml and {personal_rel} exist for {}; .fleet.toml wins, {personal_rel} is ignored",
                         p.name
                     ));
                 }
-                layers.push((in_repo_path.display().to_string(), t));
+                let name = in_repo_path.display().to_string();
+                drop_global_only(&mut t, &name, &mut warnings);
+                layers.push((name, t));
             }
-            (None, Some(t)) => layers.push((personal_path.display().to_string(), t)),
+            (None, Some(mut t)) => {
+                let name = personal_path.display().to_string();
+                drop_global_only(&mut t, &name, &mut warnings);
+                layers.push((name, t));
+            }
             (None, None) => {}
         }
     }
@@ -382,28 +580,68 @@ pub fn merged_table(
 
     for (name, layer) in layers {
         merge_into(&mut table, layer);
-        typed(&table, &name)?;
+        let cfg = typed(&table, &name)?;
+        validate(&cfg).map_err(|e| Error::Other(format!("{name}: {e}")))?;
     }
 
     let merged = typed(&table, "merged")?;
-    check_token(&merged)?;
+    validate(&merged)?;
     Ok((table, warnings))
 }
 
-fn check_token(cfg: &Config) -> Result<()> {
+fn validate(cfg: &Config) -> Result<()> {
+    let bad = |m: String| Err(Error::Other(format!("config: {m}")));
     if let Some(tok) = &cfg.github.token
         && !tok.starts_with("op://")
     {
-        return Err(Error::Other(
-            "config: github.token must be an op:// reference".into(),
-        ));
+        return bad("github.token must be an op:// reference".into());
     }
     if let Some(w) = &cfg.requires.window
         && parse_window(w).is_none()
     {
-        return Err(Error::Other(format!(
-            "config: requires.window {w:?} must look like HH:MM-HH:MM"
-        )));
+        return bad(format!("requires.window {w:?} must look like HH:MM-HH:MM"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for h in &cfg.hosts {
+        if !seen.insert(h.name.as_str()) {
+            return bad(format!("duplicate [[hosts]] name {}", h.name));
+        }
+        if !h.run_gb.is_finite() || h.run_gb <= 0.0 {
+            return bad(format!(
+                "[[hosts]] {}: run_gb must be a finite number greater than 0",
+                h.name
+            ));
+        }
+    }
+    if let Some(name) = &cfg.exec.host {
+        let Some(host) = cfg.host(name) else {
+            return bad(format!(
+                "exec = \"remote:{name}\" but no [[hosts]] entry named {name}"
+            ));
+        };
+        if let Err(e) = host_allowed(&cfg.requires, host) {
+            return bad(format!("exec = \"remote:{name}\": {e}"));
+        }
+    }
+    for (persona, chain) in &cfg.failover_chain {
+        for (i, entry) in chain.iter().enumerate() {
+            if chain[..i].contains(entry) {
+                return bad(format!(
+                    "failover_chain.{persona}: {entry:?} appears twice; a chain must not repeat an entry"
+                ));
+            }
+            match entry.split_once(':') {
+                Some((rt, model)) if !model.is_empty() && cfg.runtimes.contains_key(rt) => {}
+                _ => {
+                    return bad(format!(
+                        "failover_chain.{persona}: {entry:?} must be runtime:model with a known runtime"
+                    ));
+                }
+            }
+        }
+    }
+    if cfg.weight.is_nan() || cfg.weight <= 0.0 {
+        return bad("weight must be greater than 0".into());
     }
     Ok(())
 }

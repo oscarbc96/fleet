@@ -449,7 +449,7 @@ async fn no_git_head_raises_needs_owner() {
 
 #[tokio::test]
 async fn refused_exec_level_raises_needs_owner() {
-    let fx = Fx::with(|c| c.exec = ExecLevel::Ci).await;
+    let fx = Fx::with(|c| c.exec = "ci".parse().unwrap()).await;
     let work = fx.work().await;
     fx.set(&work, WorkerState::Review, None, "ready").await;
     assert!(fx.review_runs().await.is_empty());
@@ -510,6 +510,7 @@ async fn reviewer_takes_light_slot() {
         swap_used_gb: 0.0,
         pressure: Pressure::Normal,
         thermal: Thermal::Nominal,
+        ..Default::default()
     };
     let cfg = fx.cfg.clone();
     let sp = Rec::default();
@@ -521,6 +522,8 @@ async fn reviewer_takes_light_slot() {
         &sp,
         &cfg.capacity,
         &RecentSpawns::default(),
+        &fleet_orchestrator::remote::hostcache::NoHosts,
+        &|_| None,
     )
     .await
     .unwrap();

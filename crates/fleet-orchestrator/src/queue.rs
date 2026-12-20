@@ -1,4 +1,4 @@
-//! Queue drain: start queued runs oldest first while the machine and the project allow it.
+//! Queue drain: start queued runs by fair share while the machine and the project allow it.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,9 +11,10 @@ use jiff::{Timestamp, tz::TimeZone};
 use crate::Result;
 use crate::capacity::{self, Capacity};
 use crate::clock::Clock;
-use crate::config::{CapacityCfg, Config, ExecLevel};
+use crate::config::{CapacityCfg, Config, ExecLevel, HostCfg};
 use crate::paths::RunKind;
 use crate::probe::{self, Sampler};
+use crate::remote::hostcache::{HostProbe, HostState};
 use crate::state::RunState;
 use crate::store::{RunFilter, RunId, Store};
 
@@ -26,7 +27,9 @@ pub enum SlotClass {
 pub fn slot_class(exec: ExecLevel) -> SlotClass {
     match exec {
         ExecLevel::Local => SlotClass::Local,
-        ExecLevel::Light | ExecLevel::Ci => SlotClass::Light,
+        // A remote run holds only a light slot on the Mac (its tab and watcher); the host
+        // gate in `pass_with` bounds the work itself.
+        ExecLevel::Light | ExecLevel::Ci | ExecLevel::Remote => SlotClass::Light,
     }
 }
 
@@ -47,7 +50,12 @@ pub struct PassReport {
 #[derive(Default)]
 pub struct RecentSpawns {
     spawns: Mutex<Vec<(Timestamp, SlotClass)>>,
+    /// Remote runs placed per host, to count those started after the host's last sample.
+    host_spawns: Mutex<Vec<(Timestamp, String)>>,
 }
+
+/// Placements older than this are in any sample taken since; forget them.
+const HOST_SPAWN_KEEP: Duration = Duration::from_secs(900);
 
 impl RecentSpawns {
     fn counts(&self, now: Timestamp, window: Duration) -> (u32, u32) {
@@ -59,6 +67,17 @@ impl RecentSpawns {
 
     fn record(&self, at: Timestamp, class: SlotClass) {
         self.spawns.lock().unwrap().push((at, class));
+    }
+
+    fn record_host(&self, at: Timestamp, host: &str) {
+        self.host_spawns.lock().unwrap().push((at, host.to_owned()));
+    }
+
+    /// Runs placed on `host` at or after `since` (the host sample's time).
+    fn host_since(&self, host: &str, since: Timestamp, now: Timestamp) -> u32 {
+        let mut g = self.host_spawns.lock().unwrap();
+        g.retain(|(t, _)| now.duration_since(*t).unsigned_abs() < HOST_SPAWN_KEEP);
+        g.iter().filter(|(t, h)| h == host && *t >= since).count() as u32
     }
 }
 
@@ -76,7 +95,11 @@ fn is_live(state: RunState) -> bool {
 
 /// Runs that hold a worker slot: live states, minus a work run waiting in review (F57).
 pub fn holds_slot(r: &crate::store::RunRow) -> bool {
-    is_live(r.state) && !(r.kind == RunKind::Work && r.state == RunState::Review)
+    // A dead worker keeps its slot until liveness requeues it, so another run cannot take it.
+    let awaiting_relaunch =
+        r.state == RunState::Failed && r.fail_kind.as_deref() == Some("process_exited");
+    awaiting_relaunch
+        || (is_live(r.state) && !(r.kind == RunKind::Work && r.state == RunState::Review))
 }
 
 /// `(local, light)` live worker counts of the open runs; the one definition the queue, the
@@ -90,7 +113,68 @@ pub fn live_counts(open: &[crate::store::RunRow]) -> (u32, u32) {
     (count(SlotClass::Local), count(SlotClass::Light))
 }
 
+/// Runs of `host` that hold a slot.
+fn live_on_host(runs: &[&crate::store::RunRow], host: &str) -> u32 {
+    runs.iter()
+        .filter(|r| r.exec == ExecLevel::Remote && r.exec_host.as_deref() == Some(host))
+        .count() as u32
+}
+
+/// The host gate of a remote run: `Some(reason)` while it must wait. Never falls back to local.
+fn host_gate(
+    run: &crate::store::RunRow,
+    hosts: &dyn HostProbe,
+    host_cfg: &(dyn Fn(&str) -> Option<HostCfg> + Sync),
+    machine: &CapacityCfg,
+    live_hosts: &HashMap<String, u32>,
+    recent: &RecentSpawns,
+    now: Timestamp,
+) -> Option<String> {
+    let Some(h) = run.exec_host.as_deref() else {
+        return Some("waiting: remote run has no host".into());
+    };
+    let Some(cfg) = host_cfg(h) else {
+        return Some(format!("waiting: host {h} is not configured"));
+    };
+    match hosts.get(h) {
+        HostState::Unknown => Some(format!("waiting: host {h} not sampled yet")),
+        HostState::Unreachable(_) => Some(format!("waiting: host {h} unreachable")),
+        HostState::Up(sample, sampled_at) => {
+            let live = live_hosts.get(h).copied().unwrap_or(0);
+            let max = cfg.max_runs.unwrap_or(cfg.slots);
+            if live >= max {
+                return Some(format!("waiting: host {h} full ({live} of {max} runs)"));
+            }
+            let mut m = machine.clone();
+            m.hard_max = max;
+            // runs placed since the sample are not in its free memory yet: count each at the
+            // host's per-run estimate; the slot divisor stays the machine's per-worker figure
+            let since = recent.host_since(h, sampled_at, now);
+            let cap = capacity::compute_with(&sample, &m, live, 0, since, 0, cfg.run_gb);
+            if cap.slots == 0 {
+                let why = capacity::explain(
+                    cap.limit.as_deref().unwrap_or("hard_max"),
+                    false,
+                    &sample,
+                    &m,
+                    &cap,
+                );
+                let why = why.strip_prefix("waiting: ").unwrap_or(&why);
+                if since > 0 && cap.limit.as_deref() == Some("memory") {
+                    return Some(format!(
+                        "waiting: host {h} {why}, {since} placed since the sample at {:.1} GB each",
+                        cfg.run_gb
+                    ));
+                }
+                return Some(format!("waiting: host {h} {why}"));
+            }
+            None
+        }
+    }
+}
+
 /// One drain pass. `machine` is the global capacity config; `recent` is owned by the daemon.
+#[allow(clippy::too_many_arguments)]
 pub async fn pass_with(
     store: &dyn Store,
     sampler: &dyn Sampler,
@@ -99,6 +183,8 @@ pub async fn pass_with(
     spawner: &dyn Spawner,
     machine: &CapacityCfg,
     recent: &RecentSpawns,
+    hosts: &dyn HostProbe,
+    host_cfg: &(dyn Fn(&str) -> Option<HostCfg> + Sync),
 ) -> Result<PassReport> {
     let mut report = PassReport::default();
     let queued = store
@@ -126,6 +212,12 @@ pub async fn pass_with(
         .iter()
         .filter(|r| slot_class(r.exec) == SlotClass::Light)
         .count() as u32;
+    let mut live_hosts: HashMap<String, u32> = HashMap::new();
+    for r in &live_runs {
+        if let (ExecLevel::Remote, Some(h)) = (r.exec, &r.exec_host) {
+            live_hosts.insert(h.clone(), live_on_host(&live_runs, h));
+        }
+    }
     let mut per_project: HashMap<String, u32> = HashMap::new();
     for r in &live_runs {
         *per_project.entry(r.project.clone()).or_default() += 1;
@@ -157,7 +249,35 @@ pub async fn pass_with(
     let probes = probe::all();
     let zoned = now.to_zoned_datetime(TimeZone::system());
 
-    for run in queued {
+    // Fair share: highest priority, then the project with the least live workers per unit of
+    // weight, then oldest. Re-picked after every start, since a start changes the shares.
+    // one config lookup per project, not one per comparison
+    let mut weights: HashMap<String, f64> = HashMap::new();
+    for r in &queued {
+        weights
+            .entry(r.project.clone())
+            .or_insert_with(|| cfg_for(&r.project).weight);
+    }
+    let mut remaining = queued;
+    while !remaining.is_empty() {
+        let share = |r: &crate::store::RunRow| -> f64 {
+            let live = f64::from(per_project.get(&r.project).copied().unwrap_or(0));
+            live / weights[&r.project]
+        };
+        let mut best = 0;
+        for i in 1..remaining.len() {
+            let (a, b) = (&remaining[i], &remaining[best]);
+            let ord = b
+                .priority
+                .cmp(&a.priority)
+                .then(share(a).total_cmp(&share(b)))
+                .then(a.enqueued_at.cmp(&b.enqueued_at))
+                .then(a.id.cmp(&b.id));
+            if ord.is_lt() {
+                best = i;
+            }
+        }
+        let run = remaining.remove(best);
         let class = slot_class(run.exec);
         let free = |c: SlotClass, l: u32, li: u32| if c == SlotClass::Local { l } else { li };
         let reason = 'decide: {
@@ -174,6 +294,11 @@ pub async fn pass_with(
                         format!("waiting: {r}")
                     });
                 }
+            }
+            if run.exec == ExecLevel::Remote
+                && let Some(r) = host_gate(&run, hosts, host_cfg, machine, &live_hosts, recent, now)
+            {
+                break 'decide Some(r);
             }
             if free(class, free_local, free_light) == 0 {
                 break 'decide Some(slot_reason(class, &cap));
@@ -195,6 +320,10 @@ pub async fn pass_with(
             continue;
         }
         store.set_waiting_reason(run.id, None).await?;
+        if let (ExecLevel::Remote, Some(h)) = (run.exec, &run.exec_host) {
+            *live_hosts.entry(h.clone()).or_default() += 1;
+            recent.record_host(now, h);
+        }
         match class {
             SlotClass::Local => {
                 live += 1;

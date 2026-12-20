@@ -56,7 +56,7 @@ fn install_doc_snippet_parses() {
         .expect("a toml block");
     let value: toml::Value = toml::from_str(block).expect("toml parses");
     let tool = &value["tools"]["github:oscarbc96/fleet"];
-    assert_eq!(tool["version"].as_str(), Some("latest"));
+    assert_eq!(tool["version"].as_str(), Some("0.2.0"));
     assert_eq!(
         tool["postinstall"].as_str(),
         Some("fleet-next daemon restart || true")

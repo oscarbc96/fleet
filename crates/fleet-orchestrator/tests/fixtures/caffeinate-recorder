@@ -1,0 +1,9 @@
+#!/bin/sh
+# Stand-in for caffeinate in power.rs. Tests run it through a symlink in their temp dir, so this
+# file sits at a stable path and the OS vets it once, not once per test (a fresh script's first
+# exec is slow under load). It records its pid, then its args, next to that symlink, each written to a
+# temp name and renamed so a reader never sees a half-written file, then holds like the real one.
+dir=${0%/*}
+echo $$ > "$dir/pid.tmp" && /bin/mv "$dir/pid.tmp" "$dir/pid"
+echo "$@" > "$dir/args.tmp" && /bin/mv "$dir/args.tmp" "$dir/args"
+exec /bin/sleep 60

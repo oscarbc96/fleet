@@ -511,6 +511,37 @@ fn parse_program_status() {
 }
 
 #[test]
+fn fleet_badge_events_are_dropped() {
+    // by app, and by the `fleet/` id of the badge record
+    assert!(
+        parse_events(&status_line(
+            json!({"state":"blocked","kind":"question","app":"fleet"})
+        ))
+        .is_empty()
+    );
+    let line = json!({"type":"session_event","payload":{"session_id":"S-test","event":{"type":"block_event","payload":{
+        "block_id":"b1","name":"program_status_changed",
+        "payload":{"id":"fleet/abc.T-1","record":{"state":"blocked"},"reason":"report"}}}}}).to_string();
+    assert!(parse_events(&line).is_empty());
+    let line = json!({"type":"session_event","payload":{"session_id":"S-test","event":{"type":"block_event","payload":{
+        "block_id":"b1","name":"program_status_removed","payload":{"ids":["fleet/abc.T-1"],"reason":"clear"}}}}}).to_string();
+    assert!(parse_events(&line).is_empty());
+}
+
+#[tokio::test]
+async fn program_status_drops_fleet_badge_records() {
+    let fx = Fx::new();
+    fs::write(
+        fx.path().join("status/b1.json"),
+        r#"{"records":[{"state":"done","app":"claude-code"},{"id":"fleet/4.T-1","state":"blocked","kind":"question","app":"fleet"}]}"#,
+    )
+    .unwrap();
+    let st = fx.cli().program_status("S-test", "b1").await.unwrap();
+    assert_eq!(st.len(), 1);
+    assert_eq!(st[0].state, ProgStatus::Done);
+}
+
+#[test]
 fn parse_program_status_removed() {
     let line = json!({"type":"session_event","payload":{"session_id":"S-test","event":{"type":"block_event","payload":{
         "block_id":"b1","name":"program_status_removed","payload":{"ids":["x","y"],"reason":"clear"}}}}}).to_string();

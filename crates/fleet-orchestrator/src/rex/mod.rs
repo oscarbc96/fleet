@@ -76,6 +76,19 @@ pub struct ProgramStatus {
     pub msg: Option<String>,
 }
 
+/// True for a status record fleet wrote itself (its tab badge, OSC 7501 with app `fleet` and an
+/// id `fleet/...`). Those are display records, never the program's own state: every consumer of
+/// program status must ignore them.
+pub fn is_fleet_badge(id: Option<&str>, app: Option<&str>) -> bool {
+    app == Some("fleet") || id.is_some_and(|i| i.starts_with("fleet/"))
+}
+
+impl ProgramStatus {
+    pub fn is_fleet_badge(&self) -> bool {
+        is_fleet_badge(self.id.as_deref(), self.app.as_deref())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgStatus {
     Idle,

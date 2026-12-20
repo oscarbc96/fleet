@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::paths::Paths;
 use crate::protocol::{
     AskParams, ERR_BAD_PARAMS, ERR_REFUSED_TRANSITION, ERR_REPORT_GATE, ERR_STALE_LAUNCH,
-    ERR_UNKNOWN_METHOD, ReportParams, RpcError, SetParams,
+    ERR_UNKNOWN_METHOD, HookStatusParams, ReportParams, RpcError, SetParams,
 };
 use crate::redact::redact;
 use crate::rpc::client::{Client, ClientError, ConnectError};
@@ -142,10 +142,20 @@ fn try_live(paths: &Paths, op: &SpoolOp) -> Live {
             return Live::Unavailable;
         }
     };
+    // The daemon may hold a set/ask for a spawning run; read as long as the caller waits.
+    if matches!(op, SpoolOp::Set(_) | SpoolOp::Ask(_)) {
+        c = c.with_timeout(SET_TIMEOUT);
+    }
+    // `hook_status` is new in protocol 1.1: an older daemon would answer unknown method, and
+    // would later fail to parse the spooled line. Spool it for a 1.1 fleetd to replay.
+    if matches!(op, SpoolOp::Status(_)) && c.hello.protocol < (1, 1) {
+        return Live::Unavailable;
+    }
     let r: Result<Value, ClientError> = match op {
         SpoolOp::Set(p) => c.call("set", p),
         SpoolOp::Ask(p) => c.call("ask", p),
         SpoolOp::Report(p) => c.call("report", p),
+        SpoolOp::Status(p) => c.call("hook_status", p),
     };
     match r {
         Ok(_) => Live::Accepted,
@@ -189,6 +199,10 @@ pub fn submit(paths: &Paths, entry: SpoolEntry) -> Result<Sent, String> {
     submit_within(paths, entry, CONNECT_TIMEOUT)
 }
 
+/// `set` and `ask` may be held by the daemon while the run is still `spawning` (up to
+/// [`SPAWN_WAIT`]); the client waits that long and a little more before it spools.
+pub const SET_TIMEOUT: Duration = Duration::from_secs(35);
+
 pub fn new_entry(op: SpoolOp, now: Timestamp) -> SpoolEntry {
     SpoolEntry {
         uuid: Uuid::new_v4(),
@@ -218,7 +232,7 @@ pub fn cmd_set(
         verdict,
         entry: uuid.to_string(),
     });
-    let sent = submit(paths, SpoolEntry { uuid, ts: now, op })?;
+    let sent = submit_within(paths, SpoolEntry { uuid, ts: now, op }, SET_TIMEOUT)?;
     write_status(&env.run_dir, state, &note, now).map_err(|e| e.to_string())?;
     Ok(sent)
 }
@@ -238,7 +252,7 @@ pub fn cmd_ask(
         question: question.clone(),
         entry: uuid.to_string(),
     });
-    let sent = submit(paths, SpoolEntry { uuid, ts: now, op })?;
+    let sent = submit_within(paths, SpoolEntry { uuid, ts: now, op }, SET_TIMEOUT)?;
     write_status(&env.run_dir, WorkerState::Blocked, &question, now).map_err(|e| e.to_string())?;
     Ok(sent)
 }
@@ -294,6 +308,22 @@ fn gate(env: &WorkerEnv, state: WorkerState) -> Result<(), String> {
 
 // ---- server side ----
 
+/// Poll until the run at `run_dir` is out of `spawning`, or `wait` is over. Other states, an
+/// unknown run and a failing lookup return at once: the apply decides what to say.
+async fn wait_out_spawning(store: &dyn Store, run_dir: &str, wait: Duration) {
+    let start = std::time::Instant::now();
+    loop {
+        match store.run_by_dir(run_dir).await {
+            Ok(Some(r)) if r.state == crate::state::RunState::Spawning => {}
+            _ => return,
+        }
+        if start.elapsed() >= wait {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 /// RPC error for a refused entry: stale launch is 1003, any other refusal 1001.
 pub fn refusal_error(reason: String) -> RpcError {
     let code = if reason.starts_with("stale launch") {
@@ -317,6 +347,21 @@ pub async fn handle_rpc_with(
     params: Value,
     hook: Option<&dyn spool::SetHook>,
 ) -> Result<Value, RpcError> {
+    handle_rpc_waiting(store, method, params, hook, SPAWN_WAIT).await
+}
+
+/// How long a worker's `set` or `ask` waits for its run to leave `spawning`. A worker can
+/// call before the daemon has recorded its tab as running.
+pub const SPAWN_WAIT: Duration = Duration::from_secs(30);
+
+/// [`handle_rpc_with`] with an explicit bound on the `spawning` wait.
+pub async fn handle_rpc_waiting(
+    store: &dyn Store,
+    method: &str,
+    params: Value,
+    hook: Option<&dyn spool::SetHook>,
+    spawn_wait: Duration,
+) -> Result<Value, RpcError> {
     let bad = |e: serde_json::Error| RpcError::new(ERR_BAD_PARAMS, e.to_string());
     let (uuid, op) = match method {
         "set" => {
@@ -331,6 +376,10 @@ pub async fn handle_rpc_with(
             let p: ReportParams = serde_json::from_value(params).map_err(bad)?;
             (p.entry.clone(), SpoolOp::Report(p))
         }
+        "hook_status" => {
+            let p: HookStatusParams = serde_json::from_value(params).map_err(bad)?;
+            (p.entry.clone(), SpoolOp::Status(p))
+        }
         _ => {
             return Err(RpcError::new(
                 ERR_UNKNOWN_METHOD,
@@ -338,6 +387,9 @@ pub async fn handle_rpc_with(
             ));
         }
     };
+    if let SpoolOp::Set(SetParams { run_dir, .. }) | SpoolOp::Ask(AskParams { run_dir, .. }) = &op {
+        wait_out_spawning(store, run_dir, spawn_wait).await;
+    }
     match spool::apply_op(store, &uuid.to_string(), op, hook).await {
         Ok(ApplyResult::Applied | ApplyResult::AlreadyApplied) => {
             Ok(serde_json::json!({"ok": true}))

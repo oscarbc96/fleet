@@ -25,7 +25,9 @@ fn paths_honour_env_overrides() {
         ("FLEET_BASH_HOME", "/x/bash"),
         ("FLEET_CLAUDE_HOME", "/x/cl"),
         ("FLEET_REX_BIN", "/x/rex"),
+        ("FLEET_LOG_DIR", "/x/logs"),
     ]));
+    assert_eq!(p.log_dir, PathBuf::from("/x/logs"));
     assert_eq!(p.db_path, PathBuf::from("/x/s/fleet.db"));
     assert_eq!(p.socket_path, PathBuf::from("/x/s/fleetd.sock"));
     assert_eq!(p.spool_path, PathBuf::from("/x/s/spool.jsonl"));
@@ -55,6 +57,7 @@ fn paths_defaults() {
     assert_eq!(p.buildlock_dir, PathBuf::from("/h/.cache"));
     assert_eq!(p.bash_home, PathBuf::from("/h/.claude/fleet"));
     assert_eq!(p.claude_home, PathBuf::from("/h/.claude"));
+    assert_eq!(p.log_dir, PathBuf::from("/h/Library/Logs"));
     assert_eq!(p.rex_bin, PathBuf::from("rex"));
     assert_eq!(p.fleet_bin.file_name().unwrap(), "fleet-next");
     assert_eq!(

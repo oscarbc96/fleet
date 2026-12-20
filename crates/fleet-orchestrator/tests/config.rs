@@ -29,7 +29,7 @@ fn defaults_parse() {
     assert_eq!(c.capacity.hard_max, 10);
     assert_eq!(c.timers.idle_every, Duration::from_secs(30 * 60));
     assert_eq!(c.review.exec, ExecLevel::Light);
-    assert_eq!(c.exec, ExecLevel::Local);
+    assert_eq!(c.exec.level, ExecLevel::Local);
     assert_eq!(c.merge, Merge::Never);
     assert!(c.checks.enabled);
     assert_eq!(c.checks.log_lines, 200);
@@ -49,14 +49,14 @@ fn project_layer_wins_over_global() {
         root,
     };
     let (c, _) = config::load(&p, Some(&proj), &none()).unwrap();
-    assert_eq!(c.exec, ExecLevel::Ci);
+    assert_eq!(c.exec.level, ExecLevel::Ci);
 
     let env2 = TestEnv::new();
     let p2 = paths(&env2);
     write(&p2.config_dir.join("config.toml"), "exec = \"local\"\n");
     let flags: toml::Table = "exec = \"ci\"".parse().unwrap();
     let (c, _) = config::load(&p2, None, &flags).unwrap();
-    assert_eq!(c.exec, ExecLevel::Ci);
+    assert_eq!(c.exec.level, ExecLevel::Ci);
 }
 
 #[test]
@@ -234,4 +234,206 @@ fn durations_reject_zero_and_missing_units() {
     );
     let (c, _) = config::load(&p, None, &none()).unwrap();
     assert_eq!(c.checks.poll, Duration::from_secs(90));
+}
+
+fn load_global(global: &str) -> fleet_orchestrator::Result<(config::Config, Vec<String>)> {
+    let env = TestEnv::new();
+    let p = paths(&env);
+    write(&p.config_dir.join("config.toml"), global);
+    config::load(&p, None, &none())
+}
+
+const VM_HOST: &str = "[[hosts]]\nname = \"vm\"\nrex = \"vm.example.com\"\ntags = [\"big-disk\"]\n";
+
+#[test]
+fn exec_remote_parses() {
+    let (c, _) = load_global(&format!("exec = \"remote:vm\"\n{VM_HOST}")).unwrap();
+    assert_eq!(
+        c.exec,
+        config::ExecSpec {
+            level: ExecLevel::Remote,
+            host: Some("vm".into())
+        }
+    );
+    assert_eq!(c.exec.to_string(), "remote:vm");
+    assert_eq!(c.exec.level.as_str(), "remote");
+    let h = c.host("vm").unwrap();
+    assert_eq!(
+        (h.slots, h.root.as_str(), h.session.as_str(), h.tmp.as_str()),
+        (2, "~/work", "fleet", "/tmp")
+    );
+    assert_eq!(h.max_runs, None);
+}
+
+#[test]
+fn exec_remote_unknown_host_is_error() {
+    let e = load_global("exec = \"remote:vm\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no [[hosts]] entry named vm"), "{e}");
+}
+
+#[test]
+fn host_rules_name_and_tag() {
+    let host = config::HostCfg {
+        name: "vm".into(),
+        rex: "vm.example.com".into(),
+        root: "~/work".into(),
+        slots: 2,
+        max_runs: None,
+        tags: vec!["big-disk".into()],
+        session: "fleet".into(),
+        tmp: "/tmp".into(),
+        run_gb: 4.0,
+    };
+    let req = config::Requires {
+        not_hosts: vec!["big-disk".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        config::host_allowed(&req, &host).unwrap_err(),
+        "host vm is excluded by requires.not_hosts"
+    );
+    let req = config::Requires {
+        hosts: Some(vec!["other".into()]),
+        ..Default::default()
+    };
+    assert_eq!(
+        config::host_allowed(&req, &host).unwrap_err(),
+        "host vm is not in requires.hosts"
+    );
+    let req = config::Requires {
+        hosts: Some(vec!["big-disk".into()]),
+        ..Default::default()
+    };
+    assert!(config::host_allowed(&req, &host).is_ok());
+    assert!(config::host_allowed(&config::Requires::default(), &host).is_ok());
+}
+
+#[test]
+fn remote_project_excluded_by_own_rule_is_error() {
+    let env = TestEnv::new();
+    let p = paths(&env);
+    write(
+        &p.config_dir.join("config.toml"),
+        &format!("exec = \"remote:vm\"\n{VM_HOST}"),
+    );
+    let root = env.temp.path().join("demo");
+    write(
+        &root.join(".fleet.toml"),
+        "[requires]\nnot_hosts = [\"big-disk\"]\n",
+    );
+    let proj = Project {
+        name: "demo".into(),
+        root,
+    };
+    let e = config::load(&p, Some(&proj), &none())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("excluded by requires.not_hosts"), "{e}");
+    assert!(e.contains(".fleet.toml"), "{e}");
+}
+
+#[test]
+fn tighten_local_remote_swap_allowed() {
+    assert_eq!(
+        ExecLevel::Local.tighten(ExecLevel::Remote).unwrap(),
+        ExecLevel::Remote
+    );
+    assert_eq!(
+        ExecLevel::Remote.tighten(ExecLevel::Local).unwrap(),
+        ExecLevel::Local
+    );
+    assert!(ExecLevel::Light.tighten(ExecLevel::Remote).is_err());
+    assert!(ExecLevel::Remote.tighten(ExecLevel::Light).is_ok());
+}
+
+#[test]
+fn defaults_m2() {
+    let env = TestEnv::new();
+    let (c, _) = config::load(&paths(&env), None, &none()).unwrap();
+    assert_eq!(c.liveness.stale_after, Duration::from_secs(600));
+    assert_eq!(c.liveness.tool_max, Duration::from_secs(3600));
+    assert_eq!(c.liveness.relaunch_max, 3);
+    assert_eq!(c.liveness.relaunch_window, Duration::from_secs(3600));
+    assert_eq!(c.liveness.limit_wait, Duration::from_secs(1800));
+    assert_eq!(c.janitor.free_gb_min, 50.0);
+    assert_eq!(c.janitor.min_interval, Duration::from_secs(3600));
+    assert_eq!(c.janitor.keep_run_logs, Duration::from_secs(30 * 86400));
+    assert_eq!(c.janitor.mise_prune, config::MisePrune::Weekly);
+    assert_eq!(c.power.battery_warn_pct, 20.0);
+    assert!(c.power.caffeinate);
+    assert_eq!(c.weight, 1.0);
+    assert!(c.hosts.is_empty());
+    assert!(c.failover_chain.is_empty());
+    let remote = &c.guards.exec[&ExecLevel::Remote].block;
+    assert!(remote.iter().any(|b| b == "cargo test"));
+}
+
+#[test]
+fn project_janitor_and_hosts_ignored_with_warning() {
+    let env = TestEnv::new();
+    let p = paths(&env);
+    let root = env.temp.path().join("demo");
+    write(
+        &root.join(".fleet.toml"),
+        &format!("[janitor]\nfree_gb_min = 1\n{VM_HOST}"),
+    );
+    let proj = Project {
+        name: "demo".into(),
+        root,
+    };
+    let (c, w) = config::load(&p, Some(&proj), &none()).unwrap();
+    assert_eq!(c.janitor.free_gb_min, 50.0);
+    assert!(c.hosts.is_empty());
+    assert!(
+        w.iter()
+            .any(|m| m.ends_with(".fleet.toml: [janitor] is global only; ignored")),
+        "{w:?}"
+    );
+    assert!(
+        w.iter()
+            .any(|m| m.ends_with(".fleet.toml: [[hosts]] is global only; ignored")),
+        "{w:?}"
+    );
+}
+
+#[test]
+fn failover_chain_bad_runtime_is_error() {
+    let e = load_global("[failover_chain]\ncoder = [\"nope:opus\"]\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("failover_chain.coder"), "{e}");
+    let (c, _) = load_global("[failover_chain]\ncoder = [\"claude:opus\"]\n").unwrap();
+    assert_eq!(c.failover_chain["coder"], vec!["claude:opus".to_string()]);
+}
+
+#[test]
+fn weight_zero_is_error() {
+    let e = load_global("weight = 0\n").unwrap_err().to_string();
+    assert!(e.contains("weight"), "{e}");
+}
+
+#[test]
+fn host_run_gb_must_be_positive() {
+    for bad in ["0", "-1.5", "inf", "nan"] {
+        let e = load_global(&format!("{VM_HOST}run_gb = {bad}\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("run_gb") && e.contains("vm"), "{e}");
+    }
+    let (c, _) = load_global(&format!("{VM_HOST}run_gb = 2.5\n")).unwrap();
+    assert_eq!(c.hosts[0].run_gb, 2.5);
+}
+
+#[test]
+fn failover_chain_duplicate_entry_is_error() {
+    let e = load_global(
+        "[failover_chain]\ncoder = [\"claude:sonnet\", \"claude:opus\", \"claude:sonnet\"]\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("failover_chain.coder"), "{e}");
+    assert!(e.contains("twice"), "{e}");
+    assert!(e.contains("claude:sonnet"), "{e}");
 }

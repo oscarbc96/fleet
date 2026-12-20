@@ -6,7 +6,6 @@ mod support;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command as Std, Stdio};
@@ -46,12 +45,12 @@ fn rpc_answers_while_a_slow_queue_pass_runs() {
     let t = env.temp.path().to_path_buf();
     let rex = t.join("rexdir");
     fs::create_dir_all(&rex).unwrap();
-    fs::copy(
+    // linked, not copied: the fixture's stable path is vetted once, a fresh copy on every exec
+    std::os::unix::fs::symlink(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"),
         t.join("rex"),
     )
     .unwrap();
-    fs::set_permissions(t.join("rex"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::create_dir_all(t.join("bash")).unwrap();
     fs::create_dir_all(t.join("home")).unwrap();
     let repo = t.join("side");
@@ -89,21 +88,18 @@ fn rpc_answers_while_a_slow_queue_pass_runs() {
     let shim = t.join("shim");
     fs::create_dir_all(&shim).unwrap();
     let entered = t.join("slow-entered");
-    fs::write(
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/slow-git"),
         shim.join("git"),
-        format!(
-            "#!/bin/sh\ncase \"$*\" in *'worktree add'*) : > '{}'; sleep 4;; esac\nexec /usr/bin/git \"$@\"\n",
-            entered.display()
-        ),
     )
     .unwrap();
-    fs::set_permissions(shim.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
 
     let extra = |path: String| {
         vec![
             ("PATH".to_owned(), path),
             ("FAKE_REX_DIR".to_owned(), rex.display().to_string()),
             ("FLEET_OSASCRIPT".to_owned(), "/usr/bin/true".to_owned()),
+            ("SLOW_GIT_MARK".to_owned(), entered.display().to_string()),
         ]
     };
     let mut cmd = env.fleetd_command();

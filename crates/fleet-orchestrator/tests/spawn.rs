@@ -13,8 +13,8 @@ use fleet_orchestrator::protocol::SpawnParams;
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::state::{Cause, RunState};
-use fleet_orchestrator::store::RunRow;
 use fleet_orchestrator::store::turso::TursoStore;
+use fleet_orchestrator::store::{RunRow, Store};
 use tempfile::TempDir;
 
 struct Fx {
@@ -24,6 +24,8 @@ struct Fx {
     notifier: Arc<RecordingNotifier>,
     project: Project,
     cfg: Config,
+    /// What `cfg_for` answers; tests edit it to model a config change after spawn.
+    live_cfg: Arc<std::sync::Mutex<Config>>,
 }
 
 impl Fx {
@@ -54,7 +56,8 @@ impl Fx {
         let mut cfg = config::embedded_default().unwrap();
         edit(&mut cfg);
         let notifier = Arc::new(RecordingNotifier::default());
-        let cfg2 = cfg.clone();
+        let live_cfg = Arc::new(std::sync::Mutex::new(cfg.clone()));
+        let cfg2 = live_cfg.clone();
         let term =
             RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
                 .with_env("FAKE_REX_DIR", &rexdir);
@@ -67,7 +70,7 @@ impl Fx {
             notifier: notifier.clone(),
             clock: clock.clone(),
             paths,
-            cfg_for: Arc::new(move |_| cfg2.clone()),
+            cfg_for: Arc::new(move |_| cfg2.lock().unwrap().clone()),
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
             trust_poll: std::time::Duration::from_millis(1),
         };
@@ -81,6 +84,7 @@ impl Fx {
                 root,
             },
             cfg,
+            live_cfg,
         }
     }
 
@@ -346,7 +350,7 @@ async fn exec_light_sets_guard() {
 
 #[tokio::test]
 async fn exec_cannot_loosen() {
-    let fx = Fx::with(|c| c.exec = ExecLevel::Ci).await;
+    let fx = Fx::with(|c| c.exec = "ci".parse().unwrap()).await;
     let mut p = fx.params("T-1");
     p.exec = Some("local".into());
     assert!(fx.prepare(&p).await.is_err());
@@ -696,6 +700,9 @@ fn goal_override_is_kept_without_the_marker() {
 /// Delegates to the real client, and reports the window it closes to reconcile the way Rex
 /// does (an event right after the close).
 struct Echo {
+    /// The run's state each time a window is closed.
+    states: Arc<std::sync::Mutex<Vec<RunState>>>,
+    store: Arc<dyn Store>,
     inner: RexCli,
     hub: Arc<fleet_orchestrator::events::Hub>,
     notifier: Arc<RecordingNotifier>,
@@ -716,6 +723,9 @@ impl fleet_orchestrator::rex::Terminal for Echo {
         self.inner.set_label(s, w, l).await
     }
     async fn close_window(&self, s: &str, w: &str) -> fleet_orchestrator::rex::Result<()> {
+        for r in self.store.list_runs(Default::default()).await.unwrap() {
+            self.states.lock().unwrap().push(r.state);
+        }
         self.inner.close_window(s, w).await?;
         fleet_orchestrator::reconcile::on_event(
             &self.hub,
@@ -779,10 +789,17 @@ impl fleet_orchestrator::rex::Terminal for Echo {
 }
 
 fn echo_ctx(fx: &Fx) -> SpawnCtx {
+    echo_ctx_probe(fx).0
+}
+
+fn echo_ctx_probe(fx: &Fx) -> (SpawnCtx, Arc<std::sync::Mutex<Vec<RunState>>>) {
     let rexdir = fx.rex();
-    SpawnCtx {
+    let states = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ctx = SpawnCtx {
         store: fx.ctx.store.clone(),
         term: Arc::new(Echo {
+            states: states.clone(),
+            store: fx.ctx.store.clone(),
             inner: RexCli::new(
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"),
             )
@@ -796,7 +813,27 @@ fn echo_ctx(fx: &Fx) -> SpawnCtx {
         cfg_for: fx.ctx.cfg_for.clone(),
         hub: fx.ctx.hub.clone(),
         trust_poll: fx.ctx.trust_poll,
+    };
+    (ctx, states)
+}
+
+#[tokio::test]
+async fn relaunch_replace_ends_the_old_launch_before_the_run_is_spawning() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    let (ctx, states) = echo_ctx_probe(&fx);
+    if let Some(t) = spawn::launch(&ctx, run.id, Cause::RelaunchReplace)
+        .await
+        .unwrap()
+    {
+        t.await.unwrap();
     }
+    // A tab exit for the old block during the window would fail a `spawning` run.
+    assert_eq!(
+        *states.lock().unwrap(),
+        vec![RunState::Running],
+        "the old tab closes while the run is still running"
+    );
 }
 
 #[tokio::test]
@@ -824,6 +861,34 @@ async fn relaunch_replace_is_not_failed_by_the_close_of_its_own_old_tab() {
 }
 
 #[tokio::test]
+async fn a_new_launch_starts_without_the_old_launchs_program_status() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.ctx
+        .store
+        .set_program_status(
+            run.id,
+            Some("error"),
+            Some("billing_error"),
+            Some("out of credit"),
+        )
+        .await
+        .unwrap();
+    if let Some(t) = spawn::launch(&fx.ctx, run.id, Cause::RelaunchReplace)
+        .await
+        .unwrap()
+    {
+        t.await.unwrap();
+    }
+    let now = fx.ctx.store.get_run(run.id).await.unwrap();
+    assert_eq!(
+        (now.prog_state, now.prog_kind, now.prog_msg, now.prog_at),
+        (None, None, None, None),
+        "a failover target that dies before its first hook must not inherit billing_error"
+    );
+}
+
+#[tokio::test]
 async fn relaunch_that_cannot_open_its_tab_says_so() {
     let fx = Fx::new().await;
     let run = fx.spawn("T-1").await;
@@ -837,4 +902,319 @@ async fn relaunch_that_cannot_open_its_tab_says_so() {
         fx.ctx.store.get_run(run.id).await.unwrap().state,
         RunState::Failed
     );
+}
+
+fn vm_host() -> config::HostCfg {
+    config::HostCfg {
+        name: "vm".into(),
+        rex: "vm.example.com".into(),
+        root: "~/work".into(),
+        slots: 2,
+        max_runs: None,
+        tags: vec![],
+        session: "fleet".into(),
+        tmp: "/tmp".into(),
+        run_gb: 4.0,
+    }
+}
+
+async fn remote_fx() -> Fx {
+    Fx::with(|c| c.hosts.push(vm_host())).await
+}
+
+#[tokio::test]
+async fn remote_spawn_sets_host_env() {
+    let fx = remote_fx().await;
+    let mut p = fx.params("T-1");
+    p.exec = Some("remote:vm".into());
+    let run = fx.prepare(&p).await.unwrap();
+    assert_eq!(run.exec, ExecLevel::Remote);
+    assert_eq!(run.exec_host.as_deref(), Some("vm"));
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let calls = fx.calls();
+    assert!(calls.contains("--env FLEET_HOST=vm"), "{calls}");
+    assert!(calls.contains("--env FLEET_EXEC=remote"), "{calls}");
+    let rd = run_dir(&fx);
+    let s: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(rd.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(s["env"]["FLEET_EXEC"], "remote");
+    assert_eq!(s["env"]["FLEET_HOST"], "vm");
+    let g: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(rd.join("guard.json")).unwrap()).unwrap();
+    assert_eq!(g["host"], "vm");
+    let got = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(got.exec_host.as_deref(), Some("vm"));
+}
+
+#[tokio::test]
+async fn remote_spawn_from_config_uses_config_host() {
+    let fx = Fx::with(|c| {
+        c.hosts.push(vm_host());
+        c.exec = "remote:vm".parse().unwrap();
+    })
+    .await;
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    assert_eq!(run.exec_host.as_deref(), Some("vm"));
+}
+
+#[tokio::test]
+async fn local_spawn_has_no_host() {
+    let fx = remote_fx().await;
+    let run = fx.spawn("T-1").await;
+    assert_eq!(run.exec_host, None);
+    assert!(!fx.calls().contains("FLEET_HOST"));
+}
+
+#[tokio::test]
+async fn remote_spawn_refused_by_not_hosts() {
+    let fx = Fx::with(|c| {
+        c.hosts.push(vm_host());
+        c.requires.not_hosts = vec!["vm".into()];
+    })
+    .await;
+    let mut p = fx.params("T-1");
+    p.exec = Some("remote:vm".into());
+    let e = fx.prepare(&p).await.unwrap_err().to_string();
+    assert!(e.contains("may not run on host vm"), "{e}");
+    assert!(
+        fx.store
+            .list_runs(Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn remote_spawn_unknown_host_refused() {
+    let fx = Fx::new().await;
+    let mut p = fx.params("T-1");
+    p.exec = Some("remote:vm".into());
+    let e = fx.prepare(&p).await.unwrap_err().to_string();
+    assert!(e.contains("no [[hosts]] entry named vm"), "{e}");
+    assert!(
+        fx.store
+            .list_runs(Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn goal_states_remote_level() {
+    let fx = remote_fx().await;
+    let mut p = fx.params("T-1");
+    p.exec = Some("remote:vm".into());
+    let run = fx.prepare(&p).await.unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let calls = fx.calls();
+    assert!(
+        calls.contains(
+            "Builds and tests run on host vm: $FLEET_BIN vm sync, then $FLEET_BIN vm run -- <cmd>. Nothing heavy runs on this machine."
+        ),
+        "{calls}"
+    );
+}
+
+#[tokio::test]
+async fn worktree_spawn_records_the_worktree_as_cwd() {
+    let fx = Fx::new().await;
+    let root = &fx.project.root;
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec!["add", "-A"],
+        vec![
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(&args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+    let mut p = fx.params("T-1");
+    p.worktree = Some(fleet_orchestrator::protocol::WorktreeReq {
+        branch: "t1".into(),
+        base: Some("main".into()),
+    });
+    let run = fx.prepare(&p).await.unwrap();
+    if let Some(t) = spawn::start(&fx.ctx, run.id).await.unwrap() {
+        t.await.unwrap();
+    }
+    let run = fx.ctx.store.get_run(run.id).await.unwrap();
+    let wt = fleet_orchestrator::worktree::sibling(&root.canonicalize().unwrap(), "t1");
+    assert!(wt.is_dir());
+    assert_eq!(
+        run.cwd
+            .as_deref()
+            .map(|c| Path::new(c).canonicalize().unwrap()),
+        Some(wt.canonicalize().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn relaunch_without_exec_rechecks_not_hosts() {
+    let fx = remote_fx().await;
+    let mut p = fx.params("T-1");
+    p.exec = Some("remote:vm".into());
+    let run = fx.prepare(&p).await.unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.store
+        .transition(run.id, RunState::Failed, Cause::Daemon, None)
+        .await
+        .unwrap();
+    // the project now excludes the host the run sits on
+    fx.live_cfg.lock().unwrap().requires.not_hosts = vec!["vm".into()];
+    let r = fleet_orchestrator::protocol::RunRef {
+        project: "demo".into(),
+        ticket: "T-1".into(),
+        kind: fleet_orchestrator::paths::RunKind::Work,
+    };
+    let e = fleet_orchestrator::ops::relaunch(&fx.ctx, &r, false, false, &Default::default())
+        .await
+        .expect_err("relaunch must be refused")
+        .to_string();
+    assert!(e.contains("may not run on host vm"), "{e}");
+    assert_eq!(
+        fx.store.get_run(run.id).await.unwrap().state,
+        RunState::Failed
+    );
+}
+
+#[tokio::test]
+async fn spawn_without_model_books_the_chain_start() {
+    let fx = Fx::with(|c| {
+        c.failover_chain.insert(
+            "coder".into(),
+            vec![
+                "codex:gpt".into(),
+                "claude:sonnet".into(),
+                "claude:opus".into(),
+            ],
+        );
+    })
+    .await;
+    let run = fx.spawn("T-1").await;
+    assert_eq!(run.model.as_deref(), Some("sonnet"));
+    assert!(fx.calls().contains("--model sonnet"), "{}", fx.calls());
+    // an explicit model wins
+    let fx = Fx::with(|c| {
+        c.failover_chain
+            .insert("coder".into(), vec!["claude:sonnet".into()]);
+    })
+    .await;
+    let mut p = fx.params("T-1");
+    p.model = Some("haiku".into());
+    let run = fx.prepare(&p).await.unwrap();
+    assert_eq!(run.model.as_deref(), Some("haiku"));
+}
+
+#[tokio::test]
+async fn queued_launch_on_a_now_excluded_host_fails_and_raises_needs_owner() {
+    let fx = remote_fx().await;
+    let mut p = fx.params("T-1");
+    p.exec = Some("remote:vm".into());
+    let run = fx.prepare(&p).await.unwrap();
+    fx.live_cfg.lock().unwrap().requires.not_hosts = vec!["vm".into()];
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let got = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(got.state, RunState::Failed);
+    assert!(fx.store.latest_launch(run.id).await.unwrap().is_none());
+    let n = fx.notifier.0.lock().unwrap().clone();
+    assert_eq!(n.len(), 1, "{n:?}");
+}
+
+#[tokio::test]
+async fn refused_automatic_relaunch_ends_failed_with_needs_owner() {
+    let fx = remote_fx().await;
+    let mut p = fx.params("T-1");
+    p.exec = Some("remote:vm".into());
+    let run = fx.prepare(&p).await.unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.live_cfg.lock().unwrap().requires.not_hosts = vec!["vm".into()];
+    let r = fleet_orchestrator::protocol::RunRef {
+        project: "demo".into(),
+        ticket: "T-1".into(),
+        kind: fleet_orchestrator::paths::RunKind::Work,
+    };
+    let e = fleet_orchestrator::ops::relaunch_or_fail(&fx.ctx, &r, &Default::default())
+        .await
+        .expect_err("refused");
+    assert!(e.to_string().contains("may not run on host vm"), "{e}");
+    let got = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(got.state, RunState::Failed);
+    assert_eq!(fx.notifier.0.lock().unwrap().len(), 1);
+}
+
+fn lookup_with(vars: &'static [(&'static str, &'static str)]) -> Paths {
+    Paths::from_lookup(|k| {
+        vars.iter()
+            .find(|(n, _)| *n == k)
+            .map(|(_, v)| (*v).to_string())
+    })
+}
+
+#[tokio::test]
+async fn worker_env_carries_the_daemons_path_overrides() {
+    let mut fx = Fx::new().await;
+    let base = fx.ctx.paths.clone();
+    let mut p = lookup_with(&[
+        ("FLEET_CONFIG_DIR", "/cfg/side"),
+        ("FLEET_LOG_DIR", "/logs/side"),
+    ]);
+    // keep the fixture's real state dir and bin so the spawn itself works
+    p.overrides.push((
+        "FLEET_STATE_DIR".into(),
+        base.state_dir.display().to_string(),
+    ));
+    p.state_dir = base.state_dir.clone();
+    p.runs_dir = base.runs_dir.clone();
+    p.fleet_bin = base.fleet_bin.clone();
+    fx.ctx.paths = p;
+    fx.spawn("T-1").await;
+    let calls = fx.calls();
+    assert!(
+        calls.contains("--env FLEET_CONFIG_DIR=/cfg/side"),
+        "{calls}"
+    );
+    assert!(calls.contains("--env FLEET_LOG_DIR=/logs/side"), "{calls}");
+    assert!(
+        calls.contains(&format!(
+            "--env FLEET_STATE_DIR={}",
+            base.state_dir.display()
+        )),
+        "{calls}"
+    );
+}
+
+#[tokio::test]
+async fn worker_env_has_no_path_overrides_when_the_daemon_has_none() {
+    let mut fx = Fx::new().await;
+    let base = fx.ctx.paths.clone();
+    let mut p = lookup_with(&[("HOME", "/home/demo")]);
+    p.state_dir = base.state_dir.clone();
+    p.runs_dir = base.runs_dir.clone();
+    p.fleet_bin = base.fleet_bin.clone();
+    assert!(p.overrides.is_empty());
+    fx.ctx.paths = p;
+    fx.spawn("T-1").await;
+    let calls = fx.calls();
+    for k in ["FLEET_STATE_DIR", "FLEET_CONFIG_DIR", "FLEET_LOG_DIR"] {
+        assert!(!calls.contains(k), "{k} leaked: {calls}");
+    }
 }

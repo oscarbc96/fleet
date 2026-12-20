@@ -1,0 +1,238 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use fleet_orchestrator::config::HostCfg;
+use fleet_orchestrator::remote::{RemoteError, RemoteHost, parse_sample};
+use tempfile::TempDir;
+
+mod support;
+use support::TestEnv;
+
+const REX: &str = "vm.example.com";
+
+fn fake_bin() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex")
+}
+
+struct Fx {
+    dir: TempDir,
+    tmp: TempDir,
+    env: TestEnv,
+}
+
+impl Fx {
+    fn new() -> Fx {
+        Fx {
+            dir: TempDir::new().unwrap(),
+            tmp: TempDir::new().unwrap(),
+            env: TestEnv::new(),
+        }
+    }
+    fn host(&self) -> RemoteHost {
+        self.host_with(self.tmp.path().to_str().unwrap(), "/tmp")
+    }
+    fn host_with(&self, tmp: &str, root: &str) -> RemoteHost {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe {
+            for (k, v) in self.env.env_vars() {
+                std::env::set_var(k, v);
+            }
+            std::env::set_var("FLEET_REX_BIN", fake_bin());
+            std::env::set_var("FAKE_REX_DIR", self.dir.path());
+            // Controlled PATH: a fake mise first, then the system tools only.
+            let bin = self.env.temp.path().join("fakebin");
+            fs::create_dir_all(&bin).unwrap();
+            let mise = bin.join("mise");
+            fs::write(
+                &mise,
+                "#!/bin/sh\necho \"mise $*\" >> \"$FAKE_REX_DIR/mise.log\"\nshift\n[ \"$1\" = -- ] && shift\nexec \"$@\"\n",
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mise, fs::Permissions::from_mode(0o755)).unwrap();
+            std::env::set_var(
+                "PATH",
+                format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()),
+            );
+        }
+        let cfg = HostCfg {
+            name: "vm".into(),
+            rex: REX.into(),
+            root: root.into(),
+            slots: 1,
+            max_runs: None,
+            tags: vec![],
+            session: "fleet".into(),
+            tmp: tmp.into(),
+            run_gb: 4.0,
+        };
+        RemoteHost::new(&cfg, Path::new(&std::env::var("FLEET_REX_BIN").unwrap()))
+    }
+    fn hostdir(&self) -> PathBuf {
+        let p = self.dir.path().join("hosts").join(REX);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+    fn calls(&self) -> String {
+        fs::read_to_string(self.dir.path().join("calls.log")).unwrap_or_default()
+    }
+}
+
+fn argv(a: &[&str]) -> Vec<String> {
+    a.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn run_prints_output_and_exit_code() {
+    let fx = Fx::new();
+    let h = fx.host();
+    let mut out = Vec::new();
+    let code = h
+        .run("/tmp", &argv(&["sh", "-c", "echo hi; exit 3"]), &mut out)
+        .unwrap();
+    assert_eq!(code, 3);
+    assert_eq!(String::from_utf8(out).unwrap(), "hi\n");
+}
+
+#[test]
+fn quoting_survives_round_trip() {
+    let fx = Fx::new();
+    let h = fx.host();
+    let mut out = Vec::new();
+    let code = h
+        .run(
+            "/tmp",
+            &argv(&["printf", "%s|", "a b", "$HOME", "it's", "x\ny"]),
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(String::from_utf8(out).unwrap(), "a b|$HOME|it's|x\ny|");
+}
+
+#[test]
+fn session_reopened_when_missing() {
+    let fx = Fx::new();
+    let h = fx.host();
+    let mut out = Vec::new();
+    h.run("/tmp", &argv(&["true"]), &mut out).unwrap();
+    h.run("/tmp", &argv(&["true"]), &mut out).unwrap();
+    let news = fx
+        .calls()
+        .lines()
+        .filter(|l| l.contains(" new fleet"))
+        .count();
+    assert_eq!(news, 1, "{}", fx.calls());
+    assert!(fx.calls().contains("-S vm.example.com"));
+}
+
+#[test]
+fn unreachable_host_exits_125() {
+    let fx = Fx::new();
+    fs::write(fx.hostdir().join("down"), "").unwrap();
+    let h = fx.host();
+    let mut out = Vec::new();
+    let e = h.run("/tmp", &argv(&["true"]), &mut out).unwrap_err();
+    assert!(matches!(e, RemoteError::Unreachable(_)), "{e:?}");
+    assert_eq!(e.exit_code(), 125);
+    assert_eq!(e.to_string(), "cannot open session fleet on vm.example.com");
+}
+
+#[test]
+fn missing_output_exits_125() {
+    let fx = Fx::new();
+    fs::write(fx.hostdir().join("norun"), "").unwrap();
+    let h = fx.host();
+    let mut out = Vec::new();
+    let e = h.run("/tmp", &argv(&["true"]), &mut out).unwrap_err();
+    assert!(matches!(e, RemoteError::NoOutput(_)), "{e:?}");
+    assert_eq!(e.exit_code(), 125);
+    assert_eq!(e.to_string(), "vm: no output from vm");
+}
+
+#[test]
+fn get_put_round_trip() {
+    let fx = Fx::new();
+    let h = fx.host();
+    let work = TempDir::new().unwrap();
+    let a = work.path().join("a.txt");
+    fs::write(&a, "payload").unwrap();
+    let remote = fx.tmp.path().join("r.txt");
+    h.put(&a, remote.to_str().unwrap()).unwrap();
+    assert_eq!(fs::read_to_string(&remote).unwrap(), "payload");
+    let b = work.path().join("b.txt");
+    h.get(remote.to_str().unwrap(), &b).unwrap();
+    assert_eq!(fs::read_to_string(&b).unwrap(), "payload");
+}
+
+#[test]
+fn parse_sample_reads_keys() {
+    let s = parse_sample("free_gb=12.5\nload1=1.25\nncpu=8\ndisk_free_gb=300.0\n").unwrap();
+    assert_eq!(s.free_gb, 12.5);
+    assert_eq!(s.load1, 1.25);
+    assert_eq!(s.ncpu, 8);
+    assert_eq!(s.disk_free_gb, 300.0);
+    assert_eq!(s.swap_used_gb, 0.0);
+    assert!(parse_sample("free_gb=1\n").is_none());
+}
+
+#[test]
+fn run_goes_through_the_fake_mise() {
+    let fx = Fx::new();
+    let h = fx.host();
+    let mut out = Vec::new();
+    h.run("/tmp", &argv(&["echo", "x"]), &mut out).unwrap();
+    let log = fs::read_to_string(fx.dir.path().join("mise.log")).unwrap();
+    assert!(log.contains("exec -- echo x"), "{log}");
+}
+
+#[test]
+fn sample_survives_comma_decimal_locale() {
+    let fx = Fx::new();
+    let h = fx.host();
+    unsafe { std::env::set_var("LC_ALL", "es_ES.UTF-8") };
+    let s = h.sample().unwrap();
+    assert!(s.ncpu >= 1 && s.free_gb > 0.0 && s.disk_free_gb > 0.0);
+}
+
+#[test]
+fn parse_sample_rejects_comma_decimals() {
+    assert!(parse_sample("free_gb=3,84\nload1=1,2\nncpu=8\ndisk_free_gb=3,0\n").is_none());
+}
+
+#[test]
+fn non_utf8_output_is_kept_as_raw_bytes() {
+    let fx = Fx::new();
+    let h = fx.host();
+    let mut out = Vec::new();
+    let code = h
+        .run("/tmp", &argv(&["printf", "\\377\\376x\\n"]), &mut out)
+        .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(out, b"\xff\xfex\n");
+}
+
+#[test]
+fn dir_tmp_and_root_are_quoted() {
+    let fx = Fx::new();
+    let base = TempDir::new().unwrap();
+    let dir = base.path().join("sp ace $(touch PWN1)");
+    let tmp = base.path().join("t m $(touch PWN2)");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&tmp).unwrap();
+    let h = fx.host_with(tmp.to_str().unwrap(), dir.to_str().unwrap());
+    let mut out = Vec::new();
+    let code = h
+        .run(dir.to_str().unwrap(), &argv(&["pwd"]), &mut out)
+        .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        String::from_utf8(out).unwrap().trim_end(),
+        dir.to_str().unwrap()
+    );
+    h.sample().unwrap();
+    for n in ["PWN1", "PWN2"] {
+        assert!(!dir.join(n).exists() && !tmp.join(n).exists() && !Path::new(n).exists());
+    }
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0, "out file removed");
+}

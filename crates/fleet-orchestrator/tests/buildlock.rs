@@ -133,25 +133,42 @@ fn hung_fleetd_does_not_block_lock() {
     fs::create_dir_all(&state).unwrap();
     // never accepts nor replies: connects land in the backlog and every call hangs
     let listener = std::os::unix::net::UnixListener::bind(state.join("fleetd.sock")).unwrap();
+    // Accept the acquire connection only to timestamp it, then hold it without a reply. The
+    // limit is timed from there: how long the child takes to start (process launch under
+    // load) is not the lock blocking.
+    let (tx, accepted) = std::sync::mpsc::channel();
+    {
+        let l = listener.try_clone().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((conn, _)) = l.accept() {
+                let _ = tx.send((std::time::Instant::now(), conn));
+            }
+        });
+    }
     let start = std::time::Instant::now();
     let out = env
         .fleet(&["lock", "sh", "-c", "exit 5"])
         .env("PATH", std::env::var("PATH").unwrap())
         .output()
         .unwrap();
+    let end = std::time::Instant::now();
     assert_eq!(out.status.code(), Some(5));
-    let took = start.elapsed();
+    // the connect happened at least 2 s before the exit; this only guards a missing one
+    let (connected, _held) = accepted
+        .recv_timeout(Duration::from_secs(10))
+        .expect("acquire never connected");
+    let took = end - connected;
     assert!(
         took < Duration::from_secs(7),
-        "lock blocked on hung fleetd: {took:?}"
+        "lock blocked on hung fleetd: {took:?} after the acquire connected"
     );
+    let total = end - start;
     assert!(
-        took >= Duration::from_secs(2),
-        "timeout not exercised: {took:?}"
+        total >= Duration::from_secs(2),
+        "timeout not exercised: {total:?}"
     );
     // the acquire event timed out, so the release event must not try (and pay 2 s) again
     listener.set_nonblocking(true).unwrap();
-    assert!(listener.accept().is_ok(), "acquire never connected");
     let again = listener.accept();
     assert!(
         again
@@ -418,4 +435,28 @@ fn concurrent_stale_reclaim_gives_one_winner() {
             "reclaim lock left behind"
         );
     }
+}
+
+#[test]
+fn remote_env_refuses_with_vm_hint() {
+    use fleet_orchestrator::buildlock::refusal_with;
+    use fleet_orchestrator::config::ExecLevel;
+    let get = |k: &str| (k == "FLEET_EXEC").then(|| "remote".to_string());
+    assert_eq!(refusal_with(get), Some(ExecLevel::Remote));
+}
+
+#[test]
+fn fleet_lock_remote_prints_vm_hint() {
+    let env = support::TestEnv::new();
+    let out = env
+        .fleet(&["lock", "true"])
+        .env("FLEET_EXEC", "remote")
+        .env("FLEET_HOST", "vm")
+        .assert()
+        .code(3);
+    let err = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(
+        err.contains("remote:vm worker: run builds and tests on the host"),
+        "{err}"
+    );
 }

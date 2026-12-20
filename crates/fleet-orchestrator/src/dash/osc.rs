@@ -115,14 +115,18 @@ pub fn record_for_row(row: &Row) -> OscRecord {
 }
 
 /// `<6 hex of sha1(project, kind)>.<ticket>`: stable, and projects such as `a` and `a-wt`
-/// (or a work and a review run on one ticket) never share an id.
-fn row_id(row: &Row) -> String {
+/// (or a work and a review run on one ticket) never share an id. Shared with the run hooks.
+pub fn run_id(project: &str, kind: &str, ticket: &str) -> String {
     let mut h = sha1_smol::Sha1::new();
-    h.update(row.project.as_bytes());
+    h.update(project.as_bytes());
     h.update(&[0]);
-    h.update(row.kind.as_str().as_bytes());
+    h.update(kind.as_bytes());
     let hex = h.digest().to_string();
-    format!("{}.{}", &hex[..6], row.ticket)
+    format!("{}.{}", &hex[..6], ticket)
+}
+
+fn row_id(row: &Row) -> String {
+    run_id(&row.project, row.kind.as_str(), &row.ticket)
 }
 
 type Key = (String, String, &'static str);

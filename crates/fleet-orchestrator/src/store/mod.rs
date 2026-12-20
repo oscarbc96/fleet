@@ -10,7 +10,7 @@ use crate::config::ExecLevel;
 use crate::forge::CheckState;
 use crate::paths::RunKind;
 use crate::project::Project;
-use crate::protocol::{AskParams, ReportParams, SetParams};
+use crate::protocol::{AskParams, HookStatusParams, ReportParams, SetParams};
 use crate::state::{Cause, RunState};
 
 pub mod gate;
@@ -75,6 +75,8 @@ pub struct NewRun {
     pub kind: RunKind,
     pub parent_run: Option<RunId>,
     pub exec: ExecLevel,
+    /// Host name when `exec` is `Remote`.
+    pub exec_host: Option<String>,
     pub runtime: Option<String>,
     pub persona: Option<String>,
     pub model: Option<String>,
@@ -97,6 +99,7 @@ pub struct RunRow {
     pub parent_run: Option<RunId>,
     pub state: RunState,
     pub exec: ExecLevel,
+    pub exec_host: Option<String>,
     pub runtime: Option<String>,
     pub persona: Option<String>,
     pub model: Option<String>,
@@ -124,6 +127,12 @@ pub struct RunRow {
     pub ci_reruns: u32,
     pub fix_rounds: u32,
     pub merged_at: Option<i64>,
+    /// When the run was flagged stalled (a flag, not a state).
+    pub stalled_at: Option<i64>,
+    /// Until when the runtime is rate limited.
+    pub limited_until: Option<i64>,
+    /// Classified failure kind (for example `billing_error`).
+    pub fail_kind: Option<String>,
 }
 
 /// One owner-queue row (`review_items`).
@@ -142,10 +151,14 @@ pub struct ReviewItem {
 #[derive(Debug, Clone, Default)]
 pub struct RunParams {
     pub exec: Option<ExecLevel>,
+    /// Host for `exec`; read only when `exec` is set, and then replaces the stored host
+    /// (`None` clears it).
+    pub exec_host: Option<String>,
     pub runtime: Option<String>,
     pub persona: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub priority: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -170,6 +183,8 @@ pub struct NewLaunch {
     pub id: LaunchId,
     pub run_id: RunId,
     pub account: Option<String>,
+    pub runtime: Option<String>,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -185,6 +200,20 @@ pub struct LaunchRow {
     pub messages: i64,
     pub tokens: Option<Tokens>,
     pub account: Option<String>,
+    pub runtime: Option<String>,
+    pub model: Option<String>,
+}
+
+/// One janitor log row (`janitor_actions`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JanitorAction {
+    pub id: i64,
+    pub ts: i64,
+    pub kind: String,
+    pub path: String,
+    pub bytes: u64,
+    pub dry_run: bool,
+    pub result: String,
 }
 
 #[derive(Debug, Clone)]
@@ -248,6 +277,7 @@ pub enum SpoolOp {
     Set(SetParams),
     Ask(AskParams),
     Report(ReportParams),
+    Status(HookStatusParams),
 }
 
 /// Outcome of applying a spooled op. The first result for a uuid is stored in
@@ -278,6 +308,14 @@ pub trait Store: Send + Sync {
         id: RunId,
         to: RunState,
         cause: Cause,
+        note: Option<String>,
+    ) -> Result<RunRow>;
+    /// Several transitions in one transaction: all apply or none does, so a crash never
+    /// leaves the run on an intermediate state. Each step is validated like `transition`.
+    async fn transition_chain(
+        &self,
+        id: RunId,
+        steps: &[(RunState, Cause)],
         note: Option<String>,
     ) -> Result<RunRow>;
     /// Atomically move `queued` to `spawning`; true for exactly one caller.
@@ -344,14 +382,20 @@ pub trait Store: Send + Sync {
     async fn apply_spool_once(&self, uuid: &str, op: SpoolOp) -> Result<ApplyResult> {
         self.apply_spool_at(uuid, op, None).await
     }
-    /// [`Store::apply_spool_once`] for an op that happened at `ts` (unix seconds): when the run
-    /// changed state after `ts` the op is stale and refused instead of rewinding the run.
-    async fn apply_spool_at(&self, uuid: &str, op: SpoolOp, ts: Option<i64>)
-    -> Result<ApplyResult>;
+    /// [`Store::apply_spool_once`] for an op that happened at `ts_ms` (unix milliseconds): when
+    /// the run changed state after it the op is stale and refused instead of rewinding the run.
+    async fn apply_spool_at(
+        &self,
+        uuid: &str,
+        op: SpoolOp,
+        ts_ms: Option<i64>,
+    ) -> Result<ApplyResult>;
     /// Read-only check of what `notify_once` wrote.
     async fn was_notified(&self, run: RunId, reason: &str) -> Result<bool>;
     /// True the first time `(run, reason)` is seen.
     async fn notify_once(&self, run: RunId, reason: &str) -> Result<bool>;
+    /// Forget a `notify_once` slot, so the next alert for `(run, reason)` is delivered again.
+    async fn clear_notified(&self, run: RunId, reason: &str) -> Result<()>;
     /// Set the program status shown for a run. All `None` clears it.
     async fn set_program_status(
         &self,
@@ -361,6 +405,8 @@ pub trait Store: Send + Sync {
         msg: Option<&str>,
     ) -> Result<()>;
     async fn set_waiting_reason(&self, id: RunId, reason: Option<String>) -> Result<()>;
+    /// Records the directory the run's worker works in (a created worktree).
+    async fn set_run_cwd(&self, id: RunId, cwd: &str) -> Result<()>;
     /// Small key/value settings (`None` when unset).
     async fn meta_get(&self, key: &str) -> Result<Option<String>>;
     async fn meta_set(&self, key: &str, value: &str) -> Result<()>;
@@ -368,6 +414,21 @@ pub trait Store: Send + Sync {
     async fn list_consumers(&self) -> Result<Vec<String>>;
     /// Highest `n` launch of the run.
     async fn latest_launch(&self, run: RunId) -> Result<Option<LaunchRow>>;
+    /// Flag a run as stalled at `at`; `None` clears the flag.
+    async fn set_stalled(&self, id: RunId, at: Option<i64>) -> Result<()>;
+    /// Mark the run rate limited until `until`; `None` clears it.
+    async fn set_limited_until(&self, id: RunId, until: Option<i64>) -> Result<()>;
+    async fn set_fail_kind(&self, id: RunId, kind: Option<&str>) -> Result<()>;
+    /// Record why a launch started (the `Cause` name).
+    async fn set_launch_cause(&self, launch: &str, cause: &str) -> Result<()>;
+    /// Launches after the first that the scheduler placed (a requeued dead worker) since
+    /// `since`. Hook failovers and owner relaunches are not counted. A launch with no recorded
+    /// cause counts.
+    async fn count_scheduler_relaunches(&self, run: RunId, since: i64) -> Result<u32>;
+    /// Log a janitor action; returns its id (the `id` field of `a` is ignored).
+    async fn insert_janitor_action(&self, a: JanitorAction) -> Result<i64>;
+    /// Newest first.
+    async fn list_janitor_actions(&self, limit: u32) -> Result<Vec<JanitorAction>>;
     /// Consistent copy via `VACUUM INTO`. Fails if `dest` already exists.
     async fn backup(&self, dest: &Path) -> Result<()>;
 }

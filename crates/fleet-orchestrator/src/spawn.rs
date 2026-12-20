@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::clock::Clock;
-use crate::config::{Config, ExecLevel, Templates};
+use crate::config::{Config, ExecLevel, ExecSpec, Templates, host_allowed};
 use crate::events::{Hub, raise_needs_owner};
 use crate::guard::{GuardSpec, write_run_files};
 use crate::notify::Notifier;
@@ -20,7 +20,9 @@ use crate::protocol::{SpawnParams, WorktreeReq};
 use crate::queue::Spawner;
 use crate::rex::{OpenWindow, ProcState, Terminal};
 use crate::state::{Cause, RunState};
-use crate::store::{LaunchRow, NewLaunch, NewRun, Outcome, RunId, RunRow, Store, Verdict};
+use crate::store::{
+    LaunchRow, NewLaunch, NewRun, Outcome, RunId, RunParams, RunRow, Store, Verdict,
+};
 use crate::tracker::{LocalTracker, Tracker};
 use crate::{Error, Result};
 
@@ -81,6 +83,19 @@ pub fn goal_text(
     relaunch: bool,
     condition: Option<&str>,
 ) -> String {
+    goal_text_on(tpl, ticket, run_dir, relaunch, condition, None)
+}
+
+/// `goal_text` for a run placed on `host` (`remote:<host>`): adds the sentence that sends
+/// builds and tests to the host.
+pub fn goal_text_on(
+    tpl: &Templates,
+    ticket: &str,
+    run_dir: &Path,
+    relaunch: bool,
+    condition: Option<&str>,
+    host: Option<&str>,
+) -> String {
     let mut text = tpl
         .0
         .get("goal")
@@ -113,6 +128,12 @@ pub fn goal_text(
         format!(" Manager messages are waiting in {rd}/inbox.now.md: read it after the brief.")
     } else {
         String::new()
+    };
+    let extra = match host {
+        Some(h) => format!(
+            "{extra} Builds and tests run on host {h}: $FLEET_BIN vm sync, then $FLEET_BIN vm run -- <cmd>. Nothing heavy runs on this machine."
+        ),
+        None => extra,
     };
     let mut out = text
         .replace("{ticket}", ticket)
@@ -148,14 +169,50 @@ fn new_uuid() -> Result<String> {
     ))
 }
 
-fn parse_exec(s: &str) -> Result<ExecLevel> {
-    match s {
-        "local" => Ok(ExecLevel::Local),
-        "light" => Ok(ExecLevel::Light),
-        "ci" => Ok(ExecLevel::Ci),
-        _ => Err(err(format!(
-            "unknown exec level {s:?} (local, light or ci)"
-        ))),
+/// Resolve an exec request against the level in force (`current`, config or the run's own):
+/// the level only tightens, and `remote:<h>` needs a `[[hosts]]` entry the project may use.
+/// Returns the level and its host (`None` unless the level is `Remote`). No request keeps the
+/// current level and the configured host.
+pub(crate) fn resolve_exec(
+    cfg: &Config,
+    project: &str,
+    current: ExecLevel,
+    current_host: Option<&str>,
+    req: Option<&str>,
+) -> Result<(ExecLevel, Option<String>)> {
+    let (level, host) = match req {
+        Some(s) => {
+            let spec: ExecSpec = s.parse().map_err(err)?;
+            (current.tighten(spec.level)?, spec.host)
+        }
+        None => (current, current_host.map(str::to_owned)),
+    };
+    if level != ExecLevel::Remote {
+        return Ok((level, None));
+    }
+    let Some(h) = host else {
+        return Err(err("remote exec needs a host: use remote:<host>"));
+    };
+    let Some(hc) = cfg.host(&h) else {
+        return Err(err(format!("no [[hosts]] entry named {h}")));
+    };
+    host_allowed(&cfg.requires, hc)
+        .map_err(|e| err(format!("project {project} may not run on host {h}: {e}")))?;
+    Ok((level, Some(h)))
+}
+
+/// Guard spec of a run at `exec` (and `host` when remote) from the project config.
+pub(crate) fn guard_spec(cfg: &Config, exec: ExecLevel, host: Option<String>) -> GuardSpec {
+    GuardSpec {
+        exec,
+        secrets_allow: cfg.guards.secrets_allow.clone(),
+        block: cfg
+            .guards
+            .exec
+            .get(&exec)
+            .map(|g| g.block.clone())
+            .unwrap_or_default(),
+        host,
     }
 }
 
@@ -178,10 +235,13 @@ pub async fn prepare_run(
         // --force is not a double start in M1: an open run is never replaced here.
         return Err(err(format!("{ticket} already has an open run")));
     }
-    let exec = match &p.exec {
-        Some(s) => cfg.exec.tighten(parse_exec(s)?)?,
-        None => cfg.exec,
-    };
+    let (exec, exec_host) = resolve_exec(
+        cfg,
+        &project.name,
+        cfg.exec.level,
+        cfg.exec.host.as_deref(),
+        p.exec.as_deref(),
+    )?;
     let runtime = p
         .runtime
         .clone()
@@ -198,7 +258,19 @@ pub async fn prepare_run(
         .persona
         .clone()
         .unwrap_or_else(|| cfg.defaults.persona.clone());
-    let model = p.model.clone().or_else(|| cfg.defaults.model.clone());
+    // No model asked for: book what is launched, the persona's failover chain start for this
+    // runtime, so the first failover moves to the entry after it.
+    let model = p
+        .model
+        .clone()
+        .or_else(|| cfg.defaults.model.clone())
+        .or_else(|| {
+            cfg.failover_chain.get(&persona)?.iter().find_map(|e| {
+                e.split_once(':')
+                    .filter(|(rt, _)| *rt == runtime)
+                    .map(|(_, m)| m.to_owned())
+            })
+        });
     let effort = p.effort.clone().or_else(|| cfg.defaults.effort.clone());
 
     let tracker = LocalTracker::new(project.root.join(&cfg.tracker.dir));
@@ -224,16 +296,7 @@ pub async fn prepare_run(
     let run_dir = ctx
         .paths
         .run_dir(&project.name, ticket, RunKind::Work, attempt);
-    let spec = GuardSpec {
-        exec,
-        secrets_allow: cfg.guards.secrets_allow.clone(),
-        block: cfg
-            .guards
-            .exec
-            .get(&exec)
-            .map(|g| g.block.clone())
-            .unwrap_or_default(),
-    };
+    let spec = guard_spec(cfg, exec, exec_host.clone());
     ctx.store.upsert_project(project).await?;
     let new = NewRun {
         project: project.name.clone(),
@@ -241,6 +304,7 @@ pub async fn prepare_run(
         kind: RunKind::Work,
         parent_run: None,
         exec,
+        exec_host,
         runtime: Some(runtime),
         persona: Some(persona),
         model,
@@ -512,10 +576,27 @@ pub async fn launch(ctx: &SpawnCtx, id: RunId, cause: Cause) -> Result<Option<Tr
         if run.state != RunState::Spawning {
             return Ok(None);
         }
+        // A requeued dead worker had queue precedence only to be placed.
+        if run.priority != 0 {
+            ctx.store
+                .update_run_params(
+                    id,
+                    RunParams {
+                        priority: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
         run
     } else {
         if run.state == RunState::Closed {
             return Ok(None);
+        }
+        crate::state::check(run.state, RunState::Spawning, cause)?;
+        let cfg = (ctx.cfg_for)(&run.project);
+        if let Some(session) = run.rex_session.clone().or_else(|| cfg.rex_session.clone()) {
+            retire_previous(ctx, &run, &session).await?;
         }
         ctx.store
             .transition(id, RunState::Spawning, cause, None)
@@ -577,7 +658,6 @@ async fn fail_launch(
     .await
 }
 
-/// Book the previous launch of a run that never closed it as `relaunched`.
 /// The `/goal <condition>` line a worker needs typed again after a blocked or review wait:
 /// the run's stored goal (or the template default), cut before the "Start by loading" tail.
 pub fn goal_command(ctx: &SpawnCtx, run: &RunRow) -> Result<String> {
@@ -600,6 +680,8 @@ pub fn goal_command(ctx: &SpawnCtx, run: &RunRow) -> Result<String> {
     })
 }
 
+/// Book the previous launch of a run that never closed it. A launch a failed spawn already
+/// ended keeps its own verdict (`abandoned`) in the outcome row; an open one is `relaunched`.
 async fn book_relaunched(ctx: &SpawnCtx, run: &RunRow, prev: &LaunchRow) -> Result<()> {
     let now = ctx.clock.now().as_second();
     let tokens = match prev.tokens {
@@ -612,11 +694,14 @@ async fn book_relaunched(ctx: &SpawnCtx, run: &RunRow, prev: &LaunchRow) -> Resu
         }
         None => None,
     };
-    if prev.ended_at.is_none() {
+    let verdict = if prev.ended_at.is_none() {
         ctx.store
             .end_launch(&prev.id, Verdict::Relaunched, tokens)
             .await?;
-    }
+        Verdict::Relaunched
+    } else {
+        prev.verdict.unwrap_or(Verdict::Relaunched)
+    };
     let started = prev.started_at.unwrap_or(now);
     ctx.store
         .insert_outcome(Outcome {
@@ -625,21 +710,51 @@ async fn book_relaunched(ctx: &SpawnCtx, run: &RunRow, prev: &LaunchRow) -> Resu
             ts: now,
             project: run.project.clone(),
             ticket: run.ticket.clone(),
-            runtime: run.runtime.clone(),
+            // a launch from before the upgrade has no runtime or model of its own
+            runtime: prev.runtime.clone().or_else(|| run.runtime.clone()),
             persona: run.persona.clone(),
-            model: run.model.clone(),
+            model: prev.model.clone().or_else(|| run.model.clone()),
             effort: run.effort.clone(),
             started,
             closed: now,
             duration_s: (now - started).max(0),
-            final_state: "relaunched".into(),
-            verdict: Some(Verdict::Relaunched),
+            final_state: verdict.as_str().into(),
+            verdict: Some(verdict),
             launches: i64::from(prev.n),
             messages: prev.messages,
             note: Some("relaunched without a close".into()),
             tokens,
         })
         .await?;
+    Ok(())
+}
+
+/// Book every launch without an outcome (one still open, or one a failed spawn abandoned) and
+/// close the tab of an open one. Idempotent: a launch with an outcome is left alone. A
+/// relaunch runs it before the run moves to `spawning`, so a Rex exit event for the old tab
+/// can never find a `spawning` run with its old launch still open and fail it.
+async fn retire_previous(ctx: &SpawnCtx, run: &RunRow, session: &str) -> Result<()> {
+    let id = run.id;
+    if let Some(prev) = ctx.store.latest_launch(id).await?
+        && ctx
+            .store
+            .list_outcomes(id)
+            .await?
+            .iter()
+            .all(|o| o.launch_id != prev.id)
+    {
+        // End the old launch first: Rex reports the window it is about to lose, and the
+        // reconcile join key (the latest launch) must already be closed by then, or the run
+        // would be failed for a worker we closed on purpose.
+        book_relaunched(ctx, run, &prev).await?;
+        // A dead worker's tab goes before its replacement opens (placement of a requeued
+        // run included); a live one was adopted above and never reaches here.
+        if prev.ended_at.is_none()
+            && let Some(w) = &prev.window_id
+        {
+            let _ = ctx.term.close_window(session, w).await;
+        }
+    }
     Ok(())
 }
 
@@ -656,27 +771,14 @@ async fn launch_inner(
         .clone()
         .or_else(|| cfg.rex_session.clone())
         .ok_or_else(|| err("no rex session: the caller must send one"))?;
-
-    // book every launch without an outcome: one still open, or one a failed spawn abandoned
-    if let Some(prev) = ctx.store.latest_launch(id).await?
-        && ctx
-            .store
-            .list_outcomes(id)
-            .await?
-            .iter()
-            .all(|o| o.launch_id != prev.id)
+    if run.exec == ExecLevel::Remote
+        && let Some(h) = run.exec_host.as_deref()
     {
-        // End the old launch first: Rex reports the window it is about to lose, and the
-        // reconcile join key (the latest launch) must already be closed by then, or the run
-        // would be failed for a worker we closed on purpose.
-        book_relaunched(ctx, run, &prev).await?;
-        if prev.ended_at.is_none()
-            && cause != Cause::Scheduler
-            && let Some(w) = &prev.window_id
-        {
-            let _ = ctx.term.close_window(&session, w).await;
-        }
+        // the project may have excluded the host while the run waited or died
+        resolve_exec(&cfg, &run.project, run.exec, Some(h), None)?;
     }
+
+    retire_previous(ctx, run, &session).await?;
 
     let run_dir = PathBuf::from(&run.run_dir);
     let sf_path = run_dir.join("spawn.json");
@@ -707,6 +809,11 @@ async fn launch_inner(
         None => run.cwd.clone().unwrap_or_else(|| ".".into()),
     };
 
+    // the run lives in the worktree from here on: the janitor and the checks read `run.cwd`
+    if sf.worktree.is_some() {
+        ctx.store.set_run_cwd(id, &cwd).await?;
+    }
+
     // closed while the worktree was being built (or while queued): open nothing
     match ctx.store.get_run(id).await?.state {
         RunState::Spawning => {}
@@ -726,16 +833,33 @@ async fn launch_inner(
             id: launch_id.clone(),
             run_id: id,
             account: None,
+            runtime: run.runtime.clone(),
+            model: run.model.clone(),
         })
         .await?;
     progress.launch_id = Some(launch_id.clone());
+    // the previous launch's last status (a billing error that moved us here) is not this one's
+    if run.prog_state.is_some() || run.prog_kind.is_some() || run.prog_msg.is_some() {
+        ctx.store.set_program_status(id, None, None, None).await?;
+    }
+    ctx.store
+        .set_launch_cause(&launch_id, cause.as_str())
+        .await?;
+    // a rate-limit wait belongs to the launch that hit it
+    if run.limited_until.is_some() {
+        ctx.store.set_limited_until(id, None).await?;
+    }
     deliver_inbox(&run_dir)?;
-    let goal = goal_text(
+    let host = (run.exec == ExecLevel::Remote)
+        .then_some(run.exec_host.as_deref())
+        .flatten();
+    let goal = goal_text_on(
         &cfg.templates,
         &run.ticket,
         &run_dir,
         launch.n > 1,
         sf.goal.as_deref(),
+        host,
     );
     let argv = build_argv(&cfg, run, &launch_id, &goal)?;
     let started = stamp(ctx.clock.as_ref());
@@ -747,19 +871,25 @@ async fn launch_inner(
 
     let fleet_bin =
         std::path::absolute(&ctx.paths.fleet_bin).unwrap_or_else(|_| ctx.paths.fleet_bin.clone());
+    let mut env = vec![
+        ("FLEET_RUN".into(), run.run_dir.clone()),
+        ("FLEET_TICKET".into(), run.ticket.clone()),
+        ("FLEET_LAUNCH".into(), launch_id.clone()),
+        ("FLEET_EXEC".into(), run.exec.as_str().into()),
+        ("FLEET_BIN".into(), fleet_bin.display().to_string()),
+    ];
+    // A daemon on overridden paths: the worker's hooks and CLI must reach it, not the default.
+    env.extend(ctx.paths.overrides.iter().cloned());
+    if let (ExecLevel::Remote, Some(h)) = (run.exec, &run.exec_host) {
+        env.push(("FLEET_HOST".into(), h.clone()));
+    }
     let w = ctx
         .term
         .open_window(OpenWindow {
             session: session.clone(),
             label: label(&run.ticket, "spawning", &title),
             cwd,
-            env: vec![
-                ("FLEET_RUN".into(), run.run_dir.clone()),
-                ("FLEET_TICKET".into(), run.ticket.clone()),
-                ("FLEET_LAUNCH".into(), launch_id.clone()),
-                ("FLEET_EXEC".into(), run.exec.as_str().into()),
-                ("FLEET_BIN".into(), fleet_bin.display().to_string()),
-            ],
+            env,
             keep_open: false,
             argv,
         })

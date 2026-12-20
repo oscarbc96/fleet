@@ -27,6 +27,7 @@ fn sample() -> SystemSample {
         swap_used_gb: 0.0,
         pressure: Pressure::Normal,
         thermal: Thermal::Nominal,
+        ..Default::default()
     }
 }
 
@@ -221,4 +222,140 @@ fn cli_capacity_output_with_fake_sampler() {
     let line = fleet_orchestrator::capacity::cli_output(&Fake(sample()), &cfg(), p, (0, 0), false)
         .unwrap();
     assert!(line.starts_with("slots 4 (limited by none)"), "{line}");
+}
+
+#[test]
+fn battery_warning_rendered() {
+    use fleet_orchestrator::capacity::{battery_warning, compute, render};
+    let power = fleet_orchestrator::config::embedded_default()
+        .unwrap()
+        .power;
+    let mut s = sample();
+    s.on_ac = Some(false);
+    s.battery_pct = Some(15.0);
+    let mut c = compute(&s, &cfg(), 0, 0, 0, 0);
+    c.battery_warn = battery_warning(&s, &power);
+    assert_eq!(c.battery_warn.as_deref(), Some("battery 15% (warn < 20%)"));
+    assert!(render(&c, &s).ends_with("  battery 15% (warn < 20%)"));
+    // on AC or above the threshold: no warning
+    s.battery_pct = Some(80.0);
+    assert_eq!(battery_warning(&s, &power), None);
+    s.battery_pct = Some(15.0);
+    s.on_ac = Some(true);
+    assert_eq!(battery_warning(&s, &power), None);
+    assert!(!render(&compute(&s, &cfg(), 0, 0, 0, 0), &s).contains("battery"));
+}
+
+mod support;
+
+/// `fleet-next capacity` against a fleetd whose host `vm` is a fake-rex directory.
+fn capacity_with_host(down: bool) -> String {
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    let env = support::TestEnv::new();
+    let t = env.temp.path();
+    let rex = t.join("rexdir");
+    std::fs::create_dir_all(&rex).unwrap();
+    if down {
+        let h = rex.join("hosts/vm.example.com");
+        std::fs::create_dir_all(&h).unwrap();
+        std::fs::write(h.join("down"), "").unwrap();
+    }
+    std::fs::create_dir_all(t.join("config")).unwrap();
+    std::fs::write(
+        t.join("config/config.toml"),
+        "[[hosts]]\nname = \"vm\"\nrex = \"vm.example.com\"\nroot = \"/tmp\"\n[timers]\nidle_every = \"1h\"\n",
+    )
+    .unwrap();
+    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-rex");
+    let extra = [
+        ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+        ("FLEET_REX_BIN", fake),
+        ("FAKE_REX_DIR", rex.to_str().unwrap()),
+        ("FLEET_OSASCRIPT", "/usr/bin/true"),
+    ];
+    let mut cmd = env.fleetd_command();
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn fleetd");
+    let socket = env.socket_path();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while UnixStream::connect(&socket).is_err() {
+        assert!(std::time::Instant::now() < deadline, "fleetd did not start");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    // The daemon's sampler fills the cache in the background: ask until the host is sampled.
+    let mut text = String::new();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < until {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_fleet-next"));
+        c.env_clear().arg("capacity").current_dir(t);
+        for (k, v) in env.env_vars() {
+            c.env(k, v);
+        }
+        for (k, v) in extra {
+            c.env(k, v);
+        }
+        let out = c.stdin(Stdio::null()).output().expect("run capacity");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if !text.lines().any(|l| l == "host vm: unknown") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    text
+}
+
+#[test]
+fn capacity_lists_hosts() {
+    let out = capacity_with_host(false);
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("host vm:"))
+        .unwrap_or_else(|| panic!("no host line in {out}"));
+    assert!(line.starts_with("host vm: runs 0/2  free "), "{line}");
+    assert!(line.contains(" GB  disk "), "{line}");
+}
+
+#[test]
+fn capacity_lists_unreachable_host() {
+    let out = capacity_with_host(true);
+    assert!(out.lines().any(|l| l == "host vm: unreachable"), "{out}");
+}
+
+#[test]
+fn render_host_lines() {
+    use fleet_orchestrator::capacity::{HostCapacity, render_host};
+    let up = HostCapacity {
+        name: "vm".into(),
+        state: "up".into(),
+        runs: 1,
+        max_runs: 2,
+        free_gb: Some(30.0),
+        disk_free_gb: Some(150.0),
+    };
+    assert_eq!(
+        render_host(&up),
+        "host vm: runs 1/2  free 30.0 GB  disk 150 GB"
+    );
+    let down = HostCapacity {
+        state: "unreachable".into(),
+        free_gb: None,
+        disk_free_gb: None,
+        ..up.clone()
+    };
+    assert_eq!(render_host(&down), "host vm: unreachable");
+    let unknown = HostCapacity {
+        state: "unknown".into(),
+        ..down
+    };
+    assert_eq!(render_host(&unknown), "host vm: unknown");
 }

@@ -38,7 +38,7 @@ fn seed(env: &TestEnv) {
             .unwrap();
         s.upsert_project(&Project {
             name: "demo".into(),
-            root: "/tmp/demo".into(),
+            root: env.temp.path().join("demo"),
         })
         .await
         .unwrap();
@@ -50,6 +50,7 @@ fn seed(env: &TestEnv) {
                     kind: RunKind::Work,
                     parent_run: None,
                     exec: ExecLevel::Local,
+                    exec_host: None,
                     runtime: None,
                     persona: None,
                     model: None,
@@ -67,6 +68,8 @@ fn seed(env: &TestEnv) {
                 id: format!("L-{ticket}"),
                 run_id: run.id,
                 account: None,
+                runtime: None,
+                model: None,
             })
             .await
             .unwrap();
@@ -252,7 +255,36 @@ fn capacity_reads_the_file_when_fleetd_is_down() {
     env.fleet(&["capacity", "--json"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("\"live\":1"));
+        .stdout(predicate::str::contains("\"live\":1"))
+        .stdout(predicate::str::contains("\"hosts\":null"));
+}
+
+#[test]
+fn capacity_text_says_hosts_unknown_when_fleetd_is_down() {
+    let env = TestEnv::new();
+    seed(&env);
+    env.fleet(&["capacity"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("hosts: fleetd not running"));
+}
+
+#[test]
+fn capacity_reports_a_socket_error_instead_of_saying_fleetd_is_down() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new();
+    seed(&env);
+    let state = env.temp.path().join("state");
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let out = env.fleet(&["capacity"]).output().unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(!text.contains("fleetd not running"), "{text}");
 }
 
 #[test]
@@ -263,9 +295,189 @@ fn capacity_asks_fleetd_when_it_runs() {
     // Only fleetd opens the database while it runs: with the file unreadable, the CLI
     // must still answer, so it went through the daemon.
     let db = env.temp.path().join("state/fleet.db");
+    // fleetd is ready once an `ls` round trip no longer reports it down
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let out = env.fleet(&["ls"]).output().unwrap();
+        if out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("fleetd down") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "fleetd never came up");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     assert!(db.exists());
     std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
     let out = env.fleet(&["capacity", "--json"]).assert().success();
     std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
-    out.stdout(predicate::str::contains("\"live\":0"));
+    out.stdout(
+        predicate::str::contains("\"live\":0").and(predicate::str::contains("\"hosts\":[]")),
+    );
+}
+
+#[test]
+fn janitor_dry_run_lists_actions() {
+    let env = TestEnv::new();
+    seed(&env);
+    let junk = env.temp.path().join("junk");
+    std::fs::create_dir_all(&junk).unwrap();
+    std::fs::write(junk.join("blob"), vec![0u8; 4096]).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
+    for p in [junk.join("blob"), junk.clone()] {
+        std::fs::File::open(&p).unwrap().set_modified(old).unwrap();
+    }
+    let cfg = env.temp.path().join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("config.toml"),
+        format!(
+            "[janitor]\nfree_gb_min = 100000000\nextra_paths = [\"{}\"]\n",
+            junk.display()
+        ),
+    )
+    .unwrap();
+    let lsof = env.temp.path().join("lsof");
+    std::fs::write(&lsof, "#!/bin/sh\nprintf 'p1\\nfcwd\\nn/zz-live\\n'\n").unwrap();
+    std::fs::set_permissions(&lsof, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    env.fleet(&["janitor", "--dry-run"])
+        .env("FLEET_LSOF_BIN", &lsof)
+        .env("TMPDIR", env.temp.path().join("tmp"))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("would remove extra"))
+        .stdout(predicate::str::contains("junk"))
+        .stdout(predicate::str::contains("free now"));
+    assert!(junk.exists(), "dry run removed it");
+}
+
+#[test]
+fn janitor_without_fleetd_refuses_real_run() {
+    let env = TestEnv::new();
+    env.fleet(&["janitor", "--force"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("fleetd is not running"));
+}
+
+#[test]
+fn janitor_asks_fleetd_when_it_runs() {
+    let env = TestEnv::new();
+    let _d = env.start_fleetd();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let out = env.fleet(&["ls"]).output().unwrap();
+        if out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("fleetd down") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "fleetd never came up");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    env.fleet(&["janitor", "--dry-run", "--force"])
+        .env("TMPDIR", env.temp.path().join("tmp"))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("freed 0.0 GB, free now"));
+}
+
+/// One running remote run on host `vm`, flagged stalled, through the real store.
+fn seed_remote_stalled(env: &TestEnv) {
+    use fleet_orchestrator::clock::SystemClock;
+    use fleet_orchestrator::config::ExecLevel;
+    use fleet_orchestrator::paths::RunKind;
+    use fleet_orchestrator::project::Project;
+    use fleet_orchestrator::state::{Cause, RunState};
+    use fleet_orchestrator::store::turso::TursoStore;
+    use fleet_orchestrator::store::{NewLaunch, NewRun, Store};
+    let state = env.temp.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let s = TursoStore::open(&state.join("fleet.db"), std::sync::Arc::new(SystemClock))
+            .await
+            .unwrap();
+        s.upsert_project(&Project {
+            name: "demo".into(),
+            root: "/tmp/demo".into(),
+        })
+        .await
+        .unwrap();
+        let run = s
+            .insert_run(NewRun {
+                project: "demo".into(),
+                ticket: "T-1".into(),
+                kind: RunKind::Work,
+                parent_run: None,
+                exec: ExecLevel::Remote,
+                exec_host: Some("vm".into()),
+                runtime: None,
+                persona: None,
+                model: None,
+                effort: None,
+                cwd: None,
+                run_dir: "/r/T-1".into(),
+                rex_session: None,
+                priority: 0,
+                review_sha: None,
+            })
+            .await
+            .unwrap();
+        assert!(s.claim_queued(run.id).await.unwrap());
+        s.insert_launch(NewLaunch {
+            id: "L-T-1".into(),
+            run_id: run.id,
+            account: None,
+            runtime: None,
+            model: None,
+        })
+        .await
+        .unwrap();
+        s.transition(run.id, RunState::Running, Cause::SpawnOk, None)
+            .await
+            .unwrap();
+        s.set_stalled(run.id, Some(1_000)).await.unwrap();
+    });
+}
+
+#[test]
+fn ls_shows_remote_host_and_stalled_with_fleetd_down() {
+    let env = TestEnv::new();
+    seed_remote_stalled(&env);
+    env.fleet(&["ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("remote:vm").and(predicate::str::contains("stalled")));
+}
+
+fn tree_len(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |d| d.count())
+}
+
+/// `janitor` and `vm` reject an unknown flag or stray argument at parse time (exit 2): no janitor
+/// pass, no log, no state and no host call happens first.
+#[test]
+fn janitor_and_vm_reject_unknown_flags_before_any_side_effect() {
+    let env = TestEnv::new();
+    let cases: [&[&str]; 5] = [
+        &["janitor", "--bogus"],
+        &["janitor", "extra"],
+        &["janitor", "--dry-run", "--bogus"],
+        &["vm", "sync", "extra"],
+        &["vm", "run", "--bogus", "--", "ls"],
+    ];
+    for args in cases {
+        env.fleet(args)
+            .assert()
+            .code(2)
+            .stderr(predicates::str::contains("error:"));
+    }
+    for d in ["state", "logs", "config"] {
+        assert_eq!(
+            tree_len(&env.temp.path().join(d)),
+            0,
+            "{d} was written by a rejected command"
+        );
+    }
+    assert!(!env.temp.path().join("host-calls.log").exists());
 }

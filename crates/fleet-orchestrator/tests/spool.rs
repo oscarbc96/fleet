@@ -162,9 +162,14 @@ async fn crash_between_apply_and_truncate_applies_once() {
     }
     fs::write(t.path().join("spool.replaying.1.x"), body).unwrap();
     // the first entry was applied before the crash: the run is blocked, one BLOCKED event
+    // (applied as the replay would have: at the instant the worker made the entry)
     store
         .s
-        .apply_spool_once(&first.uuid.to_string(), first.op.clone())
+        .apply_spool_at(
+            &first.uuid.to_string(),
+            first.op.clone(),
+            Some(first.ts.as_millisecond()),
+        )
         .await
         .unwrap();
     let r = replay(&p, &store.s).await.unwrap();
@@ -472,4 +477,63 @@ async fn set_hook_runs_once_for_an_applied_set_never_for_a_replayed_one() {
     spool::replay_with(&p, &store.s, Some(&hook)).await.unwrap();
     let seen = hook.0.lock().unwrap().clone();
     assert_eq!(seen, vec![(e.uuid.to_string(), RunState::Running)]);
+}
+
+struct StatusHookCount(std::sync::Mutex<Vec<(String, String)>>);
+
+#[async_trait::async_trait]
+impl spool::SetHook for StatusHookCount {
+    async fn after_set(&self, _p: &SetParams, _was: RunState) -> bool {
+        true
+    }
+    async fn after_status(&self, p: &fleet_orchestrator::protocol::HookStatusParams) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((p.entry.clone(), p.state.clone()));
+    }
+}
+
+fn status_entry() -> SpoolEntry {
+    let uuid = Uuid::new_v4();
+    SpoolEntry {
+        uuid,
+        ts: jiff::Timestamp::now(),
+        op: SpoolOp::Status(fleet_orchestrator::protocol::HookStatusParams {
+            run_dir: "/r".into(),
+            launch_id: "l1".into(),
+            state: "error".into(),
+            kind: Some("rate_limit".into()),
+            msg: None,
+            entry: uuid.to_string(),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn after_status_runs_for_replayed_status_once_never_for_duplicates() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    let store = FakeStore::with_run("/r", RunState::Running, "l1").await;
+    let e = status_entry();
+    spool::append(&p.spool_path, &e).unwrap();
+    let hook = StatusHookCount(Default::default());
+    spool::replay_with(&p, &store.s, Some(&hook)).await.unwrap();
+    spool::append(&p.spool_path, &e).unwrap();
+    spool::replay_with(&p, &store.s, Some(&hook)).await.unwrap();
+    let seen = hook.0.lock().unwrap().clone();
+    assert_eq!(seen, vec![(e.uuid.to_string(), "error".to_string())]);
+}
+
+#[tokio::test]
+async fn after_status_runs_for_live_apply_once() {
+    let store = FakeStore::with_run("/r", RunState::Running, "l1").await;
+    let e = status_entry();
+    let hook = StatusHookCount(Default::default());
+    for _ in 0..2 {
+        spool::apply_op(&store.s, &e.uuid.to_string(), e.op.clone(), Some(&hook))
+            .await
+            .unwrap();
+    }
+    assert_eq!(hook.0.lock().unwrap().len(), 1);
 }

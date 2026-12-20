@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::ExecLevel;
 use crate::daemon::run_view;
-use crate::events::{EventKind, clear_needs_owner};
+use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
 use crate::paths::RunKind;
 use crate::protocol::{ListParams, RunRef, RunView, SpawnOverrides};
 use crate::redact::redact;
@@ -66,10 +65,23 @@ pub async fn find(ctx: &SpawnCtx, r: &RunRef) -> Result<RunRow> {
         .ok_or_else(|| Error::NotFound(format!("no run {}", r.ticket)))
 }
 
+/// Wire view plus the project's `review.auto`.
+fn view_of(ctx: &SpawnCtx, run: RunRow, launch: Option<LaunchRow>) -> RunView {
+    let auto = (ctx.cfg_for)(&run.project).review.auto;
+    view_with(run, launch, auto)
+}
+
+fn view_with(run: RunRow, launch: Option<LaunchRow>, auto: bool) -> RunView {
+    RunView {
+        review_auto: auto,
+        ..run_view(run, launch)
+    }
+}
+
 pub async fn get(ctx: &SpawnCtx, r: &RunRef) -> Result<RunView> {
     let run = find(ctx, r).await?;
     let launch = ctx.store.latest_launch(run.id).await?;
-    Ok(run_view(run, launch))
+    Ok(view_of(ctx, run, launch))
 }
 
 /// Runs with their latest launch, open ones only unless `all`.
@@ -83,9 +95,14 @@ pub async fn ls(ctx: &SpawnCtx, p: &ListParams) -> Result<Vec<RunView>> {
         })
         .await?;
     let mut out = Vec::with_capacity(runs.len());
+    // one config load per project, not per run
+    let mut auto: std::collections::HashMap<String, bool> = Default::default();
     for r in runs {
         let launch = ctx.store.latest_launch(r.id).await?;
-        out.push(run_view(r, launch));
+        let a = *auto
+            .entry(r.project.clone())
+            .or_insert_with(|| (ctx.cfg_for)(&r.project).review.auto);
+        out.push(view_with(r, launch, a));
     }
     Ok(out)
 }
@@ -101,7 +118,7 @@ pub fn age(secs: i64) -> String {
     }
 }
 
-/// Text of `fleet ls`: per project, `ticket state runtime/persona[*]/model exec age reason`.
+/// Text of `fleet ls`: per project, `ticket kind-attempt state runtime/persona[*]/model exec age reason`.
 /// `*` marks a light run; the exec column carries the `ci` tag. `now` is epoch seconds.
 pub fn format_ls(views: &[RunView], now: i64) -> String {
     let mut out = String::new();
@@ -127,12 +144,18 @@ pub fn format_ls(views: &[RunView], now: i64) -> String {
                 .as_deref()
                 .or(v.question.as_deref())
                 .unwrap_or("");
+            let waiting = if v.stalled {
+                format!("stalled {waiting}")
+            } else {
+                waiting.to_owned()
+            };
             let line = format!(
-                "  {:<12} {:<9} {:<34} {:<6} {:<5} {}",
+                "  {:<12} {:<9} {:<9} {:<34} {:<10} {:<5} {}",
                 v.ticket,
+                format!("{}-{}", v.kind.as_str(), v.attempt),
                 v.state.as_str(),
                 worker,
-                v.exec,
+                v.exec_tag(),
                 age(now - v.updated_at),
                 waiting
             );
@@ -221,8 +244,11 @@ async fn resume_from_review(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
 /// A work run is stopped or closed: its open review run (queued or running) is abandoned, its
 /// tab closed, so no orphan reviewer is spawned later or writes a verdict onto a closed run.
 async fn cancel_review(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
-    if run.kind == RunKind::Work {
-        review::on_worker_working(ctx, run.id).await?;
+    if run.kind == RunKind::Work
+        && let Err(e) = review::on_worker_working(ctx, run.id).await
+    {
+        // never abort the rest of a close or stop over a reviewer that would not cancel
+        tracing::warn!(ticket = %run.ticket, error = %e, "cancelling the review run failed");
     }
     Ok(())
 }
@@ -284,8 +310,11 @@ pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
         .await
         .map_err(rex)?
         .iter()
-        .all(|s| s.state == ProgStatus::Idle);
-    let screen = ctx.term.capture(&session, &block, 40).await.map_err(rex)?;
+        // fleet's own tab badge is not the program's state
+        .filter(|s| !s.is_fleet_badge())
+        // Done = the program finished its turn and waits for input, same as Idle
+        .all(|s| matches!(s.state, ProgStatus::Idle | ProgStatus::Done));
+    let screen = ctx.term.capture(&session, &block, 60).await.map_err(rex)?;
     if !(idle && prompt_is_empty(&screen)) {
         append(&dir.join("inbox.md"), &entry(ctx, text))?;
         return Ok(res(
@@ -324,6 +353,8 @@ pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
     append(&dir.join("inbox.delivered.md"), &entry(ctx, text))?;
     ctx.store.bump_launch_messages(&launch.id, 1).await?;
     if let Some((cause, reason)) = resume {
+        // the hook badge reads this word: without it Rex keeps showing the old blocked state
+        set_status_word(&run, "working");
         if run.state == RunState::Review {
             resume_from_review(ctx, &run).await?;
         } else {
@@ -415,9 +446,10 @@ async fn book_launch(
             ts: now,
             project: run.project.clone(),
             ticket: run.ticket.clone(),
-            runtime: run.runtime.clone(),
+            // what this launch ran, not what the run holds now (a failover changes it)
+            runtime: launch.runtime.clone().or_else(|| run.runtime.clone()),
             persona: run.persona.clone(),
-            model: run.model.clone(),
+            model: launch.model.clone().or_else(|| run.model.clone()),
             effort: run.effort.clone(),
             started,
             closed: now,
@@ -447,6 +479,20 @@ fn write_status(run: &RunRow, text: &str) {
     let p = Path::new(&run.run_dir).join("status");
     if let Err(e) = std::fs::write(&p, text) {
         tracing::warn!(path = %p.display(), error = %e, "status write failed");
+    }
+}
+
+/// Rewrite the first line of `<run>/status` (the worker word), keeping later lines; the write is
+/// atomic (temp file + rename). Failures are logged, never raised.
+fn set_status_word(run: &RunRow, word: &str) {
+    let p = Path::new(&run.run_dir).join("status");
+    let old = std::fs::read_to_string(&p).unwrap_or_default();
+    let rest = old.split_once('\n').map_or("", |(_, r)| r);
+    let tmp = p.with_extension("tmp");
+    let r =
+        std::fs::write(&tmp, format!("{word}\n{rest}")).and_then(|()| std::fs::rename(&tmp, &p));
+    if let Err(e) = r {
+        tracing::warn!(path = %p.display(), error = %e, "status rewrite failed");
     }
 }
 
@@ -497,15 +543,38 @@ pub async fn stop(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
     Ok(())
 }
 
-fn parse_exec(s: &str) -> Result<ExecLevel> {
-    match s {
-        "local" => Ok(ExecLevel::Local),
-        "light" => Ok(ExecLevel::Light),
-        "ci" => Ok(ExecLevel::Ci),
-        _ => Err(err(format!(
-            "unknown exec level {s:?} (local, light or ci)"
-        ))),
+/// `relaunch --replace --if-open` for the daemon's own callers (red CI, failover). A refusal
+/// must not leave the run `running` with no launch: it ends `failed` and raises NEEDS_OWNER.
+pub async fn relaunch_or_fail(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    o: &SpawnOverrides,
+) -> Result<Option<TrustTask>> {
+    let e = match relaunch(ctx, r, true, true, o).await {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    if let Some(run) = ctx.store.find_run(&r.project, &r.ticket, r.kind).await?
+        && matches!(
+            run.state,
+            RunState::Running | RunState::Blocked | RunState::Review
+        )
+    {
+        let text = format!("relaunch refused: {e}");
+        let failed = ctx
+            .store
+            .transition(run.id, RunState::Failed, Cause::Daemon, Some(text.clone()))
+            .await?;
+        raise_needs_owner(
+            &ctx.hub,
+            ctx.notifier.as_ref(),
+            &failed,
+            "relaunch_refused",
+            &text,
+        )
+        .await?;
     }
+    Err(e)
 }
 
 /// Reopen a run: a failed run (`Relaunch`), a running or blocked one with `replace`
@@ -531,6 +600,16 @@ pub async fn relaunch(
             crate::BIN_NAME
         )));
     }
+    let cfg = (ctx.cfg_for)(&run.project);
+    let will_launch = match run.state {
+        RunState::Queued | RunState::Failed => true,
+        RunState::Running | RunState::Blocked | RunState::Review => replace,
+        _ => false,
+    };
+    if will_launch && o.exec.is_none() {
+        // the run keeps its level, but the project may have excluded its host since spawn
+        spawn::resolve_exec(&cfg, &run.project, run.exec, run.exec_host.as_deref(), None)?;
+    }
     let cause = match run.state {
         RunState::Queued => Cause::Scheduler,
         RunState::Failed => Cause::Relaunch,
@@ -554,15 +633,23 @@ pub async fn relaunch(
             )));
         }
     };
-    let cfg = (ctx.cfg_for)(&run.project);
     if let Some(rt) = &o.runtime
         && !cfg.runtimes.contains_key(rt)
     {
         return Err(err(format!("unknown runtime {rt:?}")));
     }
-    let exec = match &o.exec {
-        Some(s) => Some(run.exec.tighten(parse_exec(s)?)?),
-        None => None,
+    let (exec, exec_host) = match &o.exec {
+        Some(s) => {
+            let (level, host) = spawn::resolve_exec(
+                &cfg,
+                &run.project,
+                run.exec,
+                run.exec_host.as_deref(),
+                Some(s),
+            )?;
+            (Some(level), host)
+        }
+        None => (None, None),
     };
     if exec.is_some()
         || o.runtime.is_some()
@@ -575,14 +662,24 @@ pub async fn relaunch(
                 run.id,
                 RunParams {
                     exec,
+                    exec_host: exec_host.clone(),
                     runtime: o.runtime.clone(),
                     persona: o.persona.clone(),
                     model: o.model.clone(),
                     effort: o.effort.clone(),
+                    ..Default::default()
                 },
             )
             .await?;
     }
+    if let Some(level) = exec {
+        // the guard must follow the tightened level (and host), not the one spawn wrote
+        let spec = spawn::guard_spec(&cfg, level, exec_host);
+        crate::guard::write_run_files(Path::new(&run.run_dir), &spec, &ctx.paths.fleet_bin)?;
+    }
+    // A manual relaunch retires a stale failure kind (`relaunch_cap`, `process_exited`).
+    ctx.store.set_fail_kind(run.id, None).await?;
+    ctx.store.set_limited_until(run.id, None).await?;
     spawn::launch(ctx, run.id, cause).await
 }
 
@@ -596,6 +693,9 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
     match run.state {
         RunState::Closed => return Err(closed(&run.ticket)),
         RunState::Queued => {
+            // Cancel first: a run the owner asked to close must never be launchable, even when
+            // booking its launches fails below. A run that never ran has nothing to book.
+            let has_launches = ctx.store.latest_launch(run.id).await?.is_some();
             ctx.store
                 .transition(
                     run.id,
@@ -605,7 +705,9 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
                 )
                 .await?;
             write_status(&run, "closed\ncancelled\n");
-            return Ok(());
+            if !has_launches {
+                return Ok(());
+            }
         }
         RunState::Closing => {}
         RunState::Spawning => {
@@ -622,11 +724,7 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
     }
     // a worker's `done` already stored its verdict; an explicit one given here wins
     let run = ctx.store.get_run(run.id).await?;
-    let stored = run.verdict.as_deref().and_then(Verdict::parse);
-    let verdict = match (verdict, stored) {
-        (Verdict::Unverified, Some(v)) => v,
-        (v, _) => v,
-    };
+    let verdict = resolve_verdict(verdict, &run);
     book_all(ctx, &run, verdict, final_state, note).await?;
     ctx.store.set_run_verdict(run.id, Some(verdict)).await?;
     cancel_review(ctx, &run).await?;
@@ -648,8 +746,24 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
             )
             .await?;
     }
-    write_status(&run, "closed\n");
+    // a cancelled queued run keeps its `cancelled` status
+    write_status(
+        &run,
+        if final_state == "queued" {
+            "closed\ncancelled\n"
+        } else {
+            "closed\n"
+        },
+    );
     Ok(())
+}
+
+/// A worker's `done` already stored its verdict; an explicit one given to `close` wins.
+fn resolve_verdict(given: Verdict, run: &RunRow) -> Verdict {
+    match (given, run.verdict.as_deref().and_then(Verdict::parse)) {
+        (Verdict::Unverified, Some(v)) => v,
+        (v, _) => v,
+    }
 }
 
 fn redact_logs(dir: &Path) {

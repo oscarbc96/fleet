@@ -49,7 +49,7 @@ struct DaemonHandler {
     store: Arc<TursoStore>,
     paths: Paths,
     /// Build-lock holders by 0-based slot index into `buildlock::SLOTS`.
-    locks: std::sync::Mutex<HashMap<u32, LockHold>>,
+    locks: Arc<std::sync::Mutex<HashMap<u32, LockHold>>>,
     hub: Arc<Hub>,
     spawn: Arc<SpawnCtx>,
     sched: Arc<Sched>,
@@ -57,6 +57,9 @@ struct DaemonHandler {
     /// Runs enqueued by `spawn` whose reply is still being written.
     enqueued: std::sync::Mutex<usize>,
     replayer: Arc<Replayer>,
+    /// Set once the first Rex reconcile finished: until then a queue pass could spawn over a
+    /// tab not matched yet, so `spawn` leaves the pass to the first tick.
+    reconciled_once: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Spool replay, one at a time: on start, on client connect and on a timer.
@@ -91,6 +94,10 @@ struct ReviewHook(Arc<SpawnCtx>);
 
 #[async_trait::async_trait]
 impl crate::spool::SetHook for ReviewHook {
+    async fn after_status(&self, p: &crate::protocol::HookStatusParams) {
+        crate::failover::after_status(&self.0, p).await;
+    }
+
     async fn after_set(&self, p: &crate::protocol::SetParams, was: crate::state::RunState) -> bool {
         let ctx = &self.0;
         let project = match ctx.store.run_by_dir(&p.run_dir).await {
@@ -156,6 +163,7 @@ type Roots = Arc<std::sync::Mutex<HashMap<String, std::path::PathBuf>>>;
 struct LockHold {
     pid: u32,
     cmd: Option<String>,
+    run_dir: Option<String>,
 }
 
 fn bad(e: impl std::fmt::Display) -> RpcError {
@@ -210,7 +218,24 @@ pub fn run_view(r: RunRow, launch: Option<crate::store::LaunchRow>) -> RunView {
         merged: r.merged_at.is_some(),
         run_dir: r.run_dir,
         updated_at: r.updated_at.unwrap_or(0),
+        stalled: r.stalled_at.is_some(),
+        host: r.exec_host,
+        review_auto: true,
+        badge: badge_name(r.prog_state.as_deref(), r.prog_kind.as_deref()),
+        fail_kind: r.fail_kind,
     }
+}
+
+/// Tab badge word of a hook status: `running`, `blocked`, `review` (idle in review) or `failed`.
+fn badge_name(state: Option<&str>, kind: Option<&str>) -> Option<String> {
+    match (state?, kind) {
+        ("working", _) => Some("running"),
+        ("blocked", _) => Some("blocked"),
+        ("idle", Some("review")) => Some("review"),
+        ("error", _) => Some("failed"),
+        _ => None,
+    }
+    .map(str::to_owned)
 }
 
 #[async_trait]
@@ -244,7 +269,11 @@ impl Handler for DaemonHandler {
         if method == "spawn" {
             // The reply is out: open the tab through the queue, so capacity still gates it.
             let n = std::mem::take(&mut *self.enqueued.lock().expect("enqueued lock"));
-            if n > 0 {
+            if n > 0
+                && self
+                    .reconciled_once
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
                 let sched = self.sched.clone();
                 tokio::spawn(async move { sched.pass().await });
             }
@@ -352,14 +381,32 @@ impl Handler for DaemonHandler {
                 let launch = self.store.latest_launch(run.id).await.map_err(internal)?;
                 serde_json::to_value(run_view(run, launch)).map_err(internal)
             }
-            "set" | "ask" | "report" => {
+            "set" | "ask" | "report" | "hook_status" => {
                 let hook = ReviewHook(self.spawn.clone());
                 crate::worker::handle_rpc_with(&*self.store, method, params, Some(&hook)).await
             }
+            "janitor" => {
+                let p: crate::protocol::JanitorParams =
+                    serde_json::from_value(params).map_err(bad)?;
+                let mode = crate::janitor::Mode {
+                    dry_run: p.dry_run,
+                    force: p.force,
+                };
+                let free = free_gb_fn(&self.paths);
+                let reply =
+                    crate::janitor::run_once(&self.spawn, &self.sched.global.janitor, mode, &*free)
+                        .await
+                        .map_err(internal)?;
+                serde_json::to_value(reply).map_err(internal)
+            }
             "capacity" => {
-                let reply = capacity_now(&self.store, &self.paths)
+                let mut reply = capacity_now(&self.store, &self.paths)
                     .await
                     .map_err(internal)?;
+                reply.hosts =
+                    host_capacities(&self.store, &self.sched.global.hosts, &self.sched.hosts)
+                        .await
+                        .map_err(internal)?;
                 serde_json::to_value(reply).map_err(internal)
             }
             _ => Err(RpcError::new(
@@ -391,6 +438,7 @@ impl DaemonHandler {
                         LockHold {
                             pid: p.pid,
                             cmd: p.cmd.clone(),
+                            run_dir: p.run_dir.clone(),
                         },
                     );
                 }
@@ -435,11 +483,69 @@ async fn capacity_now(store: &TursoStore, paths: &Paths) -> crate::Result<Capaci
         .await?;
     let (live, light_live) = queue::live_counts(&open);
     let sample = MacSampler.sample(&std::env::current_dir().unwrap_or_else(|_| "/".into()))?;
-    let capacity = capacity::compute(&sample, &cfg.capacity, live, light_live, 0, 0);
+    let mut capacity = capacity::compute(&sample, &cfg.capacity, live, light_live, 0, 0);
+    capacity.battery_warn = capacity::battery_warning(&sample, &cfg.power);
     Ok(CapacityReply {
         capacity,
         free_gb: sample.free_gb,
+        hosts: Vec::new(),
     })
+}
+
+/// Remote hosts for the `capacity` reply, from the cached samples only: a host the sampler task
+/// has not reached yet reads `unknown`. Never blocks on a host.
+async fn host_capacities(
+    store: &TursoStore,
+    hosts: &[config::HostCfg],
+    cache: &Arc<crate::remote::hostcache::HostCache>,
+) -> crate::Result<Vec<crate::capacity::HostCapacity>> {
+    use crate::remote::hostcache::{HostProbe, HostState};
+    if hosts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let open = store
+        .list_runs(RunFilter {
+            open_only: true,
+            ..Default::default()
+        })
+        .await?;
+    Ok(hosts
+        .iter()
+        .map(|h| {
+            let runs = open
+                .iter()
+                .filter(|r| {
+                    queue::holds_slot(r)
+                        && r.exec == config::ExecLevel::Remote
+                        && r.exec_host.as_deref() == Some(h.name.as_str())
+                })
+                .count() as u32;
+            let mut hc = crate::capacity::HostCapacity {
+                name: h.name.clone(),
+                state: "unknown".into(),
+                runs,
+                max_runs: h.max_runs.unwrap_or(h.slots),
+                ..Default::default()
+            };
+            match cache.get(&h.name) {
+                HostState::Up(s, _) => {
+                    hc.state = "up".into();
+                    hc.free_gb = Some(s.free_gb);
+                    hc.disk_free_gb = Some(s.disk_free_gb);
+                }
+                HostState::Unreachable(_) => hc.state = "unreachable".into(),
+                HostState::Unknown => {}
+            }
+            hc
+        })
+        .collect())
+}
+
+/// Free disk space of the volume fleet keeps its state on; an unreadable volume counts as
+/// plenty, so a broken probe never triggers deletion.
+fn free_gb_fn(paths: &Paths) -> Arc<dyn Fn() -> f64 + Send + Sync> {
+    let dir = paths.state_dir.clone();
+    Arc::new(move || crate::probe::disk_free_gb(&dir).unwrap_or(f64::MAX))
 }
 
 /// Feeds the IDLE timer: queued runs of the project and free local slots.
@@ -486,9 +592,26 @@ struct Sched {
     clock: Arc<dyn Clock>,
     roots: Roots,
     gate: tokio::sync::Mutex<()>,
+    caffeinate: crate::power::Caffeinate,
+    /// Cached samples of the configured remote hosts; the queue only reads it.
+    hosts: Arc<crate::remote::hostcache::HostCache>,
+    /// A janitor run is in flight (it runs in its own task, off the scheduler).
+    janitor_running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Sched {
+    /// Start a janitor run in the background; dropped while one is already running.
+    fn kick_janitor(&self, what: crate::janitor::Kick) {
+        crate::janitor::kick(
+            self.spawner.0.clone(),
+            self.global.janitor.clone(),
+            self.janitor_running.clone(),
+            what,
+            free_gb_fn(&self.paths),
+            crate::janitor::default_probe(),
+        );
+    }
+
     async fn pass(&self) {
         let _one_at_a_time = self.gate.lock().await;
         let mut per_project: HashMap<String, Config> = HashMap::new();
@@ -524,6 +647,8 @@ impl Sched {
             &self.spawner,
             &self.global.capacity,
             &self.recent,
+            &*self.hosts,
+            &|name| self.global.host(name).cloned(),
         )
         .await
         {
@@ -531,9 +656,37 @@ impl Sched {
                 if !r.started.is_empty() || !r.failed.is_empty() {
                     tracing::info!(started = ?r.started, failed = ?r.failed, "queue pass");
                 }
+                if crate::janitor::disk_refused(&r) {
+                    self.kick_janitor(crate::janitor::Kick::QueueDisk);
+                }
             }
             Err(e) => tracing::warn!(error = %e, "queue pass failed"),
         }
+        self.sync_caffeinate().await;
+    }
+
+    /// Hold the machine awake while workers run on AC power (`power.caffeinate`).
+    async fn sync_caffeinate(&self) {
+        let live = match self
+            .store
+            .list_runs(RunFilter {
+                open_only: true,
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(open) => open.iter().filter(|r| queue::holds_slot(r)).count(),
+            Err(e) => {
+                tracing::warn!(error = %e, "caffeinate: list runs failed");
+                return;
+            }
+        };
+        let (on_ac, _) = crate::power::read_power_cached(&crate::power::pmset_bin());
+        self.caffeinate.sync(crate::power::caffeinate_wanted(
+            self.global.power.caffeinate,
+            on_ac,
+            live,
+        ));
     }
 }
 
@@ -607,6 +760,9 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         clock: clock.clone(),
         roots: roots.clone(),
         gate: tokio::sync::Mutex::new(()),
+        caffeinate: crate::power::Caffeinate::default(),
+        hosts: Arc::new(crate::remote::hostcache::HostCache::new(clock.clone())),
+        janitor_running: Arc::default(),
     });
     let checks_runner = Arc::new(crate::checks::Runner::new());
     let replayer = Arc::new(Replayer {
@@ -619,9 +775,11 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     // The scheduler waits for the first reconcile: it must not requeue a run the scheduler is
     // spawning right now, nor spawn over a tab it has not matched yet.
     let reconciled = Arc::new(tokio::sync::Notify::new());
+    let reconciled_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rex_task = {
         let ctx = spawn_ctx.clone();
         let reconciled = reconciled.clone();
+        let reconciled_once = reconciled_once.clone();
         tokio::spawn(async move {
             match crate::reconcile::startup(&ctx.hub, &*ctx.notifier, &*ctx.term, &*ctx.clock).await
             {
@@ -631,6 +789,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "startup reconcile failed"),
             }
+            reconciled_once.store(true, std::sync::atomic::Ordering::Release);
             reconciled.notify_one();
             if let Err(e) =
                 crate::reconcile::run_events(&ctx.hub, &*ctx.notifier, &*ctx.term, &*ctx.clock)
@@ -640,22 +799,25 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
             }
         })
     };
+    let locks: Arc<std::sync::Mutex<HashMap<u32, LockHold>>> = Arc::default();
     let handler: Arc<dyn Handler> = Arc::new(DaemonHandler {
         exit: tx,
         pending: std::sync::Mutex::new(None),
         store: store.clone(),
         paths: paths.clone(),
-        locks: std::sync::Mutex::new(HashMap::new()),
+        locks: locks.clone(),
         hub: hub.clone(),
         spawn: spawn_ctx.clone(),
         sched: sched.clone(),
         roots,
         enqueued: std::sync::Mutex::new(0),
         replayer: replayer.clone(),
+        reconciled_once,
     });
     let replay_every = crate::spool::replay_interval_env(global.timers.spool_replay)
         .max(Duration::from_millis(20));
     let tick_every = tick.max(Duration::from_millis(50));
+    let liveness = Arc::new(crate::liveness::Liveness::new());
 
     // Nothing slow runs in this task: every accept waits for the loop below, so the socket is
     // served from its own task and the periodic work from two more. Each of those loops runs
@@ -688,6 +850,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
             stop_rx.clone(),
         );
         let (store, db_path, clock) = (store.clone(), paths.db_path.clone(), clock.clone());
+        let (locks, liveness) = (locks.clone(), liveness.clone());
         let idle_every = global.timers.idle_every;
         tokio::spawn(async move {
             tokio::select! {
@@ -701,6 +864,18 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                     _ = stop.changed() => break,
                     _ = interval.tick() => {}
                 }
+                // Liveness first: a dead worker is requeued with priority and the scheduler
+                // places it before anything else.
+                let held = {
+                    let mut g = locks.lock().expect("locks lock");
+                    g.retain(|_, h| crate::buildlock::pid_alive(h.pid));
+                    crate::liveness::live_holder_dirs(
+                        g.values().map(|h| (h.pid, h.run_dir.clone())),
+                    )
+                };
+                if let Err(e) = liveness.pass(&ctx, &held).await {
+                    tracing::warn!(error = %e, "liveness pass failed");
+                }
                 sched.pass().await;
                 {
                     let (r, c) = (checks_runner.clone(), ctx.clone());
@@ -711,6 +886,35 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                 }
                 if let Err(e) = crate::backup::nightly(&*store, &db_path, clock.as_ref()).await {
                     tracing::warn!(error = %e, "database backup failed");
+                }
+                sched.kick_janitor(crate::janitor::Kick::Tick);
+            }
+        })
+    };
+    // Remote host samples every 60 s, off the runtime threads; the queue only reads the cache.
+    let hosts_task = {
+        let (cache, rex, mut stop) = (sched.hosts.clone(), paths.rex_bin.clone(), stop_rx.clone());
+        let host_cfgs = global.hosts.clone();
+        tokio::spawn(async move {
+            if host_cfgs.is_empty() {
+                return;
+            }
+            // `FLEET_TEST_HOST_SAMPLE_MS` shortens the interval for tests.
+            let period = std::env::var("FLEET_TEST_HOST_SAMPLE_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|ms| *ms > 0)
+                .map_or(Duration::from_secs(60), Duration::from_millis);
+            let mut every = tokio::time::interval(period);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = every.tick() => {}
+                }
+                let (c, h, r) = (cache.clone(), host_cfgs.clone(), rex.clone());
+                if let Err(e) = tokio::task::spawn_blocking(move || c.refresh_all(&h, &r)).await {
+                    tracing::warn!(error = %e, "host sampler failed");
                 }
             }
         })
@@ -725,6 +929,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         _ = term.recv() => 0,
     };
     rex_task.abort();
+    hosts_task.abort();
     let _ = stop_tx.send(true);
     // Let a pass that is mid-spawn finish (a tab opened but not recorded is what startup then
     // has to untangle); a pass stuck beyond the grace is dropped.

@@ -36,16 +36,9 @@ impl Rig {
         fs::create_dir_all(&rex).unwrap();
         // the fake rex is the "rex" the env points at
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex");
-        fs::copy(&fake, t.join("rex")).unwrap();
-        std::os::unix::fs::PermissionsExt::set_mode(
-            &mut fs::metadata(t.join("rex")).unwrap().permissions(),
-            0o755,
-        );
-        fs::set_permissions(
-            t.join("rex"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+        // linked, not copied: a fresh copy is vetted by the OS on its first exec, which under
+        // load outlasted the 15 s rex call limit ("rex whoami timed out")
+        std::os::unix::fs::symlink(&fake, t.join("rex")).unwrap();
         // the bash fleet home exists with content the test must not see changed
         fs::create_dir_all(t.join("bash")).unwrap();
         fs::write(t.join("bash/marker"), "setup").unwrap();
@@ -402,6 +395,15 @@ fn m1_ticket_end_to_end() {
 
     // 6. reviewer verdict reaches the manager stream
     let rdir = PathBuf::from(get(&renv, "FLEET_RUN"));
+    // `window new` is logged before fleetd records the reviewer `running` (a label call and
+    // the SpawnOk write follow it); a worker `set done` in that gap is refused as
+    // "Spawning -> Closing by Worker". meta.json gets its block only after SpawnOk.
+    wait_for("reviewer running", 30, || {
+        fs::read_to_string(rdir.join("meta.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .is_some_and(|m| m["block_id"].is_string())
+    });
     fs::write(
         rdir.join("report.md"),
         "# Review\nLooks right.\n\n- `git diff` -> read\n",

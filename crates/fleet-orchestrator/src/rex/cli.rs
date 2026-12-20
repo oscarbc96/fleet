@@ -393,6 +393,7 @@ impl Terminal for RexCli {
                 kind: str_field(r, "kind"),
                 msg: str_field(r, "msg"),
             })
+            .filter(|p| !p.is_fleet_badge())
             .collect())
     }
 
@@ -547,14 +548,19 @@ fn block_event(session: Option<String>, p: &Value) -> Option<Vec<RexEvent>> {
         }
         "program_status_changed" => {
             let r = inner.get("record").cloned().unwrap_or(Value::Null);
+            let id = str_field(&inner, "id").filter(|s| !s.is_empty());
+            let app = str_field(&r, "effective_app").or_else(|| str_field(&r, "app"));
+            if super::is_fleet_badge(id.as_deref(), app.as_deref()) {
+                return Some(vec![]);
+            }
             Some(vec![RexEvent::ProgramStatus {
                 session,
                 block_id,
-                id: str_field(&inner, "id").filter(|s| !s.is_empty()),
+                id,
                 state: ProgStatus::parse(&str_field(&r, "state").unwrap_or_default()),
                 kind: str_field(&r, "kind")
                     .filter(|k| matches!(k.as_str(), "permission" | "question" | "auth")),
-                app: str_field(&r, "effective_app").or_else(|| str_field(&r, "app")),
+                app,
                 msg: str_field(&r, "msg"),
             }])
         }
@@ -562,6 +568,7 @@ fn block_event(session: Option<String>, p: &Value) -> Option<Vec<RexEvent>> {
             let ids = inner.get("ids").and_then(Value::as_array)?;
             Some(
                 ids.iter()
+                    .filter(|i| !super::is_fleet_badge(i.as_str(), None))
                     .map(|i| RexEvent::ProgramStatusRemoved {
                         session: session.clone(),
                         block_id: block_id.clone(),

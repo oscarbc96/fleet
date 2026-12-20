@@ -130,6 +130,8 @@ pub async fn replay(paths: &Paths, store: &dyn Store) -> Result<ReplayReport> {
 #[async_trait::async_trait]
 pub trait SetHook: Send + Sync {
     async fn after_set(&self, p: &crate::protocol::SetParams, was: crate::state::RunState) -> bool;
+    /// Called once after a `hook_status` was applied (live or replayed), never for a duplicate.
+    async fn after_status(&self, _p: &crate::protocol::HookStatusParams) {}
 }
 
 /// Only these sets start follow-up work (a reviewer, a verdict), so only they are tracked.
@@ -173,15 +175,22 @@ pub async fn apply_op_at(
         }
         _ => None,
     };
+    let status = match (&op, hook) {
+        (SpoolOp::Status(p), Some(_)) => Some(p.clone()),
+        _ => None,
+    };
     let tracked = match (&op, hook) {
         (SpoolOp::Set(p), Some(_)) if hook_tracked(p) => Some(p.clone()),
         _ => None,
     };
     let res = store
-        .apply_spool_at(uuid, op, ts.map(|t| t.as_second()))
+        .apply_spool_at(uuid, op, ts.map(|t| t.as_millisecond()))
         .await?;
     match (&res, hook) {
         (ApplyResult::Applied, Some(h)) => {
+            if let Some(p) = status {
+                h.after_status(&p).await;
+            }
             if let Some((p, was)) = set {
                 let done = h.after_set(&p, was).await;
                 if done && hook_tracked(&p) {

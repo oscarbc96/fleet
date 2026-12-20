@@ -13,7 +13,6 @@ use fleet_orchestrator::protocol::{
     SayParams, ShutdownParams, SpawnOverrides,
 };
 use fleet_orchestrator::rpc::client::{Client, ClientError, ConnectError, connect_upgrading};
-use fleet_orchestrator::state::RunState;
 use fleet_orchestrator::state::WorkerState;
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{RunFilter, Store, Verdict};
@@ -87,7 +86,7 @@ enum Cmd {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
-        /// Exec level: local, light or ci (levels only tighten).
+        /// Exec level: local, light, ci or remote:<host> (levels only tighten).
         #[arg(long)]
         exec: Option<String>,
         /// Shorthand for `--exec light`.
@@ -138,7 +137,7 @@ enum Cmd {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
-        /// Exec level: local, light or ci (levels only tighten).
+        /// Exec level: local, light, ci or remote:<host> (levels only tighten).
         #[arg(long)]
         exec: Option<String>,
         /// Shorthand for `--exec light`.
@@ -180,10 +179,24 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Free disk space: remove what is safe to delete (see the docs for what that means).
+    Janitor {
+        /// List what would be removed; delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Run although the disk is above the threshold and the interval has not passed.
+        #[arg(long)]
+        force: bool,
+    },
     /// Run a command holding one of the two machine-wide build slots.
     Lock {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         argv: Vec<String>,
+    },
+    /// Work on a remote host: run, get, put, sync, doctor.
+    Vm {
+        #[command(subcommand)]
+        cmd: VmCmd,
     },
     /// Take over the current project from the bash fleet watcher.
     Adopt,
@@ -201,6 +214,46 @@ enum Cmd {
     Report { file: Option<String> },
     /// Read-only dashboard.
     Dash,
+}
+
+#[derive(Subcommand)]
+enum VmCmd {
+    /// Run a command on the host under a host build slot.
+    Run {
+        #[arg(long)]
+        host: Option<String>,
+        /// Directory on the host.
+        #[arg(short = 'C')]
+        dir: Option<String>,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// Copy a file from the host.
+    Get {
+        #[arg(long)]
+        host: Option<String>,
+        remote: String,
+        local: PathBuf,
+    },
+    /// Copy a file to the host.
+    Put {
+        #[arg(long)]
+        host: Option<String>,
+        local: PathBuf,
+        remote: String,
+    },
+    /// Mirror a local worktree onto the host.
+    Sync {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(short = 'C')]
+        dir: Option<PathBuf>,
+    },
+    /// Check the host: rex, mise, tools, gh, disk.
+    Doctor {
+        #[arg(long)]
+        host: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -276,6 +329,18 @@ enum Hook {
         #[arg(long)]
         run: PathBuf,
     },
+    /// Heartbeat (PreToolUse with --pre, PostToolUse without). Always exits 0.
+    Beat {
+        #[arg(long)]
+        run: PathBuf,
+        #[arg(long)]
+        pre: bool,
+    },
+    /// Program status from session hooks. Always exits 0.
+    Status {
+        #[arg(long)]
+        run: PathBuf,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -294,6 +359,45 @@ fn main() -> anyhow::Result<()> {
             if code != 0 {
                 std::process::exit(code);
             }
+        }
+        Some(Cmd::Hook {
+            hook: Hook::Beat { run, pre },
+        }) => {
+            let mut input = String::new();
+            if pre {
+                let _ = std::io::stdin().read_to_string(&mut input);
+            }
+            let cmd = fleet_orchestrator::hooks::tool_command(&input);
+            let _ = fleet_orchestrator::hooks::beat(
+                &run,
+                pre.then_some(cmd.as_str()),
+                std::time::SystemTime::now(),
+            );
+            let env = |k: &str| std::env::var(k).unwrap_or_default();
+            print!(
+                "{}",
+                fleet_orchestrator::hooks::resume_working(
+                    &paths,
+                    &run,
+                    &env("FLEET_LAUNCH"),
+                    &env("FLEET_TICKET")
+                )
+            );
+        }
+        Some(Cmd::Hook {
+            hook: Hook::Status { run },
+        }) => {
+            let mut input = String::new();
+            let _ = std::io::stdin().read_to_string(&mut input);
+            let env = |k: &str| std::env::var(k).unwrap_or_default();
+            let out = fleet_orchestrator::hooks::run_status(
+                &paths,
+                &run,
+                &env("FLEET_LAUNCH"),
+                &env("FLEET_TICKET"),
+                &input,
+            );
+            print!("{out}");
         }
         Some(Cmd::Ls { project, all, json }) => ls(&paths, project, all, json)?,
         Some(Cmd::Completions { shell }) => {
@@ -428,6 +532,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Some(Cmd::Capacity { json }) => capacity(json)?,
+        Some(Cmd::Janitor { dry_run, force }) => janitor(dry_run, force)?,
         Some(Cmd::Lock { argv }) => {
             let paths = Paths::from_env();
             match fleet_orchestrator::buildlock::run_locked(&paths, &argv, &SystemClock) {
@@ -437,6 +542,29 @@ fn main() -> anyhow::Result<()> {
                     std::process::exit(1);
                 }
             }
+        }
+        Some(Cmd::Vm { cmd }) => {
+            let paths = Paths::from_env();
+            let code = match cmd {
+                VmCmd::Run { host, dir, argv } => {
+                    fleet_orchestrator::vm::run(&paths, host.as_deref(), dir.as_deref(), &argv)
+                }
+                VmCmd::Get {
+                    host,
+                    remote,
+                    local,
+                } => fleet_orchestrator::vm::get(&paths, host.as_deref(), &remote, &local),
+                VmCmd::Put {
+                    host,
+                    local,
+                    remote,
+                } => fleet_orchestrator::vm::put(&paths, host.as_deref(), &local, &remote),
+                VmCmd::Sync { host, dir } => {
+                    fleet_orchestrator::vm::sync(&paths, host.as_deref(), dir.as_deref())
+                }
+                VmCmd::Doctor { host } => fleet_orchestrator::vm::doctor(&paths, host.as_deref()),
+            };
+            std::process::exit(code);
         }
         Some(Cmd::Adopt) => {
             let paths = Paths::from_env();
@@ -705,20 +833,113 @@ fn capacity(json: bool) -> anyhow::Result<()> {
     let (cfg, _) = fleet_orchestrator::config::load(&paths, None, &toml::Table::new())?;
     let disk = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     // Only fleetd opens the database while it runs: ask it first, read the file only when it is down.
+    let mut hosts = None;
     let live = match connect_upgrading(&paths) {
         Ok(mut c) => {
             let reply: fleet_orchestrator::protocol::CapacityReply =
                 c.call("capacity", &serde_json::json!({}))?;
+            hosts = Some(reply.hosts);
             (reply.capacity.live, reply.capacity.light_live)
         }
-        Err(ConnectError::Down | ConnectError::Other(_)) => capacity_live_offline(&paths)?,
-        Err(e @ ConnectError::VersionMismatch { .. }) => fail(&e.to_string()),
+        Err(ConnectError::Down) => capacity_live_offline(&paths)?,
+        Err(e @ (ConnectError::VersionMismatch { .. } | ConnectError::Other(_))) => {
+            fail(&e.to_string())
+        }
     };
+    let out = fleet_orchestrator::capacity::cli_output_power(
+        &MacSampler,
+        &cfg.capacity,
+        Some(&cfg.power),
+        &disk,
+        live,
+        json,
+    )?;
+    if json {
+        // `hosts` is null when fleetd is down: a consumer can tell that from no hosts
+        let mut v: serde_json::Value = serde_json::from_str(&out)?;
+        v["hosts"] = serde_json::to_value(&hosts)?;
+        println!("{v}");
+        return Ok(());
+    }
+    println!("{out}");
+    match &hosts {
+        Some(hs) => {
+            for h in hs {
+                println!("{}", fleet_orchestrator::capacity::render_host(h));
+            }
+        }
+        None => println!("hosts: fleetd not running"),
+    }
+    Ok(())
+}
+
+fn janitor(dry_run: bool, force: bool) -> anyhow::Result<()> {
+    use fleet_orchestrator::protocol::{JanitorParams, JanitorReply};
+    let paths = Paths::from_env();
+    let reply: JanitorReply = match connect_upgrading(&paths) {
+        Ok(mut c) => {
+            // A run walks and deletes gigabytes; fleetd answers when it is done.
+            c.clear_read_timeout();
+            c.call("janitor", &JanitorParams { dry_run, force })?
+        }
+        Err(ConnectError::Down | ConnectError::Other(_)) if dry_run => {
+            janitor_offline(&paths, force)?
+        }
+        Err(ConnectError::Down) => fail(NOT_RUNNING),
+        Err(e) => fail(&e.to_string()),
+    };
+    let verb = if dry_run { "would remove" } else { "removed" };
+    for a in &reply.actions {
+        println!("{verb} {a}");
+    }
+    for f in &reply.failed {
+        println!("failed {f}");
+    }
+    for s in &reply.skipped {
+        println!("skipped {s}");
+    }
+    if !reply.note.is_empty() {
+        println!("{}", reply.note);
+    }
     println!(
-        "{}",
-        fleet_orchestrator::capacity::cli_output(&MacSampler, &cfg.capacity, &disk, live, json)?
+        "freed {:.1} GB, free now {:.1} GB",
+        reply.freed_gb, reply.free_gb_after
     );
     Ok(())
+}
+
+/// A dry run with fleetd down: plan against a read-only view of the database.
+fn janitor_offline(
+    paths: &Paths,
+    force: bool,
+) -> anyhow::Result<fleet_orchestrator::protocol::JanitorReply> {
+    let (cfg, _) = fleet_orchestrator::config::load(paths, None, &toml::Table::new())?;
+    let free = fleet_orchestrator::probe::disk_free_gb(&paths.state_dir).unwrap_or(f64::MAX);
+    if !force && free >= cfg.janitor.free_gb_min {
+        return Ok(fleet_orchestrator::protocol::JanitorReply {
+            free_gb_after: free,
+            note: "disk above threshold, use --force to run anyway".into(),
+            ..Default::default()
+        });
+    }
+    if !paths.db_path.exists() {
+        eprintln!("{DOWN_NOTICE}");
+        return Ok(fleet_orchestrator::protocol::JanitorReply {
+            free_gb_after: free,
+            ..Default::default()
+        });
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().build()?;
+    let store = match rt.block_on(TursoStore::open_read_only(&paths.db_path)) {
+        Ok(s) => s,
+        Err(_) => fail("fleetd is starting, retry"),
+    };
+    Ok(rt.block_on(fleet_orchestrator::janitor::preview(
+        &store,
+        &cfg.janitor,
+        paths,
+        free,
+    ))?)
 }
 
 /// Live workers from the database file, read-only; only used with fleetd down.
@@ -749,8 +970,12 @@ fn worker_env() -> WorkerEnv {
     })
 }
 
-fn print_row(project: &str, ticket: &str, kind: &str, attempt: u32, state: RunState) {
-    println!("{project}\t{ticket}\t{kind}-{attempt}\t{}", state.as_str());
+/// The same text `ops::format_ls` renders, so the exec tag (`remote:vm`) and `stalled` show.
+fn print_rows(views: &[RunView]) {
+    print!(
+        "{}",
+        fleet_orchestrator::ops::format_ls(views, jiff::Timestamp::now().as_second())
+    );
 }
 
 fn ls(paths: &Paths, project: Option<String>, all: bool, json: bool) -> anyhow::Result<()> {
@@ -761,9 +986,7 @@ fn ls(paths: &Paths, project: Option<String>, all: bool, json: bool) -> anyhow::
                 println!("{}", serde_json::to_string(&rows)?);
                 return Ok(());
             }
-            for r in rows {
-                print_row(&r.project, &r.ticket, r.kind.as_str(), r.attempt, r.state);
-            }
+            print_rows(&rows);
             return Ok(());
         }
         Err(ConnectError::Down | ConnectError::Other(_)) => eprintln!("{DOWN_NOTICE}"),
@@ -787,9 +1010,11 @@ fn ls(paths: &Paths, project: Option<String>, all: bool, json: bool) -> anyhow::
     });
     match rows {
         Ok(rows) => {
-            for r in rows {
-                print_row(&r.project, &r.ticket, r.kind.as_str(), r.attempt, r.state);
-            }
+            let views: Vec<RunView> = rows
+                .into_iter()
+                .map(|r| fleet_orchestrator::daemon::run_view(r, None))
+                .collect();
+            print_rows(&views);
             Ok(())
         }
         Err(_) => fail("fleetd is starting, retry"),

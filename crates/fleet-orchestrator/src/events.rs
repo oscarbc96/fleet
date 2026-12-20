@@ -45,6 +45,8 @@ pub enum EventKind {
     CiRerun,
     CiFix,
     Merged,
+    Janitor,
+    Failover,
 }
 
 impl EventKind {
@@ -73,6 +75,8 @@ impl EventKind {
             EventKind::CiRerun => "CI_RERUN",
             EventKind::CiFix => "CI_FIX",
             EventKind::Merged => "MERGED",
+            EventKind::Janitor => "JANITOR",
+            EventKind::Failover => "FAILOVER",
         }
     }
 
@@ -233,10 +237,41 @@ impl Hub {
     }
 
     fn touch(&self, name: &str) {
+        // Only manager consumers matter to IDLE; throwaway `look:<pid>` names must not pile up.
+        if manager_project(name).is_none() {
+            return;
+        }
         self.seen
             .lock()
             .unwrap()
             .insert(name.to_owned(), self.clock.now().as_second());
+    }
+
+    /// Consumers IDLE tracks (managers only); for tests.
+    pub fn seen_len(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    /// Cursor just before the last `n` events that pass `filter`: the window before the newest
+    /// event widens until it holds `n` of them (or the log starts).
+    async fn tail_start(&self, filter: &EventFilter, n: u32) -> Result<EventId> {
+        let max = self.latest().await?;
+        let mut window = i64::from(n.max(1)) * 4;
+        loop {
+            let start = (max - window).max(0);
+            let rows = self
+                .store
+                .events_after(start, filter.clone(), 100_000)
+                .await?;
+            if start == 0 || rows.len() >= n as usize {
+                let skip = rows.len().saturating_sub(n as usize);
+                return Ok(match rows.get(skip) {
+                    Some(r) if skip > 0 => r.id - 1,
+                    _ => start,
+                });
+            }
+            window *= 4;
+        }
     }
 
     async fn latest(&self) -> Result<EventId> {
@@ -256,9 +291,12 @@ impl Hub {
             *n += 1;
             *n
         };
+        let look = p.tail.is_some();
         let dash = is_dash(&p.consumer);
         let name = p.consumer.clone();
-        if dash {
+        if look {
+            // read-only: no consumer registration, so no cursor or IDLE side effects
+        } else if dash {
             self.dashes.add(id, out.clone());
         } else if let Some(n) = &name {
             self.named.lock().unwrap().push(NamedSub {
@@ -275,9 +313,10 @@ impl Hub {
             judgment_only: p.judgment_only,
             ..Default::default()
         };
+        let tail = p.tail;
         tokio::spawn(async move {
             let res = hub
-                .stream(&name, dash, &filter, &out, &mut acks, &mut wake)
+                .stream(&name, tail, &filter, &out, &mut acks, &mut wake)
                 .await;
             if let Err(e) = res {
                 tracing::warn!(error = %e, "subscription ended");
@@ -310,13 +349,18 @@ impl Hub {
     async fn stream(
         &self,
         name: &Option<String>,
-        dash: bool,
+        tail: Option<u32>,
         filter: &EventFilter,
         out: &mpsc::Sender<Value>,
         acks: &mut mpsc::UnboundedReceiver<EventId>,
         wake: &mut watch::Receiver<u64>,
     ) -> Result<()> {
+        let dash = is_dash(name);
         let mut pos = match (dash, name) {
+            _ if tail.is_some() => {
+                // a look never reads or writes a cursor: it starts N matching events before the end
+                self.tail_start(filter, tail.unwrap_or(0)).await?
+            }
             (false, Some(n)) => {
                 let c = self.store.cursor(n).await?;
                 if n.starts_with("manager:") {
@@ -348,6 +392,7 @@ impl Hub {
                                 break;
                             }
                             ack = acks.recv(), if acks_open => match ack {
+                                Some(_) if tail.is_some() => {}
                                 Some(n) => self.ack(dash, name, &mut stored, n).await?,
                                 None => acks_open = false,
                             },
@@ -362,6 +407,7 @@ impl Hub {
                     }
                 }
                 ack = acks.recv(), if acks_open => match ack {
+                    Some(_) if tail.is_some() => {}
                     Some(n) => self.ack(dash, name, &mut stored, n).await?,
                     None => acks_open = false,
                 },
@@ -385,6 +431,11 @@ impl Hub {
         for n in &live {
             self.touch(n);
         }
+        // names that stopped touching long ago are forgotten, so the map stays bounded
+        self.seen
+            .lock()
+            .unwrap()
+            .retain(|_, ts| now - *ts <= every.saturating_mul(4));
         let mut projects: Vec<String> = self
             .seen
             .lock()
@@ -600,7 +651,8 @@ pub fn run_events(paths: &Paths, opts: &FollowOpts, out: &mut dyn Write) -> anyh
     let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut reader = BufReader::new(stream.try_clone()?);
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "subscribe", "params": {
-        "consumer": consumer, "project": opts.project, "judgment_only": !opts.all}});
+        "consumer": consumer, "project": opts.project, "judgment_only": !opts.all,
+        "tail": (!opts.follow).then_some(opts.last)}});
     writeln!(stream, "{req}")?;
     if !opts.follow {
         stream.set_read_timeout(Some(Duration::from_millis(300)))?;

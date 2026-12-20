@@ -300,10 +300,10 @@ async fn apply(
                 spawn_confirmed(hub, run).await;
             }
             Decision::Lose { own_block_exited } => {
-                let (reason, text) = if *own_block_exited {
-                    ("process_exited", "worker process exited")
+                let text = if *own_block_exited {
+                    "worker process exited"
                 } else {
-                    ("tab_missing", "tab missing after restart")
+                    "tab missing after restart"
                 };
                 match run.state {
                     RunState::Spawning => {
@@ -313,7 +313,27 @@ async fn apply(
                     RunState::Running | RunState::Blocked => {
                         report.missing.push(run.id);
                         if try_transition(hub, run, RunState::Failed, Cause::Daemon, text).await {
-                            raise_needs_owner(hub, notifier, run, reason, text).await?;
+                            // A live tab labelled with the ticket that no run owns may be the
+                            // real worker: relaunching would put a second one beside it, so
+                            // the owner decides.
+                            let lookalike = plan.blocks.iter().any(|b| {
+                                first_word(&b.label) == run.ticket
+                                    && !plan.known.contains(&b.block_id)
+                            });
+                            if lookalike {
+                                let reason = if *own_block_exited {
+                                    "process_exited"
+                                } else {
+                                    "tab_missing"
+                                };
+                                raise_needs_owner(hub, notifier, run, reason, text).await?;
+                            } else {
+                                // Died while fleetd was down: the liveness pass relaunches
+                                // it, capped.
+                                hub.store()
+                                    .set_fail_kind(run.id, Some("process_exited"))
+                                    .await?;
+                            }
                         }
                     }
                     // F7: the close flow (the owner's `fleet close`, or the startup sweep of
@@ -422,14 +442,22 @@ async fn worker_gone(hub: &Hub, notifier: &dyn Notifier, run: &RunRow, text: &st
         _ => return Ok(()),
     };
     if try_transition(hub, run, to, cause, text).await {
-        raise_needs_owner(
-            hub,
-            notifier,
-            run,
-            "process_exited",
-            &format!("process_exited {}", run.ticket),
-        )
-        .await?;
+        // A running or blocked worker that died is relaunched by the liveness pass (capped);
+        // the owner hears of it only when that gives up. A failed spawn is never relaunched.
+        if matches!(run.state, RunState::Running | RunState::Blocked) {
+            hub.store()
+                .set_fail_kind(run.id, Some("process_exited"))
+                .await?;
+        } else {
+            raise_needs_owner(
+                hub,
+                notifier,
+                run,
+                "process_exited",
+                &format!("process_exited {}", run.ticket),
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -521,8 +549,12 @@ pub async fn on_event(
             state,
             kind,
             msg,
+            app,
             ..
         } => {
+            if crate::rex::is_fleet_badge(None, app.as_deref()) {
+                return Ok(());
+            }
             if let Some((run, launch)) = find_run(hub, session.as_deref(), |l| {
                 l.block_id.as_deref() == Some(&block_id)
             })

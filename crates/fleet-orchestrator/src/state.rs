@@ -83,6 +83,27 @@ pub enum Cause {
     Daemon,
 }
 
+impl Cause {
+    /// Stable text stored with a launch (and matched in SQL); never the Debug form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Cause::Scheduler => "scheduler",
+            Cause::SpawnOk => "spawn_ok",
+            Cause::SpawnAborted => "spawn_aborted",
+            Cause::SpawnFailed => "spawn_failed",
+            Cause::Worker => "worker",
+            Cause::Answered => "answered",
+            Cause::ChangesAsked => "changes_asked",
+            Cause::Relaunch => "relaunch",
+            Cause::RelaunchReplace => "relaunch_replace",
+            Cause::Stop => "stop",
+            Cause::Cancel => "cancel",
+            Cause::Close => "close",
+            Cause::Daemon => "daemon",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("transition {from:?} -> {to:?} by {cause:?} is not allowed")]
 pub struct TransitionError {
@@ -110,7 +131,7 @@ pub fn check(from: RunState, to: RunState, cause: Cause) -> Result<(), Transitio
             | (Review, Running, ChangesAsked | Worker)
             | (Review, Closing, Worker | Close)
             | (Review, Failed, Daemon)
-            | (Failed, Spawning, Relaunch)
+            | (Failed, Spawning | Queued, Relaunch)
             | (Failed, Closing, Close)
             | (Closing, Closed, Close)
             | (Running | Blocked, Spawning, RelaunchReplace)

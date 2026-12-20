@@ -407,11 +407,9 @@ async fn red(
                 .await?;
             review::on_changes_asked(ctx, run.id).await?;
             ops::inbox_note(ctx, dir, &text)?;
-            ops::relaunch(
+            ops::relaunch_or_fail(
                 ctx,
                 &run_ref(run),
-                true,
-                true,
                 &crate::protocol::SpawnOverrides::default(),
             )
             .await?;

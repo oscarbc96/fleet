@@ -188,36 +188,49 @@ impl Tracker for LocalTracker {
             }
         }
         std::fs::create_dir_all(&self.dir).map_err(|e| io(&self.dir, e))?;
-        let next = std::fs::read_dir(&self.dir)
-            .map_err(|e| io(&self.dir, e))?
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.strip_suffix(".md")?
-                    .strip_prefix("T-")?
-                    .parse::<u64>()
-                    .ok()
-            })
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let id = format!("T-{next}");
-        let p = self.path(&id)?;
         if title.contains(['\n', '\r']) {
             return Err(err("title must be a single line"));
         }
-        let text = format!(
-            "---\nid: {id}\ntitle: {title}\nstate: todo\nlabels: [{}]\n---\n\n{body}\n",
-            labels.join(", ")
-        );
-        {
+        // `create_new` is the claim: a concurrent creator that took the same number makes
+        // this open fail with AlreadyExists, and the next number is tried.
+        let mut id = String::new();
+        for _ in 0..200 {
+            let next = std::fs::read_dir(&self.dir)
+                .map_err(|e| io(&self.dir, e))?
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.strip_suffix(".md")?
+                        .strip_prefix("T-")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let cand = format!("T-{next}");
+            let p = self.path(&cand)?;
+            let text = format!(
+                "---\nid: {cand}\ntitle: {title}\nstate: todo\nlabels: [{}]\n---\n\n{body}\n",
+                labels.join(", ")
+            );
             use std::io::Write;
-            let mut f = std::fs::OpenOptions::new()
+            match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&p)
-                .map_err(|e| io(&p, e))?;
-            f.write_all(text.as_bytes()).map_err(|e| io(&p, e))?;
+            {
+                Ok(mut f) => {
+                    f.write_all(text.as_bytes()).map_err(|e| io(&p, e))?;
+                    id = cand;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io(&p, e)),
+            }
+        }
+        if id.is_empty() {
+            return Err(err("could not allocate a ticket id"));
         }
         self.get(&id)
     }

@@ -13,6 +13,9 @@ pub struct Capacity {
     pub light_limit: Option<String>,
     pub live: u32,
     pub light_live: u32,
+    /// Set when on battery below `power.battery_warn_pct`; warn only, never refuses a run.
+    #[serde(default)]
+    pub battery_warn: Option<String>,
 }
 
 fn floor(x: f64) -> i64 {
@@ -27,11 +30,31 @@ pub fn compute(
     recent: u32,
     light_recent: u32,
 ) -> Capacity {
+    compute_with(
+        s,
+        cfg,
+        live,
+        light_live,
+        recent,
+        light_recent,
+        cfg.per_worker_gb,
+    )
+}
+
+/// `compute` with its own per-run estimate for the `recent` runs (placed since the sample):
+/// the slot divisor stays `per_worker_gb`.
+pub fn compute_with(
+    s: &SystemSample,
+    cfg: &CapacityCfg,
+    live: u32,
+    light_live: u32,
+    recent: u32,
+    light_recent: u32,
+    recent_gb: f64,
+) -> Capacity {
     let free = s.free_gb - cfg.reserve_gb;
     let mem = floor(
-        (free
-            - f64::from(recent) * cfg.per_worker_gb
-            - f64::from(light_live) * cfg.light_worker_gb)
+        (free - f64::from(recent) * recent_gb - f64::from(light_live) * cfg.light_worker_gb)
             / cfg.per_worker_gb,
     );
     let cpu_cap = f64::from(s.ncpu) * cfg.max_load_ratio;
@@ -83,6 +106,7 @@ pub fn compute(
         light_limit,
         live,
         light_live,
+        battery_warn: None,
     }
 }
 
@@ -128,9 +152,20 @@ pub fn explain(
     }
 }
 
+/// `battery 15% (warn < 20%)` when on battery below the threshold.
+pub fn battery_warning(s: &SystemSample, power: &crate::config::PowerCfg) -> Option<String> {
+    match (s.on_ac, s.battery_pct) {
+        (Some(false), Some(pct)) if pct < power.battery_warn_pct => Some(format!(
+            "battery {pct:.0}% (warn < {:.0}%)",
+            power.battery_warn_pct
+        )),
+        _ => None,
+    }
+}
+
 /// One-line human summary for `fleet-next capacity`.
 pub fn render(c: &Capacity, s: &SystemSample) -> String {
-    format!(
+    let mut line = format!(
         "slots {} (limited by {})  free {:.1} GB  load {:.1}/{} cpu  disk {:.0} GB  live workers {}  light workers {}  light slots {}",
         c.slots,
         c.limit.as_deref().unwrap_or("none"),
@@ -141,7 +176,12 @@ pub fn render(c: &Capacity, s: &SystemSample) -> String {
         c.live,
         c.light_live,
         c.light_slots
-    )
+    );
+    if let Some(w) = &c.battery_warn {
+        line.push_str("  ");
+        line.push_str(w);
+    }
+    line
 }
 
 /// Output of `fleet-next capacity [--json]`, with the sampler injected.
@@ -153,11 +193,47 @@ pub fn cli_output(
     live: (u32, u32),
     json: bool,
 ) -> crate::Result<String> {
+    cli_output_power(sampler, cfg, None, disk_path, live, json)
+}
+
+/// [`cli_output`] with the battery warning from `power`.
+pub fn cli_output_power(
+    sampler: &dyn crate::probe::Sampler,
+    cfg: &CapacityCfg,
+    power: Option<&crate::config::PowerCfg>,
+    disk_path: &std::path::Path,
+    live: (u32, u32),
+    json: bool,
+) -> crate::Result<String> {
     let sample = sampler.sample(disk_path)?;
-    let cap = compute(&sample, cfg, live.0, live.1, 0, 0);
+    let mut cap = compute(&sample, cfg, live.0, live.1, 0, 0);
+    cap.battery_warn = power.and_then(|p| battery_warning(&sample, p));
     if json {
         serde_json::to_string(&cap).map_err(|e| crate::Error::Other(e.to_string()))
     } else {
         Ok(render(&cap, &sample))
+    }
+}
+
+/// One remote host as shown by `fleet-next capacity`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostCapacity {
+    pub name: String,
+    /// `up`, `unreachable` or `unknown`.
+    pub state: String,
+    pub runs: u32,
+    pub max_runs: u32,
+    pub free_gb: Option<f64>,
+    pub disk_free_gb: Option<f64>,
+}
+
+/// `host vm: runs 1/2  free 30.0 GB  disk 150 GB`, or `host vm: unreachable`.
+pub fn render_host(h: &HostCapacity) -> String {
+    match (h.state.as_str(), h.free_gb, h.disk_free_gb) {
+        ("up", Some(free), Some(disk)) => format!(
+            "host {}: runs {}/{}  free {free:.1} GB  disk {disk:.0} GB",
+            h.name, h.runs, h.max_runs
+        ),
+        (state, _, _) => format!("host {}: {state}", h.name),
     }
 }

@@ -19,6 +19,7 @@ fn spec(exec: ExecLevel, allow: &[&str]) -> GuardSpec {
         exec,
         secrets_allow: allow.iter().map(|s| s.to_string()).collect(),
         block,
+        host: None,
     }
 }
 
@@ -301,6 +302,7 @@ fn local_block_is_applied() {
         exec: ExecLevel::Local,
         secrets_allow: vec![],
         block: vec!["cargo doc".into()],
+        host: None,
     };
     run(&[("cargo doc", false), ("cargo test", true)], &s);
 }
@@ -356,6 +358,19 @@ fn missing_guard_json_does_not_fail_open() {
 }
 
 #[test]
+fn missing_guard_json_remote_blocks_cargo_test() {
+    let env = TestEnv::new();
+    let dir = env.temp.path().join("run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_str().unwrap();
+    env.fleet(&["hook", "guard", "--run", d])
+        .env("FLEET_EXEC", "remote")
+        .write_stdin(r#"{"tool_name":"Bash","tool_input":{"command":"cargo test"}}"#)
+        .assert()
+        .code(2);
+}
+
+#[test]
 fn settings_paths_escape_single_quotes() {
     let env = TestEnv::new();
     let dir = env.temp.path().join("it's run");
@@ -375,4 +390,66 @@ fn settings_paths_escape_single_quotes() {
         "{cmd}"
     );
     assert!(cmd.ends_with("it'\\''s run'"), "{cmd}");
+}
+
+fn remote_spec() -> GuardSpec {
+    GuardSpec {
+        host: Some("vm".into()),
+        ..spec(ExecLevel::Remote, &[])
+    }
+}
+
+#[test]
+fn remote_blocks_cargo_test_with_vm_hint() {
+    let s = remote_spec();
+    let d = guard::check("cargo test", &s, &files).unwrap_err();
+    assert_eq!(
+        d.reason,
+        "remote:vm worker: run builds and tests on the host: \"$FLEET_BIN vm sync\" then \"$FLEET_BIN vm run -- <cmd>\""
+    );
+    assert_eq!(d.reason, guard::remote_deny_reason("vm"));
+}
+
+#[test]
+fn remote_allows_vm_run_wrapped_build() {
+    run(
+        &[
+            ("\"$FLEET_BIN\" vm run -- cargo test", true),
+            ("fleet-next vm run -C ~/work/x -- cargo nextest run", true),
+            ("fleet vm sync", true),
+            ("cargo nextest run", false),
+            ("fleet lock cargo test", false),
+        ],
+        &remote_spec(),
+    );
+}
+
+#[test]
+fn remote_blocks_fleet_lock() {
+    let d = guard::check("fleet lock cargo build", &remote_spec(), &files).unwrap_err();
+    assert!(d.reason.starts_with("remote:vm worker"), "{}", d.reason);
+}
+
+#[test]
+fn fallback_env_remote() {
+    let env = TestEnv::new();
+    let dir = env.temp.path().join("run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_str().unwrap();
+    let out = env
+        .fleet(&["hook", "guard", "--run", d])
+        .env("FLEET_EXEC", "remote")
+        .env("FLEET_HOST", "vm")
+        .write_stdin(r#"{"tool_name":"Bash","tool_input":{"command":"cargo test"}}"#)
+        .assert()
+        .code(2);
+    let err = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(err.contains("remote:vm worker"), "{err}");
+    env.fleet(&["hook", "guard", "--run", d])
+        .env("FLEET_EXEC", "remote")
+        .write_stdin(
+            r#"{"tool_name":"Bash","tool_input":{"command":"fleet-next vm run -- cargo test"}}"#,
+        )
+        .assert()
+        .code(0);
 }

@@ -121,7 +121,7 @@ fn nc_style_line() {
         &d.socket,
         r#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"client_version":"nc","protocol":[1,0]}}"#,
     );
-    assert_eq!(v["result"]["protocol"], json!([1, 0]));
+    assert_eq!(v["result"]["protocol"], json!([1, 1]));
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn wire_shapes_are_pinned() {
     let mut keys: Vec<_> = r.keys().cloned().collect();
     keys.sort();
     assert_eq!(keys, ["daemon_version", "pid", "protocol", "socket"]);
-    assert_eq!(r["protocol"], json!([1, 0]));
+    assert_eq!(r["protocol"], json!([1, 1]));
     assert_eq!(
         serde_json::to_value(ShutdownParams { restart: true }).unwrap(),
         json!({"restart": true})
@@ -409,4 +409,155 @@ fn subscribe_is_served_by_the_hub() {
     let v: Value = serde_json::from_str(&l).unwrap();
     assert_eq!(v["id"], 2, "{l}");
     assert_eq!(v["result"]["subscribed"], true, "{l}");
+}
+
+/// Seed `<state>/fleet.db` through the real store: T-1 running with launch `L-1`.
+fn seed_running(env: &TestEnv) -> String {
+    use fleet_orchestrator::clock::SystemClock;
+    use fleet_orchestrator::config::ExecLevel;
+    use fleet_orchestrator::paths::RunKind;
+    use fleet_orchestrator::project::Project;
+    use fleet_orchestrator::state::{Cause, RunState};
+    use fleet_orchestrator::store::turso::TursoStore;
+    use fleet_orchestrator::store::{NewLaunch, NewRun, Store};
+    let state = env.temp.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let s = TursoStore::open(&state.join("fleet.db"), std::sync::Arc::new(SystemClock))
+            .await
+            .unwrap();
+        s.upsert_project(&Project {
+            name: "demo".into(),
+            root: env.temp.path().join("demo"),
+        })
+        .await
+        .unwrap();
+        let run = s
+            .insert_run(NewRun {
+                project: "demo".into(),
+                ticket: "T-1".into(),
+                kind: RunKind::Work,
+                parent_run: None,
+                exec: ExecLevel::Local,
+                exec_host: None,
+                runtime: None,
+                persona: None,
+                model: None,
+                effort: None,
+                cwd: None,
+                run_dir: "/r/T-1".into(),
+                rex_session: None,
+                priority: 0,
+                review_sha: None,
+            })
+            .await
+            .unwrap();
+        assert!(s.claim_queued(run.id).await.unwrap());
+        s.insert_launch(NewLaunch {
+            id: "L-1".into(),
+            run_id: run.id,
+            account: None,
+            runtime: None,
+            model: None,
+        })
+        .await
+        .unwrap();
+        s.transition(run.id, RunState::Running, Cause::SpawnOk, None)
+            .await
+            .unwrap();
+    });
+    "/r/T-1".into()
+}
+
+fn status_entry(run_dir: &str) -> fleet_orchestrator::spool::SpoolEntry {
+    use fleet_orchestrator::store::SpoolOp;
+    let uuid = uuid::Uuid::new_v4();
+    fleet_orchestrator::spool::SpoolEntry {
+        uuid,
+        ts: jiff::Timestamp::now(),
+        op: SpoolOp::Status(HookStatusParams {
+            run_dir: run_dir.into(),
+            launch_id: "L-1".into(),
+            state: "error".into(),
+            kind: Some("billing_error".into()),
+            msg: Some("out of credit".into()),
+            entry: uuid.to_string(),
+        }),
+    }
+}
+
+#[test]
+fn hook_status_is_applied_live() {
+    use fleet_orchestrator::worker::{Sent, submit_within};
+    let env = TestEnv::new();
+    let dir = seed_running(&env);
+    let mut d = env.start_fleetd();
+    let sent = submit_within(
+        &paths(&env),
+        status_entry(&dir),
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(sent, Sent::Live);
+    assert!(!env.temp.path().join("state/spool.jsonl").exists());
+    d.stop();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run = rt.block_on(async {
+        use fleet_orchestrator::store::Store;
+        use fleet_orchestrator::store::turso::TursoStore;
+        let s = TursoStore::open_read_only(&env.temp.path().join("state/fleet.db"))
+            .await
+            .unwrap();
+        s.run_by_dir(&dir).await.unwrap().unwrap()
+    });
+    assert_eq!(run.prog_state.as_deref(), Some("error"));
+    assert_eq!(run.prog_kind.as_deref(), Some("billing_error"));
+}
+
+#[test]
+fn hook_status_is_spooled_for_a_1_0_daemon() {
+    use fleet_orchestrator::worker::{Sent, submit_within};
+    let env = TestEnv::new();
+    let sock = env.temp.path().join("state/fleetd.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                log.lock()
+                    .unwrap()
+                    .push(req["method"].as_str().unwrap().into());
+                let reply = json!({"jsonrpc":"2.0","id":req["id"],"result":{"daemon_version":"0.1.0","protocol":[1,0],"pid":1,"socket":"s"}});
+                writeln!(w, "{reply}").unwrap();
+                line.clear();
+            }
+        }
+    });
+    let sent = submit_within(
+        &paths(&env),
+        status_entry("/r/T-1"),
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(sent, Sent::Spooled);
+    let spool = std::fs::read_to_string(env.temp.path().join("state/spool.jsonl")).unwrap();
+    assert_eq!(spool.lines().count(), 1);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["hello"],
+        "no hook_status sent to a 1.0 daemon"
+    );
 }

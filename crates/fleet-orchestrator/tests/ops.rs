@@ -30,6 +30,10 @@ struct Fx {
 
 impl Fx {
     async fn new() -> Fx {
+        Fx::with(|_| {}).await
+    }
+
+    async fn with(edit: impl FnOnce(&mut Config)) -> Fx {
         let dir = TempDir::new().unwrap();
         let t = dir.path();
         let state = t.join("state");
@@ -50,7 +54,8 @@ impl Fx {
             "FLEET_CLAUDE_HOME" => Some(t.join("claude").display().to_string()),
             _ => None,
         });
-        let cfg = config::embedded_default().unwrap();
+        let mut cfg = config::embedded_default().unwrap();
+        edit(&mut cfg);
         let cfg2 = cfg.clone();
         let term =
             RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
@@ -170,7 +175,34 @@ async fn ls_shows_waiting_reason() {
         "{text}"
     );
     assert!(row.contains("claude/") && row.contains("local"), "{text}");
+    assert!(row.contains(" work-1 "), "kind and attempt column: {text}");
     assert!(text.starts_with("demo\n"), "{text}");
+}
+
+#[tokio::test]
+async fn ls_shows_stalled() {
+    let fx = Fx::with(|c| c.review.auto = false).await;
+    let run = fx.queue("T-1").await;
+    fx.store.set_stalled(run.id, Some(5)).await.unwrap();
+    let mut views = ops::ls(
+        &fx.ctx,
+        &ListParams {
+            project: None,
+            all: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(views[0].stalled);
+    assert!(!views[0].review_auto, "per-project review.auto on the view");
+    views[0].exec = "remote".into();
+    views[0].host = Some("vm".into());
+    let text = ops::format_ls(&views, 0);
+    let row = text.lines().find(|l| l.contains("T-1")).unwrap();
+    assert!(
+        row.contains("remote:vm") && row.contains("stalled"),
+        "{text}"
+    );
 }
 
 #[tokio::test]
@@ -216,6 +248,41 @@ async fn say_typed_when_idle_prompt() {
 }
 
 #[tokio::test]
+async fn say_typed_when_program_status_done() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    fs::create_dir_all(fx.rex().join("status")).unwrap();
+    fs::write(
+        fx.rex().join("status/b1.json"),
+        r#"{"records":[{"state":"done"}]}"#,
+    )
+    .unwrap();
+    fx.screen("b1", "some output\n\u{276f} \n");
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "please rebase")
+        .await
+        .unwrap();
+    assert_eq!(out.outcome, SayOutcome::Typed);
+    assert!(fx.sent().contains("please rebase"), "{}", fx.sent());
+}
+
+#[tokio::test]
+async fn say_typed_when_claude_done_and_fleet_badge_blocked() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    fs::create_dir_all(fx.rex().join("status")).unwrap();
+    fs::write(
+        fx.rex().join("status/b1.json"),
+        r#"{"records":[{"state":"done","app":"claude-code"},{"id":"fleet/4.T-1","state":"blocked","kind":"question","app":"fleet"}]}"#,
+    )
+    .unwrap();
+    fx.screen("b1", "some output\n\u{276f} \n");
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "please rebase")
+        .await
+        .unwrap();
+    assert_eq!(out.outcome, SayOutcome::Typed);
+}
+
+#[tokio::test]
 async fn say_to_blocked_answers_and_resumes() {
     let fx = Fx::new().await;
     let run = fx.spawn("T-1").await;
@@ -228,6 +295,26 @@ async fn say_to_blocked_answers_and_resumes() {
         .unwrap();
     assert_eq!(out.outcome, SayOutcome::Typed);
     assert_eq!(fx.state(&run).await, RunState::Running);
+}
+
+#[tokio::test]
+async fn say_to_blocked_rewrites_status_word_keeping_later_lines() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.store
+        .transition(run.id, RunState::Blocked, Cause::Worker, Some("q".into()))
+        .await
+        .unwrap();
+    let status = fx.run_dir().join("status");
+    fs::write(&status, "blocked\nwhich option?\n").unwrap();
+    ops::say(&fx.ctx, &fx.r("T-1"), "use option b")
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&status).unwrap(),
+        "working\nwhich option?\n"
+    );
+    assert!(!status.with_extension("tmp").exists());
 }
 
 #[tokio::test]
@@ -587,8 +674,11 @@ async fn relaunch_books_an_abandoned_launch() {
     let outs = fx.store.list_outcomes(run.id).await.unwrap();
     assert_eq!(outs.len(), 1, "{outs:?}");
     assert_eq!(outs[0].launch_id, first.id);
-    assert_eq!(outs[0].verdict, Some(Verdict::Relaunched));
-    assert_eq!(outs[0].final_state, "relaunched");
+    // the launch row says abandoned, so does its outcome
+    assert_eq!(outs[0].verdict, Some(Verdict::Abandoned));
+    assert_eq!(outs[0].final_state, "abandoned");
+    let first_row = &fx.store.list_launches(run.id).await.unwrap()[0];
+    assert_eq!(first_row.verdict, Some(Verdict::Abandoned));
 }
 
 #[tokio::test]
@@ -845,4 +935,254 @@ fn cli_say_queued_is_saved() {
         .assert()
         .success()
         .stdout("queued\n");
+}
+
+fn vm_host() -> config::HostCfg {
+    config::HostCfg {
+        name: "vm".into(),
+        rex: "vm.example.com".into(),
+        root: "~/work".into(),
+        slots: 2,
+        max_runs: None,
+        tags: vec![],
+        session: "fleet".into(),
+        tmp: "/tmp".into(),
+        run_gb: 4.0,
+    }
+}
+
+async fn relaunch_with(fx: &Fx, exec: &str) -> fleet_orchestrator::Result<()> {
+    let o = SpawnOverrides {
+        exec: Some(exec.into()),
+        ..Default::default()
+    };
+    if let Some(t) = ops::relaunch(&fx.ctx, &fx.r("T-1"), false, false, &o).await? {
+        t.await.unwrap();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn relaunch_remote_validates_and_clears_host() {
+    let fx = Fx::with(|c| c.hosts.push(vm_host())).await;
+    let run = fx.spawn("T-1").await;
+    fail_run(&fx, &run).await;
+    let e = relaunch_with(&fx, "remote:nope").await.unwrap_err();
+    assert!(
+        e.to_string().contains("no [[hosts]] entry named nope"),
+        "{e}"
+    );
+    assert_eq!(fx.store.get_run(run.id).await.unwrap().exec_host, None);
+    relaunch_with(&fx, "remote:vm").await.unwrap();
+    let got = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(got.exec.as_str(), "remote");
+    assert_eq!(got.exec_host.as_deref(), Some("vm"));
+    let rd = std::path::Path::new(&got.run_dir);
+    let g: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(rd.join("guard.json")).unwrap()).unwrap();
+    assert_eq!(g["host"], "vm");
+    assert!(fx.calls().contains("--env FLEET_HOST=vm"));
+    fail_run(&fx, &run).await;
+    relaunch_with(&fx, "light").await.unwrap();
+    let got = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(got.exec.as_str(), "light");
+    assert_eq!(got.exec_host, None);
+}
+
+/// A review run for T-1 whose stored state no longer parses, so cancelling it fails.
+async fn corrupt_review_run(fx: &Fx) {
+    use fleet_orchestrator::config::ExecLevel;
+    use fleet_orchestrator::store::NewRun;
+    fx.store
+        .insert_run(NewRun {
+            project: "demo".into(),
+            ticket: "T-1".into(),
+            kind: RunKind::Review,
+            parent_run: None,
+            exec: ExecLevel::Local,
+            exec_host: None,
+            runtime: None,
+            persona: None,
+            model: None,
+            effort: None,
+            cwd: None,
+            run_dir: "/r/T-1/review-1".into(),
+            rex_session: None,
+            priority: 0,
+            review_sha: None,
+        })
+        .await
+        .unwrap();
+    let raw = fx.store.raw_connection().unwrap();
+    raw.execute("UPDATE runs SET state='bogus' WHERE kind='review'", ())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stop_finishes_when_the_review_run_cannot_be_cancelled() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    corrupt_review_run(&fx).await;
+    ops::stop(&fx.ctx, &fx.r("T-1")).await.unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Closed);
+    assert_eq!(
+        fs::read_to_string(fx.rex().join("labels/w1")).unwrap(),
+        "T-1 stopped"
+    );
+}
+
+#[tokio::test]
+async fn close_finishes_when_the_review_run_cannot_be_cancelled() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    corrupt_review_run(&fx).await;
+    ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Abandoned, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Closed);
+    assert!(fx.calls().contains("close_window"), "the tab closes");
+}
+
+/// Delegates to the fake-rex terminal and records the line count of every capture.
+struct CaptureLog {
+    inner: RexCli,
+    lines: std::sync::Mutex<Vec<u32>>,
+}
+
+#[async_trait::async_trait]
+impl fleet_orchestrator::rex::Terminal for CaptureLog {
+    async fn whoami(&self) -> fleet_orchestrator::rex::Result<String> {
+        self.inner.whoami().await
+    }
+    async fn open_window(
+        &self,
+        w: fleet_orchestrator::rex::OpenWindow,
+    ) -> fleet_orchestrator::rex::Result<fleet_orchestrator::rex::WindowRef> {
+        self.inner.open_window(w).await
+    }
+    async fn set_label(&self, s: &str, w: &str, l: &str) -> fleet_orchestrator::rex::Result<()> {
+        self.inner.set_label(s, w, l).await
+    }
+    async fn close_window(&self, s: &str, w: &str) -> fleet_orchestrator::rex::Result<()> {
+        self.inner.close_window(s, w).await
+    }
+    async fn focus(&self, s: &str, w: &str) -> fleet_orchestrator::rex::Result<()> {
+        self.inner.focus(s, w).await
+    }
+    async fn list_blocks(
+        &self,
+        s: Option<&str>,
+    ) -> fleet_orchestrator::rex::Result<Vec<fleet_orchestrator::rex::BlockInfo>> {
+        self.inner.list_blocks(s).await
+    }
+    async fn process(
+        &self,
+        s: &str,
+        b: &str,
+    ) -> fleet_orchestrator::rex::Result<fleet_orchestrator::rex::ProcState> {
+        self.inner.process(s, b).await
+    }
+    async fn resume_records(
+        &self,
+        s: &str,
+        b: &str,
+    ) -> fleet_orchestrator::rex::Result<Vec<fleet_orchestrator::rex::ResumeRecord>> {
+        self.inner.resume_records(s, b).await
+    }
+    async fn program_status(
+        &self,
+        s: &str,
+        b: &str,
+    ) -> fleet_orchestrator::rex::Result<Vec<fleet_orchestrator::rex::ProgramStatus>> {
+        self.inner.program_status(s, b).await
+    }
+    async fn capture(&self, s: &str, b: &str, n: u32) -> fleet_orchestrator::rex::Result<String> {
+        self.lines.lock().unwrap().push(n);
+        self.inner.capture(s, b, n).await
+    }
+    async fn paste(&self, s: &str, b: &str, t: &str) -> fleet_orchestrator::rex::Result<()> {
+        self.inner.paste(s, b, t).await
+    }
+    async fn key(&self, s: &str, b: &str, k: &str) -> fleet_orchestrator::rex::Result<()> {
+        self.inner.key(s, b, k).await
+    }
+    async fn events(
+        &self,
+    ) -> fleet_orchestrator::rex::Result<
+        tokio::sync::mpsc::Receiver<fleet_orchestrator::rex::RexEvent>,
+    > {
+        self.inner.events().await
+    }
+}
+
+#[tokio::test]
+async fn say_captures_sixty_lines_for_the_goal_baseline() {
+    let mut fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.store
+        .transition(run.id, RunState::Blocked, Cause::Worker, Some("q".into()))
+        .await
+        .unwrap();
+    let log = Arc::new(CaptureLog {
+        inner: RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
+            .with_env("FAKE_REX_DIR", fx.rex()),
+        lines: Default::default(),
+    });
+    fx.ctx.term = log.clone();
+    ops::say(&fx.ctx, &fx.r("T-1"), "use option b")
+        .await
+        .unwrap();
+    let lines = log.lines.lock().unwrap().clone();
+    assert!(!lines.is_empty());
+    assert!(lines.iter().all(|n| *n == 60), "{lines:?}");
+}
+
+/// A dead worker the liveness pass put back in the queue: it has a launch to book.
+async fn requeued(fx: &Fx) -> fleet_orchestrator::store::RunRow {
+    let run = fx.spawn("T-1").await;
+    fx.store
+        .transition(run.id, RunState::Failed, Cause::Daemon, None)
+        .await
+        .unwrap();
+    fx.store
+        .transition(run.id, RunState::Queued, Cause::Relaunch, None)
+        .await
+        .unwrap();
+    run
+}
+
+#[tokio::test]
+async fn a_failed_booking_of_a_requeued_close_never_leaves_a_launchable_run() {
+    let fx = Fx::new().await;
+    let run = requeued(&fx).await;
+    fx.store
+        .raw_connection()
+        .unwrap()
+        .execute("DROP TABLE outcomes", ())
+        .await
+        .unwrap();
+    ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Abandoned, None)
+        .await
+        .unwrap_err();
+    assert_ne!(
+        fx.state(&run).await,
+        RunState::Queued,
+        "the queue must never launch a run the owner asked to close"
+    );
+}
+
+#[tokio::test]
+async fn closing_a_requeued_run_keeps_the_cancelled_status() {
+    let fx = Fx::new().await;
+    let run = requeued(&fx).await;
+    ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Abandoned, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Closed);
+    assert_eq!(
+        fs::read_to_string(fx.run_dir().join("status")).unwrap(),
+        "closed\ncancelled\n"
+    );
+    assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 1);
 }

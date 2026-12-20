@@ -40,6 +40,33 @@ impl MemStore {
         state: RunState,
         exec: ExecLevel,
         priority: i64,
+        enqueued_at: i64,
+    ) -> RunId {
+        self.add_on(project, ticket, state, exec, None, priority, enqueued_at)
+            .await
+    }
+
+    /// A run placed on remote host `host` (`exec = Remote`).
+    pub async fn add_remote(
+        &self,
+        project: &str,
+        ticket: &str,
+        state: RunState,
+        host: &str,
+    ) -> RunId {
+        self.add_on(project, ticket, state, ExecLevel::Remote, Some(host), 0, 0)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_on(
+        &self,
+        project: &str,
+        ticket: &str,
+        state: RunState,
+        exec: ExecLevel,
+        exec_host: Option<&str>,
+        priority: i64,
         _enqueued_at: i64,
     ) -> RunId {
         self.clock.advance(std::time::Duration::from_secs(1));
@@ -51,6 +78,7 @@ impl MemStore {
                 kind: RunKind::Work,
                 parent_run: None,
                 exec,
+                exec_host: exec_host.map(str::to_owned),
                 runtime: None,
                 persona: None,
                 model: None,

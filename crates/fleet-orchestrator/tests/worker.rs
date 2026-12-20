@@ -157,6 +157,8 @@ async fn stale_launch_set_is_refused() {
             id: "l2".into(),
             run_id: run.id,
             account: None,
+            runtime: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -185,4 +187,161 @@ async fn live_call_then_replay_applies_once() {
         .await
         .unwrap();
     assert_eq!(again, ApplyResult::AlreadyApplied);
+}
+
+use fleet_orchestrator::state::Cause;
+
+/// A running run moved to `spawning` (a relaunch), as a worker of the new launch sees it.
+async fn spawning_store() -> FakeStore {
+    let store = FakeStore::with_run("/r", RunState::Running, "l1").await;
+    let run = store.s.run_by_dir("/r").await.unwrap().unwrap();
+    store
+        .s
+        .transition(run.id, RunState::Spawning, Cause::RelaunchReplace, None)
+        .await
+        .unwrap();
+    store
+}
+
+#[tokio::test]
+async fn worker_ask_on_a_spawning_run_waits_for_running() {
+    let store = spawning_store().await;
+    let run = store.s.run_by_dir("/r").await.unwrap().unwrap();
+    let params = serde_json::json!({"run_dir": "/r", "launch_id": "l1", "question": "which db?", "entry": Uuid::new_v4()});
+    let (res, ()) = tokio::join!(handle_rpc(&store.s, "ask", params), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        store
+            .s
+            .transition(run.id, RunState::Running, Cause::SpawnOk, None)
+            .await
+            .unwrap();
+    });
+    res.expect("the set waits, it is not refused");
+    assert_eq!(store.state("/r").await, RunState::Blocked);
+}
+
+#[tokio::test]
+async fn worker_set_done_on_a_spawning_run_waits_for_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let rd = dir.path().to_str().unwrap();
+    let store = FakeStore::with_run(rd, RunState::Running, "l1").await;
+    // written after the launch exists: the report gate refuses a report older than the launch
+    fs::write(dir.path().join("report.md"), "ran `cargo test` -> ok\n").unwrap();
+    let run = store.s.run_by_dir(rd).await.unwrap().unwrap();
+    store
+        .s
+        .transition(run.id, RunState::Spawning, Cause::RelaunchReplace, None)
+        .await
+        .unwrap();
+    let mut p = set_params("l1", WorkerState::Done);
+    p.run_dir = rd.into();
+    let (res, ()) = tokio::join!(
+        handle_rpc(&store.s, "set", serde_json::to_value(p).unwrap()),
+        async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            store
+                .s
+                .transition(run.id, RunState::Running, Cause::SpawnOk, None)
+                .await
+                .unwrap();
+        }
+    );
+    res.expect("the set waits, it is not refused");
+    assert_eq!(store.state(rd).await, RunState::Closing);
+}
+
+#[tokio::test]
+async fn spawning_wait_is_bounded() {
+    let store = spawning_store().await;
+    let params = serde_json::json!({"run_dir": "/r", "launch_id": "l1", "question": "q", "entry": Uuid::new_v4()});
+    let t0 = std::time::Instant::now();
+    let e = fleet_orchestrator::worker::handle_rpc_waiting(
+        &store.s,
+        "ask",
+        params,
+        None,
+        Duration::from_millis(300),
+    )
+    .await
+    .unwrap_err();
+    assert!(t0.elapsed() >= Duration::from_millis(300));
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert!(e.message.contains("not allowed"), "{}", e.message);
+    assert_eq!(store.state("/r").await, RunState::Spawning);
+}
+
+/// A daemon handler that serves `handle_rpc_waiting` over the real socket.
+struct Held(std::sync::Arc<FakeStore>);
+
+#[async_trait::async_trait]
+impl fleet_orchestrator::rpc::server::Handler for Held {
+    async fn handle(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, fleet_orchestrator::protocol::RpcError> {
+        fleet_orchestrator::worker::handle_rpc_waiting(
+            &self.0.s,
+            method,
+            params,
+            None,
+            Duration::from_secs(20),
+        )
+        .await
+    }
+}
+
+#[test]
+fn live_set_waits_out_a_spawning_run_past_the_default_read_timeout() {
+    use fleet_orchestrator::spool::SpoolEntry;
+    use fleet_orchestrator::state::Cause;
+    use fleet_orchestrator::worker::{SET_TIMEOUT, Sent, submit_within};
+    let state = tempfile::tempdir().unwrap();
+    let sd = state.path().to_str().unwrap().to_owned();
+    let paths = fleet_orchestrator::paths::Paths::from_lookup(|k| {
+        (k == "FLEET_STATE_DIR").then(|| sd.clone())
+    });
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (store, run_id) = rt.block_on(async {
+        let s = spawning_store().await;
+        let id = s.s.run_by_dir("/r").await.unwrap().unwrap().id;
+        (std::sync::Arc::new(s), id)
+    });
+    let bound = {
+        let _g = rt.enter();
+        fleet_orchestrator::rpc::server::bind(&paths).unwrap()
+    };
+    let h: std::sync::Arc<dyn fleet_orchestrator::rpc::server::Handler> =
+        std::sync::Arc::new(Held(store.clone()));
+    let p2 = paths.clone();
+    rt.spawn(async move {
+        let _ = fleet_orchestrator::rpc::server::serve_bound(&p2, bound, h).await;
+    });
+    // the run leaves `spawning` after 3 s: longer than the 2 s socket read timeout
+    let s2 = store.clone();
+    rt.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        s2.s.transition(run_id, RunState::Running, Cause::SpawnOk, None)
+            .await
+            .unwrap();
+    });
+    let uuid = Uuid::new_v4();
+    let entry = SpoolEntry {
+        uuid,
+        ts: Timestamp::now(),
+        op: SpoolOp::Ask(fleet_orchestrator::protocol::AskParams {
+            run_dir: "/r".into(),
+            launch_id: "l1".into(),
+            question: "which db?".into(),
+            entry: uuid.to_string(),
+        }),
+    };
+    let sent = submit_within(&paths, entry, SET_TIMEOUT).unwrap();
+    assert_eq!(sent, Sent::Live, "held by the daemon, not timed out");
+    assert!(!paths.spool_path.exists(), "nothing was spooled");
+    let st = rt.block_on(store.state("/r"));
+    assert_eq!(st, RunState::Blocked, "the transition applied once running");
 }

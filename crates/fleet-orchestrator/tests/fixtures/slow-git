@@ -1,0 +1,6 @@
+#!/bin/sh
+# git stand-in for daemon_responsive.rs, put first on PATH through a symlink named git. It lives
+# at a stable path so the OS vets it once (a fresh script's first exec is slow under load).
+# `worktree add` touches $SLOW_GIT_MARK and takes 4 s; everything else is the real git.
+case "$*" in *'worktree add'*) : > "$SLOW_GIT_MARK"; /bin/sleep 4 ;; esac
+exec /usr/bin/git "$@"

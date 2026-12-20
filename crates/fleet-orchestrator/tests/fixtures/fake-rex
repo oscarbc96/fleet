@@ -5,6 +5,55 @@ d="${FAKE_REX_DIR:?FAKE_REX_DIR not set}"
 mkdir -p "$d/labels" "$d/alive" "$d/resume" "$d/status" "$d/exit"
 printf '%s\n' "$*" >> "$d/calls.log"
 
+# Remote host mode: a leading `-S <rex>` selects hosts/<rex>/ state.
+if [ "${1:-}" = "-S" ]; then
+  rex="$2"
+  shift 2
+  h="$d/hosts/$rex"
+  mkdir -p "$h/sessions" "$h/home"
+  [ -e "$h/down" ] && { echo "Error: cannot reach $rex" >&2; exit 4; }
+  hcmd="${1:-}"
+  shift || true
+  case "$hcmd" in
+    ls)
+      echo "NAME WINDOWS"
+      for f in "$h"/sessions/*; do [ -e "$f" ] && echo "$(basename "$f") 1"; done
+      exit 0
+      ;;
+    new)
+      touch "$h/sessions/$1"
+      exit 0
+      ;;
+    run)
+      sess=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          -s) sess="$2"; shift 2 ;;
+          --) shift; break ;;
+          *) shift ;;
+        esac
+      done
+      [ -e "$h/sessions/$sess" ] || { echo "Error: no such session $sess" >&2; exit 3; }
+      [ -e "$h/norun" ] && exit 0
+      # `bash -lc` sources /etc/profile, which on Linux resets PATH and would hide the test's fake
+      # tools (gh, mise) behind the real ones; the host profile puts the caller's PATH back in front.
+      printf 'export PATH=%q:"$PATH"\n' "$PATH" > "$h/home/.bash_profile"
+      HOME="$h/home" "$@" </dev/null >/dev/null 2>&1
+      exit 0
+      ;;
+    cp)
+      src="${1#:}"
+      dst="${2#:}"
+      cp "$src" "$dst"
+      exit $?
+      ;;
+    *)
+      echo "fake-rex: unsupported host command $hcmd" >&2
+      exit 2
+      ;;
+  esac
+fi
+
 if [ -e "$d/down" ]; then
   echo "Error: no Rex server is running at /fake/sock, and autostart is disabled" >&2
   exit 4
