@@ -191,6 +191,9 @@ enum Cmd {
         /// opencode prompt rounds (opencode runs only).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         rounds: Option<u32>,
+        /// Hold the run until the host meets these, e.g. `cpu<60,mem>=8G,ac`.
+        #[arg(long)]
+        requires: Option<String>,
         /// Goal condition (the text after `/goal `); the standard sentences stay.
         #[arg(long)]
         goal: Option<String>,
@@ -361,6 +364,25 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ReviewCmd,
     },
+    /// PR review loop: comments waiting for the owner.
+    Pr {
+        #[command(subcommand)]
+        cmd: PrCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PrCmd {
+    /// PR state and pending comments of a run (all open runs with a PR without RUN).
+    Ls {
+        run: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hand a comment to the worker as a fix round.
+    Follow { run: String, comment_id: String },
+    /// Drop a comment: it no longer holds the merge.
+    Dismiss { run: String, comment_id: String },
 }
 
 #[derive(Subcommand)]
@@ -431,6 +453,10 @@ enum ReviewCmd {
     },
     /// Ask for changes on an item.
     Changes { reference: String, note: String },
+    /// Follow the PR comment an item stands for (fix round).
+    Yes { reference: String },
+    /// Dismiss the PR comment an item stands for.
+    No { reference: String },
     /// Mark an FYI item seen.
     Seen {
         reference: Option<String>,
@@ -535,6 +561,12 @@ enum ConfigCmd {
     Show {
         #[arg(long)]
         project: Option<String>,
+        /// Add the layer read from this ticket's `fleet:` labels.
+        #[arg(long)]
+        ticket: Option<String>,
+        /// Show where this key is set, layer by layer, and which value wins.
+        #[arg(long, requires = "ticket", value_name = "KEY")]
+        explain: Option<String>,
     },
     /// Validate the configuration layers.
     Check {
@@ -660,11 +692,10 @@ fn main() -> anyhow::Result<()> {
             hook: Hook::Guard { run },
         }) => {
             let mut input = String::new();
-            // Unreadable stdin is treated like unparsable input: allow.
-            if std::io::stdin().read_to_string(&mut input).is_err() {
-                return Ok(());
-            }
-            let code = fleet_orchestrator::guard::hook(&run, &input);
+            let code = match std::io::stdin().read_to_string(&mut input) {
+                Ok(_) => fleet_orchestrator::guard::hook(&run, &input),
+                Err(_) => fleet_orchestrator::guard::unreadable("the hook input could not be read"),
+            };
             if code != 0 {
                 std::process::exit(code);
             }
@@ -724,6 +755,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Cmd::Ls { project, all, json }) => ls(&paths, project, all, json)?,
         Some(Cmd::Review { cmd }) => review(&paths, cmd),
+        Some(Cmd::Pr { cmd }) => pr_cmd(&paths, cmd),
         Some(Cmd::Palette {
             action,
             target,
@@ -808,7 +840,7 @@ fn main() -> anyhow::Result<()> {
             force,
         }) => {
             let mut c = connect_long(&paths);
-            let _: serde_json::Value = call_or_exit(
+            let out: serde_json::Value = call_or_exit(
                 &mut c,
                 "relaunch",
                 &RelaunchParams {
@@ -825,6 +857,9 @@ fn main() -> anyhow::Result<()> {
                     force,
                 },
             );
+            if let Some(w) = out["warning"].as_str() {
+                eprintln!("warning: {w}");
+            }
             println!("relaunched {ticket}");
         }
         Some(Cmd::Close {
@@ -1025,6 +1060,7 @@ fn main() -> anyhow::Result<()> {
             light,
             heavy,
             rounds,
+            requires,
             goal,
             cwd,
             worktree,
@@ -1033,6 +1069,12 @@ fn main() -> anyhow::Result<()> {
             force,
         }) => {
             use fleet_orchestrator::protocol::{SpawnParams, WorktreeReq};
+            if let Some(r) = &requires
+                && let Err(e) = fleet_orchestrator::ticket_cfg::parse_requires_flag(r)
+            {
+                eprintln!("error: --requires: {e}");
+                std::process::exit(2);
+            }
             if rounds.is_some() {
                 let here = std::env::current_dir()?;
                 let project = fleet_orchestrator::project::resolve(&here, &[])?;
@@ -1057,6 +1099,7 @@ fn main() -> anyhow::Result<()> {
             let project = fleet_orchestrator::project::resolve(&here, &[])?;
             let abs = |p: PathBuf| std::path::absolute(p);
             let params = SpawnParams {
+                requires,
                 project_root: project.root.display().to_string(),
                 ticket,
                 runtime,
@@ -1103,6 +1146,9 @@ fn main() -> anyhow::Result<()> {
                 .call("spawn", &params)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{run}");
+            for w in run["warnings"].as_array().into_iter().flatten() {
+                eprintln!("warning: {}", w.as_str().unwrap_or_default());
+            }
         }
         Some(Cmd::Set {
             state,
@@ -1208,6 +1254,7 @@ fn seed(paths: &Paths, rebuild: bool) -> anyhow::Result<()> {
     let made = rt.block_on(fleet_orchestrator::opencode::rebuild_seed(
         &paths,
         &paths.opencode_bin,
+        cfg.opencode.seed_timeout,
     ))?;
     println!("{}", made.display());
     Ok(())
@@ -1979,12 +2026,61 @@ fn config_cmd(
         return Ok(());
     };
     match cmd {
-        ConfigCmd::Show { project } => {
+        ConfigCmd::Show {
+            project,
+            ticket,
+            explain,
+        } => {
             let proj = resolve_project(project)?;
             match config::merged_table(paths, proj.as_ref(), &flags) {
-                Ok((table, warnings)) => {
+                Ok((mut table, warnings)) => {
                     for w in warnings {
                         eprintln!("warning: {w}");
+                    }
+                    if let Some(id) = &ticket {
+                        let Some(proj) = proj.as_ref() else {
+                            fail("not inside a project");
+                        };
+                        let layer = ticket_layer(paths, proj, id);
+                        for w in &layer.warnings {
+                            eprintln!("warning: {w}");
+                        }
+                        if let Some(key) = &explain {
+                            let lower = config::layers(paths, Some(proj), &flags)
+                                .unwrap_or_else(|e| fail(&e.to_string()));
+                            let (cfg, _) = config::load(paths, Some(proj), &flags)
+                                .unwrap_or_else(|e| fail(&e.to_string()));
+                            // run the same `apply` as spawn, then report each layer
+                            let applied = fleet_orchestrator::ticket_cfg::apply(
+                                &cfg,
+                                cfg.exec.level,
+                                &layer,
+                                id,
+                            );
+                            let mut lines = fleet_orchestrator::ticket_cfg::explain(
+                                &lower,
+                                &layer,
+                                &toml::Table::new(),
+                                key,
+                            );
+                            let refusal = applied.as_ref().err().map(|e| e.to_string());
+                            if let Err(e) = &applied {
+                                let refused_key = match e {
+                                    fleet_orchestrator::ticket_cfg::TicketCfgError::WidenSecrets {
+                                        ..
+                                    } => "guards.secrets_allow",
+                                    _ => "exec",
+                                };
+                                if key == refused_key {
+                                    mark_refused(&mut lines, e.to_string());
+                                }
+                            } else if let Ok(a) = &applied {
+                                merged_blocks(&mut lines, key, a);
+                            }
+                            print!("{}", explain_text(key, &lines, refusal.as_deref()));
+                            return Ok(());
+                        }
+                        table.insert("ticket".into(), ticket_table(&layer));
                     }
                     print!("{}", toml::to_string(&mask_secrets(table))?);
                 }
@@ -2026,6 +2122,142 @@ fn config_cmd(
         }
     }
     Ok(())
+}
+
+/// The `fleet:` labels of `id` as a config layer. Exits 1 when they cannot be read.
+fn ticket_layer(
+    paths: &Paths,
+    project: &Project,
+    id: &str,
+) -> fleet_orchestrator::ticket_cfg::TicketLayer {
+    use fleet_orchestrator::protocol::{TicketParams, TicketReply};
+    let labels: Vec<String> = match connect_upgrading(paths) {
+        Ok(mut c) => {
+            let p = TicketParams {
+                project_root: project.root.display().to_string(),
+                id: Some(id.to_string()),
+                ..Default::default()
+            };
+            match c.call::<_, TicketReply>("ticket.get", &p) {
+                Ok(reply) => reply
+                    .tickets
+                    .into_iter()
+                    .next()
+                    .map(|t| t.labels)
+                    .unwrap_or_default(),
+                // like spawn: a ticket missing from the remote tracker may live in the folder
+                Err(ClientError::Rpc(e))
+                    if e.code == fleet_orchestrator::protocol::ERR_NOT_FOUND =>
+                {
+                    local_labels(paths, project, id)
+                }
+                Err(ClientError::Rpc(e)) => fail(&e.message),
+                Err(e) => fail(&e.to_string()),
+            }
+        }
+        Err(e @ ConnectError::VersionMismatch { .. }) => fail(&e.to_string()),
+        Err(_) => {
+            let (cfg, _) = config::load(paths, Some(project), &toml::Table::new())
+                .unwrap_or_else(|e| fail(&e.to_string()));
+            if cfg.tracker.backend != config::TrackerBackend::Local {
+                fail("fleetd is not running; start it to read ticket labels");
+            }
+            local_labels(paths, project, id)
+        }
+    };
+    fleet_orchestrator::ticket_cfg::parse_labels(id, &labels)
+        .unwrap_or_else(|e| fail(&e.to_string()))
+}
+
+/// Labels of the ticket file in the project's local ticket folder.
+fn local_labels(paths: &Paths, project: &Project, id: &str) -> Vec<String> {
+    use fleet_orchestrator::tracker::Tracker;
+    let (cfg, _) = config::load(paths, Some(project), &toml::Table::new())
+        .unwrap_or_else(|e| fail(&e.to_string()));
+    let tracker =
+        fleet_orchestrator::tracker::local::LocalTracker::new(project.root.join(&cfg.tracker.dir))
+            .with_prefix(&cfg.tracker.prefix);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap_or_else(|e| fail(&e.to_string()));
+    match rt.block_on(tracker.get(id)) {
+        Ok(t) => t.labels,
+        Err(e) => fail(&e.to_string()),
+    }
+}
+
+/// The ticket layer as a table: the accepted labels by config key.
+fn ticket_table(layer: &fleet_orchestrator::ticket_cfg::TicketLayer) -> toml::Value {
+    let mut t = toml::Table::new();
+    t.insert("id".into(), toml::Value::String(layer.ticket.clone()));
+    for (k, v) in &layer.labels {
+        t.insert(k.clone(), toml::Value::String(v.clone()));
+    }
+    toml::Value::Table(t)
+}
+
+/// A ticket line that `apply` refuses never wins; the highest layer below it does.
+fn mark_refused(lines: &mut [fleet_orchestrator::ticket_cfg::ExplainLine], why: String) {
+    for l in lines.iter_mut() {
+        if l.layer.starts_with("ticket ") {
+            l.wins = false;
+            l.note = Some(format!("(refused: {why})"));
+        }
+    }
+    if let Some(i) = lines.iter().rposition(|l| !l.layer.starts_with("ticket ")) {
+        for (n, l) in lines.iter_mut().enumerate() {
+            l.wins = n == i;
+        }
+    }
+}
+
+/// A block label is added to the project list: show the list `apply` produces.
+fn merged_blocks(
+    lines: &mut [fleet_orchestrator::ticket_cfg::ExplainLine],
+    key: &str,
+    applied: &fleet_orchestrator::ticket_cfg::Applied,
+) {
+    let level = key
+        .strip_prefix("guards.exec.")
+        .and_then(|r| r.strip_suffix(".block"))
+        .and_then(|l| {
+            use config::ExecLevel::{Ci, Light, Local, Remote};
+            [Local, Remote, Light, Ci]
+                .into_iter()
+                .find(|x| x.as_str() == l)
+        });
+    let Some(merged) = level.and_then(|l| applied.guard_block.get(&l)) else {
+        return;
+    };
+    let value = toml::Value::Array(merged.iter().cloned().map(toml::Value::String).collect());
+    for l in lines.iter_mut().filter(|l| l.layer.starts_with("ticket ")) {
+        l.value = value.to_string();
+        l.note = Some("(added to the project list)".into());
+    }
+}
+
+fn explain_text(
+    key: &str,
+    lines: &[fleet_orchestrator::ticket_cfg::ExplainLine],
+    refusal: Option<&str>,
+) -> String {
+    if lines.is_empty() {
+        return format!("{key} is not set (built-in default none)\n");
+    }
+    let mut out = String::new();
+    for l in lines {
+        let mark = if l.wins { "* " } else { "  " };
+        out.push_str(&format!("{mark}{}: {}", l.layer, l.value));
+        if let Some(n) = &l.note {
+            out.push(' ');
+            out.push_str(n);
+        }
+        out.push('\n');
+    }
+    if let Some(r) = refusal {
+        out.push_str(&format!("spawn would be refused: {r}\n"));
+    }
+    out
 }
 
 /// Config validation already rejects a plaintext token; this keeps `show` safe if that changes.
@@ -2156,6 +2388,76 @@ fn tracker_cmd(paths: &Paths, cmd: TrackerCmd) -> anyhow::Result<()> {
     Ok(())
 }
 
+// ---- PR review loop ----
+
+/// The project of the current directory, `None` outside one.
+fn cwd_project() -> Option<String> {
+    std::env::current_dir()
+        .ok()
+        .and_then(|d| project::resolve(&d, &[]).ok())
+        .map(|p| p.name)
+}
+
+fn pr_cmd(paths: &Paths, cmd: PrCmd) {
+    use fleet_orchestrator::protocol::{PrCommentParams, PrRunParams, PrView};
+    let mut c = connect_long(paths);
+    match cmd {
+        PrCmd::Ls { run, json } => {
+            let full = run.is_some();
+            let views: Vec<PrView> = call_or_exit(
+                &mut c,
+                "pr.ls",
+                &PrRunParams {
+                    run: run.unwrap_or_default(),
+                    project: cwd_project(),
+                },
+            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&views).unwrap_or_else(|e| fail(&e.to_string()))
+                );
+                return;
+            }
+            for v in &views {
+                // one run asked for: its comments in full
+                let lines = if full {
+                    fleet_orchestrator::prloop::ls_full_lines(v)
+                } else {
+                    fleet_orchestrator::prloop::ls_lines(v)
+                };
+                for l in lines {
+                    println!("{l}");
+                }
+            }
+        }
+        PrCmd::Follow { run, comment_id } => {
+            let _: serde_json::Value = call_or_exit(
+                &mut c,
+                "pr.follow",
+                &PrCommentParams {
+                    run: run.clone(),
+                    comment_id: comment_id.clone(),
+                    project: cwd_project(),
+                },
+            );
+            println!("following {comment_id} on {run}");
+        }
+        PrCmd::Dismiss { run, comment_id } => {
+            let _: serde_json::Value = call_or_exit(
+                &mut c,
+                "pr.dismiss",
+                &PrCommentParams {
+                    run: run.clone(),
+                    comment_id: comment_id.clone(),
+                    project: cwd_project(),
+                },
+            );
+            println!("dismissed {comment_id} on {run}");
+        }
+    }
+}
+
 // ---- review queue ----
 
 fn review(paths: &Paths, cmd: ReviewCmd) {
@@ -2165,6 +2467,8 @@ fn review(paths: &Paths, cmd: ReviewCmd) {
         ReviewCmd::Fyi(a) => review_add(paths, a, true),
         ReviewCmd::Ls { all, here } => review_ls(paths, all, here),
         ReviewCmd::Done { reference, note } => review_set(paths, Some(reference), "done", note),
+        ReviewCmd::Yes { reference } => review_set(paths, Some(reference), "yes", None),
+        ReviewCmd::No { reference } => review_set(paths, Some(reference), "no", None),
         ReviewCmd::Changes { reference, note } => {
             review_set(paths, Some(reference), "changes", Some(note))
         }

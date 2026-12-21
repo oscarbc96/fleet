@@ -73,6 +73,7 @@ impl MemStore {
         let row = self
             .s
             .insert_run(NewRun {
+                requires: Vec::new(),
                 project: project.into(),
                 ticket: ticket.into(),
                 kind: RunKind::Work,

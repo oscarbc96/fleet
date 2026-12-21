@@ -362,6 +362,7 @@ fn open_run() -> fleet_orchestrator::store::NewRun {
     use fleet_orchestrator::config::ExecLevel;
     use fleet_orchestrator::paths::RunKind;
     fleet_orchestrator::store::NewRun {
+        requires: Vec::new(),
         project: "demo".into(),
         ticket: "T-1".into(),
         kind: RunKind::Work,

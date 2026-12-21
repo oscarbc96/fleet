@@ -590,3 +590,25 @@ async fn reimport_after_relaunch_and_close_inserts_nothing() {
     let again = fx.run("demo", "T-1", RunKind::Work).await.unwrap();
     assert_eq!(again.state, RunState::Closed);
 }
+
+#[tokio::test]
+async fn import_empty_secrets_allow_notes() {
+    let fx = Fx::new().await;
+    let lines = fx.plan().await.render();
+    let note = |p: &str| {
+        format!(
+            "note: project {p} had an empty secrets_allow (allow all in the bash fleet); fleet 0.5 denies every op reference until [guards] secrets_allow lists prefixes, e.g. [\"op://\"]"
+        )
+    };
+    assert!(lines.contains(&note("demo")), "{lines:?}");
+    let rep = fx.import().await;
+    assert!(rep.lines.contains(&note("demo")), "{:?}", rep.lines);
+    // a listed secrets_allow draws no note
+    let fx = Fx::new().await;
+    let pj = fx.bash.join("projects/demo.json");
+    let mut j: serde_json::Value = serde_json::from_str(&fs::read_to_string(&pj).unwrap()).unwrap();
+    j["secrets_allow"] = serde_json::json!(["op://dev/"]);
+    fs::write(&pj, j.to_string()).unwrap();
+    let lines = fx.plan().await.render();
+    assert!(!lines.contains(&note("demo")), "{lines:?}");
+}

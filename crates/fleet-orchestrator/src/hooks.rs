@@ -29,10 +29,18 @@ fn hook_cmd(fleet_bin: &Path, run_dir: &Path, sub: &str) -> Value {
     )})
 }
 
+/// Claude blocks a tool call on exit 2 only; any other failure lets it run. So the guard command
+/// turns a missing or crashing binary into a deny.
+const GUARD_FAIL_CLOSED: &str = r#" || { s=$?; [ "$s" -eq 2 ] || echo "fleet-guard: blocked: the guard did not run (exit $s), so the command is denied" >&2; exit 2; }"#;
+
 /// The `hooks` object of a run's `settings.json`. The guard stays first under `PreToolUse`.
 pub fn settings_hooks(fleet_bin: &Path, run_dir: &Path) -> Value {
     let entry = |matcher: Option<&str>, sub: &str| {
         let mut e = json!({"hooks": [hook_cmd(fleet_bin, run_dir, sub)]});
+        if sub == "guard" {
+            let cmd = e["hooks"][0]["command"].as_str().unwrap_or_default();
+            e["hooks"][0]["command"] = json!(format!("{cmd}{GUARD_FAIL_CLOSED}"));
+        }
         if let Some(m) = matcher {
             e["matcher"] = json!(m);
         }

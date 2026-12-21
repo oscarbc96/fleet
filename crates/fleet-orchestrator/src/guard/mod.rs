@@ -20,6 +20,10 @@ pub struct GuardSpec {
     pub exec: ExecLevel,
     #[serde(default)]
     pub secrets_allow: Vec<String>,
+    /// Written by fleet 0.5 and later: an empty `secrets_allow` denies every op reference. A
+    /// 0.4.x snapshot lacks it (`false`) and keeps its old "empty allows all" meaning.
+    #[serde(default)]
+    pub secrets_closed: bool,
     #[serde(default)]
     pub block: Vec<String>,
     /// Host name when `exec` is `Remote`.
@@ -32,9 +36,58 @@ impl Default for GuardSpec {
         GuardSpec {
             exec: ExecLevel::Local,
             secrets_allow: Vec::new(),
+            secrets_closed: true,
             block: Vec::new(),
             host: None,
         }
+    }
+}
+
+impl GuardSpec {
+    /// A run opened by 0.4.x with an empty list: op references stay allowed for that snapshot.
+    pub fn legacy_open(&self) -> bool {
+        !self.secrets_closed && self.secrets_allow.is_empty()
+    }
+}
+
+/// First line of a `secrets_allow` file written by 0.5 and later.
+pub(crate) const CLOSED_MARKER: &str = "#fleet:closed";
+
+/// Parse `secrets_allow` file text: one prefix per line, blanks and `#` lines skipped. Returns
+/// the prefixes and whether the closed marker was present.
+pub(crate) fn parse_allow(text: &str) -> (Vec<String>, bool) {
+    let mut closed = false;
+    let mut out = Vec::new();
+    for l in text.lines().map(str::trim) {
+        if l == CLOSED_MARKER {
+            closed = true;
+        } else if !l.is_empty() && !l.starts_with('#') {
+            out.push(l.to_string());
+        }
+    }
+    (out, closed)
+}
+
+/// Read `<run_dir>/guard.json` only: `None` when missing or unparseable (no env or built-in
+/// fallback, unlike [`load`]).
+pub fn read_spec(run_dir: &Path) -> Option<GuardSpec> {
+    std::fs::read_to_string(run_dir.join("guard.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+}
+
+const EMPTY_ALLOW: &str = "op reference denied: secrets_allow is empty (fleet denies all op references until the project lists allowed prefixes)";
+
+fn outside_deny(what: &str, r: &str, allow: &[String]) -> Deny {
+    if allow.is_empty() {
+        Deny {
+            reason: EMPTY_ALLOW.to_string(),
+            segment: String::new(),
+        }
+    } else {
+        op_deny(&format!(
+            "{what}: reference {r} outside this project's secrets_allow"
+        ))
     }
 }
 
@@ -347,11 +400,11 @@ fn rule_matches(words: &[String], rule: &str) -> bool {
     }
 }
 
-fn allowed(r: &str, allow: &[String]) -> bool {
-    allow.is_empty()
-        || allow
-            .iter()
-            .any(|p| !p.is_empty() && r.starts_with(p.as_str()))
+/// Whether the reference `r` starts with an allowed prefix. An empty list allows nothing.
+pub fn allowed(r: &str, allow: &[String]) -> bool {
+    allow
+        .iter()
+        .any(|p| !p.is_empty() && r.starts_with(p.as_str()))
 }
 
 /// Every `op://` reference in `text`.
@@ -372,9 +425,7 @@ fn refs(text: &str) -> Vec<&str> {
 fn check_refs(text: &str, what: &str, allow: &[String]) -> Result<(), Deny> {
     for r in refs(text) {
         if !allowed(r, allow) {
-            return Err(op_deny(&format!(
-                "{what}: reference {r} outside this project's secrets_allow"
-            )));
+            return Err(outside_deny(what, r, allow));
         }
     }
     Ok(())
@@ -508,11 +559,24 @@ pub fn check_op_argv(
     allow: &[String],
     read_file: &dyn Fn(&Path) -> Option<String>,
 ) -> Result<(), Deny> {
+    check_op_argv_open(argv, env, stdin, allow, false, read_file)
+}
+
+/// [`check_op_argv`] with `legacy_open`: the snapshot of a run opened by 0.4.x with an empty
+/// list, where `read`, `run` and `inject` stay allowed.
+pub fn check_op_argv_open(
+    argv: &[String],
+    env: &[(String, String)],
+    stdin: Option<&[u8]>,
+    allow: &[String],
+    legacy_open: bool,
+    read_file: &dyn Fn(&Path) -> Option<String>,
+) -> Result<(), Deny> {
     let sub = argv.get(1).map(String::as_str).unwrap_or("");
     let args = argv.get(2..).unwrap_or(&[]);
     match sub {
         "read" => {
-            if allow.is_empty() {
+            if legacy_open && allow.is_empty() {
                 return Ok(());
             }
             let found: Vec<&str> = args.iter().flat_map(|a| refs(a)).collect();
@@ -521,15 +585,13 @@ pub fn check_op_argv(
             }
             for r in found {
                 if !allowed(r, allow) {
-                    return Err(op_deny(&format!(
-                        "op read: reference {r} outside this project's secrets_allow"
-                    )));
+                    return Err(outside_deny("op read", r, allow));
                 }
             }
             Ok(())
         }
         "run" | "inject" => {
-            if allow.is_empty() {
+            if legacy_open && allow.is_empty() {
                 return Ok(());
             }
             let what = format!("op {sub}");
@@ -583,10 +645,17 @@ fn check_op(
     read_file: &dyn Fn(&Path) -> Option<String>,
 ) -> Result<(), Deny> {
     let sub = w.get(1).map(String::as_str).unwrap_or("");
-    if matches!(sub, "run" | "inject") && !spec.secrets_allow.is_empty() {
+    if matches!(sub, "run" | "inject") && !spec.legacy_open() {
         check_refs(text, &format!("op {sub}"), &spec.secrets_allow)?;
     }
-    check_op_argv(w, &[], None, &spec.secrets_allow, read_file)
+    check_op_argv_open(
+        w,
+        &[],
+        None,
+        &spec.secrets_allow,
+        spec.legacy_open(),
+        read_file,
+    )
 }
 
 fn check_text(
@@ -715,10 +784,7 @@ pub fn load(run_dir: &Path) -> GuardSpec {
 
 pub fn load_with(run_dir: &Path, env_exec: Option<&str>) -> GuardSpec {
     let path = run_dir.join("guard.json");
-    if let Some(spec) = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-    {
+    if let Some(spec) = read_spec(run_dir) {
         return spec;
     }
     let cfg = crate::config::embedded_default().ok();
@@ -740,22 +806,26 @@ pub fn load_with(run_dir: &Path, env_exec: Option<&str>) -> GuardSpec {
         ));
     });
     // An adopted bash run has no guard.json but may hold a secrets_allow file: keep it, so a
-    // relaunch never widens the guard. An empty list stays "any reference" as everywhere else.
-    let secrets_allow = std::fs::read_to_string(run_dir.join("secrets_allow"))
-        .map(|t| {
-            t.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    // relaunch never widens the guard. Without the closed marker (a bash or 0.4.x file) an empty
+    // list keeps its old allow-all meaning; a missing file denies.
+    let (secrets_allow, secrets_closed) =
+        match std::fs::read_to_string(run_dir.join("secrets_allow")) {
+            Ok(t) => parse_allow(&t),
+            Err(_) => (Vec::new(), true),
+        };
     GuardSpec {
         exec,
         secrets_allow,
+        secrets_closed,
         block,
         host: None,
     }
+}
+
+/// Deny a tool call the guard cannot read. Returns the hook's blocking exit code.
+pub fn unreadable(why: &str) -> i32 {
+    eprintln!("fleet-guard: blocked: {why}, so the command is denied");
+    2
 }
 
 /// Entry point for `hook guard --run DIR`: returns the process exit code.
@@ -763,17 +833,20 @@ pub fn hook(run_dir: &Path, stdin: &str) -> i32 {
     // The guard runs before every Bash call, so it doubles as a heartbeat.
     let _ = crate::hooks::touch(run_dir, std::time::SystemTime::now());
     let Ok(v) = serde_json::from_str::<serde_json::Value>(stdin) else {
-        return 0;
+        return unreadable("the hook input is not JSON");
     };
-    if v["tool_name"].as_str() != Some("Bash") {
+    let Some(tool) = v["tool_name"].as_str() else {
+        return unreadable("the hook input names no tool");
+    };
+    if tool != "Bash" {
         return 0;
     }
-    let Some(cmd) = v["tool_input"]["command"]
-        .as_str()
-        .filter(|c| !c.is_empty())
-    else {
-        return 0;
+    let Some(cmd) = v["tool_input"]["command"].as_str() else {
+        return unreadable("the Bash call has no command string");
     };
+    if cmd.is_empty() {
+        return 0;
+    }
     let spec = load(run_dir);
     let result = check(cmd, &spec, &read_lossy);
     // The one-line fallback warning goes after any deny line, which stays first on stderr.

@@ -7,20 +7,11 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::{check_op_argv, io_err, sh_quote};
+use super::{CLOSED_MARKER, check_op_argv_open, io_err, parse_allow, sh_quote};
 use crate::error::Result;
 
 const DENY_PREFIX: &str = "workers may not browse 1Password (";
 const DENY_SUFFIX: &str = "). Use a known op:// reference";
-
-/// Parse `FLEET_SECRETS_ALLOW` file text: one prefix per line, blanks ignored.
-fn parse_allow(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
-}
 
 /// Whether `inject` reads its template from stdin (last in-file absent or empty). Arguments the
 /// parser rejects read nothing: `check_op_argv` denies them.
@@ -65,14 +56,17 @@ pub fn main(argv: Vec<String>) -> i32 {
         eprintln!("fleet: real op not set");
         return 127;
     }
-    let allow = std::env::var("FLEET_SECRETS_ALLOW")
+    // An unset variable or a missing file is an empty list: every reference is denied. Only a
+    // file without the closed marker and without prefixes (a run opened by 0.4.x) allows all.
+    let (allow, closed) = std::env::var("FLEET_SECRETS_ALLOW")
         .ok()
         .filter(|p| !p.is_empty())
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|t| parse_allow(&t))
-        .unwrap_or_default();
+        .unwrap_or((Vec::new(), true));
+    let legacy_open = !closed && allow.is_empty();
     let env: Vec<(String, String)> = std::env::vars().collect();
-    let stdin = if !allow.is_empty() && inject_from_stdin(&argv) {
+    let stdin = if inject_from_stdin(&argv) {
         let mut buf = Vec::new();
         let _ = std::io::stdin().read_to_end(&mut buf);
         Some(buf)
@@ -98,7 +92,14 @@ pub fn main(argv: Vec<String>) -> i32 {
         );
         126
     };
-    if let Err(d) = check_op_argv(&argv, &env, stdin.as_deref(), &allow, &read_file) {
+    if let Err(d) = check_op_argv_open(
+        &argv,
+        &env,
+        stdin.as_deref(),
+        &allow,
+        legacy_open,
+        &read_file,
+    ) {
         let detail = d
             .reason
             .strip_prefix(DENY_PREFIX)
@@ -151,8 +152,13 @@ pub fn install(run_dir: &Path, fleet_bin: &Path) -> Result<PathBuf> {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| io_err(&script, e))?;
     let allow = run_dir.join("secrets_allow");
-    let mut text = spec.secrets_allow.join("\n");
-    if !text.is_empty() {
+    let mut text = String::new();
+    if spec.secrets_closed {
+        text.push_str(CLOSED_MARKER);
+        text.push('\n');
+    }
+    for p in &spec.secrets_allow {
+        text.push_str(p);
         text.push('\n');
     }
     std::fs::write(&allow, text).map_err(|e| io_err(&allow, e))?;

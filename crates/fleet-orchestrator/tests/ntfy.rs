@@ -573,6 +573,10 @@ fn events_run() -> fleet_orchestrator::store::RunRow {
     use fleet_orchestrator::paths::RunKind;
     use fleet_orchestrator::state::RunState;
     fleet_orchestrator::store::RunRow {
+        requires: Vec::new(),
+        approvals: 0,
+        changes_requested: false,
+        pr_rounds: 0,
         id: 1,
         project: "demo".into(),
         ticket: "T-1".into(),
@@ -898,6 +902,7 @@ async fn real_stalled_path_pushes_once() {
     std::fs::create_dir_all(&rd).unwrap();
     let run = store
         .insert_run(NewRun {
+            requires: Vec::new(),
             project: "demo".into(),
             ticket: "T-1".into(),
             kind: RunKind::Work,

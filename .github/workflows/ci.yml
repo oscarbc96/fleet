@@ -70,6 +70,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo nextest run --workspace --locked
+      - run: cargo build --locked --bin fleet
+      - run: bun install --frozen-lockfile
+        working-directory: plugins/fleet-opencode
+      - name: Plugin tests against the real fleet
+        run: bun test
+        working-directory: plugins/fleet-opencode
+        env:
+          FLEET_TEST_BIN: ${{ github.workspace }}/target/debug/fleet
 
   plugin:
     runs-on: ubuntu-latest
@@ -85,3 +93,5 @@ jobs:
         working-directory: plugins/fleet-opencode
       - run: bun test
         working-directory: plugins/fleet-opencode
+        env:
+          FLEET_SKIP_E2E: "1"

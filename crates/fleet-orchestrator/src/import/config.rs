@@ -31,6 +31,7 @@ pub(crate) struct CfgPlan {
     pub project_cfgs: Vec<PlannedCfg>,
     pub global: Option<PlannedCfg>,
     pub skipped: Vec<(String, String)>,
+    pub notes: Vec<String>,
 }
 
 pub(crate) fn plan(home: &Path, config_dir: &Path, marked: &dyn Fn(&str, &str) -> bool) -> CfgPlan {
@@ -69,6 +70,15 @@ pub(crate) fn plan(home: &Path, config_dir: &Path, marked: &dyn Fn(&str, &str) -
                 continue;
             }
         };
+        if !table
+            .get("guards")
+            .and_then(|g| g.as_table())
+            .is_some_and(|g| g.contains_key("secrets_allow"))
+        {
+            out.notes.push(format!(
+                "note: project {stem} had an empty secrets_allow (allow all in the bash fleet); fleet 0.5 denies every op reference until [guards] secrets_allow lists prefixes, e.g. [\"op://\"]"
+            ));
+        }
         let target = config_dir.join("projects").join(format!("{stem}.toml"));
         let exists_differ = target.exists().then(|| differing(&target, &table));
         out.project_cfgs.push(PlannedCfg {

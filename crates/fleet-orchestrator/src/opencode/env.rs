@@ -10,7 +10,7 @@ use crate::store::RunRow;
 
 /// `OPENCODE_CONFIG_CONTENT`: no LSP and no formatter (the fleet plugin is auto-loaded from the
 /// run's config dir, so there is no plugin entry here).
-const CONFIG_CONTENT: &str = r#"{"lsp":false,"formatter":false}"#;
+pub(crate) const CONFIG_CONTENT: &str = r#"{"lsp":false,"formatter":false}"#;
 
 fn is_shim(p: &Path) -> bool {
     p.components().any(|c| c.as_os_str() == "shims") && p.to_string_lossy().contains("mise")

@@ -140,6 +140,49 @@ pub enum PrState {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReviewState {
+    Approved,
+    ChangesRequested,
+    Commented,
+    Dismissed,
+    Pending,
+}
+
+/// A submitted (or pending) review of a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Review {
+    pub id: u64,
+    pub user: String,
+    pub user_is_bot: bool,
+    pub state: ReviewState,
+    pub body: String,
+    pub commit_id: String,
+    pub submitted_at: Option<jiff::Timestamp>,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NoteKind {
+    ReviewComment,
+    IssueComment,
+}
+
+/// A comment on a pull request: inline (review comment) or on the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrNote {
+    pub id: u64,
+    pub kind: NoteKind,
+    pub user: String,
+    pub user_is_bot: bool,
+    pub body: String,
+    pub created_at: jiff::Timestamp,
+    pub url: String,
+    pub commit_id: Option<String>,
+    pub path: Option<String>,
+    pub line: Option<u64>,
+}
+
 #[async_trait]
 pub trait Forge: Send + Sync {
     async fn pr_for_branch(&self, repo: &RepoRef, branch: &str) -> Result<Option<PrInfo>>;
@@ -156,6 +199,26 @@ pub trait Forge: Send + Sync {
     async fn pr_title(&self, repo: &RepoRef, pr: u64) -> Result<String>;
     async fn pr_state(&self, repo: &RepoRef, pr: u64) -> Result<PrState>;
     async fn repo_is_public(&self, repo: &RepoRef) -> Result<bool>;
+    /// All reviews of `pr`, oldest first.
+    async fn reviews(&self, repo: &RepoRef, pr: u64) -> Result<Vec<Review>>;
+    /// Inline review comments created at or after `since`.
+    async fn review_comments(
+        &self,
+        repo: &RepoRef,
+        pr: u64,
+        since: Option<jiff::Timestamp>,
+    ) -> Result<Vec<PrNote>>;
+    /// Conversation comments created at or after `since`.
+    async fn issue_comments(
+        &self,
+        repo: &RepoRef,
+        pr: u64,
+        since: Option<jiff::Timestamp>,
+    ) -> Result<Vec<PrNote>>;
+    /// Login of the token's user (one request per forge).
+    async fn viewer(&self) -> Result<String>;
+    /// Logins of the members of team `team` (slug) of `org`.
+    async fn team_members(&self, org: &str, team: &str) -> Result<Vec<String>>;
 }
 
 /// Pick the final summary of a set of checks. `ignore` applies only to checks that are not

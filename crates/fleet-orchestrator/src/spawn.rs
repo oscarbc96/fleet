@@ -21,7 +21,7 @@ use crate::queue::Spawner;
 use crate::rex::{OpenWindow, ProcState, Terminal};
 use crate::state::{Cause, RunState};
 use crate::store::{
-    LaunchRow, NewLaunch, NewRun, Outcome, RunId, RunParams, RunRow, Store, Verdict,
+    LaunchRow, NewLaunch, NewRun, Outcome, RunGate, RunId, RunParams, RunRow, Store, Verdict,
 };
 use crate::tracker::{LocalTracker, Tracker};
 use crate::{Error, Result};
@@ -239,6 +239,7 @@ pub(crate) fn guard_spec(cfg: &Config, exec: ExecLevel, host: Option<String>) ->
     GuardSpec {
         exec,
         secrets_allow: cfg.guards.secrets_allow.clone(),
+        secrets_closed: true,
         block: cfg
             .guards
             .exec
@@ -258,6 +259,16 @@ pub async fn prepare_run(
     cfg: &Config,
     p: &SpawnParams,
 ) -> Result<RunRow> {
+    Ok(prepare_run_warned(ctx, project, cfg, p).await?.0)
+}
+
+/// `prepare_run` plus the ticket-label warnings, for the caller to show.
+pub async fn prepare_run_warned(
+    ctx: &SpawnCtx,
+    project: &Project,
+    cfg: &Config,
+    p: &SpawnParams,
+) -> Result<(RunRow, Vec<String>)> {
     let ticket = p.ticket.as_str();
     validate_ticket(ticket)?;
     let prev = ctx
@@ -268,16 +279,41 @@ pub async fn prepare_run(
         // --force is not a double start in M1: an open run is never replaced here.
         return Err(err(format!("{ticket} already has an open run")));
     }
+    if let Some(w) = &p.worktree
+        && (w.branch.is_empty() || w.branch.starts_with('-'))
+    {
+        return Err(err(format!("invalid branch name {:?}", w.branch)));
+    }
+
+    // The ticket layer: labels of the tracked ticket tighten the project config; the CLI flags
+    // come last and only tighten from there.
+    let tracked = tracked_ticket(ctx, project, cfg, ticket).await?;
+    let layer = crate::ticket_cfg::parse_labels(
+        ticket,
+        tracked.as_ref().map_or(&[][..], |t| t.labels.as_slice()),
+    )?;
+    let applied = crate::ticket_cfg::apply(cfg, cfg.exec.level, &layer, ticket)?;
+    for w in &applied.warnings {
+        tracing::warn!(ticket, "warning: {w}");
+    }
     let (exec, exec_host) = resolve_exec(
         cfg,
         &project.name,
-        cfg.exec.level,
-        cfg.exec.host.as_deref(),
+        applied.exec,
+        applied.exec_host.as_deref(),
         p.exec.as_deref(),
     )?;
+    let mut gates = applied.gates.clone();
+    if let Some(text) = &p.requires {
+        gates.push(RunGate {
+            source: "cli".into(),
+            requires: crate::ticket_cfg::parse_requires_flag(text)?,
+        });
+    }
     let runtime = p
         .runtime
         .clone()
+        .or_else(|| applied.runtime.clone())
         .unwrap_or_else(|| cfg.defaults.runtime.clone());
     if !cfg.runtimes.contains_key(&runtime) {
         return Err(err(format!("unknown runtime {runtime:?}")));
@@ -285,20 +321,17 @@ pub async fn prepare_run(
     if p.rounds.is_some() && runtime != "opencode" {
         return Err(err("--rounds is for opencode runs".to_string()));
     }
-    if let Some(w) = &p.worktree
-        && (w.branch.is_empty() || w.branch.starts_with('-'))
-    {
-        return Err(err(format!("invalid branch name {:?}", w.branch)));
-    }
     let persona = p
         .persona
         .clone()
+        .or_else(|| applied.persona.clone())
         .unwrap_or_else(|| cfg.defaults.persona.clone());
     // No model asked for: book what is launched, the persona's failover chain start for this
     // runtime, so the first failover moves to the entry after it.
     let model = p
         .model
         .clone()
+        .or_else(|| applied.model.clone())
         .or_else(|| cfg.defaults.model.clone())
         .or_else(|| {
             cfg.failover_chain.get(&persona)?.iter().find_map(|e| {
@@ -307,9 +340,12 @@ pub async fn prepare_run(
                     .map(|(_, m)| m.to_owned())
             })
         });
-    let effort = p.effort.clone().or_else(|| cfg.defaults.effort.clone());
+    let effort = p
+        .effort
+        .clone()
+        .or_else(|| applied.effort.clone())
+        .or_else(|| cfg.defaults.effort.clone());
 
-    let tracked = tracked_ticket(ctx, project, cfg, ticket).await;
     let title = tracked
         .as_ref()
         .map(|t| t.title.clone())
@@ -331,9 +367,12 @@ pub async fn prepare_run(
     let run_dir = ctx
         .paths
         .run_dir(&project.name, ticket, RunKind::Work, attempt);
-    let spec = guard_spec(cfg, exec, exec_host.clone());
+    let mut spec = guard_spec(cfg, exec, exec_host.clone());
+    spec.secrets_allow = applied.guard_allow.clone();
+    spec.block = applied.guard_block.get(&exec).cloned().unwrap_or_default();
     ctx.store.upsert_project(project).await?;
     let new = NewRun {
+        requires: gates,
         project: project.name.clone(),
         ticket: ticket.to_string(),
         kind: RunKind::Work,
@@ -373,7 +412,7 @@ pub async fn prepare_run(
         crate::tracker::outbox::OutboxOp::SetState(crate::tracker::TicketState::InProgress),
     )
     .await;
-    Ok(run)
+    Ok((run, applied.warnings))
 }
 
 /// Longest a spawn waits for the tracker (open plus read).
@@ -387,29 +426,41 @@ fn tracker_timeout() -> Duration {
         .map_or(TRACKER_READ_TIMEOUT, Duration::from_millis)
 }
 
-/// The tracked ticket (title and body) from the project's tracker. When the tracker cannot
-/// be opened or does not answer, the local folder tracker is tried; `None` when neither knows
-/// the ticket. The spawn never fails on a tracker outage.
+/// The tracked ticket (title, body and labels). A project on the local tracker never fails here:
+/// `None` when the folder does not know the ticket. On a remote tracker the labels carry policy,
+/// so a tracker that cannot be opened, errors or does not answer refuses the spawn; only a
+/// ticket the tracker does not know falls back to the local folder.
 async fn tracked_ticket(
     ctx: &SpawnCtx,
     project: &Project,
     cfg: &Config,
     ticket: &str,
-) -> Option<crate::tracker::Ticket> {
+) -> Result<Option<crate::tracker::Ticket>> {
+    let remote = cfg.tracker.backend != crate::config::TrackerBackend::Local;
     if let Some(opener) = ctx.tracker_opener.get() {
         // opening can wait on a 1Password prompt: bound it together with the read
         let read = async {
-            let tracker = opener.open(&cfg.tracker, &project.root).await.ok()?;
-            tracker.get(ticket).await.ok()
+            let tracker = opener.open(&cfg.tracker, &project.root).await?;
+            tracker.get(ticket).await
         };
-        if let Ok(Some(t)) = tokio::time::timeout(tracker_timeout(), read).await {
-            return Some(t);
+        match tokio::time::timeout(tracker_timeout(), read).await {
+            Ok(Ok(t)) => return Ok(Some(t)),
+            Ok(Err(crate::tracker::TrackerError::NotFound(_))) => {}
+            Ok(Err(e)) if remote => return Err(unreadable(&e.to_string())),
+            Err(_) if remote => return Err(unreadable("timed out")),
+            _ => {}
         }
     }
-    LocalTracker::new(project.root.join(&cfg.tracker.dir))
+    Ok(LocalTracker::new(project.root.join(&cfg.tracker.dir))
         .get(ticket)
         .await
-        .ok()
+        .ok())
+}
+
+fn unreadable(why: &str) -> Error {
+    err(format!(
+        "ticket labels unreadable ({why}); retry when the tracker answers"
+    ))
 }
 
 /// Insert the run `queued`, then create its run dir and files; the dir is removed and the run
@@ -969,6 +1020,7 @@ async fn launch_inner(
     unbooked: &[String],
     progress: &mut Progress,
 ) -> Result<()> {
+    crate::ops::close_legacy_guard(Path::new(&run.run_dir), &ctx.paths.fleet_bin)?;
     let id = run.id;
     let cfg = (ctx.cfg_for)(&run.project);
     let session = run

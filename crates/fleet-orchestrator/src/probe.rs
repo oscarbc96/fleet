@@ -286,6 +286,29 @@ impl Probe for MaxWorkersProbe {
 }
 
 /// All probes, `max_workers` first.
+/// The per-run gates of a queued run (ticket labels, then `--requires`), each checked with every
+/// probe. `Err` is `ticket <probe reason>` or `--requires <probe reason>`.
+pub fn check_gates(
+    probes: &[Box<dyn Probe>],
+    s: &SystemSample,
+    gates: &[crate::store::RunGate],
+    now: jiff::ZonedDateTime,
+    live: u32,
+) -> std::result::Result<(), String> {
+    for g in gates {
+        let who = if g.source == "cli" {
+            "--requires"
+        } else {
+            g.source.as_str()
+        };
+        for p in probes {
+            p.check(s, &g.requires, now.clone(), live)
+                .map_err(|r| format!("{who} {r}"))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn all() -> Vec<Box<dyn Probe>> {
     vec![
         Box::new(MaxWorkersProbe),

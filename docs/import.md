@@ -37,7 +37,7 @@ From `projects/<name>.json`: `max_workers`; `defaults.runtime`, `defaults.person
 `defaults.model`; the `tickets` keys `backend`, `team`, `project_key`, `repo`, `base_url`,
 `email_ref`, `token_ref`, `dir`, `prefix`; `auto_start`, `auto_start_max` and `auto_start_every`
 (to `[auto_start]` `enabled`, `max`, `every`, the interval in seconds); `secrets_allow` (a list,
-to `[guards] secrets_allow`; an empty list allows any reference); and `supervise.failover` as the persona's
+to `[guards] secrets_allow`; an empty list, which allowed any reference in bash, denies every reference in fleet 0.5, and the import prints a note for that project); and `supervise.failover` as the persona's
 `failover_chain`. Aliases in a failover entry resolve through `supervise.models`; an unknown
 alias `a` becomes `opencode-go/a`, and a bare `deepseek` becomes `opencode-go/deepseek-v4.1-flash`.
 

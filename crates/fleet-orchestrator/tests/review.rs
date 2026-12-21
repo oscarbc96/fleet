@@ -156,6 +156,7 @@ impl Fx {
 
     async fn work_at(&self, cwd: &Path) -> RunRow {
         let p = SpawnParams {
+            requires: None,
             project_root: self.project.root.display().to_string(),
             ticket: "T-1".into(),
             runtime: None,
@@ -712,5 +713,65 @@ async fn worker_failed_raises_needs_owner() {
             .iter()
             .any(|l| l.starts_with("NEEDS_OWNER T-1 worker_failed: disk full")),
         "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn review_run_keeps_ticket_guard() {
+    let fx = Fx::with(|c| c.guards.secrets_allow = vec!["op://Dev/demo".into()]).await;
+    let work = fx.work().await;
+    // the work run was narrowed by its ticket: ci exec, one secret, one more blocked command
+    let rd = PathBuf::from(&work.run_dir);
+    let mut g: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(rd.join("guard.json")).unwrap()).unwrap();
+    g["secrets_allow"] = serde_json::json!(["op://Dev/demo/token"]);
+    g["exec"] = serde_json::json!("ci");
+    g["block"]
+        .as_array_mut()
+        .unwrap()
+        .push("make deploy".into());
+    fs::write(rd.join("guard.json"), g.to_string()).unwrap();
+    fx.store
+        .update_run_params(
+            work.id,
+            fleet_orchestrator::store::RunParams {
+                exec: Some(ExecLevel::Ci),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    fx.set(&work, WorkerState::Review, None, "ready").await;
+    let rv = fx.review_runs().await;
+    assert_eq!(rv.len(), 1);
+    assert_eq!(rv[0].exec, ExecLevel::Ci, "never wider than the work run");
+    let rg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(PathBuf::from(&rv[0].run_dir).join("guard.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        rg["secrets_allow"],
+        serde_json::json!(["op://Dev/demo/token"])
+    );
+    assert!(
+        rg["block"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b == "make deploy")
+    );
+}
+
+#[tokio::test]
+async fn review_refused_without_work_guard() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fs::remove_file(PathBuf::from(&work.run_dir).join("guard.json")).unwrap();
+    fx.set(&work, WorkerState::Review, None, "ready").await;
+    assert!(fx.review_runs().await.is_empty());
+    let ev = fake_store::events(&fx.store).await;
+    assert!(
+        ev.iter().any(|e| format_line(e).contains("no guard file")),
+        "{ev:?}"
     );
 }

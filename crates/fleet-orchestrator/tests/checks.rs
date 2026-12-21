@@ -11,7 +11,9 @@ use fleet_orchestrator::checks::{self, Checker};
 use fleet_orchestrator::clock::FakeClock;
 use fleet_orchestrator::config::{self, Config, Merge};
 use fleet_orchestrator::events::format_line;
-use fleet_orchestrator::forge::{CheckRun, CheckState, FakeForge, PrInfo, RepoRef, summarize};
+use fleet_orchestrator::forge::{
+    CheckRun, CheckState, FakeForge, PrInfo, RepoRef, Review, summarize,
+};
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::{SetParams, SpawnParams};
@@ -179,6 +181,7 @@ impl Fx {
 
     async fn work(&self) -> RunRow {
         let p = SpawnParams {
+            requires: None,
             project_root: self.project.root.display().to_string(),
             ticket: "T-1".into(),
             runtime: None,
@@ -735,5 +738,226 @@ async fn refused_merge_raises_one_owner_item_and_stops_retrying() {
     let ev = fx.events("NEEDS_OWNER").await;
     assert_eq!(ev.len(), 1, "{ev:?}");
     assert!(ev[0].contains("cannot be merged"), "{ev:?}");
+    assert_eq!(fx.run(work.id).await.state, RunState::Review);
+}
+
+fn side_repo() -> RepoRef {
+    RepoRef::from_remote("git@github.com:demo/side.git").unwrap()
+}
+
+fn review_of(id: u64, user: &str, state: fleet_orchestrator::forge::ReviewState) -> Review {
+    Review {
+        id,
+        user: user.into(),
+        user_is_bot: false,
+        state,
+        body: String::new(),
+        commit_id: "abc".into(),
+        submitted_at: Some(jiff::Timestamp::from_second(1_577_836_800 + id as i64).unwrap()),
+        url: String::new(),
+    }
+}
+
+/// A passed review, green CI, `merge = on_green` and `approvals` needed.
+async fn ready_for_merge(approvals: u32) -> (Fx, RunRow) {
+    let fx = Fx::with("git@github.com:demo/side.git", |c| {
+        c.merge = Merge::OnGreen;
+        c.pr.approvals = approvals;
+    })
+    .await;
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review).await;
+    fx.passed(&work).await;
+    fx.pr(&fx.head());
+    fx.forge.set_viewer("fleet-bot");
+    fx.forge
+        .set_checks(vec![cr(1, "build", "completed", Some("success"))]);
+    (fx, work)
+}
+
+#[tokio::test]
+async fn on_green_waits_for_approval() {
+    use fleet_orchestrator::forge::ReviewState::*;
+    let (fx, work) = ready_for_merge(1).await;
+    assert_eq!(fx.tick().await.merged, 0);
+    assert_eq!(fx.forge.count("merge"), 0);
+    assert_eq!(fx.run(work.id).await.approvals, 0);
+    fx.forge
+        .set_reviews(&side_repo(), 7, vec![review_of(1, "alice", Approved)]);
+    assert_eq!(fx.tick().await.merged, 1);
+    assert_eq!(fx.run(work.id).await.state, RunState::Closed);
+}
+
+#[tokio::test]
+async fn latest_review_per_user_wins() {
+    use fleet_orchestrator::forge::ReviewState::*;
+    let (fx, _) = ready_for_merge(1).await;
+    fx.forge.set_reviews(
+        &side_repo(),
+        7,
+        vec![
+            review_of(1, "alice", Approved),
+            review_of(2, "alice", ChangesRequested),
+        ],
+    );
+    assert_eq!(fx.tick().await.merged, 0);
+    fx.forge.set_reviews(
+        &side_repo(),
+        7,
+        vec![
+            review_of(1, "alice", Approved),
+            review_of(2, "alice", ChangesRequested),
+            review_of(3, "alice", Approved),
+        ],
+    );
+    assert_eq!(fx.tick().await.merged, 1);
+}
+
+#[tokio::test]
+async fn comment_after_approval_keeps_it() {
+    use fleet_orchestrator::forge::ReviewState::*;
+    let (fx, _) = ready_for_merge(1).await;
+    fx.forge.set_reviews(
+        &side_repo(),
+        7,
+        vec![
+            review_of(1, "alice", Approved),
+            review_of(2, "alice", Commented),
+        ],
+    );
+    assert_eq!(fx.tick().await.merged, 1);
+}
+
+#[tokio::test]
+async fn dismissed_approval_blocks() {
+    use fleet_orchestrator::forge::ReviewState::*;
+    let (fx, _) = ready_for_merge(1).await;
+    fx.forge.set_reviews(
+        &side_repo(),
+        7,
+        vec![
+            review_of(1, "alice", Approved),
+            review_of(2, "alice", Dismissed),
+        ],
+    );
+    assert_eq!(fx.tick().await.merged, 0);
+    assert_eq!(fx.forge.count("merge"), 0);
+}
+
+#[tokio::test]
+async fn fresh_change_request_blocks_same_tick() {
+    use fleet_orchestrator::forge::ReviewState::*;
+    let (fx, work) = ready_for_merge(0).await;
+    fx.forge
+        .set_reviews(&side_repo(), 7, vec![review_of(1, "bob", ChangesRequested)]);
+    assert_eq!(fx.tick().await.merged, 0);
+    assert_eq!(fx.forge.count("merge"), 0);
+    assert!(fx.run(work.id).await.changes_requested);
+}
+
+#[tokio::test]
+async fn merge_skipped_when_reviews_unreadable() {
+    let (fx, work) = ready_for_merge(0).await;
+    fx.forge.fail_reviews(
+        &side_repo(),
+        7,
+        fleet_orchestrator::Error::Other("boom".into()),
+    );
+    assert_eq!(fx.tick().await.merged, 0);
+    assert_eq!(fx.forge.count("merge"), 0);
+    assert!(fx.events("NEEDS_OWNER").await.is_empty());
+    // a rate limit is quiet too
+    fx.forge.fail_reviews(
+        &side_repo(),
+        7,
+        fleet_orchestrator::Error::RateLimited { until: 1 },
+    );
+    assert_eq!(fx.tick().await.merged, 0);
+    assert!(fx.events("NEEDS_OWNER").await.is_empty());
+    fx.forge.clear_fail_reviews(&side_repo(), 7);
+    assert_eq!(fx.tick().await.merged, 1);
+    assert_eq!(fx.run(work.id).await.state, RunState::Closed);
+}
+
+#[tokio::test]
+async fn approvals_zero_keeps_m4_behaviour() {
+    let (fx, _) = ready_for_merge(0).await;
+    assert_eq!(fx.tick().await.merged, 1);
+}
+
+#[tokio::test]
+async fn merge_skipped_when_comments_unreadable() {
+    let (fx, work) = ready_for_merge(0).await;
+    fx.forge
+        .fail_notes(Some(fleet_orchestrator::Error::Other("bad page".into())));
+    for _ in 0..5 {
+        assert_eq!(fx.tick().await.merged, 0);
+    }
+    assert_eq!(fx.forge.count("merge"), 0);
+    // one owner alert after three failed polls, never more
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    // a rate limit skips the merge too, quietly
+    fx.forge
+        .fail_notes(Some(fleet_orchestrator::Error::RateLimited { until: 1 }));
+    assert_eq!(fx.tick().await.merged, 0);
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    fx.forge.fail_notes(None);
+    assert_eq!(fx.tick().await.merged, 1);
+    assert_eq!(fx.run(work.id).await.state, RunState::Closed);
+}
+
+#[tokio::test]
+async fn no_merge_after_fix_cap_with_new_trusted_comment() {
+    let fx = Fx::with("git@github.com:demo/side.git", |c| {
+        c.merge = Merge::OnGreen;
+        c.pr.trusted = vec!["alice".into()];
+        c.pr.fix_max = 0;
+    })
+    .await;
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review).await;
+    fx.passed(&work).await;
+    fx.pr(&fx.head());
+    fx.forge.set_viewer("fleet-bot");
+    fx.forge
+        .set_checks(vec![cr(1, "build", "completed", Some("success"))]);
+    fx.forge.push_note(
+        &side_repo(),
+        7,
+        fleet_orchestrator::forge::PrNote {
+            id: 1,
+            kind: fleet_orchestrator::forge::NoteKind::IssueComment,
+            user: "alice".into(),
+            user_is_bot: false,
+            body: "please fix".into(),
+            created_at: jiff::Timestamp::from_second(1_577_836_810).unwrap(),
+            url: "https://github.com/demo/side/pull/7#c1".into(),
+            commit_id: None,
+            path: None,
+            line: None,
+        },
+    );
+    for _ in 0..3 {
+        assert_eq!(fx.tick().await.merged, 0);
+    }
+    assert_eq!(fx.forge.count("merge"), 0);
+    // the held comment is pending and has a pr_comment item pointing at it
+    let held = fx
+        .store
+        .pr_comments(work.id, Some("pending"))
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    let items: Vec<_> = fx
+        .store
+        .list_review_items(Default::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.reason == "pr_comment")
+        .collect();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].url, "https://github.com/demo/side/pull/7#c1");
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
     assert_eq!(fx.run(work.id).await.state, RunState::Review);
 }

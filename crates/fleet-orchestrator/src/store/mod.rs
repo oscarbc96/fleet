@@ -91,6 +91,34 @@ pub struct NewRun {
     pub rounds: Option<u32>,
     /// opencode session to continue.
     pub oc_session: Option<String>,
+    /// Per-ticket and CLI `requires` gates, in layer order.
+    pub requires: Vec<RunGate>,
+}
+
+/// One `requires` gate of a run and where it came from (`ticket` or `cli`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunGate {
+    pub source: String,
+    pub requires: crate::config::Requires,
+}
+
+/// One PR comment, review or inline comment the PR loop has seen for a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrComment {
+    pub run_id: RunId,
+    /// `review:<id>`, `rc:<id>` or `ic:<id>`.
+    pub comment_id: String,
+    pub kind: String,
+    pub author: String,
+    /// `trusted`, `other`, `bot` or `self`.
+    pub author_class: String,
+    /// `pending`, `followed`, `dismissed`, `ignored` or `discuss`.
+    pub state: String,
+    pub body: String,
+    pub url: Option<String>,
+    pub sha: Option<String>,
+    pub created_at: i64,
+    pub handled_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -139,6 +167,12 @@ pub struct RunRow {
     pub fail_kind: Option<String>,
     pub rounds: Option<u32>,
     pub oc_session: Option<String>,
+    pub requires: Vec<RunGate>,
+    /// Approving reviewers on the PR (latest review per user).
+    pub approvals: u32,
+    pub changes_requested: bool,
+    /// PR fix rounds started for review comments.
+    pub pr_rounds: u32,
 }
 
 macro_rules! str_enum {
@@ -647,6 +681,31 @@ pub trait Store: Send + Sync {
     async fn import_mark(&self, source: &str, key: &str, target: &str, at: i64) -> Result<bool>;
     /// The target recorded by [`Store::import_mark`], `None` when never imported.
     async fn import_seen(&self, source: &str, key: &str) -> Result<Option<String>>;
+    /// Record a PR comment unless `(run_id, comment_id)` exists; true when it is new.
+    async fn pr_comment_insert(&self, c: &PrComment) -> Result<bool>;
+    /// Set the state of a PR comment and stamp `handled_at`.
+    /// Replace the stored text of a comment (edited on the host before it was handled).
+    async fn pr_comment_body(&self, run: RunId, comment_id: &str, body: &str) -> Result<()>;
+    async fn pr_comment_set(
+        &self,
+        run: RunId,
+        comment_id: &str,
+        state: &str,
+        at: i64,
+    ) -> Result<()>;
+    /// Comments of a run by `created_at, comment_id`; `state` filters when given.
+    async fn pr_comments(&self, run: RunId, state: Option<&str>) -> Result<Vec<PrComment>>;
+    /// Newest `created_at` over the `rc:` and `ic:` rows of a run (the poll `since`).
+    async fn pr_comment_since(&self, run: RunId) -> Result<Option<i64>>;
+    /// Store the review tally of the PR.
+    async fn set_pr_review(
+        &self,
+        run: RunId,
+        approvals: u32,
+        changes_requested: bool,
+    ) -> Result<()>;
+    /// Count one more PR fix round; returns the new count.
+    async fn bump_pr_round(&self, run: RunId) -> Result<u32>;
     /// Log a janitor action; returns its id (the `id` field of `a` is ignored).
     async fn insert_janitor_action(&self, a: JanitorAction) -> Result<i64>;
     /// Newest first.

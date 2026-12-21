@@ -8,6 +8,8 @@ Write your findings to the `report.md` in your run dir (Result, the checks you r
 
 Use `pass` only when every acceptance check holds. Use `fail` with a one line summary of what is wrong; the manager reads that line.
 
+If you post a PR comment, end it with `<!-- fleet -->` so fleet knows it is its own.
+
 ## The work brief
 
 {brief}

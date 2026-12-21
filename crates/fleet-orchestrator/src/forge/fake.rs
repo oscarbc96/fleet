@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use super::{CheckRun, Forge, PrInfo, PrState, RepoRef};
+use super::{CheckRun, Forge, NoteKind, PrInfo, PrNote, PrState, RepoRef, Review};
 use crate::{Error, Result};
 
 #[derive(Default)]
@@ -21,6 +21,14 @@ struct Inner {
     public: bool,
     refuse_merge: Option<String>,
     calls: Vec<String>,
+    reviews: HashMap<(String, u64), Vec<Review>>,
+    notes: HashMap<(String, u64), Vec<PrNote>>,
+    review_errors: HashMap<(String, u64), Error>,
+    viewer: String,
+    viewer_read: bool,
+    fail_notes: Option<Error>,
+    fail_viewer: Option<String>,
+    teams: HashMap<(String, String), Vec<String>>,
 }
 
 #[derive(Default)]
@@ -83,6 +91,92 @@ impl FakeForge {
     /// Every call errors (network, 5xx, rate limit).
     pub fn set_failing(&self, fail: bool) {
         self.with(|i| i.fail = fail);
+    }
+
+    pub fn set_reviews(&self, repo: &RepoRef, pr: u64, reviews: Vec<Review>) {
+        self.with(|i| {
+            i.reviews.insert((repo.to_string(), pr), reviews);
+        });
+    }
+
+    /// Add a comment; `note.kind` says whether it is inline or on the conversation.
+    pub fn push_note(&self, repo: &RepoRef, pr: u64, note: PrNote) {
+        self.with(|i| {
+            i.notes
+                .entry((repo.to_string(), pr))
+                .or_default()
+                .push(note)
+        });
+    }
+
+    pub fn set_viewer(&self, login: &str) {
+        self.with(|i| {
+            i.viewer = login.into();
+            i.viewer_read = false;
+        });
+    }
+
+    /// `viewer` fails with `err` (`None` clears it).
+    pub fn fail_viewer(&self, err: Option<Error>) {
+        self.with(|i| i.fail_viewer = err.map(|e| e.to_string()));
+    }
+
+    /// Replace the comments of a PR (an edit on the host).
+    pub fn set_notes(&self, repo: &RepoRef, pr: u64, notes: Vec<PrNote>) {
+        self.with(|i| {
+            i.notes.insert((repo.to_string(), pr), notes);
+        });
+    }
+
+    pub fn set_team(&self, org: &str, team: &str, members: Vec<String>) {
+        self.with(|i| {
+            i.teams.insert((org.into(), team.into()), members);
+        });
+    }
+
+    /// `reviews` of this PR fails with `err` until set again.
+    pub fn fail_reviews(&self, repo: &RepoRef, pr: u64, err: Error) {
+        self.with(|i| {
+            i.review_errors.insert((repo.to_string(), pr), err);
+        });
+    }
+
+    /// Both comment lists fail with `err` (`None` clears it).
+    pub fn fail_notes(&self, err: Option<Error>) {
+        self.with(|i| i.fail_notes = err);
+    }
+
+    fn notes_error(&self) -> Result<()> {
+        self.with(|i| match &i.fail_notes {
+            Some(Error::RateLimited { until }) => Err(Error::RateLimited { until: *until }),
+            Some(e) => Err(Error::Other(e.to_string())),
+            None => Ok(()),
+        })
+    }
+
+    /// `reviews` of this PR works again.
+    pub fn clear_fail_reviews(&self, repo: &RepoRef, pr: u64) {
+        self.with(|i| {
+            i.review_errors.remove(&(repo.to_string(), pr));
+        });
+    }
+
+    fn notes_of(
+        &self,
+        repo: &RepoRef,
+        pr: u64,
+        kind: NoteKind,
+        since: Option<jiff::Timestamp>,
+    ) -> Vec<PrNote> {
+        self.with(|i| {
+            i.notes
+                .get(&(repo.to_string(), pr))
+                .into_iter()
+                .flatten()
+                .filter(|n| n.kind == kind && since.is_none_or(|s| n.created_at >= s))
+                .cloned()
+                .collect()
+        })
     }
 
     /// `"<method> <args>"` lines in call order.
@@ -168,5 +262,66 @@ impl Forge for FakeForge {
     async fn repo_is_public(&self, repo: &RepoRef) -> Result<bool> {
         self.record(format!("repo_is_public {repo}"))?;
         Ok(self.with(|i| i.public))
+    }
+
+    async fn reviews(&self, repo: &RepoRef, pr: u64) -> Result<Vec<Review>> {
+        self.record(format!("reviews {repo} {pr}"))?;
+        self.with(|i| match i.review_errors.get(&(repo.to_string(), pr)) {
+            Some(Error::Unauthorized(m)) => Err(Error::Unauthorized(m.clone())),
+            Some(Error::RateLimited { until }) => Err(Error::RateLimited { until: *until }),
+            Some(e) => Err(Error::Other(e.to_string())),
+            None => Ok(i
+                .reviews
+                .get(&(repo.to_string(), pr))
+                .cloned()
+                .unwrap_or_default()),
+        })
+    }
+
+    async fn review_comments(
+        &self,
+        repo: &RepoRef,
+        pr: u64,
+        since: Option<jiff::Timestamp>,
+    ) -> Result<Vec<PrNote>> {
+        self.record(format!("review_comments {repo} {pr}"))?;
+        self.notes_error()?;
+        Ok(self.notes_of(repo, pr, NoteKind::ReviewComment, since))
+    }
+
+    async fn issue_comments(
+        &self,
+        repo: &RepoRef,
+        pr: u64,
+        since: Option<jiff::Timestamp>,
+    ) -> Result<Vec<PrNote>> {
+        self.record(format!("issue_comments {repo} {pr}"))?;
+        self.notes_error()?;
+        Ok(self.notes_of(repo, pr, NoteKind::IssueComment, since))
+    }
+
+    async fn viewer(&self) -> Result<String> {
+        // like the real forge: one request, then cached
+        if self.with(|i| i.viewer_read) {
+            return Ok(self.with(|i| i.viewer.clone()));
+        }
+        self.record("viewer".into())?;
+        if let Some(why) = self.with(|i| i.fail_viewer.clone()) {
+            return Err(Error::Other(why));
+        }
+        Ok(self.with(|i| {
+            i.viewer_read = true;
+            i.viewer.clone()
+        }))
+    }
+
+    async fn team_members(&self, org: &str, team: &str) -> Result<Vec<String>> {
+        self.record(format!("team_members {org} {team}"))?;
+        Ok(self.with(|i| {
+            i.teams
+                .get(&(org.to_string(), team.to_string()))
+                .cloned()
+                .unwrap_or_default()
+        }))
     }
 }

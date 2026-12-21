@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use ::turso::{Builder, Connection, Value};
 
@@ -31,7 +32,11 @@ pub fn seed_db_path(paths: &Paths) -> PathBuf {
 
 /// `<kit>/seed/opencode/opencode.db`: made by running `oc_bin` once on an empty data dir when
 /// missing, then its credential tables are replaced from `<opencode_home>/opencode.db`.
-pub async fn rebuild_seed(paths: &Paths, oc_bin: &Path) -> Result<PathBuf> {
+///
+/// The child runs with a cleared environment: only `PATH`, an isolated `HOME` and XDG dirs
+/// inside the seed dir, and a plugin-free `OPENCODE_CONFIG_CONTENT`. It is killed after
+/// `timeout`.
+pub async fn rebuild_seed(paths: &Paths, oc_bin: &Path, timeout: Duration) -> Result<PathBuf> {
     let seed = paths.oc_kit_dir.join("seed");
     let db = seed_db_path(paths);
     std::fs::create_dir_all(&seed).map_err(io(&seed))?;
@@ -39,28 +44,71 @@ pub async fn rebuild_seed(paths: &Paths, oc_bin: &Path) -> Result<PathBuf> {
     if !nonempty(&db) {
         let cwd = std::env::temp_dir().join(format!("fleet-ocseed-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&cwd).map_err(io(&cwd))?;
-        let out = tokio::process::Command::new(oc_bin)
-            .args(["run", "--standalone", "-m", "fleet/none", "x"])
+        // built in a scratch dir inside the seed dir and moved into place only on success, so a
+        // timeout or a failed build leaves the seed dir as it was
+        let build = seed.join(format!(".build-{}", uuid::Uuid::new_v4()));
+        let home = build.join("home");
+        let dirs = [
+            ("XDG_CONFIG_HOME", build.join("config")),
+            ("XDG_STATE_HOME", build.join("state")),
+            ("XDG_CACHE_HOME", build.join("cache")),
+        ];
+        let cleanup = |e: Error| {
+            let _ = std::fs::remove_dir_all(&cwd);
+            let _ = std::fs::remove_dir_all(&build);
+            e
+        };
+        std::fs::create_dir_all(&home).map_err(|e| cleanup(io(&home)(e)))?;
+        for (_, d) in &dirs {
+            std::fs::create_dir_all(d).map_err(|e| cleanup(io(d)(e)))?;
+        }
+        let mut cmd = tokio::process::Command::new(oc_bin);
+        cmd.args(["run", "--standalone", "-m", "fleet/none", "x"])
             .current_dir(&cwd)
-            .env("XDG_DATA_HOME", &seed)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &build)
+            .env("OPENCODE_CONFIG_CONTENT", super::env::CONFIG_CONTENT)
             .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
             .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .await;
-        let _ = std::fs::remove_dir_all(&cwd);
+            .kill_on_drop(true);
+        for (k, d) in &dirs {
+            cmd.env(k, d);
+        }
+        let out = match cmd.spawn() {
+            Ok(mut child) => match tokio::time::timeout(timeout, child.wait()).await {
+                Ok(r) => r.map(|_| ()),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    return Err(cleanup(Error::Other(format!(
+                        "opencode seed timed out after {timeout:?}"
+                    ))));
+                }
+            },
+            Err(e) => Err(e),
+        };
         // the run itself fails (no such model); only the db it migrated matters
         if let Err(e) = out {
-            return Err(Error::Other(format!(
+            return Err(cleanup(Error::Other(format!(
                 "cannot run {}: {e}",
                 oc_bin.display()
+            ))));
+        }
+        if !nonempty(&build.join("opencode/opencode.db")) {
+            return Err(cleanup(Error::Other(
+                "could not build the opencode seed db".into(),
             )));
         }
-        if !nonempty(&db) {
-            return Err(Error::Other("could not build the opencode seed db".into()));
-        }
+        let dest = seed.join("opencode");
+        let _ = std::fs::remove_dir_all(&dest);
+        let moved = std::fs::rename(build.join("opencode"), &dest).map_err(io(&dest));
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&build);
+        moved?;
     }
     let main = paths.opencode_home.join("opencode.db");
     if nonempty(&main) {

@@ -7,7 +7,7 @@ use crate::state::{RunState, WorkerState};
 use crate::store::{Uuid, Verdict};
 
 /// (major, minor). A major mismatch is refused by `hello`.
-pub const PROTOCOL_VERSION: (u32, u32) = (1, 3);
+pub const PROTOCOL_VERSION: (u32, u32) = (1, 4);
 
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
@@ -142,6 +142,55 @@ pub struct SpawnParams {
     /// opencode prompt rounds (opencode runs only).
     #[serde(default)]
     pub rounds: Option<u32>,
+    /// Raw `--requires` text of the CLI.
+    #[serde(default)]
+    pub requires: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigExplainParams {
+    pub project_root: String,
+    #[serde(default)]
+    pub ticket: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrRunParams {
+    /// Ticket of the run; empty lists every open run with a PR.
+    pub run: String,
+    /// Project name; `None` matches any project.
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrCommentParams {
+    pub run: String,
+    pub comment_id: String,
+    /// Project name; `None` matches any project.
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrView {
+    pub run: i64,
+    #[serde(default)]
+    pub ticket: String,
+    pub pr: Option<u64>,
+    pub checks: Option<String>,
+    pub approvals: u32,
+    pub approvals_needed: u32,
+    pub changes_requested: bool,
+    /// Reviewers whose change request holds the merge with no fix round or owner item.
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    pub pr_rounds: u32,
+    #[serde(default)]
+    pub fix_max: u32,
+    pub comments: Vec<crate::store::PrComment>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

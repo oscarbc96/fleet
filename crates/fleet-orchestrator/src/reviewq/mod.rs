@@ -40,6 +40,8 @@ pub enum Reason {
     FailoverRelaunch,
     ManagerCrashLoop,
     OpencodePlugin,
+    PrComment,
+    PrFixCap,
 }
 
 impl Reason {
@@ -60,6 +62,8 @@ impl Reason {
             Self::FailoverRelaunch => "failover_relaunch",
             Self::ManagerCrashLoop => "manager_crash_loop",
             Self::OpencodePlugin => "opencode_plugin",
+            Self::PrComment => "pr_comment",
+            Self::PrFixCap => "pr_fix_cap",
         }
     }
 }
@@ -79,6 +83,8 @@ const ALL: &[Reason] = &[
     Reason::FailoverRelaunch,
     Reason::ManagerCrashLoop,
     Reason::OpencodePlugin,
+    Reason::PrComment,
+    Reason::PrFixCap,
 ];
 
 impl Reason {
@@ -125,6 +131,7 @@ pub const DECISION_REASONS: &[&str] = &[
     Reason::HolderStalled.as_str(),
     Reason::FailoverRelaunch.as_str(),
     Reason::ManagerCrashLoop.as_str(),
+    Reason::PrFixCap.as_str(),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,6 +295,10 @@ pub async fn changed(hub: &Hub, project: &str) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetOp {
     Done(String),
+    /// Store only: the owner said yes (the daemon acts on `pr_comment` items first).
+    Yes,
+    /// Store only: the owner said no.
+    No,
     Changes(String),
     Seen,
     SeenAll,
@@ -319,6 +330,11 @@ pub async fn set(hub: &Hub, r: Option<&ItemRef>, op: SetOp) -> Result<Vec<Review
             SetOp::Done(n) => ReviewUpdate {
                 state: Some(ReviewState::Reviewed),
                 review_note: Some(n.clone()),
+                ..Default::default()
+            },
+            SetOp::Yes | SetOp::No => ReviewUpdate {
+                state: Some(ReviewState::Reviewed),
+                review_note: Some(if op == SetOp::Yes { "yes" } else { "no" }.to_owned()),
                 ..Default::default()
             },
             SetOp::Changes(n) => ReviewUpdate {
@@ -599,6 +615,8 @@ mod reason_tests {
             Reason::FailoverRelaunch => 11,
             Reason::ManagerCrashLoop => 12,
             Reason::OpencodePlugin => 13,
+            Reason::PrComment => 14,
+            Reason::PrFixCap => 15,
         }
     }
 
@@ -606,7 +624,7 @@ mod reason_tests {
     fn all_covers_every_variant_and_round_trips() {
         let mut seen: Vec<usize> = ALL.iter().map(|r| index(*r)).collect();
         seen.sort_unstable();
-        assert_eq!(seen, (0..14).collect::<Vec<_>>(), "ALL misses a variant");
+        assert_eq!(seen, (0..16).collect::<Vec<_>>(), "ALL misses a variant");
         for r in ALL {
             assert_eq!(Reason::parse(r.as_str()), Some(*r));
             assert_eq!(Reason::parse(&r.as_str().replace('_', "-")), Some(*r));

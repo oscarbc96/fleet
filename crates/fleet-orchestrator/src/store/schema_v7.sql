@@ -1,0 +1,10 @@
+ALTER TABLE runs ADD COLUMN requires TEXT;
+ALTER TABLE runs ADD COLUMN approvals INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN changes_requested INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN pr_rounds INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE pr_comments (
+  run_id INTEGER NOT NULL, comment_id TEXT NOT NULL,
+  kind TEXT NOT NULL, author TEXT NOT NULL, author_class TEXT NOT NULL,
+  state TEXT NOT NULL,
+  body TEXT NOT NULL, url TEXT, sha TEXT, created_at INTEGER NOT NULL, handled_at INTEGER,
+  PRIMARY KEY (run_id, comment_id))

@@ -6,7 +6,7 @@ Add this to the global mise config, `~/.config/mise/config.toml`. It must be the
 
 ```toml
 [tools]
-"github:oscarbc96/fleet" = { version = "0.4.0", postinstall = "ln -sf fleet \"$MISE_TOOL_INSTALL_PATH/fleet-next\"; mise reshim; fleet daemon restart || true" }
+"github:oscarbc96/fleet" = { version = "0.5.0", postinstall = "ln -sf fleet \"$MISE_TOOL_INSTALL_PATH/fleet-next\"; mise reshim; fleet daemon restart || true" }
 
 [bootstrap.services.fleetd]
 scope = "user"

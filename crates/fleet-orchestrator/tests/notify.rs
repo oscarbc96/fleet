@@ -23,6 +23,10 @@ fn hub(store: &Arc<MemStore>) -> Arc<Hub> {
 
 fn run() -> RunRow {
     RunRow {
+        requires: Vec::new(),
+        approvals: 0,
+        changes_requested: false,
+        pr_rounds: 0,
         id: 1,
         project: "demo".into(),
         ticket: "T-1".into(),

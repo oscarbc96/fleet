@@ -108,6 +108,7 @@ impl Fx {
 
     fn params(&self, ticket: &str) -> SpawnParams {
         SpawnParams {
+            requires: None,
             project_root: self.project.root.display().to_string(),
             ticket: ticket.into(),
             runtime: None,
@@ -1005,6 +1006,7 @@ async fn corrupt_review_run(fx: &Fx) {
     use fleet_orchestrator::store::NewRun;
     fx.store
         .insert_run(NewRun {
+            requires: Vec::new(),
             project: "demo".into(),
             ticket: "T-1".into(),
             kind: RunKind::Review,

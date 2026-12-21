@@ -97,14 +97,30 @@ them by runtime, persona and model.
 
 ### Guard shim
 
-The plugin runs the same guard as the Claude hook before each shell command: it blocks local
-builds and tests for workers below the `local` exec level, and 1Password browsing. A denied
-command returns the reason to the model as the tool error.
+The plugin runs the same guard as the Claude hook before every shell command, also one that calls
+`op` by absolute path: it blocks local builds and tests for workers below the `local` exec level,
+and 1Password browsing. A denied command returns the reason to the model as the tool error. The
+guard fails closed: a missing `FLEET_BIN`, a missing or failing guard binary or a timeout blocks
+the command.
+
+The Claude hook fails closed too: input it cannot read, a Bash call with no command string, or a
+guard binary that is missing or crashes denies the command with exit 2. The one gap is a timeout:
+when Claude's own hook timeout kills the guard, Claude runs the command, and a hook cannot change
+that.
+
+`fleet` writes the Claude hook at spawn. A relaunch rewrites it only with `--exec`, or when it
+closes the empty `secrets_allow` of a run opened by 0.4. Every other run opened before this
+version, one with a non-empty `secrets_allow` included, keeps its old hook, which lets the command
+run when the guard is missing or crashes, also after a plain relaunch. Close such a run and spawn
+it again to get the new hook.
 
 For `op` there is also a PATH shim. `<run dir>/guardbin/op` is a two-line `sh` script that runs
 `$FLEET_BIN op-shim`; `guardbin` is first on the worker's `PATH`. The shim applies the `op`
 rules and then hands over to the real `op` (`FLEET_REAL_OP`). It allows `op://` references that
 start with a prefix listed in `<run dir>/secrets_allow` (from the project's `secrets_allow`).
+An empty or missing list denies every reference; `secrets_allow = ["op://"]` allows all. A
+relaunch keeps the run's list. A run opened by 0.4.x with an empty list still allows all until
+it is relaunched, and from then on denies.
 Browsing subcommands such as `op item`, `vault`, `document` and `account` are refused. The guard is best effort, not a
 sandbox. `fleet close` removes `guardbin/`.
 

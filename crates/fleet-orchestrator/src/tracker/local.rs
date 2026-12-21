@@ -208,6 +208,7 @@ fn parse(id: &str, path: &Path, text: &str, strict: bool) -> R<Ticket> {
         return Ok(t);
     };
     t.body = body.strip_prefix('\n').unwrap_or(body).to_string();
+    let mut fleet_labels = Vec::new();
     for l in fm {
         let Some((k, v)) = l.split_once(':') else {
             continue;
@@ -226,9 +227,14 @@ fn parse(id: &str, path: &Path, text: &str, strict: bool) -> R<Ticket> {
                 }
             }
             "labels" => t.labels = parse_labels(v),
+            k if k.starts_with("fleet.") && k.len() > 6 => {
+                let v = v.trim_matches(['"', '\'']);
+                fleet_labels.push(format!("fleet:{}={v}", &k[6..]));
+            }
             _ => {}
         }
     }
+    t.labels.extend(fleet_labels);
     Ok(t)
 }
 

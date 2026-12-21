@@ -13,6 +13,22 @@ mise bootstrap services apply
 
 The release holds one archive per macOS target with both `fleet` and `fleetd`.
 
+## Configuration
+
+Layers, lowest first: built-in, global (`<config dir>/config.toml`), project (`.fleet.toml` in the repo, else the personal `<config dir>/projects/<name>.toml`), the ticket's `fleet:` labels, command line flags. So a flag beats a label for `runtime`, `persona`, `model` and `effort`. Labels and flags can only tighten `exec`, and labels can only tighten secrets (see [docs/trackers.md](docs/trackers.md)). To see which layer sets a key:
+
+```sh
+fleet config show --ticket T-1 --explain exec
+```
+
+`fleet spawn T-3 --requires 'cpu<60,mem>=8G,ac'` holds a run until the host meets the requirements; `fleet ls` shows what it waits for. The grammar is a comma list of `cpu<N`, `mem>=NG`, `disk>=NG`, `swap<NG`, `window=HH:MM-HH:MM`, `pressure<=normal|warn|critical`, `thermal<=nominal|fair|serious|critical`, `ac` and `network`.
+
+`[pr]` sets who may steer a run from a pull request and how many approvals a merge needs: `approvals`, `trusted`, `others`, `fix_max` and `[pr.bots]`. See [docs/pr-loop.md](docs/pr-loop.md).
+
+### Upgrading to 0.5.0
+
+An empty `secrets_allow` now denies every `op://` reference for new spawns and relaunches. Runs open at upgrade keep the guard they started with until they are relaunched. A relaunch closes an empty list; a run with a non-empty one keeps its old hook even then, unless you relaunch it with `--exec`, or close it and spawn it again. Run `fleet doctor`: it lists each project with an empty list. Give each one its prefixes, or set `secrets_allow = ["op://"]` under `[guards]` to allow all. To downgrade, stop `fleetd` and restore `fleet.db.v6.bak` over `fleet.db`.
+
 ## Liveness and failover
 
 fleetd watches each running worker through Claude hooks. A worker quiet for longer than `liveness.stale_after` is flagged as stalled and you get one `NEEDS_OWNER` notification; a dead worker is relaunched on its own, up to a cap per hour. When a runtime reports a billing, auth or server error, the run moves to the next entry of `failover_chain` for its persona. A spawn without `--model` is booked, and launched with `--model`, as the first `failover_chain` entry of the same runtime for its persona (not `chain[0]` when that one is another runtime); with no such entry it runs on the runtime's own default. A runtime that does not load the Claude hooks (`hooks = false` under `[runtimes.<name>]`) is never flagged as stalled, because it sends no beats. A worker that dies while rate limited waits out `limited_until` before it is requeued.

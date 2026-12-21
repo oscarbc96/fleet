@@ -487,14 +487,29 @@ impl Model {
                     "CI_RED" => Some("red"),
                     "CI_GREEN" => Some("green"),
                     "MERGED" => Some("merged"),
+                    "PR_CHANGES" => Some("changes"),
                     _ => None,
                 };
+                // PR_APPROVED carries `approvals n/m ...`: show it as the CHECKS text
+                let approvals = (ev.kind == "PR_APPROVED")
+                    .then(|| {
+                        ev.payload
+                            .as_ref()
+                            .and_then(|p| p.get("detail"))
+                            .and_then(Value::as_str)
+                            .and_then(|d| d.split_whitespace().nth(1))
+                            .map(|n| format!("approvals {n}"))
+                    })
+                    .flatten();
                 for list in [&mut self.needs_you, &mut self.running, &mut self.queue] {
                     for r in list.iter_mut() {
                         if r.review.is_none() && r.ticket == ticket && r.project == project {
                             r.signal = ev.ts;
                             if let Some(c) = checks {
                                 r.checks = c.into();
+                            }
+                            if let Some(a) = &approvals {
+                                r.checks = a.clone();
                             }
                         }
                     }

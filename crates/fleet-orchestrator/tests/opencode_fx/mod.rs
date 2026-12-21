@@ -146,6 +146,7 @@ impl Fx {
 
     pub async fn spawn(&self, rounds: Option<u32>) -> RunRow {
         let params = SpawnParams {
+            requires: None,
             project_root: self.project.root.display().to_string(),
             ticket: "T-1".into(),
             runtime: Some("opencode".into()),

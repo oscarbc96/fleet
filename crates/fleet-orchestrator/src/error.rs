@@ -30,10 +30,19 @@ pub enum Error {
     /// The forge answered 401: the token is stale.
     #[error("{0}")]
     Unauthorized(String),
+    /// GitHub asked for a pause (403/429 with a rate limit): nothing is sent until `until`.
+    #[error("GitHub rate limit, retry after {}", rfc3339(*until))]
+    RateLimited { until: i64 },
     #[error(transparent)]
     Tracker(#[from] crate::tracker::TrackerError),
     #[error("{0}")]
     Other(String),
+}
+
+fn rfc3339(secs: i64) -> String {
+    jiff::Timestamp::from_second(secs)
+        .map(|t| t.to_string())
+        .unwrap_or_else(|_| secs.to_string())
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

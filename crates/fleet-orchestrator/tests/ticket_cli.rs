@@ -104,6 +104,7 @@ fn setup(seed: Seed) -> Setup {
         }
         for t in &seed.open_runs {
             s.insert_run(NewRun {
+                requires: Vec::new(),
                 project: project.name.clone(),
                 ticket: (*t).into(),
                 kind: RunKind::Work,

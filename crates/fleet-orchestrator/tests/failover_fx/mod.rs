@@ -200,6 +200,7 @@ impl Fx {
 
     pub async fn spawn_with(&self, ticket: &str, model: Option<&str>) -> RunRow {
         let params = SpawnParams {
+            requires: None,
             project_root: self.project.root.display().to_string(),
             ticket: ticket.into(),
             runtime: None,

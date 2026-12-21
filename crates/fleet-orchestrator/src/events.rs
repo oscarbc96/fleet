@@ -71,6 +71,12 @@ pub enum EventKind {
     /// A run waits in `blocked`, `failed` or `review` with no manager attached (no alert of its
     /// own: the review item and the notification are the alert).
     Unseen,
+    /// A PR comment the owner chose to discuss with the manager (`pr.others = discuss`).
+    PrComment,
+    /// The PR reached the approvals it needs.
+    PrApproved,
+    /// A reviewer requested changes on the PR.
+    PrChanges,
 }
 
 impl EventKind {
@@ -114,6 +120,9 @@ impl EventKind {
             EventKind::WaitOverdue => "WAIT_OVERDUE",
             EventKind::Refusal => "REFUSAL",
             EventKind::Unseen => "unseen",
+            EventKind::PrComment => "PR_COMMENT",
+            EventKind::PrApproved => "PR_APPROVED",
+            EventKind::PrChanges => "PR_CHANGES",
         }
     }
 
@@ -138,6 +147,7 @@ impl EventKind {
                 | EventKind::Refusal
                 | EventKind::NoSpawn
                 | EventKind::NoSpawnCleared
+                | EventKind::PrComment
         )
     }
 
@@ -180,6 +190,18 @@ pub fn format_line(e: &EventRow) -> String {
         line.push(' ');
         line.push_str(&detail);
     }
+    // one line per event: detail may quote text from outside (a PR comment), which must not
+    // start a line of its own or drive the terminal
+    let line: String = line
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
     format!("{line} (#{})", e.id)
 }
 

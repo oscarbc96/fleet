@@ -256,14 +256,30 @@ pub async fn on_worker_review(
             ("verdict_cmd", verdict_cmd),
         ],
     );
-    let exec = cfg.exec.level.tighten(cfg.review.exec)?;
+    let mut exec = cfg.exec.level.tighten(cfg.review.exec)?;
+    // the reviewer never has a wider guard than the work run: its secrets and block list are
+    // the work run's, and its exec is tightened to the work run's
+    let Some(work_guard) = crate::guard::read_spec(&work_dir) else {
+        return Err(Error::Other(
+            "run has no guard file; close and respawn the work run".into(),
+        ));
+    };
+    if let Ok(l) = exec.tighten(work.exec) {
+        exec = l;
+    }
     let run_dir = ctx
         .paths
         .run_dir(&work.project, &work.ticket, RunKind::Review, attempt);
     let exec_host = (exec == ExecLevel::Remote)
         .then(|| work.exec_host.clone().or_else(|| cfg.exec.host.clone()))
         .flatten();
-    let spec = crate::spawn::guard_spec(cfg, exec, exec_host.clone());
+    let mut spec = crate::spawn::guard_spec(cfg, exec, exec_host.clone());
+    spec.secrets_allow = work_guard.secrets_allow;
+    for b in work_guard.block {
+        if !spec.block.contains(&b) {
+            spec.block.push(b);
+        }
+    }
     let sf = SpawnFile {
         title: format!("review: {title}"),
         goal: Some(format!(
@@ -274,6 +290,7 @@ pub async fn on_worker_review(
         worktree: None,
     };
     let new = NewRun {
+        requires: Vec::new(),
         project: work.project.clone(),
         ticket: work.ticket.clone(),
         kind: RunKind::Review,

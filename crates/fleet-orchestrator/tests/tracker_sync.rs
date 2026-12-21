@@ -182,6 +182,7 @@ impl Fx {
     async fn open_run(&self, project: &str, ticket: &str) -> i64 {
         self.store
             .insert_run(NewRun {
+                requires: Vec::new(),
                 project: project.into(),
                 ticket: ticket.into(),
                 kind: RunKind::Work,

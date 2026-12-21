@@ -704,3 +704,87 @@ fn power_global_only_warns_in_project() {
         "{w:?}"
     );
 }
+
+// ---- M5a: [pr] ----
+
+fn load_global_pr(body: &str) -> (Result<config::Config, String>, std::path::PathBuf) {
+    let env = TestEnv::new();
+    let p = paths(&env);
+    let f = p.config_dir.join("config.toml");
+    write(&f, body);
+    let r = config::load(&p, None, &none())
+        .map(|(c, _)| c)
+        .map_err(|e| e.to_string());
+    // keep the env alive only for the call; the path is for error assertions
+    (r, f)
+}
+
+#[test]
+fn defaults_m5a() {
+    let env = TestEnv::new();
+    let (c, w) = config::load(&paths(&env), None, &none()).unwrap();
+    assert!(w.is_empty());
+    assert_eq!(c.pr.approvals, 0);
+    assert!(c.pr.trusted.is_empty());
+    assert_eq!(c.pr.others, config::PrPolicy::Ask);
+    assert!(c.pr.bots.is_empty());
+    assert_eq!(c.pr.fix_max, 3);
+    assert_eq!(
+        c.pr.policy_for_bot("renovate[bot]"),
+        config::PrPolicy::Ignore
+    );
+}
+
+#[test]
+fn pr_bots_policy_parsed() {
+    let (c, _) = load_global_pr(
+        "[pr]\napprovals = 1\ntrusted = [\"alice\", \"@example-org/core\"]\nothers = \"discuss\"\n\
+         [pr.bots]\n\"renovate[bot]\" = \"ignore\"\n\"coderabbitai[bot]\" = \"ask\"\n",
+    );
+    let c = c.unwrap();
+    assert_eq!(c.pr.approvals, 1);
+    assert_eq!(c.pr.trusted, ["alice", "@example-org/core"]);
+    assert_eq!(c.pr.others, config::PrPolicy::Discuss);
+    assert_eq!(
+        c.pr.policy_for_bot("coderabbitai[bot]"),
+        config::PrPolicy::Ask
+    );
+    assert_eq!(c.pr.policy_for_bot("other[bot]"), config::PrPolicy::Ignore);
+}
+
+#[test]
+fn pr_trusted_rejects_bad_entry() {
+    let (r, f) = load_global_pr("[pr]\ntrusted = [\"a b\"]\n");
+    let e = r.unwrap_err();
+    assert!(e.contains("pr.trusted"), "{e}");
+    assert!(e.contains(&f.display().to_string()), "{e}");
+}
+
+#[test]
+fn pr_bot_key_needs_suffix() {
+    let (r, _) = load_global_pr("[pr.bots]\nrenovate = \"ignore\"\n");
+    assert!(r.unwrap_err().contains("[bot]"));
+}
+
+#[test]
+fn requires_serialize_roundtrip() {
+    let r = config::Requires {
+        max_workers: Some(config::MaxWorkers::Auto(config::Auto::Auto)),
+        memory_pressure_max: Some(config::MemoryPressure::Warn),
+        thermal_max: Some(config::Thermal::Fair),
+        cpu_max_pct: Some(60.0),
+        window: Some("22:00-08:00".into()),
+        hosts: Some(vec!["box".into()]),
+        not_hosts: vec!["old".into()],
+        ..Default::default()
+    };
+    let j = serde_json::to_string(&r).unwrap();
+    let back: config::Requires = serde_json::from_str(&j).unwrap();
+    assert_eq!(back, r);
+    let n = serde_json::to_string(&config::Requires {
+        max_workers: Some(config::MaxWorkers::Count(4)),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(n.contains("\"max_workers\":4"), "{n}");
+}

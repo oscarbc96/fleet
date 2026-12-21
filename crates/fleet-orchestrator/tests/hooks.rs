@@ -248,6 +248,7 @@ fn seed(env: &TestEnv) {
         .unwrap();
         let run = s
             .insert_run(NewRun {
+                requires: Vec::new(),
                 project: "demo".into(),
                 ticket: "T-1".into(),
                 kind: RunKind::Work,

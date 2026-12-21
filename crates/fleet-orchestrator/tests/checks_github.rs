@@ -118,6 +118,7 @@ async fn fleetd_watches_pr_and_says_on_red() {
             root: root.clone(),
         };
         let p = SpawnParams {
+            requires: None,
             project_root: root.display().to_string(),
             ticket: "T-1".into(),
             runtime: None,
@@ -404,4 +405,175 @@ async fn review_sync_runs_without_open_run_and_is_throttled() {
     clock.advance(Duration::from_secs(300));
     runner.run_once(&ctx).await;
     assert_eq!(calls(&gh).await, 4);
+}
+
+#[tokio::test]
+async fn poll_calls_per_pr_pinned() {
+    use fleet_orchestrator::checks::Checker;
+    use fleet_orchestrator::forge::GithubForge;
+    use wiremock::matchers::header_exists;
+
+    let env = TestEnv::new();
+    let t = env.temp.path().to_path_buf();
+    let root = t.join("demo");
+    fs::create_dir_all(root.join(".fleet/tickets")).unwrap();
+    fs::write(
+        root.join(".fleet/tickets/T-1.md"),
+        "---\nid: T-1\ntitle: Fix the thing\nstate: ready\n---\n\nDo it.\n",
+    )
+    .unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("f.txt"), "x\n").unwrap();
+    git(&root, &["add", "f.txt"]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+    git(&root, &["checkout", "-q", "-b", "fleet/T-1"]);
+    git(
+        &root,
+        &["remote", "add", "origin", "git@github.com:demo/side.git"],
+    );
+    let sha = git(&root, &["rev-parse", "HEAD"]);
+    let rexdir = t.join("rex");
+    fs::create_dir_all(&rexdir).unwrap();
+    let fake_rex = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex");
+    let vars = env.env_vars();
+    let paths = Paths::from_lookup(|k| {
+        vars.iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.clone())
+            .or_else(|| (k == "FLEET_BIN").then(|| t.join("bin/fleet").display().to_string()))
+    });
+    fs::create_dir_all(&paths.state_dir).unwrap();
+    let clock = Arc::new(fleet_orchestrator::clock::FakeClock::new(
+        "2020-01-01T00:00:00Z".parse().unwrap(),
+    ));
+    let store = fake_store::open(&paths.state_dir, clock.clone()).await;
+    let cfg = config::embedded_default().unwrap();
+    let cfg2 = cfg.clone();
+    let ctx = SpawnCtx {
+        store: store.clone(),
+        term: Arc::new(RexCli::new(fake_rex).with_env("FAKE_REX_DIR", &rexdir)),
+        notifier: Arc::new(RecordingNotifier::default()),
+        clock: clock.clone(),
+        paths,
+        cfg_for: Arc::new(move |_| cfg2.clone()),
+        hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
+        trust_poll: Duration::from_millis(1),
+        tracker_opener: Default::default(),
+        run_locks: Default::default(),
+    };
+    let project = Project {
+        name: "demo".into(),
+        root: root.clone(),
+    };
+    let p = SpawnParams {
+        requires: None,
+        project_root: root.display().to_string(),
+        ticket: "T-1".into(),
+        runtime: None,
+        persona: None,
+        model: None,
+        effort: None,
+        exec: None,
+        brief_path: None,
+        goal: None,
+        worktree: None,
+        cwd: Some(root.display().to_string()),
+        rex_session: Some("S-test".into()),
+        force: false,
+        rounds: None,
+    };
+    let run = spawn::prepare_run(&ctx, &project, &cfg, &p).await.unwrap();
+    if let Some(h) = spawn::start(&ctx, run.id).await.unwrap() {
+        h.await.unwrap();
+    }
+
+    let gh = MockServer::start().await;
+    // a repeat request with a validator is answered 304 (mounted first: it wins)
+    Mock::given(method("GET"))
+        .and(header_exists("if-none-match"))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&gh)
+        .await;
+    let ok = |body: Value| {
+        ResponseTemplate::new(200)
+            .insert_header("etag", "\"v1\"")
+            .set_body_json(body)
+    };
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"login": "fleet-bot"})))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/demo/side/pulls"))
+        .respond_with(ok(json!([{
+            "number": 7, "state": "open", "merged_at": null,
+            "head": {"sha": sha, "ref": "fleet/T-1"},
+            "base": {"ref": "main"},
+        }])))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/demo/side/commits/{sha}/check-runs")))
+        .respond_with(ok(json!({"total_count": 1, "check_runs": [{
+            "id": 12, "name": "test", "status": "in_progress", "conclusion": null,
+        }]})))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/demo/side/commits/{sha}/status")))
+        .respond_with(ok(json!({"statuses": []})))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/repos/demo/side/branches/main/protection/required_status_checks",
+        ))
+        .respond_with(ok(json!({"contexts": ["test"], "checks": []})))
+        .mount(&gh)
+        .await;
+    for tail in ["pulls/7/reviews", "pulls/7/comments", "issues/7/comments"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/demo/side/{tail}")))
+            .respond_with(ok(json!([])))
+            .mount(&gh)
+            .await;
+    }
+
+    let forge = GithubForge::new(Some(&gh.uri()), "t")
+        .unwrap()
+        .with_clock(clock.clone());
+    let checker = Checker::new();
+    let mut seen = 0usize;
+    for n in 0..3 {
+        if n > 0 {
+            clock.advance(Duration::from_secs(61));
+        }
+        checker.tick(&ctx, &forge).await.unwrap();
+        let reqs = gh.received_requests().await.unwrap();
+        let tick: Vec<_> = reqs[seen..]
+            .iter()
+            .filter(|r| r.url.path() != "/user")
+            .collect();
+        seen = reqs.len();
+        assert!(tick.len() <= 7, "tick {n}: {} requests", tick.len());
+        assert!(tick.len() >= 6, "tick {n}: {} requests", tick.len());
+        if n > 0 {
+            for r in &tick {
+                assert!(
+                    r.headers.contains_key("if-none-match"),
+                    "tick {n}: {} is not conditional",
+                    r.url
+                );
+            }
+        }
+    }
+    let users = gh
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/user")
+        .count();
+    assert_eq!(users, 1);
 }

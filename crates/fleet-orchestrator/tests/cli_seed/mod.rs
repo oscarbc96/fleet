@@ -45,6 +45,7 @@ pub async fn open(env: &TestEnv, clock: Arc<dyn Clock>) -> TursoStore {
 
 pub fn new_run(project: &str, ticket: &str, run_dir: &str) -> NewRun {
     NewRun {
+        requires: Vec::new(),
         project: project.into(),
         ticket: ticket.into(),
         kind: RunKind::Work,

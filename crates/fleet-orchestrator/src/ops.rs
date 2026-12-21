@@ -255,6 +255,16 @@ async fn cancel_review(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
 }
 
 pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
+    say_inner(ctx, r, text, true).await
+}
+
+/// [`say`] for a message already in the inbox: a busy worker is left alone, so a retry every
+/// poll does not pile up copies.
+pub(crate) async fn say_retry(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
+    say_inner(ctx, r, text, false).await
+}
+
+async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result<SayResult> {
     let run = find(ctx, r).await?;
     let dir = PathBuf::from(&run.run_dir);
     let res = |outcome, message: String| SayResult { outcome, message };
@@ -340,7 +350,9 @@ pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
         (idle, screen)
     };
     if !(idle && (is_oc || prompt_is_empty(&screen))) {
-        append(&dir.join("inbox.md"), &entry(ctx, text))?;
+        if keep {
+            append(&dir.join("inbox.md"), &entry(ctx, text))?;
+        }
         return Ok(res(
             SayOutcome::Inboxed,
             "busy: message saved to inbox".into(),
@@ -382,7 +394,9 @@ pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
             // a continue may have started the next turn while this waited for the lock
             let now = ctx.store.get_run(run.id).await?;
             if now.prog_state.as_deref() != Some("idle") {
-                append(&dir.join("inbox.md"), &entry(ctx, text))?;
+                if keep {
+                    append(&dir.join("inbox.md"), &entry(ctx, text))?;
+                }
                 return Ok(res(
                     SayOutcome::Inboxed,
                     "busy: message saved to inbox".into(),
@@ -676,6 +690,43 @@ pub async fn relaunch_or_fail(
     Err(e)
 }
 
+/// Whether the run still has the 0.4.x open guard: an empty `secrets_allow` that allows every
+/// op reference. An adopted bash run keeps it in the `secrets_allow` file instead.
+fn legacy_open_guard(run_dir: &Path) -> bool {
+    if let Some(spec) = crate::guard::read_spec(run_dir) {
+        return spec.legacy_open();
+    }
+    std::fs::read_to_string(run_dir.join("secrets_allow")).is_ok_and(|t| {
+        let (allow, closed) = crate::guard::parse_allow(&t);
+        allow.is_empty() && !closed
+    })
+}
+
+/// Every relaunch fails closed: a 0.4.x open guard is closed before the new launch.
+pub(crate) fn close_legacy_guard(run_dir: &Path, fleet_bin: &Path) -> Result<()> {
+    if !legacy_open_guard(run_dir) {
+        return Ok(());
+    }
+    if let Some(mut spec) = crate::guard::read_spec(run_dir) {
+        spec.secrets_closed = true;
+        return crate::guard::write_run_files(run_dir, &spec, fleet_bin);
+    }
+    let path = run_dir.join("secrets_allow");
+    let io = |e| Error::Io {
+        path: path.clone(),
+        source: e,
+    };
+    let text = std::fs::read_to_string(&path).map_err(io)?;
+    std::fs::write(&path, format!("{}\n{text}", crate::guard::CLOSED_MARKER)).map_err(io)
+}
+
+/// Warning for a relaunch of a run opened by 0.4.x with an empty `secrets_allow`: from the
+/// relaunch on its op references are denied. `None` for any other run.
+pub fn relaunch_secrets_warning(run_dir: &str) -> Option<&'static str> {
+    legacy_open_guard(Path::new(run_dir))
+        .then_some("secrets_allow is empty: op references are denied from this relaunch on")
+}
+
 /// Reopen a run: a failed run (`Relaunch`), a running or blocked one with `replace`
 /// (`RelaunchReplace`: the old tab closes, its launch is booked `relaunched`), or a queued one
 /// from its row (never booked). Overrides replace the stored runtime, persona, model, effort;
@@ -827,6 +878,29 @@ async fn relaunch_inner(
         }
         _ => o.model.clone(),
     };
+    // The guard must follow the tightened level (and host), not the one spawn wrote. It keeps the
+    // run's own secrets_allow (never the project's, which may be wider now) and its block list
+    // grows by the new level's.
+    let new_guard = match exec {
+        Some(level) => {
+            let run_dir = Path::new(&run.run_dir);
+            let Some(old) = crate::guard::read_spec(run_dir) else {
+                return Err(err(
+                    "run has no guard file; close and respawn to change exec",
+                ));
+            };
+            let mut spec = spawn::guard_spec(&cfg, level, exec_host.clone());
+            spec.secrets_allow = old.secrets_allow;
+            spec.secrets_closed = true;
+            for b in old.block {
+                if !spec.block.contains(&b) {
+                    spec.block.push(b);
+                }
+            }
+            Some(spec)
+        }
+        None => None,
+    };
     if exec.is_some()
         || o.runtime.is_some()
         || o.persona.is_some()
@@ -848,10 +922,8 @@ async fn relaunch_inner(
             )
             .await?;
     }
-    if let Some(level) = exec {
-        // the guard must follow the tightened level (and host), not the one spawn wrote
-        let spec = spawn::guard_spec(&cfg, level, exec_host);
-        crate::guard::write_run_files(Path::new(&run.run_dir), &spec, &ctx.paths.fleet_bin)?;
+    if let Some(spec) = &new_guard {
+        crate::guard::write_run_files(Path::new(&run.run_dir), spec, &ctx.paths.fleet_bin)?;
     }
     // A manual relaunch retires a stale failure kind (`relaunch_cap`, `process_exited`).
     ctx.store.set_fail_kind(run.id, None).await?;

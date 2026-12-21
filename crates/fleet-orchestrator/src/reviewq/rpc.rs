@@ -40,6 +40,7 @@ fn fail(e: crate::Error) -> RpcError {
         crate::Error::Other(m) if m.starts_with("no review item") => {
             RpcError::new(ERR_NOT_FOUND, m)
         }
+        crate::Error::NotFound(m) => RpcError::new(ERR_NOT_FOUND, m),
         crate::Error::Other(m) => bad(m),
         e => internal(e),
     }
@@ -158,6 +159,8 @@ fn set_op(p: &ReviewSetParams) -> Result<SetOp, RpcError> {
             note.filter(|n| !n.trim().is_empty())
                 .ok_or_else(|| bad("changes needs a note"))?,
         ),
+        "yes" => SetOp::Yes,
+        "no" => SetOp::No,
         "seen" => SetOp::Seen,
         "seen_all" => SetOp::SeenAll,
         "reopen" => SetOp::Reopen(note),
@@ -186,6 +189,24 @@ pub async fn handle(
             let p: ReviewSetParams = serde_json::from_value(params).map_err(bad)?;
             let op = set_op(&p)?;
             let r = p.reference.as_deref().map(super::parse_ref);
+            if matches!(op, SetOp::Yes | SetOp::No | SetOp::Done(_))
+                && let Some(r) = &r
+            {
+                let item = super::resolve(hub.store().as_ref(), r)
+                    .await
+                    .map_err(fail)?;
+                if item.reason == super::Reason::PrComment.as_str() {
+                    // follow or dismiss the comment, never a plain store move
+                    let follow = matches!(op, SetOp::Yes);
+                    let out = crate::prloop::decide_item(ctx, &item, follow)
+                        .await
+                        .map_err(fail)?;
+                    return serde_json::to_value(views(&[out])).map_err(internal);
+                }
+                if matches!(op, SetOp::Yes) {
+                    return Err(bad("review yes only applies to pr_comment items"));
+                }
+            }
             let out = super::set(hub, r.as_ref(), op).await.map_err(fail)?;
             serde_json::to_value(views(&out)).map_err(internal)
         }

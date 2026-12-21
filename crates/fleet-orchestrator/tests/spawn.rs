@@ -103,6 +103,7 @@ impl Fx {
 
     fn params(&self, ticket: &str) -> SpawnParams {
         SpawnParams {
+            requires: None,
             project_root: self.project.root.display().to_string(),
             ticket: ticket.into(),
             runtime: None,
@@ -1268,5 +1269,131 @@ async fn buildlock_dir_override_reaches_a_claude_worker() {
     assert!(
         calls.contains("--env FLEET_BUILDLOCK_DIR=/locks/side"),
         "{calls}"
+    );
+}
+
+fn ticket_file(fx: &Fx, id: &str, extra: &str) {
+    fs::write(
+        fx.project.root.join(format!(".fleet/tickets/{id}.md")),
+        format!("---\nid: {id}\ntitle: Labelled\nstate: ready\n{extra}---\n\nDo it.\n"),
+    )
+    .unwrap();
+}
+
+fn guard(fx: &Fx, ticket: &str) -> serde_json::Value {
+    let d = fx
+        .dir
+        .path()
+        .join(format!("state/runs/demo/{ticket}/work-1/guard.json"));
+    serde_json::from_str(&fs::read_to_string(d).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn ticket_label_spawns_light() {
+    let fx = Fx::new().await;
+    ticket_file(&fx, "T-2", "fleet.exec: light\n");
+    let run = fx.prepare(&fx.params("T-2")).await.unwrap();
+    assert_eq!(run.exec, ExecLevel::Light);
+    assert_eq!(guard(&fx, "T-2")["exec"], "light");
+}
+
+#[tokio::test]
+async fn spawn_refuses_widening_label() {
+    let fx = Fx::with(|c| {
+        c.exec = "light".parse().unwrap();
+        c.guards.secrets_allow = vec!["op://Dev/demo".into()];
+    })
+    .await;
+    ticket_file(&fx, "T-2", "fleet.exec: local\n");
+    let e = fx.prepare(&fx.params("T-2")).await.unwrap_err().to_string();
+    assert!(e.contains("fleet:exec=local"), "{e}");
+    ticket_file(&fx, "T-3", "fleet.guards.secrets_allow: op://\n");
+    let e = fx.prepare(&fx.params("T-3")).await.unwrap_err().to_string();
+    assert!(e.contains("fleet:guards.secrets_allow"), "{e}");
+    assert!(
+        fx.store
+            .list_runs(Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn ticket_model_used_when_cli_silent() {
+    let fx = Fx::new().await;
+    ticket_file(&fx, "T-2", "fleet.model: fake/model-a\n");
+    let run = fx.prepare(&fx.params("T-2")).await.unwrap();
+    assert_eq!(run.model.as_deref(), Some("fake/model-a"));
+}
+
+#[tokio::test]
+async fn cli_model_beats_ticket() {
+    let fx = Fx::new().await;
+    ticket_file(&fx, "T-2", "fleet.model: fake/model-a\n");
+    let mut p = fx.params("T-2");
+    p.model = Some("fake/model-b".into());
+    let run = fx.prepare(&p).await.unwrap();
+    assert_eq!(run.model.as_deref(), Some("fake/model-b"));
+}
+
+#[tokio::test]
+async fn cli_exec_cannot_undo_ticket_tightening() {
+    let fx = Fx::new().await;
+    ticket_file(&fx, "T-2", "fleet.exec: ci\n");
+    let mut p = fx.params("T-2");
+    p.exec = Some("light".into());
+    assert!(fx.prepare(&p).await.is_err());
+    p.exec = Some("ci".into());
+    assert_eq!(fx.prepare(&p).await.unwrap().exec, ExecLevel::Ci);
+}
+
+#[tokio::test]
+async fn requires_param_stored() {
+    let fx = Fx::new().await;
+    let mut p = fx.params("T-1");
+    p.requires = Some("cpu<60".into());
+    let run = fx.prepare(&p).await.unwrap();
+    let row = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(row.requires.len(), 1);
+    assert_eq!(row.requires[0].source, "cli");
+    assert_eq!(row.requires[0].requires.cpu_max_pct, Some(60.0));
+}
+
+struct Failing;
+
+#[async_trait::async_trait]
+impl fleet_orchestrator::tracker::TrackerOpener for Failing {
+    async fn open(
+        &self,
+        _: &fleet_orchestrator::config::TrackerCfg,
+        _: &Path,
+    ) -> Result<
+        Arc<dyn fleet_orchestrator::tracker::Tracker>,
+        fleet_orchestrator::tracker::TrackerError,
+    > {
+        let t = fleet_orchestrator::tracker::fake::FakeTracker::with(vec![]);
+        t.fail_next(fleet_orchestrator::tracker::TrackerError::Auth(
+            "expired".into(),
+        ));
+        Ok(Arc::new(t))
+    }
+}
+
+#[tokio::test]
+async fn tracker_error_refuses_spawn() {
+    let fx = Fx::with(|c| c.tracker.backend = config::TrackerBackend::Github).await;
+    fx.ctx.tracker_opener.set(Arc::new(Failing)).ok().unwrap();
+    let e = fx.prepare(&fx.params("T-1")).await.unwrap_err().to_string();
+    assert!(
+        e.contains("ticket labels unreadable (") && e.contains("retry when the tracker answers"),
+        "{e}"
+    );
+    assert!(
+        fx.store
+            .list_runs(Default::default())
+            .await
+            .unwrap()
+            .is_empty()
     );
 }

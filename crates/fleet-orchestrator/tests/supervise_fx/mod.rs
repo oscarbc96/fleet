@@ -165,6 +165,7 @@ impl Fx {
         cwd: Option<&Path>,
     ) -> RunRow {
         let params = SpawnParams {
+            requires: None,
             project_root: self.project.root.display().to_string(),
             ticket: ticket.into(),
             runtime: runtime.map(str::to_owned),

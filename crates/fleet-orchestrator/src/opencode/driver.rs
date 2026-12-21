@@ -119,7 +119,7 @@ pub(crate) async fn prepare(
     // the sessions it already has)
     let seed = super::seed_db_path(&kit);
     if !std::fs::metadata(&seed).is_ok_and(|m| m.len() > 0) {
-        super::rebuild_seed(&kit, &oc_bin).await?;
+        super::rebuild_seed(&kit, &oc_bin, cfg.opencode.seed_timeout).await?;
     }
     super::copy_seed_into(&run_dir, &seed)?;
 

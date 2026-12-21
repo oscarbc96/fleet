@@ -63,26 +63,52 @@ export async function flush(): Promise<void> {
   await chain
 }
 
-/** Run the guard; resolves to the deny reason, or undefined when the command may run. */
+let guardTimeoutMs = TIMEOUT_MS
+
+/** Change the guard deadline (tests). */
+export function setGuardTimeout(ms: number): void {
+  guardTimeoutMs = ms
+}
+
+function unavailable(reason: string): string {
+  return `fleet guard unavailable: ${reason}; command blocked`
+}
+
+/**
+ * Run the guard; resolves to the deny reason, or undefined when the command may run. Fails
+ * closed: a missing variable, a spawn error, a timeout or any exit other than 0 denies. Exit 2
+ * keeps the guard's own message.
+ */
 export function guard(command: string): Promise<string | undefined> {
-  const e = env()
-  if (!e) return Promise.resolve(undefined)
+  const run = process.env.FLEET_RUN
+  const bin = process.env.FLEET_BIN
+  if (!bin) return Promise.resolve(unavailable("FLEET_BIN is not set"))
+  if (!run) return Promise.resolve(unavailable("FLEET_RUN is not set"))
   return new Promise((resolve) => {
+    let done = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (v: string | undefined) => {
+      if (done) return
+      done = true
+      if (timer) clearTimeout(timer)
+      resolve(v)
+    }
     try {
-      const child = execFile(
-        e.bin,
-        ["hook", "guard", "--run", e.run],
-        { timeout: TIMEOUT_MS },
-        (err, _stdout, stderr) => {
-          const code = (err as { code?: unknown } | null)?.code
-          resolve(code === 2 ? String(stderr).trim() || "blocked by fleet guard" : undefined)
-        },
-      )
-      child.on("error", () => resolve(undefined))
+      const child = execFile(bin, ["hook", "guard", "--run", run], (err, _stdout, stderr) => {
+        if (!err) return finish(undefined)
+        const code = (err as { code?: unknown }).code
+        if (code === 2) return finish(String(stderr).trim() || "blocked by fleet guard")
+        finish(unavailable(typeof code === "number" ? `guard exited with code ${code}` : `guard failed (${String(code ?? err.message)})`))
+      })
+      timer = setTimeout(() => {
+        child.kill("SIGKILL")
+        finish(unavailable(`guard timed out after ${guardTimeoutMs / 1000}s`))
+      }, guardTimeoutMs)
+      child.on("error", (err) => finish(unavailable(`cannot run guard: ${err.message}`)))
       child.stdin?.on("error", () => {})
       child.stdin?.end(JSON.stringify({ tool_name: "Bash", tool_input: { command } }))
-    } catch {
-      resolve(undefined)
+    } catch (err) {
+      finish(unavailable(`cannot run guard: ${err instanceof Error ? err.message : String(err)}`))
     }
   })
 }
@@ -91,15 +117,17 @@ const plugin = {
   id: "fleet-opencode",
   // `ctx` is typed locally: the published plugin types lag the runtime.
   async setup(ctx: any) {
-    if (!env()) return
-    const events = ctx.event.subscribe({ types: EVENTS })
-    loop = (async () => {
-      try {
-        for await (const ev of events) forward(ev)
-      } catch {
-        // a closed stream ends the forwarding, nothing more
-      }
-    })()
+    // The guard hook is always installed (it fails closed); only event forwarding needs both vars.
+    if (env()) {
+      const events = ctx.event.subscribe({ types: EVENTS })
+      loop = (async () => {
+        try {
+          for await (const ev of events) forward(ev)
+        } catch {
+          // a closed stream ends the forwarding, nothing more
+        }
+      })()
+    }
     await ctx.tool.hook("execute.before", async (e: any) => {
       if (!SHELL_TOOLS.has(String(e?.tool))) return
       const command = e?.input?.command

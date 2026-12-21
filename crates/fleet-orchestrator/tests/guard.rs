@@ -21,7 +21,7 @@ fn op_guard_empty_allow() {
     run(
         &[
             ("op item list", false),
-            ("op read op://v/i/f", true),
+            ("op read op://v/i/f", false),
             ("op whoami", true),
             ("echo hi && op vault ls", false),
             ("bash -c \"op item get x\"", false),
@@ -170,13 +170,59 @@ fn hook_cli_exit_codes() {
         .assert()
         .code(0);
     env.fleet(&["hook", "guard", "--run", d])
-        .write_stdin("garbage")
-        .assert()
-        .code(0);
-    env.fleet(&["hook", "guard", "--run", d])
         .write_stdin(r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#)
         .assert()
         .code(0);
+}
+
+#[test]
+fn hook_cli_fails_closed_on_unparsable_input() {
+    let env = TestEnv::new();
+    let dir = env.temp.path().join("run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_str().unwrap();
+    for input in [
+        &b"garbage"[..],
+        b"",
+        b"{}",
+        b"\xff\xfe",
+        br#"{"tool_name":"Bash"}"#,
+        br#"{"tool_name":"Bash","tool_input":{"command":["op","item","list"]}}"#,
+    ] {
+        let deny = env
+            .fleet(&["hook", "guard", "--run", d])
+            .write_stdin(input)
+            .assert()
+            .code(2);
+        let err = String::from_utf8_lossy(&deny.get_output().stderr).to_string();
+        assert!(err.starts_with("fleet-guard: blocked"), "{input:?}: {err}");
+    }
+}
+
+/// Claude only blocks on exit 2, so the configured command itself must map every failure to it.
+#[test]
+fn hook_command_fails_closed_when_the_binary_is_missing_or_crashes() {
+    let env = TestEnv::new();
+    let dir = env.temp.path().join("run");
+    let crash = env.temp.path().join("crash");
+    std::fs::write(&crash, "#!/bin/sh\nexit 101\n").unwrap();
+    std::fs::set_permissions(&crash, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    for (bin, code) in [
+        (env.temp.path().join("gone"), 2),
+        (crash, 2),
+        (Path::new("/usr/bin/false").to_path_buf(), 2),
+        (Path::new("/usr/bin/true").to_path_buf(), 0),
+    ] {
+        let v = fleet_orchestrator::hooks::settings_hooks(&bin, &dir);
+        let cmd = v["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", cmd])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{cmd}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err.contains("fleet-guard: blocked"), code == 2, "{err}");
+    }
 }
 
 #[test]
@@ -207,8 +253,14 @@ fn settings_json_shape() {
     .unwrap();
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
-    let cmd = format!("'/opt/bin/fleet-next' hook guard --run '{}'", dir.display());
-    assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["command"], cmd);
+    let cmd = format!(
+        "'/opt/bin/fleet-next' hook guard --run '{}' || ",
+        dir.display()
+    );
+    let got = v["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(got.starts_with(&cmd), "{got}");
     assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "Bash");
     assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["type"], "command");
     assert_eq!(v["permissions"]["deny"].as_array().unwrap().len(), 9);
@@ -279,6 +331,7 @@ fn local_block_is_applied() {
     let s = GuardSpec {
         exec: ExecLevel::Local,
         secrets_allow: vec![],
+        secrets_closed: true,
         block: vec!["cargo doc".into()],
         host: None,
     };
@@ -367,7 +420,7 @@ fn settings_paths_escape_single_quotes() {
         cmd.starts_with("'/o'\\''pt/fleet-next' hook guard --run '"),
         "{cmd}"
     );
-    assert!(cmd.ends_with("it'\\''s run'"), "{cmd}");
+    assert!(cmd.contains("it'\\''s run' || "), "{cmd}");
 }
 
 fn remote_spec() -> GuardSpec {
@@ -489,4 +542,70 @@ fn hook_non_utf8_template_denied() {
         .write_stdin(input.to_string())
         .assert()
         .code(0);
+}
+
+#[test]
+fn empty_allow_denies_read() {
+    let s = spec(ExecLevel::Local, &[]);
+    let e = guard::check("op read op://dev/x/y", &s, &files).unwrap_err();
+    assert_eq!(
+        e.reason,
+        "op reference denied: secrets_allow is empty (fleet denies all op references until the project lists allowed prefixes)"
+    );
+    assert!(!guard::allowed("op://dev/x/y", &[]));
+}
+
+#[test]
+fn empty_allow_denies_run_and_inject() {
+    run(
+        &[
+            ("op run --env-file=E -- cmd", false),
+            ("TOKEN=op://dev/a/b op run -- cmd", false),
+            ("op inject -i T", false),
+            ("op whoami", true),
+        ],
+        &spec(ExecLevel::Local, &[]),
+    );
+    let argv: Vec<String> = ["op", "inject"].iter().map(|s| s.to_string()).collect();
+    let e =
+        guard::check_op_argv(&argv, &[], Some(&b"k: op://dev/x/y\n"[..]), &[], &files).unwrap_err();
+    assert!(e.reason.contains("secrets_allow is empty"), "{}", e.reason);
+}
+
+#[test]
+fn explicit_allow_all_prefix() {
+    run(
+        &[
+            ("op read op://prod/x/y", true),
+            ("op inject -i T", true),
+            ("op item list", false),
+        ],
+        &spec(ExecLevel::Local, &["op://"]),
+    );
+}
+
+#[test]
+fn absolute_op_path_denied() {
+    run(
+        &[("/usr/local/bin/op read op://Dev/x", false)],
+        &spec(ExecLevel::Local, &[]),
+    );
+}
+
+#[test]
+fn legacy_run_snapshot_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |extra: &str| {
+        std::fs::write(
+            dir.path().join("guard.json"),
+            format!("{{\"exec\":\"local\",\"secrets_allow\":[],\"block\":[]{extra}}}"),
+        )
+        .unwrap();
+        guard::load_with(dir.path(), None)
+    };
+    let legacy = write("");
+    assert!(!legacy.secrets_closed);
+    assert!(guard::check("op read op://dev/x/y", &legacy, &files).is_ok());
+    let closed = write(",\"secrets_closed\":true");
+    assert!(guard::check("op read op://dev/x/y", &closed, &files).is_err());
 }

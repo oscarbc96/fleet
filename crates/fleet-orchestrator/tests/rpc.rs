@@ -120,7 +120,7 @@ fn nc_style_line() {
         &d.socket,
         r#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"client_version":"nc","protocol":[1,0]}}"#,
     );
-    assert_eq!(v["result"]["protocol"], json!([1, 3]));
+    assert_eq!(v["result"]["protocol"], json!([1, 4]));
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn wire_shapes_are_pinned() {
     let mut keys: Vec<_> = r.keys().cloned().collect();
     keys.sort();
     assert_eq!(keys, ["daemon_version", "pid", "protocol", "socket"]);
-    assert_eq!(r["protocol"], json!([1, 3]));
+    assert_eq!(r["protocol"], json!([1, 4]));
     assert_eq!(
         serde_json::to_value(ShutdownParams { restart: true }).unwrap(),
         json!({"restart": true})
@@ -437,6 +437,7 @@ fn seed_running(env: &TestEnv) -> String {
         .unwrap();
         let run = s
             .insert_run(NewRun {
+                requires: Vec::new(),
                 project: "demo".into(),
                 ticket: "T-1".into(),
                 kind: RunKind::Work,

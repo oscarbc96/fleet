@@ -48,6 +48,21 @@ GitHub and closed issues: `todo` always reopens. An explicit `fleet ticket statu
 Writes that follow run state (the outbox: a run starts, goes to review, and so on) only change
 labels, so an issue you closed outside fleet stays closed and `TICKET_CLOSED` is the signal.
 
+## Ticket labels and front matter
+
+A ticket can set config for its own run with labels `fleet:KEY=VALUE`. In a local folder the front matter line `fleet.KEY: VALUE` means the same:
+
+    ---
+    title: Tidy the docs
+    fleet.exec: light
+    ---
+
+Keys: `exec`, `runtime`, `persona`, `model`, `effort`, `requires.<field>`, `guards.secrets_allow` (comma list) and `guards.exec.<level>.block` (comma list). Unknown keys are ignored, and `fleet spawn` prints a warning for each.
+
+A ticket may only tighten policy. A wider `exec`, or a `secrets_allow` entry outside the project's prefixes, refuses the spawn and names the label. Block lists are added to the project's. A looser `requires` value has no effect. `requires.max_workers`, `requires.hosts` and `requires.not_hosts` are refused. A review run keeps the guard of its work run. If the tracker cannot be read, the spawn is refused.
+
+    fleet config show --ticket T-1 --explain exec    # which layer sets a key and which wins
+
 ## Auth
 
 Tokens are `op://` references read through 1Password. For GitHub the order is

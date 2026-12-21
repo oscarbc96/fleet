@@ -97,12 +97,17 @@ struct Fx {
     ctx: Arc<SpawnCtx>,
     store: Arc<TursoStore>,
     fail_close: Arc<AtomicBool>,
+    cfg: Arc<std::sync::Mutex<config::Config>>,
     r: RunRef,
     run_id: i64,
 }
 
 impl Fx {
     async fn new() -> Fx {
+        Fx::with_allow(&[]).await
+    }
+
+    async fn with_allow(allow: &[&str]) -> Fx {
         let dir = TempDir::new().unwrap();
         let t = dir.path();
         let state = t.join("state");
@@ -130,8 +135,10 @@ impl Fx {
             "FLEET_CLAUDE_HOME" => Some(t.join("claude").display().to_string()),
             _ => None,
         });
-        let cfg = config::embedded_default().unwrap();
-        let cfg2 = cfg.clone();
+        let mut cfg = config::embedded_default().unwrap();
+        cfg.guards.secrets_allow = allow.iter().map(|s| s.to_string()).collect();
+        let shared = Arc::new(std::sync::Mutex::new(cfg.clone()));
+        let cfg2 = shared.clone();
         let rex = RexCli::new(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"),
         )
@@ -153,7 +160,7 @@ impl Fx {
             notifier: Arc::new(Quiet),
             clock: clock.clone(),
             paths,
-            cfg_for: Arc::new(move |_| cfg2.clone()),
+            cfg_for: Arc::new(move |_| cfg2.lock().unwrap().clone()),
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
             trust_poll: Duration::from_millis(1),
             tracker_opener: Default::default(),
@@ -164,6 +171,7 @@ impl Fx {
             root,
         };
         let params = SpawnParams {
+            requires: None,
             project_root: project.root.display().to_string(),
             ticket: "T-1".into(),
             runtime: None,
@@ -191,6 +199,7 @@ impl Fx {
             ctx,
             store,
             fail_close,
+            cfg: shared,
             r: RunRef {
                 project: "demo".into(),
                 ticket: "T-1".into(),
@@ -321,5 +330,119 @@ async fn failed_tab_close_keeps_the_old_launch_unbooked_and_is_retried() {
             .join(original.block_id.as_deref().unwrap())
             .exists(),
         "old tab closed"
+    );
+}
+
+impl Fx {
+    async fn run_dir(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from(self.store.get_run(self.run_id).await.unwrap().run_dir)
+    }
+
+    async fn guard_json(&self) -> serde_json::Value {
+        let p = self.run_dir().await.join("guard.json");
+        serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
+    }
+}
+
+fn exec_ci() -> SpawnOverrides {
+    SpawnOverrides {
+        exec: Some("ci".into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn relaunch_exec_keeps_run_allow_list() {
+    let fx = Fx::with_allow(&["op://Dev/demo"]).await;
+    for project_allow in [&[][..], &["op://"][..]] {
+        fx.cfg.lock().unwrap().guards.secrets_allow =
+            project_allow.iter().map(|s| s.to_string()).collect();
+        if let Some(t) = ops::relaunch(&fx.ctx, &fx.r, true, false, &exec_ci())
+            .await
+            .unwrap()
+        {
+            t.await.unwrap();
+        }
+        let g = fx.guard_json().await;
+        assert_eq!(g["secrets_allow"], serde_json::json!(["op://Dev/demo"]));
+        assert_eq!(g["secrets_closed"], true);
+        assert_eq!(g["exec"], "ci");
+    }
+    let g = fx.guard_json().await;
+    let cfg = fx.cfg.lock().unwrap().clone();
+    for b in &cfg.guards.exec[&config::ExecLevel::Ci].block {
+        assert!(
+            g["block"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x == b.as_str()),
+            "{b}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn relaunch_without_guard_refused() {
+    let fx = Fx::new().await;
+    fs::remove_file(fx.run_dir().await.join("guard.json")).unwrap();
+    let e = ops::relaunch(&fx.ctx, &fx.r, true, false, &exec_ci())
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("run has no guard file; close and respawn to change exec"),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn relaunch_unparseable_guard_refused() {
+    let fx = Fx::new().await;
+    fs::write(fx.run_dir().await.join("guard.json"), "{not json").unwrap();
+    let e = ops::relaunch(&fx.ctx, &fx.r, true, false, &exec_ci())
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("run has no guard file"), "{e}");
+}
+
+#[tokio::test]
+async fn legacy_run_relaunch_warns() {
+    let fx = Fx::new().await;
+    let dir = fx.run_dir().await;
+    fs::write(
+        dir.join("guard.json"),
+        r#"{"exec":"light","secrets_allow":[],"block":[]}"#,
+    )
+    .unwrap();
+    let d = dir.display().to_string();
+    assert_eq!(
+        ops::relaunch_secrets_warning(&d),
+        Some("secrets_allow is empty: op references are denied from this relaunch on")
+    );
+    ops::relaunch(&fx.ctx, &fx.r, true, false, &exec_ci())
+        .await
+        .unwrap();
+    assert_eq!(fx.guard_json().await["secrets_closed"], true);
+    assert_eq!(ops::relaunch_secrets_warning(&d), None);
+}
+
+// a 0.4.x open guard closes on any relaunch, not only `relaunch --exec`
+#[tokio::test]
+async fn legacy_run_plain_relaunch_closes_guard() {
+    let fx = Fx::new().await;
+    let dir = fx.run_dir().await;
+    fs::write(
+        dir.join("guard.json"),
+        r#"{"exec":"light","secrets_allow":[],"block":[]}"#,
+    )
+    .unwrap();
+    ops::relaunch(&fx.ctx, &fx.r, true, false, &SpawnOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(fx.guard_json().await["secrets_closed"], true);
+    assert_eq!(
+        ops::relaunch_secrets_warning(&dir.display().to_string()),
+        None
     );
 }

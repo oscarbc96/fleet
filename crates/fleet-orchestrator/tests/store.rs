@@ -33,6 +33,7 @@ async fn open() -> (tempfile::TempDir, Arc<TursoStore>, Arc<FakeClock>) {
 
 fn new_run(ticket: &str) -> NewRun {
     NewRun {
+        requires: Vec::new(),
         project: "demo".into(),
         ticket: ticket.into(),
         kind: RunKind::Work,
@@ -1442,7 +1443,7 @@ async fn migrates_v3_to_v4() {
     assert_eq!(user_version(&p).await, 3);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 6);
+    assert_eq!(user_version(&p).await, 7);
     // the pre-migration copy is what a downgrade restores
     let bak = dir.path().join("fleet.db.v3.bak");
     assert!(bak.exists(), "backup of the v3 file");
@@ -1813,7 +1814,7 @@ async fn migrates_v4_to_v5_with_review_rows() {
     assert_eq!(user_version(&p).await, 4);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 6);
+    assert_eq!(user_version(&p).await, 7);
     let bak = dir.path().join("fleet.db.v4.bak");
     assert_eq!(user_version(&bak).await, 4, "downgrade copy");
     // reopening a v5 file is a no-op
@@ -2127,8 +2128,8 @@ fn review_enums_round_trip() {
 }
 
 #[test]
-fn protocol_is_1_3() {
-    assert_eq!(fleet_orchestrator::protocol::PROTOCOL_VERSION, (1, 3));
+fn protocol_is_1_4() {
+    assert_eq!(fleet_orchestrator::protocol::PROTOCOL_VERSION, (1, 4));
 }
 
 #[tokio::test]
@@ -2205,7 +2206,7 @@ async fn migrates_v5_to_v6() {
     assert_eq!(user_version(&p).await, 5);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 6);
+    assert_eq!(user_version(&p).await, 7);
     assert_eq!(
         user_version(&dir.path().join("fleet.db.v5.bak")).await,
         5,
@@ -2506,4 +2507,167 @@ async fn retry_and_defer_skip_a_superseded_row() {
     s.meta_set("k", "v").await.unwrap();
     s.meta_delete("k").await.unwrap();
     assert_eq!(s.meta_get("k").await.unwrap(), None);
+}
+
+// ---- schema v7 ----
+
+/// A populated v6 database (the v5 fixture plus the v6 migration).
+async fn make_v6(p: &std::path::Path) {
+    make_v5(p).await;
+    let db = ::turso::Builder::new_local(&p.to_string_lossy())
+        .build()
+        .await
+        .unwrap();
+    let c = db.connect().unwrap();
+    for stmt in include_str!("../src/store/schema_v6.sql")
+        .split(";\n")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        c.execute(stmt, ()).await.unwrap();
+    }
+    c.execute("PRAGMA user_version = 6", ()).await.unwrap();
+}
+
+#[tokio::test]
+async fn migrates_v6_to_v7() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("fleet.db");
+    make_v6(&p).await;
+    assert_eq!(user_version(&p).await, 6);
+    let s = TursoStore::open(&p, clock()).await.unwrap();
+    drop(s);
+    assert_eq!(user_version(&p).await, 7);
+    assert_eq!(
+        user_version(&dir.path().join("fleet.db.v6.bak")).await,
+        6,
+        "downgrade copy"
+    );
+    let s = TursoStore::open(&p, clock()).await.unwrap();
+    let r = s.get_run(1).await.unwrap();
+    assert!(r.requires.is_empty());
+    assert_eq!(
+        (r.approvals, r.changes_requested, r.pr_rounds),
+        (0, false, 0)
+    );
+    assert_eq!(
+        s.list_review_items(Default::default()).await.unwrap().len(),
+        2
+    );
+    assert!(s.pr_comments(1, None).await.unwrap().is_empty());
+}
+
+#[test]
+fn schema_v7_has_no_sql_comments() {
+    assert!(!include_str!("../src/store/schema_v7.sql").contains("--"));
+}
+
+fn pr_comment(run: RunId, id: &str, at: i64) -> PrComment {
+    PrComment {
+        run_id: run,
+        comment_id: id.into(),
+        kind: "inline".into(),
+        author: "alice".into(),
+        author_class: "trusted".into(),
+        state: "pending".into(),
+        body: "please rename".into(),
+        url: Some("https://example.invalid/c".into()),
+        sha: Some("abc".into()),
+        created_at: at,
+        handled_at: None,
+    }
+}
+
+#[tokio::test]
+async fn pr_comment_insert_is_once() {
+    let (_d, s, _) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    assert!(
+        s.pr_comment_insert(&pr_comment(r.id, "rc:1", 10))
+            .await
+            .unwrap()
+    );
+    let mut again = pr_comment(r.id, "rc:1", 99);
+    again.body = "changed".into();
+    assert!(!s.pr_comment_insert(&again).await.unwrap());
+    let all = s.pr_comments(r.id, None).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(
+        (all[0].created_at, all[0].body.as_str()),
+        (10, "please rename")
+    );
+    s.pr_comment_set(r.id, "rc:1", "followed", 50)
+        .await
+        .unwrap();
+    assert!(
+        s.pr_comments(r.id, Some("pending"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let done = s.pr_comments(r.id, Some("followed")).await.unwrap();
+    assert_eq!((done.len(), done[0].handled_at), (1, Some(50)));
+}
+
+#[tokio::test]
+async fn pr_comment_since_ignores_review_rows() {
+    let (_d, s, _) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    assert_eq!(s.pr_comment_since(r.id).await.unwrap(), None);
+    s.pr_comment_insert(&pr_comment(r.id, "review:9", 500))
+        .await
+        .unwrap();
+    assert_eq!(s.pr_comment_since(r.id).await.unwrap(), None);
+    s.pr_comment_insert(&pr_comment(r.id, "rc:1", 10))
+        .await
+        .unwrap();
+    s.pr_comment_insert(&pr_comment(r.id, "ic:2", 20))
+        .await
+        .unwrap();
+    assert_eq!(s.pr_comment_since(r.id).await.unwrap(), Some(20));
+}
+
+#[tokio::test]
+async fn run_requires_roundtrip() {
+    use fleet_orchestrator::config::{MemoryPressure, Requires};
+    use fleet_orchestrator::store::RunGate;
+    let (_d, s, _) = open().await;
+    let mut n = new_run("T-1");
+    n.requires = vec![
+        RunGate {
+            source: "ticket".into(),
+            requires: Requires {
+                cpu_max_pct: Some(60.0),
+                ..Default::default()
+            },
+        },
+        RunGate {
+            source: "cli".into(),
+            requires: Requires {
+                memory_pressure_max: Some(MemoryPressure::Warn),
+                ..Default::default()
+            },
+        },
+    ];
+    let want = n.requires.clone();
+    let r = s.insert_run(n).await.unwrap();
+    assert_eq!(r.requires, want);
+    let again = s.get_run(r.id).await.unwrap();
+    assert_eq!(again.requires, want);
+    assert_eq!(again.requires[0].source, "ticket");
+    assert_eq!(again.requires[1].source, "cli");
+}
+
+#[tokio::test]
+async fn pr_round_bumps() {
+    let (_d, s, _) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    assert_eq!(s.bump_pr_round(r.id).await.unwrap(), 1);
+    assert_eq!(s.bump_pr_round(r.id).await.unwrap(), 2);
+    s.set_pr_review(r.id, 2, true).await.unwrap();
+    let r = s.get_run(r.id).await.unwrap();
+    assert_eq!(
+        (r.pr_rounds, r.approvals, r.changes_requested),
+        (2, 2, true)
+    );
 }

@@ -45,6 +45,7 @@ fn seed(env: &TestEnv) {
         for (ticket, closed) in [("T-1", false), ("T-2", true)] {
             let run = s
                 .insert_run(NewRun {
+                    requires: Vec::new(),
                     project: "demo".into(),
                     ticket: ticket.into(),
                     kind: RunKind::Work,
@@ -407,6 +408,7 @@ fn seed_remote_stalled(env: &TestEnv) {
         .unwrap();
         let run = s
             .insert_run(NewRun {
+                requires: Vec::new(),
                 project: "demo".into(),
                 ticket: "T-1".into(),
                 kind: RunKind::Work,

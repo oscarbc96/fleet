@@ -61,6 +61,7 @@ impl Fx {
         fs::create_dir_all(&rd).unwrap();
         self.store
             .insert_run(NewRun {
+                requires: Vec::new(),
                 project: "demo".into(),
                 ticket: ticket.into(),
                 kind: RunKind::Work,
@@ -942,4 +943,27 @@ fn failed_rename_removes_the_temp_file() {
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
         .collect();
     assert!(tmps.is_empty());
+}
+
+#[tokio::test]
+async fn reviewq_set_is_store_only() {
+    let f = fx().await;
+    let id = f
+        .store
+        .add_review_item(item("https://github.com/o/r/pull/1", ReviewState::Pending))
+        .await
+        .unwrap();
+    let r = ItemRef::Id(id);
+    let out = set(&f.hub, Some(&r), SetOp::Yes).await.unwrap();
+    assert_eq!(out[0].state, ReviewState::Reviewed);
+    assert_eq!(out[0].review_note, "yes");
+    let id2 = f
+        .store
+        .add_review_item(item("https://github.com/o/r/pull/2", ReviewState::Pending))
+        .await
+        .unwrap();
+    let out = set(&f.hub, Some(&ItemRef::Id(id2)), SetOp::No)
+        .await
+        .unwrap();
+    assert_eq!(out[0].review_note, "no");
 }

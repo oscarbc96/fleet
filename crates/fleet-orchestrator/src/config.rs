@@ -234,6 +234,9 @@ pub struct OpencodeCfg {
     pub kit_dir: String,
     #[serde(default = "default_oc_tools")]
     pub tools: Vec<String>,
+    /// How long the seed db build may run before it is killed.
+    #[serde(default = "default_oc_seed_timeout", deserialize_with = "duration")]
+    pub seed_timeout: Duration,
 }
 
 fn default_oc_rounds() -> u32 {
@@ -249,6 +252,9 @@ fn default_oc_retry_cap() -> u32 {
     6
 }
 fn default_oc_plugin_wait() -> Duration {
+    Duration::from_secs(60)
+}
+fn default_oc_seed_timeout() -> Duration {
     Duration::from_secs(60)
 }
 fn default_oc_tools() -> Vec<String> {
@@ -284,6 +290,7 @@ impl Default for OpencodeCfg {
             default_model: String::new(),
             kit_dir: String::new(),
             tools: default_oc_tools(),
+            seed_timeout: default_oc_seed_timeout(),
         }
     }
 }
@@ -353,21 +360,21 @@ pub struct CapacityCfg {
     pub recent_spawn_secs: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Auto {
     Auto,
 }
 
 /// `max_workers`: a number or the word `auto`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MaxWorkers {
     Count(u32),
     Auto(Auto),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MemoryPressure {
     Normal,
@@ -375,7 +382,7 @@ pub enum MemoryPressure {
     Critical,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Thermal {
     Nominal,
@@ -384,7 +391,7 @@ pub enum Thermal {
     Critical,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Requires {
     pub max_workers: Option<MaxWorkers>,
@@ -821,6 +828,44 @@ pub struct GithubCfg {
     pub token: Option<String>,
 }
 
+/// What the owner wants done with a PR comment from someone who is not trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrPolicy {
+    Ask,
+    Discuss,
+    Ignore,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PrCfg {
+    pub approvals: u32,
+    pub trusted: Vec<String>,
+    pub others: PrPolicy,
+    pub bots: BTreeMap<String, PrPolicy>,
+    pub fix_max: u32,
+}
+
+impl Default for PrCfg {
+    fn default() -> Self {
+        PrCfg {
+            approvals: 0,
+            trusted: Vec::new(),
+            others: PrPolicy::Ask,
+            bots: BTreeMap::new(),
+            fix_max: 3,
+        }
+    }
+}
+
+impl PrCfg {
+    /// Policy for a bot login; a bot not listed is ignored.
+    pub fn policy_for_bot(&self, login: &str) -> PrPolicy {
+        self.bots.get(login).copied().unwrap_or(PrPolicy::Ignore)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -846,6 +891,8 @@ pub struct Config {
     pub merge: Merge,
     #[serde(default)]
     pub github: GithubCfg,
+    #[serde(default)]
+    pub pr: PrCfg,
     #[serde(default)]
     pub orgs: BTreeMap<String, OrgRule>,
     #[serde(default)]
@@ -1004,6 +1051,42 @@ pub fn merged_table(
     Ok((table, warnings))
 }
 
+/// The named config layers below the ticket, lowest first: `built-in`, `global (<path>)`,
+/// `project (<path>)` and, when not empty, `flags`. Same files and precedence as
+/// `merged_table`, but each layer stays separate (for `config show --explain`).
+pub fn layers(
+    paths: &Paths,
+    project: Option<&Project>,
+    flags: &toml::Table,
+) -> Result<Vec<(String, toml::Table)>> {
+    let builtin: toml::Table = DEFAULT_TOML
+        .parse()
+        .map_err(|e| Error::Other(format!("default.toml: {e}")))?;
+    let mut out = vec![("built-in".to_string(), builtin)];
+    let mut warnings = Vec::new();
+    let global = paths.config_dir.join("config.toml");
+    if let Some(t) = read_layer(&global)? {
+        out.push((format!("global ({})", global.display()), t));
+    }
+    if let Some(p) = project {
+        let in_repo_path = p.root.join(".fleet.toml");
+        let personal_path = paths.config_dir.join(format!("projects/{}.toml", p.name));
+        let (path, layer) = match read_layer(&in_repo_path)? {
+            Some(t) => (in_repo_path, Some(t)),
+            None => (personal_path.clone(), read_layer(&personal_path)?),
+        };
+        if let Some(mut t) = layer {
+            let name = path.display().to_string();
+            drop_global_only(&mut t, &name, &mut warnings);
+            out.push((format!("project ({name})"), t));
+        }
+    }
+    if !flags.is_empty() {
+        out.push(("flags".into(), flags.clone()));
+    }
+    Ok(out)
+}
+
 fn validate(cfg: &Config) -> Result<()> {
     let bad = |m: String| Err(Error::Other(format!("config: {m}")));
     if let Some(tok) = &cfg.github.token
@@ -1013,6 +1096,7 @@ fn validate(cfg: &Config) -> Result<()> {
     }
     validate_m3(cfg)?;
     validate_m4(cfg)?;
+    validate_m5a(cfg)?;
     if let Some(w) = &cfg.requires.window
         && parse_window(w).is_none()
     {
@@ -1059,6 +1143,34 @@ fn validate(cfg: &Config) -> Result<()> {
     }
     if cfg.weight.is_nan() || cfg.weight <= 0.0 {
         return bad("weight must be greater than 0".into());
+    }
+    Ok(())
+}
+
+fn validate_m5a(cfg: &Config) -> Result<()> {
+    let bad = |m: String| Err(Error::Other(format!("config: {m}")));
+    let login = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let team = |s: &str| {
+        let Some((org, name)) = s.strip_prefix('@').and_then(|r| r.split_once('/')) else {
+            return false;
+        };
+        login(org)
+            && !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    for t in &cfg.pr.trusted {
+        if !(login(t) || team(t)) {
+            return bad(format!(
+                "pr.trusted entry {t:?} must be a GitHub login or @org/team"
+            ));
+        }
+    }
+    for k in cfg.pr.bots.keys() {
+        if !k.ends_with("[bot]") {
+            return bad(format!("pr.bots key {k:?} must end with [bot]"));
+        }
     }
     Ok(())
 }

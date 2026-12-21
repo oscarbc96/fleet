@@ -2,6 +2,7 @@ mod opencode_db;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use fleet_orchestrator::config::ExecLevel;
 use fleet_orchestrator::config::OpencodeCfg;
@@ -27,6 +28,10 @@ fn paths(root: &Path, extra: &[(&str, &str)]) -> Paths {
 
 fn run(root: &Path, exec: ExecLevel) -> RunRow {
     RunRow {
+        requires: Vec::new(),
+        approvals: 0,
+        changes_requested: false,
+        pr_rounds: 0,
         id: 1,
         project: "demo".into(),
         ticket: "T-1".into(),
@@ -305,19 +310,18 @@ async fn dbs(root: &Path) -> (PathBuf, PathBuf) {
     (template, main)
 }
 
-fn with_fake_env(template: &Path, root: &Path) {
-    // SAFETY: tests in this binary run one process each under nextest; set before the call
-    unsafe {
-        std::env::set_var("FAKE_OC_TEMPLATE", template);
-        std::env::set_var("FLEET_TEST_HOST_LOG", root.join("host.log"));
-    }
+/// The seed build clears its environment, so the fake reads the template from the kit dir.
+fn with_fake_env(template: &Path, p: &Paths) {
+    std::fs::create_dir_all(&p.oc_kit_dir).unwrap();
+    std::fs::copy(template, p.oc_kit_dir.join("fake-template.db")).unwrap();
 }
+
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[tokio::test]
 async fn seed_rebuild_uses_fake_opencode() {
     let t = tempfile::tempdir().unwrap();
     let (template, _main) = dbs(t.path()).await;
-    with_fake_env(&template, t.path());
     let p = paths(
         t.path(),
         &[(
@@ -328,15 +332,16 @@ async fn seed_rebuild_uses_fake_opencode() {
                 .to_string(),
         )],
     );
-    let seed = rebuild_seed(&p, &fake_oc()).await.unwrap();
+    with_fake_env(&template, &p);
+    let seed = rebuild_seed(&p, &fake_oc(), TIMEOUT).await.unwrap();
     assert_eq!(seed, p.oc_kit_dir.join("seed/opencode/opencode.db"));
-    let log = std::fs::read_to_string(t.path().join("host.log")).unwrap();
+    let log = std::fs::read_to_string(p.oc_kit_dir.join("host.log")).unwrap();
     assert!(log.contains("run --standalone -m fleet/none x"), "{log}");
     assert!(log.contains("DISABLE_AUTOUPDATE=1"), "{log}");
     // a second rebuild reuses the db: the fake is not run again
-    rebuild_seed(&p, &fake_oc()).await.unwrap();
+    rebuild_seed(&p, &fake_oc(), TIMEOUT).await.unwrap();
     assert_eq!(
-        std::fs::read_to_string(t.path().join("host.log"))
+        std::fs::read_to_string(p.oc_kit_dir.join("host.log"))
             .unwrap()
             .lines()
             .count(),
@@ -348,7 +353,6 @@ async fn seed_rebuild_uses_fake_opencode() {
 async fn seed_copies_only_credential_tables() {
     let t = tempfile::tempdir().unwrap();
     let (template, main) = dbs(t.path()).await;
-    with_fake_env(&template, t.path());
     let p = paths(
         t.path(),
         &[(
@@ -356,7 +360,8 @@ async fn seed_copies_only_credential_tables() {
             main.parent().unwrap().to_str().unwrap(),
         )],
     );
-    let seed = rebuild_seed(&p, &fake_oc()).await.unwrap();
+    with_fake_env(&template, &p);
+    let seed = rebuild_seed(&p, &fake_oc(), TIMEOUT).await.unwrap();
     for (table, n) in [
         ("account", 1),
         ("account_state", 1),
@@ -369,7 +374,7 @@ async fn seed_copies_only_credential_tables() {
         assert_eq!(opencode_db::count(&seed, table).await, n, "{table}");
     }
     // refreshed credentials replace, not append
-    rebuild_seed(&p, &fake_oc()).await.unwrap();
+    rebuild_seed(&p, &fake_oc(), TIMEOUT).await.unwrap();
     assert_eq!(opencode_db::count(&seed, "credential").await, 1);
 }
 
@@ -377,7 +382,6 @@ async fn seed_copies_only_credential_tables() {
 async fn copy_seed_into_run() {
     let t = tempfile::tempdir().unwrap();
     let (template, main) = dbs(t.path()).await;
-    with_fake_env(&template, t.path());
     let p = paths(
         t.path(),
         &[(
@@ -385,7 +389,8 @@ async fn copy_seed_into_run() {
             main.parent().unwrap().to_str().unwrap(),
         )],
     );
-    let seed = rebuild_seed(&p, &fake_oc()).await.unwrap();
+    with_fake_env(&template, &p);
+    let seed = rebuild_seed(&p, &fake_oc(), TIMEOUT).await.unwrap();
     let run_dir = t.path().join("run");
     copy_seed_into(&run_dir, &seed).unwrap();
     let dst = run_dir.join("data/opencode/opencode.db");
@@ -425,4 +430,97 @@ fn relative_state_dir_gives_absolute_run_env() {
         assert!(Path::new(get(&env, k).unwrap()).is_absolute(), "{k}");
     }
     assert!(get(&env, "ZDOTDIR").unwrap().ends_with("rel/kit/zdot"));
+}
+
+#[tokio::test]
+async fn seed_env_is_cleared() {
+    let t = tempfile::tempdir().unwrap();
+    let (template, _main) = dbs(t.path()).await;
+    let p = paths(t.path(), &[]);
+    with_fake_env(&template, &p);
+    // SAFETY: one process per test under nextest
+    unsafe {
+        std::env::set_var("FLEET_TEST_SECRET", "hunter2");
+        std::env::set_var("OPENCODE_CONFIG", "/owner/opencode.json");
+        std::env::set_var("XDG_CONFIG_HOME", "/owner/config");
+    }
+    rebuild_seed(&p, &fake_oc(), TIMEOUT).await.unwrap();
+    let env = std::fs::read_to_string(p.oc_kit_dir.join("seed-env.log")).unwrap();
+    let seed = p.oc_kit_dir.join("seed");
+    let names: Vec<&str> = env
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+        .collect();
+    for k in [
+        "PATH",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "OPENCODE_CONFIG_CONTENT",
+    ] {
+        assert!(names.contains(&k), "{k} missing: {env}");
+    }
+    assert!(
+        !env.contains("hunter2") && !env.contains("/owner/"),
+        "{env}"
+    );
+    assert!(!names.contains(&"FLEET_TEST_SECRET"), "{env}");
+    assert!(!names.contains(&"OPENCODE_CONFIG"), "{env}");
+    for k in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        let v = env
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .unwrap();
+        assert!(
+            Path::new(v).starts_with(&seed),
+            "{k}={v} outside {}",
+            seed.display()
+        );
+    }
+    let content = env
+        .lines()
+        .find_map(|l| l.strip_prefix("OPENCODE_CONFIG_CONTENT="))
+        .unwrap();
+    assert!(!content.contains("plugin"), "{content}");
+}
+
+#[tokio::test]
+async fn seed_times_out() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path(), &[]);
+    let seed = p.oc_kit_dir.join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    std::fs::write(seed.join("previous"), b"kept").unwrap();
+    let slow = t.path().join("slow-opencode");
+    std::fs::write(
+        &slow,
+        "#!/bin/sh\nmkdir -p \"$XDG_DATA_HOME/opencode\"\necho partial > \"$XDG_DATA_HOME/opencode/opencode.db\"\nexec sleep 10\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let cfg: OpencodeCfg = toml::from_str("seed_timeout = \"200ms\"").unwrap();
+    assert_eq!(cfg.seed_timeout, Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let err = rebuild_seed(&p, &slow, cfg.seed_timeout).await.unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(
+        err.to_string()
+            .contains("opencode seed timed out after 200ms"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(seed.join("previous")).unwrap(), b"kept");
+    // the seed dir is exactly as before: no partial db, no scratch dir
+    let left: Vec<_> = std::fs::read_dir(&seed)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("previous")]);
 }

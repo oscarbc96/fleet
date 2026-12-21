@@ -17,6 +17,7 @@ pub fn spec(exec: ExecLevel, allow: &[&str]) -> GuardSpec {
     GuardSpec {
         exec,
         secrets_allow: allow.iter().map(|s| s.to_string()).collect(),
+        secrets_closed: true,
         block,
         host: None,
     }

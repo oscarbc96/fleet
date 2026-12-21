@@ -450,6 +450,15 @@ pub async fn pass_with(
                     });
                 }
             }
+            if let Err(r) = probe::check_gates(
+                &probes,
+                &sample,
+                &run.requires,
+                zoned.clone(),
+                live_in_project,
+            ) {
+                break 'decide Some(format!("waiting: {r}"));
+            }
             if run.exec == ExecLevel::Remote
                 && let Some(r) = host_gate(&run, hosts, host_cfg, machine, &live_hosts, recent, now)
             {

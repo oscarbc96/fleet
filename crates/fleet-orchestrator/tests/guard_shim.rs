@@ -24,7 +24,12 @@ fn fx(allow: &[&str]) -> Fx {
     let allow_file = env.temp.path().join("secrets_allow");
     let mut t = allow.join("\n");
     t.push('\n');
-    std::fs::write(&allow_file, if allow.is_empty() { "" } else { &t }).unwrap();
+    let body = if allow.is_empty() {
+        "#fleet:closed\n"
+    } else {
+        &t
+    };
+    std::fs::write(&allow_file, body).unwrap();
     Fx {
         env,
         allow: allow_file,
@@ -93,13 +98,49 @@ fn read_outside_allow_denied_126() {
 }
 
 #[test]
-fn empty_allow_read_ok_item_denied() {
+fn empty_allow_read_denied() {
     let f = fx(&[]);
+    let o = out(f.shim(&["read", "op://dev/a/b"]));
+    assert_eq!(o.status.code(), Some(126));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("secrets_allow is empty"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out(f.shim(&["item", "list"])).status.code(), Some(126));
+    assert_eq!(f.calls(), "");
+}
+
+#[test]
+fn missing_allow_file_denies() {
+    let f = fx(&[]);
+    std::fs::remove_file(&f.allow).unwrap();
+    let o = out(f.shim(&["read", "op://dev/a/b"]));
+    assert_eq!(o.status.code(), Some(126));
+    // the variable unset altogether is the same
+    let mut c = f.shim(&["read", "op://dev/a/b"]);
+    c.env_remove("FLEET_SECRETS_ALLOW");
+    assert_eq!(out(c).status.code(), Some(126));
+    assert_eq!(f.calls(), "");
+}
+
+#[test]
+fn empty_allow_inject_stdin_denied() {
+    let f = fx(&[]);
+    let o = run_stdin(f.shim(&["inject"]), b"key: op://dev/a/b\n");
+    assert_eq!(o.status.code(), Some(126));
+    assert_eq!(f.calls(), "");
+}
+
+#[test]
+fn legacy_empty_allow_file_keeps_old_allow() {
+    // a secrets_allow file without the closed marker is a run opened by 0.4.x
+    let f = fx(&[]);
+    std::fs::write(&f.allow, "").unwrap();
     assert_eq!(
         out(f.shim(&["read", "op://dev/a/b"])).status.code(),
         Some(0)
     );
-    assert_eq!(out(f.shim(&["item", "list"])).status.code(), Some(126));
 }
 
 #[test]
@@ -224,6 +265,7 @@ fn install_fixture(f: &Fx, fleet_bin: &Path, allow: &[&str]) -> PathBuf {
         &GuardSpec {
             exec: ExecLevel::Local,
             secrets_allow: allow.iter().map(|s| s.to_string()).collect(),
+            secrets_closed: true,
             block: vec![],
             host: None,
         },
@@ -246,7 +288,7 @@ fn install_writes_script_and_allow() {
     let run = dir.parent().unwrap();
     assert_eq!(
         std::fs::read_to_string(run.join("secrets_allow")).unwrap(),
-        "op://dev/\n"
+        "#fleet:closed\nop://dev/\n"
     );
     let allow = run.join("secrets_allow");
     let mut c = f.cmd(&dir.join("op"), &["read", "op://prod/a/b"]);
@@ -279,7 +321,7 @@ fn install_without_guard_json_or_allow_writes_empty_allow() {
     guard::shim::install(&run, &bin).unwrap();
     assert_eq!(
         std::fs::read_to_string(run.join("secrets_allow")).unwrap(),
-        ""
+        "#fleet:closed\n"
     );
 }
 

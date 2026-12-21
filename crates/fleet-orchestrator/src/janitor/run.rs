@@ -238,6 +238,10 @@ async fn finish(ctx: &SpawnCtx, cfg: &JanitorCfg, reply: &JanitorReply) -> Resul
 /// The reserved run id 0: alerts that belong to no run.
 pub(crate) fn reserved_run() -> RunRow {
     RunRow {
+        requires: Vec::new(),
+        approvals: 0,
+        changes_requested: false,
+        pr_rounds: 0,
         id: 0,
         project: "fleet".into(),
         ticket: "janitor".into(),

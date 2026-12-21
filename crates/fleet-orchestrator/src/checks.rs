@@ -131,6 +131,9 @@ impl Checker {
             }
             match watch(ctx, forge, &cfg, &run, &mut rep).await {
                 Ok(()) => {}
+                Err(crate::Error::RateLimited { until }) => {
+                    tracing::debug!(ticket = %run.ticket, until, "checks poll skipped: rate limited");
+                }
                 Err(e) => {
                     tracing::warn!(ticket = %run.ticket, error = %e, "checks poll failed");
                     if matches!(e, crate::Error::Unauthorized(_)) {
@@ -250,11 +253,22 @@ async fn watch(
         }
         update_label(ctx, &run, state).await;
     }
+    // the review state is read this tick, before the merge decision: never merge on a stale one
+    let fresh = ctx.store.get_run(run.id).await?;
+    let gate = match crate::prloop::watch(ctx, forge, &fresh, &repo, &pr, cfg).await {
+        Ok(g) => Some(g),
+        Err(crate::Error::RateLimited { .. }) => return Ok(()),
+        Err(e @ crate::Error::Unauthorized(_)) => return Err(e),
+        Err(e) => {
+            tracing::warn!(ticket = %run.ticket, error = %e, "reading PR reviews failed");
+            None
+        }
+    };
     // counters of the stored sha: a new sha reset them in `set_checks`
     let run = ctx.store.get_run(run.id).await?;
     match state {
         CheckState::Pending => Ok(()),
-        CheckState::Green => green(ctx, forge, cfg, &repo, &run, &pr, rep).await,
+        CheckState::Green => green(ctx, forge, cfg, &repo, &run, &pr, gate.as_ref(), rep).await,
         CheckState::Red | CheckState::Cancelled => {
             red(
                 ctx,
@@ -534,6 +548,7 @@ fn fix_text(sha: &str) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn green(
     ctx: &SpawnCtx,
     forge: &dyn Forge,
@@ -541,6 +556,7 @@ async fn green(
     repo: &RepoRef,
     run: &RunRow,
     pr: &PrInfo,
+    gate: Option<&crate::prloop::ReviewGate>,
     rep: &mut TickReport,
 ) -> Result<()> {
     // a run back at work keeps its old verdict: only review and closing runs are finished
@@ -578,6 +594,13 @@ async fn green(
             }
         }
         Merge::OnGreen => {
+            // no merge on a review state that was not read this tick
+            let Some(gate) = gate else {
+                return Ok(());
+            };
+            if gate.approvals < cfg.pr.approvals || gate.changes_requested || gate.hold.is_some() {
+                return Ok(());
+            }
             let refused_key = format!("merge_refused:{}", run.id);
             if ctx.store.meta_get(&refused_key).await?.as_deref() == Some(&pr.head_sha) {
                 // this sha was refused for a lasting reason: wait for a new push

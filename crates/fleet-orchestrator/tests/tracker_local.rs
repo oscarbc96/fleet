@@ -465,3 +465,22 @@ async fn run_write_never_reopens_a_closed_ticket() {
         .unwrap();
     assert_eq!(tr.get("T-1").await.unwrap().state, TicketState::Review);
 }
+
+#[tokio::test]
+async fn front_matter_fleet_keys_become_labels() {
+    let d = TempDir::new().unwrap();
+    write(
+        &d,
+        "T-1",
+        "---\ntitle: X\nstatus: todo\nlabels: [bug]\nfleet.exec: \"light\"\nfleet.requires.window: 22:00-08:00\n---\n\nBody\n",
+    );
+    let t = local(&d).get("T-1").await.unwrap();
+    assert_eq!(
+        t.labels,
+        vec![
+            "bug".to_string(),
+            "fleet:exec=light".into(),
+            "fleet:requires.window=22:00-08:00".into()
+        ]
+    );
+}

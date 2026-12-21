@@ -142,6 +142,7 @@ async fn add_run(
 ) -> RunId {
     let run = s
         .insert_run(NewRun {
+            requires: Vec::new(),
             project: "demo".into(),
             ticket: ticket.into(),
             kind: RunKind::Work,
@@ -774,6 +775,7 @@ async fn spawning_with_a_running_block_becomes_running() {
 async fn add_unlinked_spawning(s: &TursoStore, ticket: &str) -> RunId {
     let run = s
         .insert_run(NewRun {
+            requires: Vec::new(),
             project: "demo".into(),
             ticket: ticket.into(),
             kind: RunKind::Work,

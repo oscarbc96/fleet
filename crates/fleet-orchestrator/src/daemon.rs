@@ -358,6 +358,10 @@ impl Handler for DaemonHandler {
             }
             "relaunch" => {
                 let p: RelaunchParams = serde_json::from_value(params).map_err(bad)?;
+                let warning = ops::find(&self.spawn, &p.run)
+                    .await
+                    .ok()
+                    .and_then(|r| ops::relaunch_secrets_warning(&r.run_dir));
                 // the trust watcher keeps running detached
                 ops::relaunch_manual(
                     &self.spawn,
@@ -369,7 +373,10 @@ impl Handler for DaemonHandler {
                 )
                 .await
                 .map_err(op_err)?;
-                Ok(json!({}))
+                Ok(match warning {
+                    Some(w) => json!({ "warning": w }),
+                    None => json!({}),
+                })
             }
             "close" => {
                 let p: CloseParams = serde_json::from_value(params).map_err(bad)?;
@@ -477,12 +484,16 @@ impl Handler for DaemonHandler {
                     .insert(project.name.clone(), project.root.clone());
                 let (cfg, _) =
                     config::load(&self.paths, Some(&project), &toml::Table::new()).map_err(bad)?;
-                let run = spawn::prepare_run(&self.spawn, &project, &cfg, &p)
+                let (run, warnings) = spawn::prepare_run_warned(&self.spawn, &project, &cfg, &p)
                     .await
                     .map_err(bad)?;
                 *self.enqueued.lock().expect("enqueued lock") += 1;
                 let launch = self.store.latest_launch(run.id).await.map_err(internal)?;
-                serde_json::to_value(run_view(run, launch)).map_err(internal)
+                let mut view = serde_json::to_value(run_view(run, launch)).map_err(internal)?;
+                if !warnings.is_empty() {
+                    view["warnings"] = serde_json::json!(warnings);
+                }
+                Ok(view)
             }
             "set" | "ask" | "report" | "hook_status" | "opencode.event" => {
                 let hook = ReviewHook(self.spawn.clone());
@@ -495,6 +506,23 @@ impl Handler for DaemonHandler {
                     Some(&*self.spawn),
                 )
                 .await
+            }
+            "pr.ls" => {
+                let p: crate::protocol::PrRunParams =
+                    serde_json::from_value(params).map_err(bad)?;
+                let v = crate::prloop::ls(&self.spawn, &p).await.map_err(op_err)?;
+                serde_json::to_value(v).map_err(internal)
+            }
+            "pr.follow" | "pr.dismiss" => {
+                let p: crate::protocol::PrCommentParams =
+                    serde_json::from_value(params).map_err(bad)?;
+                if method == "pr.follow" {
+                    crate::prloop::follow(&self.spawn, &p).await
+                } else {
+                    crate::prloop::dismiss(&self.spawn, &p).await
+                }
+                .map_err(op_err)?;
+                Ok(serde_json::json!({}))
             }
             m if crate::reviewq::rpc::METHODS.contains(&m) => {
                 crate::reviewq::rpc::handle(&self.spawn, &self.checks, m, params).await

@@ -412,6 +412,7 @@ async fn start_one(
         source: e,
     })?;
     let params = SpawnParams {
+        requires: None,
         project_root: project.root.display().to_string(),
         ticket: t.id.clone(),
         runtime: None,

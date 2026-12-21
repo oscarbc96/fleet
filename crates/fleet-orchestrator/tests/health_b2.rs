@@ -24,6 +24,7 @@ async fn running(
     std::fs::create_dir_all(&run_dir).unwrap();
     let run = s
         .insert_run(NewRun {
+            requires: Vec::new(),
             project: project.into(),
             ticket: ticket.into(),
             kind: RunKind::Work,

@@ -42,6 +42,8 @@ pub struct ImportPlan {
     pub global: Option<PlannedCfg>,
     /// `(path relative to the bash home, why)`.
     pub skipped: Vec<(String, String)>,
+    /// Advice lines printed after the plan (`note: ...`).
+    pub notes: Vec<String>,
     /// Projects whose runs are refused because the bash watch is alive.
     pub refused: Vec<String>,
 }
@@ -84,6 +86,7 @@ pub fn plan(
     }
     let cfg = config::plan(bash_home, config_dir, store_marks);
     let mut skipped = cfg.skipped;
+    let notes = cfg.notes;
     for d in ["managers", ".supervise", "kit"] {
         if bash_home.join(d).exists() {
             skipped.push((d.to_owned(), "not imported".into()));
@@ -102,6 +105,7 @@ pub fn plan(
         project_cfgs: cfg.project_cfgs,
         global: cfg.global,
         skipped,
+        notes,
         refused: r.refused,
     })
 }
@@ -191,6 +195,7 @@ impl ImportPlan {
         for (p, why) in &self.skipped {
             out.push(format!("skip {p}: {why}"));
         }
+        out.extend(self.notes.iter().cloned());
         out
     }
 }
@@ -430,6 +435,7 @@ pub async fn apply_with(
     for (p, why) in &plan.skipped {
         rep.lines.push(format!("skip {p}: {why}"));
     }
+    rep.lines.extend(plan.notes.iter().cloned());
     Ok(rep)
 }
 
@@ -482,6 +488,7 @@ async fn import_run(
         return Ok(RunOutcome::Already);
     }
     let new = NewRun {
+        requires: Vec::new(),
         project: r.project.clone(),
         ticket: r.ticket.clone(),
         kind: r.kind,

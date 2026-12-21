@@ -183,6 +183,7 @@ impl Fx {
 
     fn params(&self) -> SpawnParams {
         SpawnParams {
+            requires: None,
             project_root: self.project.root.display().to_string(),
             ticket: "T-1".into(),
             runtime: None,

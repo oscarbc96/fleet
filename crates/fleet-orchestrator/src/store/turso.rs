@@ -22,11 +22,15 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v4.sql"),
     include_str!("schema_v5.sql"),
     include_str!("schema_v6.sql"),
+    // v7 (M5a). `runs.requires` is JSON `[{"source":"ticket"|"cli","requires":{...}}]`, NULL = none.
+    // `pr_comments.comment_id` is `review:<id>` | `rc:<id>` | `ic:<id>`; `author_class` is
+    // `trusted|other|bot|self`; `state` is `pending|followed|dismissed|ignored|discuss`.
+    include_str!("schema_v7.sql"),
 ];
 
 const RUN_COLS: &str = "id, project, ticket, kind, attempt, parent_run, state, exec, runtime, persona, model, effort, \
 cwd, run_dir, rex_session, priority, enqueued_at, waiting_reason, review_sha, verdict, created_at, updated_at, \
-prog_state, prog_kind, prog_msg, prog_at, pr, checks, checks_sha, ci_reruns, fix_rounds, merged_at, exec_host, stalled_at, limited_until, fail_kind, rounds, oc_session";
+prog_state, prog_kind, prog_msg, prog_at, pr, checks, checks_sha, ci_reruns, fix_rounds, merged_at, exec_host, stalled_at, limited_until, fail_kind, rounds, oc_session, requires, approvals, changes_requested, pr_rounds";
 
 const LAUNCH_COLS: &str = "id, run_id, n, window_id, block_id, started_at, ended_at, verdict, messages, \
 tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, account, runtime, model, nudges, nudged_at, nudge_sig, \
@@ -171,8 +175,36 @@ fn run_row(r: &R) -> Result<RunRow> {
         fail_kind: r.os(35)?,
         rounds: r.oi(36)?.and_then(|n| u32::try_from(n).ok()),
         oc_session: r.os(37)?,
+        requires: match r.os(38)? {
+            None => Vec::new(),
+            Some(j) => {
+                serde_json::from_str(&j).map_err(|e| Error::Db(format!("runs.requires: {e}")))?
+            }
+        },
+        approvals: u32::try_from(r.i(39)?).unwrap_or(0),
+        changes_requested: r.i(40)? != 0,
+        pr_rounds: u32::try_from(r.i(41)?).unwrap_or(0),
     })
 }
+
+fn pr_comment_row(r: &R) -> Result<PrComment> {
+    Ok(PrComment {
+        run_id: r.i(0)?,
+        comment_id: r.s(1)?,
+        kind: r.s(2)?,
+        author: r.s(3)?,
+        author_class: r.s(4)?,
+        state: r.s(5)?,
+        body: r.s(6)?,
+        url: r.os(7)?,
+        sha: r.os(8)?,
+        created_at: r.i(9)?,
+        handled_at: r.oi(10)?,
+    })
+}
+
+const PR_COMMENT_COLS: &str =
+    "run_id, comment_id, kind, author, author_class, state, body, url, sha, created_at, handled_at";
 
 /// The `one_open_run` partial unique index covers (project, ticket, kind); the
 /// `(project, ticket, kind, attempt)` constraint also names `attempt`.
@@ -935,8 +967,8 @@ impl Store for TursoStore {
             let ins = exec(
                 &c,
                 "INSERT INTO runs(project, ticket, kind, attempt, parent_run, state, exec, runtime, persona, model, effort, \
-                 cwd, run_dir, priority, enqueued_at, created_at, updated_at, rex_session, review_sha, exec_host, rounds, oc_session) \
-                 VALUES (?1,?2,?3,?4,?5,'queued',?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?14,?15,?16,?17,?18,?19)",
+                 cwd, run_dir, priority, enqueued_at, created_at, updated_at, rex_session, review_sha, exec_host, rounds, oc_session, requires) \
+                 VALUES (?1,?2,?3,?4,?5,'queued',?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?14,?15,?16,?17,?18,?19,?20)",
                 vec![
                     Value::Text(run.project.clone()),
                     Value::Text(run.ticket.clone()),
@@ -957,6 +989,14 @@ impl Store for TursoStore {
                     text(&run.exec_host),
                     int(run.rounds.map(i64::from)),
                     text(&run.oc_session),
+                    if run.requires.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::Text(
+                            serde_json::to_string(&run.requires)
+                                .map_err(|e| Error::Db(format!("runs.requires: {e}")))?,
+                        )
+                    },
                 ],
             )
             .await;
@@ -2354,6 +2394,142 @@ impl Store for TursoStore {
         .map(|r| r.os(0))
         .transpose()?
         .flatten())
+    }
+
+    async fn pr_comment_insert(&self, c: &PrComment) -> Result<bool> {
+        let cn = self.begin().await?;
+        let r = exec(
+            &cn,
+            &format!(
+                "INSERT INTO pr_comments({PR_COMMENT_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) \
+                 ON CONFLICT(run_id, comment_id) DO NOTHING"
+            ),
+            vec![
+                Value::Integer(c.run_id),
+                Value::Text(c.comment_id.clone()),
+                Value::Text(c.kind.clone()),
+                Value::Text(c.author.clone()),
+                Value::Text(c.author_class.clone()),
+                Value::Text(c.state.clone()),
+                Value::Text(c.body.clone()),
+                text(&c.url),
+                text(&c.sha),
+                Value::Integer(c.created_at),
+                int(c.handled_at),
+            ],
+        )
+        .await
+        .map(|n| n > 0);
+        finish(&cn, r).await
+    }
+
+    async fn pr_comment_body(&self, run: RunId, comment_id: &str, body: &str) -> Result<()> {
+        let cn = self.begin().await?;
+        let r = exec(
+            &cn,
+            "UPDATE pr_comments SET body=?3 WHERE run_id=?1 AND comment_id=?2",
+            vec![
+                Value::Integer(run),
+                Value::Text(comment_id.into()),
+                Value::Text(body.into()),
+            ],
+        )
+        .await
+        .map(|_| ());
+        finish(&cn, r).await
+    }
+
+    async fn pr_comment_set(
+        &self,
+        run: RunId,
+        comment_id: &str,
+        state: &str,
+        at: i64,
+    ) -> Result<()> {
+        let cn = self.begin().await?;
+        let r = exec(
+            &cn,
+            "UPDATE pr_comments SET state=?3, handled_at=?4 WHERE run_id=?1 AND comment_id=?2",
+            vec![
+                Value::Integer(run),
+                Value::Text(comment_id.into()),
+                Value::Text(state.into()),
+                Value::Integer(at),
+            ],
+        )
+        .await
+        .map(|_| ());
+        finish(&cn, r).await
+    }
+
+    async fn pr_comments(&self, run: RunId, state: Option<&str>) -> Result<Vec<PrComment>> {
+        let cn = self.lock().await?;
+        let mut params = vec![Value::Integer(run)];
+        let mut sql = format!("SELECT {PR_COMMENT_COLS} FROM pr_comments WHERE run_id=?1");
+        if let Some(st) = state {
+            sql.push_str(" AND state=?2");
+            params.push(Value::Text(st.into()));
+        }
+        sql.push_str(" ORDER BY created_at, comment_id");
+        all(&cn, &sql, params)
+            .await?
+            .iter()
+            .map(pr_comment_row)
+            .collect()
+    }
+
+    async fn pr_comment_since(&self, run: RunId) -> Result<Option<i64>> {
+        let cn = self.lock().await?;
+        one(
+            &cn,
+            "SELECT max(created_at) FROM pr_comments WHERE run_id=?1 AND substr(comment_id, 1, 3) IN ('rc:', 'ic:')",
+            vec![Value::Integer(run)],
+        )
+        .await?
+        .map_or(Ok(None), |r| r.oi(0))
+    }
+
+    async fn set_pr_review(
+        &self,
+        run: RunId,
+        approvals: u32,
+        changes_requested: bool,
+    ) -> Result<()> {
+        let cn = self.begin().await?;
+        let r = exec(
+            &cn,
+            "UPDATE runs SET approvals=?2, changes_requested=?3 WHERE id=?1",
+            vec![
+                Value::Integer(run),
+                Value::Integer(i64::from(approvals)),
+                Value::Integer(i64::from(changes_requested)),
+            ],
+        )
+        .await
+        .map(|_| ());
+        finish(&cn, r).await
+    }
+
+    async fn bump_pr_round(&self, run: RunId) -> Result<u32> {
+        let cn = self.begin().await?;
+        let r = async {
+            exec(
+                &cn,
+                "UPDATE runs SET pr_rounds = pr_rounds + 1 WHERE id=?1",
+                vec![Value::Integer(run)],
+            )
+            .await?;
+            let row = one(
+                &cn,
+                "SELECT pr_rounds FROM runs WHERE id=?1",
+                vec![Value::Integer(run)],
+            )
+            .await?
+            .ok_or(Error::NotFound(format!("run {run}")))?;
+            Ok(u32::try_from(row.i(0)?).unwrap_or(0))
+        }
+        .await;
+        finish(&cn, r).await
     }
 
     async fn insert_janitor_action(&self, a: JanitorAction) -> Result<i64> {

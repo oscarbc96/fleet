@@ -126,6 +126,7 @@ impl Fx {
         self.store
             .s
             .insert_run(NewRun {
+                requires: Vec::new(),
                 project: project.into(),
                 ticket: ticket.into(),
                 kind: RunKind::Work,
@@ -1460,6 +1461,7 @@ fn seed_live_run(env: &TestEnv) {
         .unwrap();
         let run = s
             .insert_run(NewRun {
+                requires: Vec::new(),
                 project: "demo".into(),
                 ticket: "T-1".into(),
                 kind: RunKind::Work,

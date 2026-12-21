@@ -57,7 +57,16 @@ rerun = 1
 fix_max = 3
 rereview_lines = 20
 
+[pr]
+approvals = 0
+trusted = []
+others = "ask"
+fix_max = 3
+
+[pr.bots]
+
 [guards]
+# empty = deny every op:// reference; ["op://"] allows all
 secrets_allow = []
 
 [guards.exec.light]
@@ -85,6 +94,9 @@ command = "opencode"
 args = []
 model_flag = "--model"
 hooks = false
+
+[opencode]
+seed_timeout = "60s"
 
 [liveness]
 stale_after = "10m"

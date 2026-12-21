@@ -150,6 +150,7 @@ pub fn closed_run(
     rt().block_on(async {
         let run = s
             .insert_run(NewRun {
+                requires: Vec::new(),
                 project: "demo".into(),
                 ticket: ticket.into(),
                 kind,

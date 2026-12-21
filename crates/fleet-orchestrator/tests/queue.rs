@@ -730,3 +730,123 @@ async fn decisions_log_to_their_own_project() {
     );
     assert!(paths.runs_dir.join("other/drain.log").exists());
 }
+
+async fn gated(
+    store: &MemStore,
+    source: &str,
+    req: fleet_orchestrator::config::Requires,
+) -> fleet_orchestrator::store::RunId {
+    use fleet_orchestrator::paths::RunKind;
+    use fleet_orchestrator::store::{NewRun, RunGate};
+    store
+        .s
+        .insert_run(NewRun {
+            requires: vec![RunGate {
+                source: source.into(),
+                requires: req,
+            }],
+            project: "p".into(),
+            ticket: "T-1".into(),
+            kind: RunKind::Work,
+            parent_run: None,
+            exec: ExecLevel::Local,
+            exec_host: None,
+            runtime: None,
+            persona: None,
+            model: None,
+            effort: None,
+            cwd: None,
+            run_dir: "/tmp/p/T-1".into(),
+            rex_session: None,
+            priority: 0,
+            review_sha: None,
+            rounds: None,
+            oc_session: None,
+        })
+        .await
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn ticket_gate_holds_with_reason() {
+    let store = MemStore::new().await;
+    let id = gated(
+        &store,
+        "ticket",
+        fleet_orchestrator::config::Requires {
+            cpu_max_pct: Some(60.0),
+            ..Default::default()
+        },
+    )
+    .await;
+    let sp = FakeSpawner::default();
+    // load 6.56 on 8 cpus = 82%
+    run_pass(&store, sample(7.5, 6.56), &sp).await;
+    assert!(sp.started().is_empty());
+    let why = store.get(id).await.waiting_reason.unwrap();
+    assert_eq!(why, "waiting: ticket cpu 82% > 60%");
+}
+
+#[tokio::test]
+async fn cli_gate_window_reason() {
+    use fleet_orchestrator::clock::Clock;
+    use jiff::tz::TimeZone;
+    // a one-hour window twelve hours away from the fake clock, in the zone the queue uses
+    let now = clock().now().to_zoned_datetime(TimeZone::system());
+    let far = now
+        .checked_add(jiff::SignedDuration::from_hours(12))
+        .unwrap();
+    let w = format!("{:02}:00-{:02}:59", far.hour(), far.hour());
+    let store = MemStore::new().await;
+    let id = gated(
+        &store,
+        "cli",
+        fleet_orchestrator::config::Requires {
+            window: Some(w.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let sp = FakeSpawner::default();
+    run_pass(&store, roomy(), &sp).await;
+    assert!(sp.started().is_empty());
+    assert_eq!(
+        store.get(id).await.waiting_reason.unwrap(),
+        format!("waiting: --requires outside window {w}")
+    );
+}
+
+#[tokio::test]
+async fn project_gate_reason_unchanged() {
+    let store = MemStore::new().await;
+    let id = store
+        .add("p", "T-1", RunState::Queued, ExecLevel::Local, 0, 1)
+        .await;
+    let sp = FakeSpawner::default();
+    let c = cfg_with(|c| c.requires.cpu_max_pct = Some(60.0));
+    run_pass_cfg(&store, sample(7.5, 6.56), &sp, &c).await;
+    assert_eq!(
+        store.get(id).await.waiting_reason.unwrap(),
+        "waiting: cpu 82% > 60%"
+    );
+}
+
+#[tokio::test]
+async fn gate_released_when_sample_drops() {
+    let store = MemStore::new().await;
+    let id = gated(
+        &store,
+        "ticket",
+        fleet_orchestrator::config::Requires {
+            cpu_max_pct: Some(60.0),
+            ..Default::default()
+        },
+    )
+    .await;
+    let sp = FakeSpawner::default();
+    run_pass(&store, sample(7.5, 6.56), &sp).await;
+    assert!(sp.started().is_empty());
+    run_pass(&store, sample(7.5, 1.0), &sp).await;
+    assert_eq!(sp.started(), vec![id]);
+}

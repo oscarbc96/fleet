@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 use crate::paths::Paths;
 use crate::rpc::client::Client;
+use crate::store::Store;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -140,6 +141,53 @@ fn rt() -> Option<tokio::runtime::Runtime> {
         .enable_all()
         .build()
         .ok()
+}
+
+/// One warning per project whose merged `guards.secrets_allow` is empty: fleet denies every
+/// `op://` reference for it.
+pub fn secrets_allow_checks(projects: &[(String, Config)]) -> Vec<Check> {
+    projects
+        .iter()
+        .filter(|(_, c)| c.guards.secrets_allow.iter().all(|p| p.trim().is_empty()))
+        .map(|(p, _)| {
+            mk(
+                Status::Warn,
+                "secrets_allow",
+                format!(
+                    "project {p}: secrets_allow is empty, every op:// reference is denied; set [guards] secrets_allow = [\"op://\"] to allow all, or narrower prefixes such as \"op://Dev/{p}\""
+                ),
+            )
+        })
+        .collect()
+}
+
+/// The registered projects with their merged config (read-only db; none when it is unreadable).
+fn registered_configs(paths: &Paths) -> Vec<(String, Config)> {
+    if !paths.db_path.is_file() {
+        return Vec::new();
+    }
+    let rows = rt()
+        .and_then(|r| {
+            r.block_on(async {
+                crate::store::turso::TursoStore::open_read_only(&paths.db_path)
+                    .await
+                    .ok()?
+                    .list_projects()
+                    .await
+                    .ok()
+            })
+        })
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|row| {
+            let project = crate::project::Project {
+                name: row.name.clone(),
+                root: row.root,
+            };
+            let (cfg, _) = crate::config::load(paths, Some(&project), &toml::Table::new()).ok()?;
+            Some((row.name, cfg))
+        })
+        .collect()
 }
 
 /// Load the config once and run every check; a config error becomes `MISS config` and the
@@ -334,6 +382,8 @@ pub fn checks_loaded(
         Ok(w) => out.push(mk(Status::Warn, "config", w.join("; "))),
         Err(e) => out.push(mk(Status::Miss, "config", e)),
     }
+
+    out.extend(secrets_allow_checks(&registered_configs(paths)));
 
     // The plugin is compiled into the binary and written into each run's own
     // `config/opencode/plugins/` at launch (opencode::driver::prepare). So the source is the
