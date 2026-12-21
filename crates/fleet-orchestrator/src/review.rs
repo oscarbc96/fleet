@@ -289,6 +289,8 @@ pub async fn on_worker_review(
         run_dir,
         priority: 0,
         review_sha: Some(sha),
+        rounds: None,
+        oc_session: None,
     };
     let run = enqueue_run(ctx, new, &brief, &spec, &sf).await?;
     Ok(Some(run.id))
@@ -329,7 +331,7 @@ async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Optio
     let started = l.started_at.unwrap_or(now);
     let outcome = Outcome {
         launch_id: l.id.clone(),
-        run_id: run.id,
+        run_id: Some(run.id),
         ts: now,
         project: run.project.clone(),
         ticket: run.ticket.clone(),
@@ -346,6 +348,7 @@ async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Optio
         messages: l.messages,
         note,
         tokens: l.tokens,
+        source: None,
     };
     if let Err(e) = ctx.store.insert_outcome(outcome).await {
         tracing::warn!(error = %e, run = run.id, "could not record the review outcome");
@@ -494,6 +497,21 @@ pub async fn after_set(ctx: &SpawnCtx, cfg: &Config, p: &SetParams, was: RunStat
         }
         (RunKind::Work, WorkerState::Working) if was == RunState::Review => {
             on_changes_asked(ctx, run.id).await
+        }
+        (_, WorkerState::Failed) if was != RunState::Failed => {
+            // the worker gave up: same owner path as a failover end
+            ctx.store
+                .set_fail_kind(run.id, Some("worker_failed"))
+                .await?;
+            let note = p.note.as_deref().filter(|n| !n.is_empty());
+            raise_needs_owner(
+                &ctx.hub,
+                ctx.notifier.as_ref(),
+                &run,
+                crate::reviewq::Reason::WorkerFailed.as_str(),
+                note.unwrap_or("the worker reported failed"),
+            )
+            .await
         }
         (RunKind::Review, WorkerState::Done) if was != RunState::Closing => match p.verdict {
             Some(v) => on_reviewer_done(ctx, run.id, v, p.note.as_deref()).await,

@@ -1,0 +1,13 @@
+{
+  "name": "side",
+  "max_workers": 2,
+  "defaults": {
+    "runtime": "opencode",
+    "persona": "coder",
+    "model": "fake/model-b"
+  },
+  "tickets": {
+    "backend": "github",
+    "repo": "example-org/demo"
+  }
+}

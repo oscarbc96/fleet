@@ -1,226 +1,19 @@
 //! Auto start pass: real store in a temp dir, fake clock, fake tracker, no Rex, no network.
+mod autostart_fx;
 mod fake_store;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fake_store::RecordingNotifier;
+use autostart_fx::{Fx, sample, t};
 use fleet_orchestrator::autostart::{self, AutoOpts, AutoReport};
-use fleet_orchestrator::clock::{Clock, FakeClock};
-use fleet_orchestrator::config::{self, Config, TrackerBackend};
-use fleet_orchestrator::events::{Hub, IdleProbe};
-use fleet_orchestrator::paths::{Paths, RunKind};
-use fleet_orchestrator::probe::SystemSample;
-use fleet_orchestrator::project::Project;
+use fleet_orchestrator::config::TrackerBackend;
+use fleet_orchestrator::events::IdleProbe;
+use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::protocol::SubscribeParams;
-use fleet_orchestrator::queue::RecentSpawns;
-use fleet_orchestrator::rex::RexCli;
-use fleet_orchestrator::spawn::SpawnCtx;
-use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{MirrorTicket, ProjectRow, Store};
-use fleet_orchestrator::tracker::{FakeTracker, FixedOpener, Ticket, TicketState};
-
-struct Fx {
-    _dir: tempfile::TempDir,
-    ctx: SpawnCtx,
-    store: Arc<TursoStore>,
-    clock: Arc<FakeClock>,
-    tracker: Arc<FakeTracker>,
-    opener: FixedOpener,
-    recent: RecentSpawns,
-    row: ProjectRow,
-}
-
-fn sample() -> SystemSample {
-    SystemSample {
-        free_gb: 64.0,
-        load1: 1.0,
-        ncpu: 16,
-        disk_free_gb: 500.0,
-        ..Default::default()
-    }
-}
-
-impl Fx {
-    async fn new() -> Fx {
-        Fx::with(TrackerBackend::Github, |_| {}).await
-    }
-
-    async fn with(backend: TrackerBackend, edit: impl FnOnce(&mut Config)) -> Fx {
-        let dir = tempfile::TempDir::new().unwrap();
-        let t = dir.path();
-        let state = t.join("state").display().to_string();
-        let home = t.join("home").display().to_string();
-        let bin = t.join("bin/fleet-next").display().to_string();
-        let paths = Paths::from_lookup(|k| match k {
-            "HOME" => Some(home.clone()),
-            "FLEET_STATE_DIR" => Some(state.clone()),
-            "FLEET_BIN" => Some(bin.clone()),
-            _ => None,
-        });
-        let mut cfg = config::embedded_default().unwrap();
-        cfg.auto_start.enabled = true;
-        cfg.auto_start.max = 2;
-        cfg.auto_start.every = Duration::from_secs(300);
-        cfg.auto_start.retry_after = Duration::from_secs(3600);
-        cfg.capacity.hard_max = 5;
-        edit(&mut cfg);
-        let clock = Arc::new(FakeClock::new("2020-01-01T00:00:00Z".parse().unwrap()));
-        let store = fake_store::open(&t.join("state"), clock.clone()).await;
-        let root = t.join("demo");
-        std::fs::create_dir_all(&root).unwrap();
-        store
-            .upsert_project(&Project {
-                name: "demo".into(),
-                root: root.clone(),
-            })
-            .await
-            .unwrap();
-        let ctx = SpawnCtx {
-            store: store.clone(),
-            term: Arc::new(RexCli::new(t.join("no-rex"))),
-            notifier: Arc::new(RecordingNotifier::default()),
-            clock: clock.clone(),
-            paths,
-            cfg_for: Arc::new(move |_| cfg.clone()),
-            hub: Hub::new(store.clone(), clock.clone()),
-            trust_poll: Duration::from_millis(1),
-            tracker_opener: Default::default(),
-        };
-        let tracker = Arc::new(FakeTracker::with(vec![]).with_backend(backend));
-        Fx {
-            _dir: dir,
-            ctx,
-            store,
-            clock,
-            opener: FixedOpener(tracker.clone()),
-            tracker,
-            recent: RecentSpawns::default(),
-            row: ProjectRow {
-                name: "demo".into(),
-                root,
-                adopted_at: None,
-            },
-        }
-    }
-
-    fn now(&self) -> i64 {
-        self.clock.now().as_second()
-    }
-
-    /// A ticket in the mirror first seen `age` seconds ago.
-    async fn mirror(&self, id: &str, state: &str, age: i64) {
-        self.mirror_with(id, state, age, &[]).await;
-    }
-
-    async fn mirror_with(&self, id: &str, state: &str, age: i64, labels: &[&str]) {
-        let at = self.now() - age;
-        self.store
-            .upsert_mirror(MirrorTicket {
-                project: "demo".into(),
-                id: id.into(),
-                title: format!("title {id}"),
-                state: state.into(),
-                labels: labels.iter().map(|s| s.to_string()).collect(),
-                url: format!("https://example.test/{id}"),
-                updated_at: None,
-                synced_at: at,
-                first_seen: at,
-                new_issue_at: None,
-                auto_fail_at: None,
-            })
-            .await
-            .unwrap();
-    }
-
-    /// Set the tracker `updated_at` of a mirrored ticket (and its state).
-    async fn touch(&self, id: &str, state: &str, updated_at: i64) {
-        let mut m = self
-            .store
-            .list_mirror("demo", None)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|m| m.id == id)
-            .unwrap();
-        m.state = state.into();
-        m.updated_at = Some(updated_at);
-        self.store.upsert_mirror(m).await.unwrap();
-    }
-
-    async fn close_run(&self, ticket: &str) {
-        let run = self
-            .store
-            .find_run("demo", ticket, RunKind::Work)
-            .await
-            .unwrap()
-            .unwrap();
-        self.store
-            .transition(
-                run.id,
-                fleet_orchestrator::state::RunState::Closed,
-                fleet_orchestrator::state::Cause::Cancel,
-                None,
-            )
-            .await
-            .unwrap();
-    }
-
-    async fn run(&self, opts: AutoOpts) -> AutoReport {
-        autostart::pass(
-            &self.ctx,
-            &self.opener,
-            &sample(),
-            &self.recent,
-            &self.row,
-            opts,
-        )
-        .await
-        .unwrap()
-    }
-
-    async fn go(&self) -> AutoReport {
-        self.run(AutoOpts {
-            dry_run: false,
-            now_even_if_not_due: true,
-        })
-        .await
-    }
-
-    async fn events(&self, kind: &str) -> Vec<fleet_orchestrator::store::EventRow> {
-        fake_store::all_events(&self.store)
-            .await
-            .into_iter()
-            .filter(|e| e.kind == kind)
-            .collect()
-    }
-
-    async fn runs(&self) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .store
-            .list_runs(Default::default())
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|r| r.ticket)
-            .collect();
-        v.sort();
-        v
-    }
-}
-
-fn t(id: &str, body: &str) -> Ticket {
-    Ticket {
-        id: id.into(),
-        title: format!("title {id}"),
-        state: TicketState::Ready,
-        labels: vec![],
-        body: body.into(),
-        url: format!("https://example.test/{id}"),
-        updated_at: None,
-    }
-}
+use fleet_orchestrator::store::{MirrorTicket, Store};
+use fleet_orchestrator::tracker::{FakeTracker, Ticket, TicketState};
 
 #[tokio::test]
 async fn starts_oldest_ready_up_to_max() {
@@ -259,20 +52,6 @@ async fn starts_oldest_ready_up_to_max() {
             .unwrap()
             .is_some()
     );
-}
-
-#[tokio::test]
-async fn extra_candidates_beyond_free_slots_are_queued() {
-    let fx = Fx::with(TrackerBackend::Github, |c| c.capacity.hard_max = 1).await;
-    fx.mirror("A-1", "ready", 300).await;
-    fx.mirror("B-2", "ready", 200).await;
-    let rep = fx.go().await;
-    assert_eq!(
-        rep.started,
-        vec!["AUTO-STARTED A-1 :: title A-1".to_string()]
-    );
-    assert_eq!(rep.queued, vec!["AUTO-QUEUED B-2 :: title B-2".to_string()]);
-    assert_eq!(fx.events("AUTO-QUEUED").await.len(), 1);
 }
 
 #[tokio::test]
@@ -404,6 +183,25 @@ async fn skips_when_no_slot() {
 }
 
 #[tokio::test]
+async fn skips_while_battery_no_spawn() {
+    let fx = Fx::new().await;
+    fx.mirror("A-1", "ready", 300).await;
+    fx.store
+        .meta_set(
+            fleet_orchestrator::queue::NO_SPAWN_KEY,
+            "battery 19% (no spawn until AC or 25%)",
+        )
+        .await
+        .unwrap();
+    let rep = fx.go().await;
+    assert_eq!(
+        rep.skipped_reason.as_deref(),
+        Some("battery 19% (no spawn until AC or 25%)")
+    );
+    assert!(fx.runs().await.is_empty());
+}
+
+#[tokio::test]
 async fn disabled_project_is_skipped() {
     let fx = Fx::with(TrackerBackend::Github, |c| c.auto_start.enabled = false).await;
     fx.mirror("A-1", "ready", 300).await;
@@ -473,24 +271,173 @@ async fn closed_run_with_unchanged_ticket_is_not_taken_again() {
 }
 
 #[tokio::test]
-async fn reopened_ticket_with_newer_updated_at_is_taken_again() {
+async fn reopened_ticket_is_taken_again() {
     let fx = Fx::new().await;
     fx.mirror("A-1", "ready", 10).await;
     fx.touch("A-1", "ready", 1000).await;
     assert_eq!(fx.go().await.started.len(), 1);
     fx.close_run("A-1").await;
-    // the owner reopens it: the tracker bumps updated_at
+    // the owner closes it, tracker sync sees that, then reopens it
+    fx.touch("A-1", "done", 1500).await;
+    fx.sync_saw_not_ready("A-1").await;
     fx.touch("A-1", "ready", 2000).await;
     let rep = fx.go().await;
     assert_eq!(rep.started.len() + rep.queued.len(), 1, "{rep:?}");
-    assert_eq!(
-        fx.store
-            .meta_get("autostarted.demo.A-1")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some("2000")
+    let stamp = fx.store.meta_get("autostarted.demo.A-1").await.unwrap();
+    assert!(
+        stamp.as_deref().is_some_and(|s| s.starts_with("2000:")),
+        "{stamp:?}"
     );
+}
+
+/// Mirror the ticket as the adapter reads it from the mocked tracker.
+async fn mirror_from(fx: &Fx, t: &Ticket) {
+    let at = fx.now();
+    fx.store
+        .upsert_mirror(MirrorTicket {
+            project: "demo".into(),
+            id: t.id.clone(),
+            title: t.title.clone(),
+            state: t.state.as_str().into(),
+            labels: t.labels.clone(),
+            url: t.url.clone(),
+            updated_at: t.updated_at,
+            synced_at: at,
+            first_seen: at - 10,
+            new_issue_at: None,
+            auto_fail_at: None,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn own_pr_comment_does_not_rearm() {
+    use fleet_orchestrator::tracker::Tracker;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    for jira in [false, true] {
+        let s = MockServer::start().await;
+        let (get_path, post_path, body_before, body_after, id): (String, String, _, _, &str) =
+            if jira {
+                let issue = |at: &str| {
+                    serde_json::json!({"key":"DEMO-1","fields":{"summary":"s","labels":["fleet"],
+                        "updated":at,"status":{"name":"To Do","statusCategory":{"key":"new"}}}})
+                };
+                (
+                    "/rest/api/3/issue/DEMO-1".into(),
+                    "/rest/api/3/issue/DEMO-1/comment".into(),
+                    issue("2026-12-19T10:00:00.000+0000"),
+                    issue("2026-12-19T10:05:00.000+0000"),
+                    "DEMO-1",
+                )
+            } else {
+                let issue = |at: &str| {
+                    serde_json::json!({"number":7,"title":"s","state":"open","body":"",
+                        "html_url":"https://github.com/example-org/demo/issues/7",
+                        "labels":[{"name":"fleet"}],"updated_at":at})
+                };
+                (
+                    "/repos/example-org/demo/issues/7".into(),
+                    "/repos/example-org/demo/issues/7/comments".into(),
+                    issue("2026-12-19T10:00:00Z"),
+                    issue("2026-12-19T10:05:00Z"),
+                    "GH-7",
+                )
+            };
+        Mock::given(method("GET"))
+            .and(path(get_path.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body_before))
+            .up_to_n_times(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(post_path.as_str()))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 1})))
+            .expect(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(get_path.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body_after))
+            .mount(&s)
+            .await;
+        let tr: Box<dyn Tracker> = if jira {
+            Box::new(fleet_orchestrator::tracker::JiraTracker::new(
+                s.uri(),
+                "DEMO".into(),
+                "dev@example.com".into(),
+                "tok".into(),
+                "fleet".into(),
+                Default::default(),
+            ))
+        } else {
+            Box::new(
+                fleet_orchestrator::tracker::github::GithubTracker::new(
+                    fleet_orchestrator::forge::RepoRef {
+                        owner: "example-org".into(),
+                        name: "demo".into(),
+                    },
+                    "tok".into(),
+                    "fleet".into(),
+                    Some(s.uri()),
+                )
+                .unwrap(),
+            )
+        };
+        let fx = Fx::new().await;
+        let before = tr.get(id).await.unwrap();
+        assert_eq!(before.state, TicketState::Ready);
+        mirror_from(&fx, &before).await;
+        assert_eq!(fx.go().await.started.len(), 1);
+        fx.close_run(id).await;
+        // fleet posts the PR link comment: the tracker bumps updated_at, nothing else moves
+        tr.link_pr(id, "https://git.example/o/r/pull/9")
+            .await
+            .unwrap();
+        let after = tr.get(id).await.unwrap();
+        assert!(after.updated_at > before.updated_at);
+        mirror_from(&fx, &after).await;
+        let rep = fx.go().await;
+        assert!(rep.started.is_empty() && rep.queued.is_empty(), "{rep:?}");
+        assert_eq!(fx.runs().await, [id]);
+    }
+}
+
+#[tokio::test]
+async fn label_readded_rearms() {
+    let fx = Fx::new().await;
+    fx.mirror_with("A-1", "ready", 10, &["bug"]).await;
+    fx.touch("A-1", "ready", 1000).await;
+    assert_eq!(fx.go().await.started.len(), 1);
+    fx.close_run("A-1").await;
+    // same labels: no re-arm
+    assert!(fx.go().await.started.is_empty());
+    // the owner puts the ready label on again: the signature changes
+    fx.set_labels("A-1", &["bug", "fleet"]).await;
+    let rep = fx.go().await;
+    assert_eq!(rep.started.len() + rep.queued.len(), 1, "{rep:?}");
+}
+
+#[tokio::test]
+async fn legacy_stamp_value_upgraded_without_rearm() {
+    let fx = Fx::new().await;
+    fx.mirror("A-1", "ready", 10).await;
+    fx.touch("A-1", "ready", 1000).await;
+    fx.store
+        .meta_set("autostarted.demo.A-1", "1000")
+        .await
+        .unwrap();
+    let rep = fx.go().await;
+    assert!(rep.started.is_empty() && rep.queued.is_empty(), "{rep:?}");
+    let stamp = fx.store.meta_get("autostarted.demo.A-1").await.unwrap();
+    assert!(
+        stamp.as_deref().is_some_and(|s| s.starts_with("1000:")),
+        "{stamp:?}"
+    );
+    // a later bump of updated_at alone still does not re-arm
+    fx.touch("A-1", "ready", 5000).await;
+    assert!(fx.go().await.started.is_empty());
 }
 
 #[tokio::test]

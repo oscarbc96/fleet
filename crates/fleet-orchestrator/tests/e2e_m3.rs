@@ -1,5 +1,5 @@
 //! M3 acceptance: trackers, auto start, the review queue, ntfy and the palette setup through the
-//! real `fleetd` and `fleet-next` binaries. GitHub and ntfy are two wiremock servers; Rex, `op`,
+//! real `fleetd` and `fleet` binaries. GitHub and ntfy are two wiremock servers; Rex, `op`,
 //! `ioreg` and the other host tools are the checked-in fakes. Nothing outside the one temp
 //! directory is read or written, and no request leaves the machine.
 
@@ -390,7 +390,7 @@ impl Rig {
         extra: &[(String, String)],
         args: &[&str],
     ) -> std::process::Output {
-        let mut c = Std::new(env!("CARGO_BIN_EXE_fleet-next"));
+        let mut c = Std::new(env!("CARGO_BIN_EXE_fleet"));
         c.env_clear().args(args).current_dir(cwd);
         for (k, v) in self.env.env_vars().into_iter().chain(self.extra_env()) {
             c.env(k, v);
@@ -399,15 +399,15 @@ impl Rig {
             c.env(k, v);
         }
         c.stdin(Stdio::null());
-        c.output().expect("run fleet-next")
+        c.output().expect("run fleet")
     }
 
-    /// `fleet-next args` in the demo repo; stdout, trimmed. Fails the test on a non-zero exit.
+    /// `fleet args` in the demo repo; stdout, trimmed. Fails the test on a non-zero exit.
     fn ok(&self, args: &[&str]) -> String {
         let o = self.cli_in(&self.demo, &[], args);
         assert!(
             o.status.success(),
-            "fleet-next {args:?} failed: {}{}",
+            "fleet {args:?} failed: {}{}",
             String::from_utf8_lossy(&o.stdout),
             String::from_utf8_lossy(&o.stderr)
         );
@@ -630,7 +630,8 @@ fn m3_end_to_end() {
     let fyi: Vec<String> = rig
         .ok(&["review", "ls", "--all"])
         .lines()
-        .filter(|l| l.contains("GH-7"))
+        // the daemon's closed "nobody is watching" item is not a decision to count here
+        .filter(|l| l.contains("GH-7") && !l.contains("unseen-"))
         .map(str::to_owned)
         .collect();
     assert_eq!(fyi.len(), 1, "{fyi:?}");
@@ -720,10 +721,10 @@ fn m3_end_to_end() {
     let failed = |rig: &Rig| {
         rig.ok(&["review", "ls", "--all"])
             .lines()
-            .filter(|l| l.contains("tracker-write-failed"))
+            .filter(|l| l.contains("tracker_write_failed"))
             .count()
     };
-    rig.wait_for("tracker-write-failed", 30, || failed(&rig) >= 1);
+    rig.wait_for("tracker_write_failed", 30, || failed(&rig) >= 1);
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(failed(&rig), 1);
     // `write_retries` = 5 tries, all failed
@@ -777,7 +778,13 @@ fn m3_end_to_end() {
     // 9. the palette setup and doctor; nothing leaked
     rig.ok(&["setup", "rex"]);
     let (ok, out) = rig.run(&rig.demo, &["doctor"]);
-    assert!(ok && out.contains("ok rex-actions current"), "{out}");
+    assert!(out.contains("ok   rex-actions current"), "{out}");
+    // this rig's PATH lacks some tools: exit 1 exactly when a MISS line is printed
+    assert!(
+        !out.contains("MISS fleetd") && !out.contains("MISS rex"),
+        "{out}"
+    );
+    assert_eq!(ok, !out.contains("MISS "), "{out}");
     assert_eq!(listing(&t.join("bash")), bash_before, "bash home changed");
     assert_eq!(listing(&t.join("home")), home_before, "HOME changed");
     // every request that reached a mock, as METHOD path

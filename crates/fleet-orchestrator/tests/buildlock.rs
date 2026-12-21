@@ -90,7 +90,7 @@ fn third_waits() {
         assert!(try_take(&bl.join(slot), "sleeper", s.0.id(), &c).unwrap());
         sleepers.push(s);
     }
-    let mut std_cmd = Std::new(assert_cmd::cargo::cargo_bin("fleet-next"));
+    let mut std_cmd = Std::new(assert_cmd::cargo::cargo_bin("fleet"));
     std_cmd.args(["lock", "true"]).env_clear();
     for (k, v) in env.env_vars() {
         std_cmd.env(k, v);
@@ -308,7 +308,7 @@ fn bash_and_rust_exclude_each_other() {
             .unwrap()
     };
     let rust = |args: &[&str]| {
-        let mut c = Std::new(assert_cmd::cargo::cargo_bin("fleet-next"));
+        let mut c = Std::new(assert_cmd::cargo::cargo_bin("fleet"));
         c.arg("lock")
             .args(args)
             .env_clear()

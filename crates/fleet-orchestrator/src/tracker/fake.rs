@@ -1,6 +1,6 @@
 //! In-memory tracker for tests of the sync loop, the outbox and the auto start pass.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
@@ -15,6 +15,15 @@ struct Inner {
     fail: Option<TrackerError>,
     not_modified: bool,
     writes: Vec<String>,
+    gate: Option<Arc<WriteGate>>,
+}
+
+/// Parks the next `set_state` before it does anything: `entered` fires when it arrives,
+/// it goes on after `release`.
+#[derive(Default)]
+pub struct WriteGate {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
 }
 
 pub struct FakeTracker {
@@ -55,6 +64,13 @@ impl FakeTracker {
         self.inner.lock().unwrap().fail = Some(err);
     }
 
+    /// The next `set_state` parks on the returned gate (a write in flight).
+    pub fn gate_next_set_state(&self) -> Arc<WriteGate> {
+        let g = Arc::new(WriteGate::default());
+        self.inner.lock().unwrap().gate = Some(g.clone());
+        g
+    }
+
     /// The next `list_changed` answers not modified.
     pub fn not_modified_next(&self) {
         self.inner.lock().unwrap().not_modified = true;
@@ -64,6 +80,34 @@ impl FakeTracker {
     /// `link_pr GH-7 url`, `create title`.
     pub fn writes(&self) -> Vec<String> {
         self.inner.lock().unwrap().writes.clone()
+    }
+
+    async fn write_state(
+        &self,
+        id: &str,
+        s: TicketState,
+        reopen: bool,
+    ) -> Result<(), TrackerError> {
+        let gate = self.inner.lock().unwrap().gate.take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        let mut g = self.inner.lock().unwrap();
+        Self::check(&mut g)?;
+        let seq = g.seq + 1;
+        let slot = g
+            .tickets
+            .iter_mut()
+            .find(|(_, t)| t.id == id)
+            .ok_or_else(|| TrackerError::NotFound(id.to_string()))?;
+        slot.0 = seq;
+        if reopen || !slot.1.state.is_closed() || s.is_closed() || s == TicketState::Todo {
+            slot.1.state = s;
+        }
+        g.seq = seq;
+        g.writes.push(format!("set_state {id} {}", s.as_str()));
+        Ok(())
     }
 
     fn check(g: &mut Inner) -> Result<(), TrackerError> {
@@ -129,20 +173,14 @@ impl Tracker for FakeTracker {
             .ok_or_else(|| TrackerError::NotFound(id.to_string()))
     }
 
+    /// Like GitHub: a run-driven write never reopens a closed ticket (the write is recorded,
+    /// the state stays closed); `set_state_explicit` does.
     async fn set_state(&self, id: &str, s: TicketState) -> Result<(), TrackerError> {
-        let mut g = self.inner.lock().unwrap();
-        Self::check(&mut g)?;
-        let seq = g.seq + 1;
-        let slot = g
-            .tickets
-            .iter_mut()
-            .find(|(_, t)| t.id == id)
-            .ok_or_else(|| TrackerError::NotFound(id.to_string()))?;
-        slot.0 = seq;
-        slot.1.state = s;
-        g.seq = seq;
-        g.writes.push(format!("set_state {id} {}", s.as_str()));
-        Ok(())
+        self.write_state(id, s, false).await
+    }
+
+    async fn set_state_explicit(&self, id: &str, s: TicketState) -> Result<(), TrackerError> {
+        self.write_state(id, s, true).await
     }
 
     async fn comment(&self, id: &str, text: &str) -> Result<(), TrackerError> {

@@ -60,6 +60,8 @@ fn seed(env: &TestEnv) {
                     rex_session: None,
                     priority: 0,
                     review_sha: None,
+                    rounds: None,
+                    oc_session: None,
                 })
                 .await
                 .unwrap();
@@ -191,7 +193,7 @@ fn completions_zsh() {
     env.fleet(&["completions", "zsh"])
         .assert()
         .success()
-        .stdout(predicate::str::starts_with("#compdef fleet-next"));
+        .stdout(predicate::str::starts_with("#compdef fleet"));
     env.fleet(&["completions", "bash"]).assert().success();
     env.fleet(&["completions", "fish"]).assert().success();
 }
@@ -420,6 +422,8 @@ fn seed_remote_stalled(env: &TestEnv) {
                 rex_session: None,
                 priority: 0,
                 review_sha: None,
+                rounds: None,
+                oc_session: None,
             })
             .await
             .unwrap();

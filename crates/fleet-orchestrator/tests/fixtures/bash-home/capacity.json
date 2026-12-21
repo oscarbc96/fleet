@@ -1,0 +1,14 @@
+{
+  "per_worker_gb": 1.5,
+  "reserve_gb": 3,
+  "max_load_ratio": 0.9,
+  "min_disk_gb": 25,
+  "hard_max": 10,
+  "supervise": {
+    "stall_after": 20,
+    "wait_max": 45,
+    "max_nudges": 2,
+    "cpu_busy": 7,
+    "wait_re": "sleep |tail -f"
+  }
+}

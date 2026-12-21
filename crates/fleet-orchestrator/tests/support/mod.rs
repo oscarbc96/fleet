@@ -13,17 +13,14 @@ pub struct TestEnv {
     pub temp: TempDir,
 }
 
-/// Run `fleetd` and `fleet-next` once, untimed, before any test starts a clock. macOS vets a
+/// Run `fleetd` and `fleet` once, untimed, before any test starts a clock. macOS vets a
 /// freshly linked binary on its first exec (about 2 s for these at a load of 12, far more
 /// when many tests exec them at once), so without this the first spawn in a test pays the
 /// vetting inside its deadline. Later execs, from any process, start in milliseconds.
 pub fn warm_binaries() {
     static WARM: std::sync::Once = std::sync::Once::new();
     WARM.call_once(|| {
-        for bin in [
-            env!("CARGO_BIN_EXE_fleetd"),
-            env!("CARGO_BIN_EXE_fleet-next"),
-        ] {
+        for bin in [env!("CARGO_BIN_EXE_fleetd"), env!("CARGO_BIN_EXE_fleet")] {
             let _ = std::process::Command::new(bin)
                 .arg("--version")
                 .env_clear()
@@ -51,6 +48,14 @@ impl TestEnv {
         std::fs::create_dir_all(self.temp.path().join("op/items")).expect("op dir");
     }
 
+    /// The paths the CLI and fleetd resolve from this environment.
+    pub fn paths(&self) -> fleet_orchestrator::paths::Paths {
+        let vars = self.env_vars();
+        fleet_orchestrator::paths::Paths::from_lookup(|k| {
+            vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        })
+    }
+
     pub fn env_vars(&self) -> Vec<(String, String)> {
         let t = self.temp.path();
         let p = |s: &str| t.join(s).to_string_lossy().into_owned();
@@ -64,14 +69,18 @@ impl TestEnv {
             ("FLEET_MISE_BIN", "mise"),
             ("FLEET_LSOF_BIN", "lsof"),
             ("FLEET_PMSET_BIN", "pmset"),
+            ("FLEET_PS_BIN", "ps"),
             ("FLEET_ROUTE_BIN", "route"),
             ("FLEET_CAFFEINATE_BIN", "caffeinate"),
             ("FLEET_OP_BIN", "op"),
             ("FLEET_OPEN_BIN", "open"),
+            ("FLEET_IOREG_BIN", "ioreg"),
+            ("FLEET_OPENCODE_BIN", "opencode"),
         ]
         .into_iter()
         .map(|(k, n)| (k.to_string(), fake(n)))
         .collect();
+        v.push(("FLEET_OPENCODE_HOME".into(), p("opencode-home")));
         v.push(("TMPDIR".into(), p("tmp")));
         v.push(("FAKE_OP_DIR".into(), p("op")));
         // hooks must never write badge sequences to the developer's real terminal
@@ -90,10 +99,10 @@ impl TestEnv {
         v
     }
 
-    /// Build a `fleet-next` command. The environment is cleared (`env_clear`), so PATH is
+    /// Build a `fleet` command. The environment is cleared (`env_clear`), so PATH is
     /// dropped too; callers that spawn other programs must add PATH back with `.env`.
     pub fn fleet(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::cargo_bin("fleet-next").expect("fleet-next binary");
+        let mut cmd = Command::cargo_bin("fleet").expect("fleet binary");
         cmd.env_clear().args(args);
         for (k, v) in self.env_vars() {
             cmd.env(k, v);
@@ -169,3 +178,102 @@ impl Drop for Fleetd {
     }
 }
 pub mod fake_store;
+
+/// A spawned helper (a `--follow` CLI, say) that is killed and reaped on Drop, so a panicking
+/// test never leaves it behind. Derefs to the `Child`.
+pub struct ChildGuard(pub Child);
+
+impl std::ops::Deref for ChildGuard {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Accept one connection on a fake-daemon socket, or `None` after `timeout`: a test whose CLI
+/// never connects fails fast instead of hanging until the nextest timeout. The returned stream
+/// is blocking and has a read timeout.
+pub fn accept_timeout(
+    listener: &std::os::unix::net::UnixListener,
+    timeout: Duration,
+) -> Option<UnixStream> {
+    listener.set_nonblocking(true).expect("nonblocking");
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((s, _)) => {
+                s.set_nonblocking(false).expect("blocking");
+                s.set_read_timeout(Some(timeout)).expect("read timeout");
+                return Some(s);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// True while `pid` is a live process.
+pub fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only probes.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// A `TestEnv` for the parity suite: the home, state, config, claude, logs, rex and opencode-home dirs exist; the bash home does not (see `bash_home_fixture`).
+/// Fakes only: the host fakes, a fake Rex and fake opencode come from the fixtures.
+pub fn parity_env() -> TestEnv {
+    let env = TestEnv::new();
+    for d in [
+        "home",
+        "state",
+        "config",
+        "claude",
+        "logs",
+        "rex",
+        "opencode-home",
+    ] {
+        std::fs::create_dir_all(env.temp.path().join(d)).expect("parity dir");
+    }
+    env
+}
+
+/// Copy `tests/fixtures/bash-home/` into the env's `FLEET_BASH_HOME` (`<temp>/bash`) and return
+/// that dir. Bash files are read only to fleet: tests hash this tree before and after.
+pub fn bash_home_fixture(env: &TestEnv) -> std::path::PathBuf {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).expect("fixture dir");
+        for e in std::fs::read_dir(from).expect("read fixture") {
+            let e = e.expect("entry");
+            let dest = to.join(e.file_name());
+            if e.file_type().expect("type").is_dir() {
+                copy(&e.path(), &dest);
+            } else {
+                std::fs::copy(e.path(), &dest).expect("copy fixture");
+            }
+        }
+    }
+    let to = env.temp.path().join("bash");
+    copy(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bash-home"),
+        &to,
+    );
+    to
+}

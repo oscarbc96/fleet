@@ -91,9 +91,16 @@ impl Fx {
         let state = t.join("state");
         let state_s = state.display().to_string();
         let paths = Paths::from_lookup(|k| match k {
+            "FLEET_OPENCODE_BIN" => Some(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/host-fakes/opencode"
+                )
+                .to_string(),
+            ),
             "HOME" => Some(t.join("home").display().to_string()),
             "FLEET_STATE_DIR" => Some(state_s.clone()),
-            "FLEET_BIN" => Some(t.join("bin/fleet-next").display().to_string()),
+            "FLEET_BIN" => Some(t.join("bin/fleet").display().to_string()),
             _ => None,
         });
         let mut cfg = config::embedded_default().unwrap();
@@ -116,6 +123,7 @@ impl Fx {
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
             trust_poll: Duration::from_millis(1),
             tracker_opener: Default::default(),
+            run_locks: Default::default(),
         };
         Fx {
             dir,
@@ -184,6 +192,7 @@ impl Fx {
             cwd: Some(self.project.root.display().to_string()),
             rex_session: Some("S-test".into()),
             force: false,
+            rounds: None,
         };
         let run = spawn::prepare_run(&self.ctx, &self.project, &self.cfg, &p)
             .await
@@ -469,7 +478,7 @@ async fn green_pass_never_merge_adds_review_item() {
         .unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].note, "ready to merge: PR #7");
-    assert_eq!(items[0].reason, "ready-to-merge");
+    assert_eq!(items[0].reason, "ready_to_merge");
     assert_eq!(
         items[0].kind,
         fleet_orchestrator::store::ReviewKind::Decision

@@ -1,0 +1,6 @@
+RUNTIME   PERSONA    MODEL                N PASS FAIL ABANDONED RELAUNCHED UNVERIFIED STOPPED PASS_RATE MEDIAN_MIN MEAN_LAUNCHES MEAN_MESSAGES    TOKENS
+claude    coder      fake/model-a         4    2    1         0          0          1       0       67%       15.0           1.5           5.0       430
+claude    reviewer   (persona default)    2    2    0         0          0          0       0      100%        5.0           1.0           0.0         0
+codex     coder      (persona default)    1    0    0         0          1          0       0         -        1.5           3.0           0.0         0
+opencode  coder      fake/model-b         3    0    0         1          1          0       1        0%        2.0           1.0           1.0         0
+pass% = pass / (pass + fail + abandoned); unverified, relaunched and stopped launches are not graded

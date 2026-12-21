@@ -1,3 +1,4 @@
+mod guard_fx;
 mod support;
 
 use std::path::Path;
@@ -5,31 +6,8 @@ use std::path::Path;
 use fleet_orchestrator::config::ExecLevel;
 use fleet_orchestrator::guard::tokenize;
 use fleet_orchestrator::guard::{self, GuardSpec, strip_wrappers};
+use guard_fx::{files, spec};
 use support::TestEnv;
-
-fn spec(exec: ExecLevel, allow: &[&str]) -> GuardSpec {
-    let cfg = fleet_orchestrator::config::embedded_default().unwrap();
-    let block = cfg
-        .guards
-        .exec
-        .get(&exec)
-        .map(|g| g.block.clone())
-        .unwrap_or_default();
-    GuardSpec {
-        exec,
-        secrets_allow: allow.iter().map(|s| s.to_string()).collect(),
-        block,
-        host: None,
-    }
-}
-
-fn files(p: &Path) -> Option<String> {
-    match p.to_str()? {
-        "E" => Some("TOKEN=op://prod/a/b\n".into()),
-        "T" => Some("x: op://dev/a/b\n".into()),
-        _ => None,
-    }
-}
 
 fn run(rows: &[(&str, bool)], s: &GuardSpec) {
     for (cmd, allow) in rows {
@@ -450,6 +428,65 @@ fn fallback_env_remote() {
         .write_stdin(
             r#"{"tool_name":"Bash","tool_input":{"command":"fleet-next vm run -- cargo test"}}"#,
         )
+        .assert()
+        .code(0);
+}
+
+#[test]
+fn inject_stdin_shapes() {
+    let allow = vec!["op://dev/".to_string()];
+    let shapes: [&[&str]; 11] = [
+        &["op", "inject", "--in-file="],
+        &["op", "inject", "-i="],
+        &["op", "inject", "-i", ""],
+        &["op", "inject", "--format", "-ix"],
+        &["op", "inject", "-i"],
+        &["op", "inject", "-i", "T", "--in-file="],
+        &["op", "inject", "-i", "-"],
+        &["op", "inject", "--in-file=-"],
+        &["op", "inject", "-i", "/dev/stdin"],
+        &["op", "inject", "-i", "/dev/fd/0"],
+        &["op", "inject", "-i", "T", "-i", "-"],
+    ];
+    for shape in shapes {
+        let argv: Vec<String> = shape.iter().map(|s| s.to_string()).collect();
+        let bad =
+            guard::check_op_argv(&argv, &[], Some(&b"k: op://prod/x/y\n"[..]), &allow, &files);
+        assert!(bad.is_err(), "{shape:?} with bad stdin -> {bad:?}");
+        let good =
+            guard::check_op_argv(&argv, &[], Some(&b"k: op://dev/x/y\n"[..]), &allow, &files);
+        assert!(good.is_ok(), "{shape:?} with good stdin -> {good:?}");
+    }
+}
+
+#[test]
+fn hook_non_utf8_template_denied() {
+    let env = TestEnv::new();
+    let dir = env.temp.path().join("run");
+    guard::write_run_files(
+        &dir,
+        &spec(ExecLevel::Local, &["op://dev/"]),
+        Path::new("/bin/fleet-next"),
+    )
+    .unwrap();
+    let tpl = env.temp.path().join("bad.tpl");
+    std::fs::write(&tpl, b"\xff\xfe x: op://prod/a/b\n").unwrap();
+    for cmd in [
+        format!("op inject -i {}", tpl.display()),
+        format!("op run --env-file {} -- true", tpl.display()),
+    ] {
+        let input = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+        env.fleet(&["hook", "guard", "--run", dir.to_str().unwrap()])
+            .write_stdin(input.to_string())
+            .assert()
+            .code(2);
+    }
+    // a file that does not exist yet stays allowed in the hook (it may be created later)
+    let missing = env.temp.path().join("later.tpl");
+    let input = serde_json::json!({"tool_name": "Bash", "tool_input": {
+        "command": format!("op inject -i {}", missing.display())}});
+    env.fleet(&["hook", "guard", "--run", dir.to_str().unwrap()])
+        .write_stdin(input.to_string())
         .assert()
         .code(0);
 }

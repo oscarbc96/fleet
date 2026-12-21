@@ -18,6 +18,7 @@ fn every_spec_transition_is_allowed() {
     ok(Spawning, Running, SpawnOk);
     ok(Spawning, Failed, SpawnFailed);
     ok(Spawning, Queued, SpawnAborted);
+    ok(Spawning, Blocked, SpawnAborted);
     for to in [Blocked, Review, Closing] {
         ok(Running, to, Worker);
     }
@@ -70,16 +71,15 @@ fn closed_is_terminal() {
 }
 
 #[test]
-fn worker_cannot_set_failed() {
-    assert!(check(Running, Failed, Worker).is_err());
-    for w in [
-        WorkerState::Working,
-        WorkerState::Blocked,
-        WorkerState::Review,
-        WorkerState::Done,
-    ] {
-        assert_ne!(w.run_state(), Failed);
+fn worker_may_set_failed_from_live_states() {
+    // P18: `set failed` ends a run that is running, blocked or in review, never a queued one
+    for from in [Running, Blocked, Review] {
+        assert!(check(from, Failed, Worker).is_ok(), "{from:?}");
     }
+    for from in [Queued, Spawning, Closing, Closed, Failed] {
+        assert!(check(from, Failed, Worker).is_err(), "{from:?}");
+    }
+    assert_eq!(WorkerState::Failed.run_state(), Failed);
 }
 
 #[test]
@@ -118,9 +118,10 @@ fn nothing_else_is_allowed() {
             }
         }
     }
-    // table rows expanded: 5 (queued, spawning) + 5 (running) + 5 (blocked) + 5 (review) + 3 (failed)
+    // table rows expanded: 5 (queued, spawning) + 5 (running) + 5 (blocked) + 5 (review) + 3 (failed) + 3 (worker failed)
     // + 1 (closing) + 2 (relaunch replace) + 5 (stop)
-    assert_eq!(allowed, 31);
+    // + 1 (a deferred relaunch of a blocked run goes back to blocked)
+    assert_eq!(allowed, 35);
 }
 
 #[test]

@@ -21,19 +21,22 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v3.sql"),
     include_str!("schema_v4.sql"),
     include_str!("schema_v5.sql"),
+    include_str!("schema_v6.sql"),
 ];
 
 const RUN_COLS: &str = "id, project, ticket, kind, attempt, parent_run, state, exec, runtime, persona, model, effort, \
 cwd, run_dir, rex_session, priority, enqueued_at, waiting_reason, review_sha, verdict, created_at, updated_at, \
-prog_state, prog_kind, prog_msg, prog_at, pr, checks, checks_sha, ci_reruns, fix_rounds, merged_at, exec_host, stalled_at, limited_until, fail_kind";
+prog_state, prog_kind, prog_msg, prog_at, pr, checks, checks_sha, ci_reruns, fix_rounds, merged_at, exec_host, stalled_at, limited_until, fail_kind, rounds, oc_session";
 
 const LAUNCH_COLS: &str = "id, run_id, n, window_id, block_id, started_at, ended_at, verdict, messages, \
-tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, account, runtime, model";
+tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, account, runtime, model, nudges, nudged_at, nudge_sig, \
+oc_base, plugin_seen_at, round";
 
 impl From<::turso::Error> for Error {
     fn from(e: ::turso::Error) -> Self {
         match e {
             ::turso::Error::Constraint(m) => Error::Constraint(m),
+            ::turso::Error::Busy(m) | ::turso::Error::BusySnapshot(m) => Error::Busy(m),
             e => Error::Db(e.to_string()),
         }
     }
@@ -43,6 +46,9 @@ pub struct TursoStore {
     db: Database,
     conn: Mutex<Connection>,
     clock: Arc<dyn Clock>,
+    /// Test hook: fail the next `requeue_with_params` after its UPDATE, before its transition.
+    #[cfg(feature = "test-hooks")]
+    fail_requeue: std::sync::atomic::AtomicBool,
 }
 
 struct R(::turso::Row);
@@ -163,6 +169,8 @@ fn run_row(r: &R) -> Result<RunRow> {
         stalled_at: r.oi(33)?,
         limited_until: r.oi(34)?,
         fail_kind: r.os(35)?,
+        rounds: r.oi(36)?.and_then(|n| u32::try_from(n).ok()),
+        oc_session: r.os(37)?,
     })
 }
 
@@ -205,16 +213,22 @@ fn launch_row(r: &R) -> Result<LaunchRow> {
         account: r.os(13)?,
         runtime: r.os(14)?,
         model: r.os(15)?,
+        nudges: u32::try_from(r.i(16)?).unwrap_or(0),
+        nudged_at: r.oi(17)?,
+        nudge_sig: r.os(18)?,
+        oc_base: r.oi(19)?,
+        plugin_seen_at: r.oi(20)?,
+        round: u32::try_from(r.i(21)?).unwrap_or(0),
     })
 }
 
 const OUTCOME_SELECT: &str = "SELECT launch_id, run_id, ts, project, ticket, runtime, persona, model, effort, started, closed, \
-     duration_s, final_state, verdict, launches, messages, note, tokens FROM outcomes";
+     duration_s, final_state, verdict, launches, messages, note, tokens, source FROM outcomes";
 
 fn outcome_from_row(r: &R) -> Result<Outcome> {
     Ok(Outcome {
         launch_id: r.s(0)?,
-        run_id: r.i(1)?,
+        run_id: r.oi(1)?,
         ts: r.i(2)?,
         project: r.s(3)?,
         ticket: r.s(4)?,
@@ -237,6 +251,7 @@ fn outcome_from_row(r: &R) -> Result<Outcome> {
             .os(17)?
             .map(|t| serde_json::from_str(&t).map_err(|e| Error::Db(e.to_string())))
             .transpose()?,
+        source: r.os(18)?,
     })
 }
 
@@ -417,6 +432,45 @@ async fn last_change(c: &Connection, run: RunId) -> Result<i64> {
         .unwrap_or(ts * 1000))
 }
 
+/// [`TursoStore::update_launch`] on the caller's connection.
+async fn update_launch_on(
+    c: &Connection,
+    launch: &str,
+    set: &str,
+    mut params: Vec<Value>,
+) -> Result<()> {
+    let n = params.len() + 1;
+    params.push(Value::Text(launch.into()));
+    let changed = exec(
+        c,
+        &format!("UPDATE launches SET {set} WHERE id=?{n}"),
+        params,
+    )
+    .await?;
+    if changed == 0 {
+        Err(Error::NotFound(format!("launch {launch}")))
+    } else {
+        Ok(())
+    }
+}
+
+async fn touch_plugin_on(c: &Connection, launch: &str, at: i64) -> Result<()> {
+    update_launch_on(c, launch, "plugin_seen_at=?1", vec![Value::Integer(at)]).await
+}
+
+async fn add_launch_tokens_on(c: &Connection, launch: &str, t: Tokens) -> Result<()> {
+    let v = |n: u64| Value::Integer(i64::try_from(n).unwrap_or(i64::MAX));
+    update_launch_on(
+        c,
+        launch,
+        "tokens_in=coalesce(tokens_in,0)+?1, tokens_out=coalesce(tokens_out,0)+?2, \
+         tokens_cache_read=coalesce(tokens_cache_read,0)+?3, \
+         tokens_cache_write=coalesce(tokens_cache_write,0)+?4",
+        vec![v(t.input), v(t.output), v(t.cache_read), v(t.cache_write)],
+    )
+    .await
+}
+
 /// Apply a spooled op inside the caller's transaction. Refusals are decided before
 /// any write, so they leave nothing behind.
 async fn apply_op(
@@ -433,6 +487,7 @@ async fn apply_op(
         SpoolOp::Ask(p) => (&p.run_dir, &p.launch_id),
         SpoolOp::Report(p) => (&p.run_dir, &p.launch_id),
         SpoolOp::Status(p) => (&p.run_dir, &p.launch_id),
+        SpoolOp::OpencodeEvent(p) => (&p.run_dir, &p.launch_id),
     };
     let Some(l) = one(
         c,
@@ -483,6 +538,20 @@ async fn apply_op(
     let (to, note, question, verdict, wstate) = match op {
         SpoolOp::Report(_) => {
             insert_event_on(c, now, &ev(EventKind::Report, "")).await?;
+            return Ok(ApplyResult::Applied);
+        }
+        SpoolOp::OpencodeEvent(p) => {
+            use crate::opencode::events::OcAction;
+            match &p.action {
+                OcAction::PluginSeen => touch_plugin_on(c, launch_id, now).await?,
+                OcAction::Usage(t) => add_launch_tokens_on(c, launch_id, *t).await?,
+                // No inbox store exists yet: a delivered message is only acknowledged.
+                OcAction::InboxDelivered => {}
+                // Beat and Status are applied in the hook process, Ignore is nothing.
+                OcAction::Beat | OcAction::Status { .. } | OcAction::Ignore => {
+                    return refuse(format!("opencode.event cannot carry {:?}", p.action));
+                }
+            }
             return Ok(ApplyResult::Applied);
         }
         SpoolOp::Status(p) => {
@@ -645,6 +714,8 @@ impl TursoStore {
             db,
             conn: Mutex::new(conn),
             clock,
+            #[cfg(feature = "test-hooks")]
+            fail_requeue: Default::default(),
         })
     }
 
@@ -660,7 +731,19 @@ impl TursoStore {
             db,
             conn: Mutex::new(conn),
             clock: Arc::new(crate::clock::SystemClock),
+            #[cfg(feature = "test-hooks")]
+            fail_requeue: Default::default(),
         })
+    }
+
+    /// Rows in `imports` (what `fleet import` recorded); `fleet doctor` uses it.
+    pub async fn import_count(&self) -> Result<u64> {
+        let c = self.lock().await?;
+        let n = match one(&c, "SELECT COUNT(*) FROM imports", vec![]).await? {
+            Some(r) => r.i(0)?,
+            None => 0,
+        };
+        Ok(u64::try_from(n).unwrap_or(0))
     }
 
     /// An independent connection to the same database. For tests that need to hold a
@@ -668,6 +751,15 @@ impl TursoStore {
     #[doc(hidden)]
     pub fn raw_connection(&self) -> Result<Connection> {
         Ok(self.db.connect()?)
+    }
+
+    /// Test hook: the next `requeue_with_params` fails between its UPDATE and its transition,
+    /// as a crash there would. A correct implementation rolls the UPDATE back.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next_requeue_after_update(&self) {
+        self.fail_requeue
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test hook: open a write transaction, insert an event, then never finish.
@@ -723,6 +815,13 @@ impl TursoStore {
                 Ok(())
             }
         });
+        finish(&c, r).await
+    }
+
+    /// `UPDATE launches SET {set} WHERE id=?N`; `params` fill `?1..` and the id follows.
+    async fn update_launch(&self, launch: &str, set: &str, params: Vec<Value>) -> Result<()> {
+        let c = self.begin().await?;
+        let r = update_launch_on(&c, launch, set, params).await;
         finish(&c, r).await
     }
 
@@ -836,8 +935,8 @@ impl Store for TursoStore {
             let ins = exec(
                 &c,
                 "INSERT INTO runs(project, ticket, kind, attempt, parent_run, state, exec, runtime, persona, model, effort, \
-                 cwd, run_dir, priority, enqueued_at, created_at, updated_at, rex_session, review_sha, exec_host) \
-                 VALUES (?1,?2,?3,?4,?5,'queued',?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?14,?15,?16,?17)",
+                 cwd, run_dir, priority, enqueued_at, created_at, updated_at, rex_session, review_sha, exec_host, rounds, oc_session) \
+                 VALUES (?1,?2,?3,?4,?5,'queued',?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?14,?15,?16,?17,?18,?19)",
                 vec![
                     Value::Text(run.project.clone()),
                     Value::Text(run.ticket.clone()),
@@ -856,6 +955,8 @@ impl Store for TursoStore {
                     text(&run.rex_session),
                     text(&run.review_sha),
                     text(&run.exec_host),
+                    int(run.rounds.map(i64::from)),
+                    text(&run.oc_session),
                 ],
             )
             .await;
@@ -880,6 +981,124 @@ impl Store for TursoStore {
             )
             .await?;
             get_run_on(&c, id).await
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn insert_imported_run(
+        &self,
+        run: NewRun,
+        state: RunState,
+        enqueued_at: Option<i64>,
+        launch: Option<ImportedLaunch>,
+    ) -> Result<(RunRow, Option<LaunchRow>)> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = async {
+            let kind = run.kind.as_str().to_string();
+            let key = vec![
+                Value::Text(run.project.clone()),
+                Value::Text(run.ticket.clone()),
+                Value::Text(kind.clone()),
+            ];
+            let open = one(&c, "SELECT id FROM runs WHERE project=?1 AND ticket=?2 AND kind=?3 AND state <> 'closed'", key.clone()).await?;
+            if open.is_some() {
+                return Err(Error::RunExists);
+            }
+            let attempt = match one(&c, "SELECT coalesce(max(attempt), 0) FROM runs WHERE project=?1 AND ticket=?2 AND kind=?3", key).await? {
+                Some(r) => r.i(0)? + 1,
+                None => 1,
+            };
+            let ins = exec(
+                &c,
+                "INSERT INTO runs(project, ticket, kind, attempt, parent_run, state, exec, runtime, persona, model, effort, \
+                 cwd, run_dir, priority, enqueued_at, created_at, updated_at, rex_session, review_sha, exec_host, rounds, oc_session) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?16,?17,?18,?19,?20,?21)",
+                vec![
+                    Value::Text(run.project.clone()),
+                    Value::Text(run.ticket.clone()),
+                    Value::Text(kind),
+                    Value::Integer(attempt),
+                    int(run.parent_run),
+                    Value::Text(state.as_str().into()),
+                    Value::Text(exec_str(run.exec).into()),
+                    text(&run.runtime),
+                    text(&run.persona),
+                    text(&run.model),
+                    text(&run.effort),
+                    text(&run.cwd.as_ref().map(|p| p.to_string_lossy().into_owned())),
+                    Value::Text(run.run_dir.to_string_lossy().into_owned()),
+                    Value::Integer(run.priority),
+                    int(enqueued_at),
+                    Value::Integer(now),
+                    text(&run.rex_session),
+                    text(&run.review_sha),
+                    text(&run.exec_host),
+                    int(run.rounds.map(i64::from)),
+                    text(&run.oc_session),
+                ],
+            )
+            .await;
+            match ins {
+                Ok(_) => {}
+                Err(Error::Constraint(m)) if is_one_open_run_violation(&m) => return Err(Error::RunExists),
+                Err(e) => return Err(e),
+            }
+            let id = c.last_insert_rowid();
+            insert_event_on(
+                &c,
+                now,
+                &NewEvent {
+                    project: Some(run.project.clone()),
+                    run_id: Some(id),
+                    ticket: Some(run.ticket.clone()),
+                    kind: "run_created".into(),
+                    judgment: false,
+                    payload: Some(serde_json::json!({ "imported": true, "state": state.as_str() })),
+                },
+            )
+            .await?;
+            if launch.is_some() {
+                // a liveness baseline: the adopted worker was alive when it was imported
+                exec(
+                    &c,
+                    "UPDATE runs SET prog_at=?1 WHERE id=?2",
+                    vec![Value::Integer(now), Value::Integer(id)],
+                )
+                .await?;
+            }
+            let launch_row = match launch {
+                Some(l) => {
+                    exec(
+                        &c,
+                        "INSERT INTO launches(id, run_id, n, window_id, block_id, started_at, messages, runtime, model, oc_base) \
+                         VALUES (?1,?2,1,?3,?4,?5,?6,?7,?8,?9)",
+                        vec![
+                            Value::Text(l.id.clone()),
+                            Value::Integer(id),
+                            text(&l.window_id),
+                            text(&l.block_id),
+                            int(l.started_at),
+                            Value::Integer(l.messages),
+                            text(&l.runtime),
+                            text(&l.model),
+                            int(l.oc_base),
+                        ],
+                    )
+                    .await?;
+                    let row = one(
+                        &c,
+                        &format!("SELECT {LAUNCH_COLS} FROM launches WHERE id=?1"),
+                        vec![Value::Text(l.id)],
+                    )
+                    .await?
+                    .ok_or_else(|| Error::Db("launch vanished".into()))?;
+                    Some(launch_row(&row)?)
+                }
+                None => None,
+            };
+            Ok((get_run_on(&c, id).await?, launch_row))
         }
         .await;
         finish(&c, r).await
@@ -971,6 +1190,60 @@ impl Store for TursoStore {
                 .await?;
             }
             Ok(last)
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn requeue_with_params(&self, id: RunId, params: &str, now: i64) -> Result<bool> {
+        let v: serde_json::Value = serde_json::from_str(params)
+            .map_err(|e| Error::Constraint(format!("requeue params: {e}")))?;
+        let text = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .map_or(Value::Null, |x| Value::Text(x.into()))
+        };
+        let priority = v
+            .get("priority")
+            .and_then(serde_json::Value::as_i64)
+            .map_or(Value::Null, Value::Integer);
+        let c = self.begin().await?;
+        let r = async {
+            if get_run_on(&c, id).await?.state != RunState::Failed {
+                return Ok(false);
+            }
+            exec(
+                &c,
+                "UPDATE runs SET priority=COALESCE(?1, priority), runtime=COALESCE(?2, runtime), \
+                 model=COALESCE(?3, model), limited_until=NULL, fail_kind=NULL, updated_at=?4 \
+                 WHERE id=?5",
+                vec![
+                    priority,
+                    text("runtime"),
+                    text("model"),
+                    Value::Integer(now),
+                    Value::Integer(id),
+                ],
+            )
+            .await?;
+            #[cfg(feature = "test-hooks")]
+            if self
+                .fail_requeue
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(Error::Db("injected fault after the params update".into()));
+            }
+            transition_on(
+                &c,
+                (now, self.now_ms()),
+                id,
+                RunState::Queued,
+                Cause::Relaunch,
+                Some("worker died, requeued".into()),
+                None,
+            )
+            .await?;
+            Ok(true)
         }
         .await;
         finish(&c, r).await
@@ -1121,7 +1394,12 @@ impl Store for TursoStore {
         let mut params = vec![Value::Integer(cursor)];
         if let Some(p) = f.project {
             params.push(Value::Text(p));
-            conds.push(format!("project = ?{}", params.len()));
+            let n = params.len();
+            conds.push(if f.with_global {
+                format!("(project = ?{n} OR (project IS NULL AND kind IN ('NO_SPAWN','NO_SPAWN_CLEARED')))")
+            } else {
+                format!("project = ?{n}")
+            });
         }
         if let Some(r) = f.run_id {
             params.push(Value::Integer(r));
@@ -1219,11 +1497,11 @@ impl Store for TursoStore {
             exec(
                 &c,
                 "INSERT INTO outcomes(launch_id, run_id, ts, project, ticket, runtime, persona, model, effort, started, closed, \
-                 duration_s, final_state, verdict, launches, messages, note, tokens) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                 duration_s, final_state, verdict, launches, messages, note, tokens, source) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
                 vec![
                     Value::Text(o.launch_id),
-                    Value::Integer(o.run_id),
+                    int(o.run_id),
                     Value::Integer(o.ts),
                     Value::Text(o.project),
                     Value::Text(o.ticket),
@@ -1240,6 +1518,7 @@ impl Store for TursoStore {
                     Value::Integer(o.messages),
                     text(&o.note),
                     text(&tokens),
+                    text(&o.source),
                 ],
             )
             .await?;
@@ -1277,6 +1556,29 @@ impl Store for TursoStore {
             vec![
                 project.map_or(Value::Null, |p| Value::Text(p.into())),
                 Value::Integer(i64::from(limit)),
+            ],
+        )
+        .await?
+        .iter()
+        .map(outcome_from_row)
+        .collect()
+    }
+
+    async fn list_outcomes_since(
+        &self,
+        project: Option<&str>,
+        since: Option<i64>,
+    ) -> Result<Vec<Outcome>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            &format!(
+                "{OUTCOME_SELECT} WHERE (?1 IS NULL OR project=?1) AND (?2 IS NULL OR ts >= ?2) \
+                 ORDER BY ts ASC, launches ASC"
+            ),
+            vec![
+                project.map_or(Value::Null, |p| Value::Text(p.into())),
+                int(since),
             ],
         )
         .await?
@@ -1503,6 +1805,18 @@ impl Store for TursoStore {
         finish(&c, r).await
     }
 
+    async fn meta_delete(&self, key: &str) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "DELETE FROM meta WHERE key=?1",
+            vec![Value::Text(key.into())],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
     async fn list_consumers(&self) -> Result<Vec<String>> {
         let c = self.lock().await?;
         all(&c, "SELECT name FROM consumers ORDER BY name", vec![])
@@ -1510,6 +1824,19 @@ impl Store for TursoStore {
             .iter()
             .map(|r| r.s(0))
             .collect()
+    }
+
+    async fn list_consumers_seen(&self) -> Result<Vec<(String, Option<i64>)>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            "SELECT name, seen_at FROM consumers ORDER BY name",
+            vec![],
+        )
+        .await?
+        .iter()
+        .map(|r| Ok((r.s(0)?, r.oi(1)?)))
+        .collect()
     }
 
     async fn run_by_dir(&self, dir: &str) -> Result<Option<RunRow>> {
@@ -1666,6 +1993,48 @@ impl Store for TursoStore {
         finish(&c, r).await
     }
 
+    async fn add_review_item_at(
+        &self,
+        id: Option<i64>,
+        item: NewReviewItem,
+        created_at: i64,
+        updated_at: i64,
+    ) -> Result<i64> {
+        let c = self.begin().await?;
+        let r = async {
+            let free = match id {
+                Some(i) => one(&c, "SELECT 1 FROM review_items WHERE id=?1", vec![Value::Integer(i)])
+                    .await?
+                    .is_none(),
+                None => false,
+            };
+            exec(
+                &c,
+                "INSERT INTO review_items(id, project, run_id, reason, text, created_at, ticket, kind, url, title, \
+                 note, state, review_note, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'',?13)",
+                vec![
+                    if free { int(id) } else { Value::Null },
+                    Value::Text(item.project),
+                    int(item.run_id),
+                    Value::Text(item.reason),
+                    Value::Text(item.note.clone()),
+                    Value::Integer(created_at),
+                    Value::Text(item.ticket),
+                    Value::Text(item.kind.as_str().into()),
+                    Value::Text(item.url),
+                    Value::Text(item.title),
+                    Value::Text(item.note),
+                    Value::Text(item.state.as_str().into()),
+                    Value::Integer(updated_at),
+                ],
+            )
+            .await?;
+            Ok(c.last_insert_rowid())
+        }
+        .await;
+        finish(&c, r).await
+    }
+
     async fn list_review_items(&self, f: ReviewFilter) -> Result<Vec<ReviewItem>> {
         let c = self.lock().await?;
         let mut sql = format!("SELECT {REVIEW_COLS} FROM review_items WHERE 1=1");
@@ -1768,12 +2137,14 @@ impl Store for TursoStore {
         let now = self.now();
         let text = |v: Option<String>| v.map_or(Value::Null, Value::Text);
         let exec_host = text(p.exec_host);
+        let oc_session = text(p.oc_session);
         let r = async {
             let n = exec(
                 &c,
                 "UPDATE runs SET exec=COALESCE(?1, exec), runtime=COALESCE(?2, runtime), \
                  persona=COALESCE(?3, persona), model=COALESCE(?4, model), \
-                 effort=COALESCE(?5, effort), priority=COALESCE(?9, priority), updated_at=?6, \
+                 effort=COALESCE(?5, effort), priority=COALESCE(?9, priority), rounds=COALESCE(?10, rounds), \
+                 oc_session=COALESCE(?11, oc_session), updated_at=?6, \
                  exec_host=CASE WHEN ?1 IS NULL THEN exec_host ELSE ?8 END WHERE id=?7",
                 vec![
                     text(p.exec.map(|e| e.as_str().to_owned())),
@@ -1785,6 +2156,8 @@ impl Store for TursoStore {
                     Value::Integer(id),
                     exec_host,
                     p.priority.map_or(Value::Null, Value::Integer),
+                    int(p.rounds.map(i64::from)),
+                    oc_session,
                 ],
             )
             .await?;
@@ -1909,6 +2282,78 @@ impl Store for TursoStore {
         .transpose()?
         .unwrap_or(0);
         u32::try_from(n).map_err(|e| Error::Db(e.to_string()))
+    }
+
+    async fn set_launch_nudge(
+        &self,
+        launch: &str,
+        n: u32,
+        at: i64,
+        sig: Option<&str>,
+    ) -> Result<()> {
+        self.update_launch(
+            launch,
+            "nudges=?1, nudged_at=?2, nudge_sig=?3",
+            vec![
+                Value::Integer(i64::from(n)),
+                Value::Integer(at),
+                sig.map_or(Value::Null, |s| Value::Text(s.into())),
+            ],
+        )
+        .await
+    }
+
+    async fn set_launch_round(&self, launch: &str, round: u32) -> Result<()> {
+        self.update_launch(launch, "round=?1", vec![Value::Integer(i64::from(round))])
+            .await
+    }
+
+    async fn set_launch_oc_base(&self, launch: &str, base: i64) -> Result<()> {
+        self.update_launch(launch, "oc_base=?1", vec![Value::Integer(base)])
+            .await
+    }
+
+    async fn touch_plugin(&self, launch: &str, at: i64) -> Result<()> {
+        let c = self.begin().await?;
+        let r = touch_plugin_on(&c, launch, at).await;
+        finish(&c, r).await
+    }
+
+    async fn add_launch_tokens(&self, launch: &str, t: Tokens) -> Result<()> {
+        let c = self.begin().await?;
+        let r = add_launch_tokens_on(&c, launch, t).await;
+        finish(&c, r).await
+    }
+
+    async fn import_mark(&self, source: &str, key: &str, target: &str, at: i64) -> Result<bool> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "INSERT INTO imports(source, key, target, at) VALUES (?1,?2,?3,?4) \
+             ON CONFLICT(source, key) DO NOTHING",
+            vec![
+                Value::Text(source.into()),
+                Value::Text(key.into()),
+                Value::Text(target.into()),
+                Value::Integer(at),
+            ],
+        )
+        .await
+        .map(|n| n > 0);
+        finish(&c, r).await
+    }
+
+    async fn import_seen(&self, source: &str, key: &str) -> Result<Option<String>> {
+        let c = self.lock().await?;
+        Ok(one(
+            &c,
+            "SELECT target FROM imports WHERE source=?1 AND key=?2",
+            vec![Value::Text(source.into()), Value::Text(key.into())],
+        )
+        .await?
+        .map(|r| r.os(0))
+        .transpose()?
+        .flatten())
     }
 
     async fn insert_janitor_action(&self, a: JanitorAction) -> Result<i64> {
@@ -2172,7 +2617,7 @@ impl Store for TursoStore {
         let r = async {
             let n = exec(
                 &c,
-                "UPDATE tracker_outbox SET attempts=attempts+1, error=?2, next_at=?3 WHERE id=?1",
+                "UPDATE tracker_outbox SET attempts=attempts+1, error=?2, next_at=?3 WHERE id=?1 AND done_at IS NULL",
                 vec![
                     Value::Integer(id),
                     Value::Text(error.into()),
@@ -2218,11 +2663,11 @@ impl Store for TursoStore {
         finish(&c, r).await
     }
 
-    async fn outbox_finish(&self, id: i64, now: i64, error: Option<&str>) -> Result<()> {
+    async fn outbox_finish(&self, id: i64, now: i64, error: Option<&str>) -> Result<bool> {
         let c = self.begin().await?;
         let r = exec(
             &c,
-            "UPDATE tracker_outbox SET done_at=?2, error=?3 WHERE id=?1",
+            "UPDATE tracker_outbox SET done_at=?2, error=?3 WHERE id=?1 AND done_at IS NULL",
             vec![
                 Value::Integer(id),
                 Value::Integer(now),
@@ -2230,7 +2675,7 @@ impl Store for TursoStore {
             ],
         )
         .await
-        .map(|_| ());
+        .map(|n| n > 0);
         finish(&c, r).await
     }
 

@@ -5,11 +5,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use uuid::Uuid;
+
 use fleet_orchestrator::clock::SystemClock;
 use fleet_orchestrator::config::ExecLevel;
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::project::Project;
-use fleet_orchestrator::state::{Cause, RunState};
+use fleet_orchestrator::protocol::SetParams;
+use fleet_orchestrator::state::{Cause, RunState, WorkerState};
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{EventFilter, EventRow, NewLaunch, NewRun, Store};
 
@@ -49,6 +52,8 @@ impl FakeStore {
                 rex_session: None,
                 priority: 0,
                 review_sha: None,
+                rounds: None,
+                oc_session: None,
             })
             .await
             .unwrap();
@@ -98,5 +103,17 @@ impl FakeStore {
             .into_iter()
             .filter(|e| e.kind != "state_changed" && e.kind != "run_created")
             .collect()
+    }
+}
+
+/// `set` params for run dir `/r`.
+pub fn set_params(launch: &str, state: WorkerState) -> SetParams {
+    SetParams {
+        run_dir: "/r".into(),
+        launch_id: launch.into(),
+        state,
+        note: None,
+        verdict: None,
+        entry: Uuid::new_v4().to_string(),
     }
 }

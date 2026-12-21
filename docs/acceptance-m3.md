@@ -5,9 +5,9 @@ Run this on one personal side project. Use no employer project. The scripted end
 (a GitHub issues fake, a fake Rex, a fake `op`, a fake ntfy server); this list covers what fakes
 cannot: real services, a real Rex and a real vault.
 
-- [ ] `fleet-next init --auto` picks the backend per the `[orgs]` rule. A public repo whose rule
+- [ ] `fleet init --auto` picks the backend per the `[orgs]` rule. A public repo whose rule
   says `if_public = "local"` gets the local backend.
-- [ ] A GitHub issue labelled `fleet` shows in `fleet-next tracker status` within one poll. With
+- [ ] A GitHub issue labelled `fleet` shows in `fleet tracker status` within one poll. With
   auto start on, it spawns with the templated brief, and the issue gets the label
   `status:in-progress`.
 - [ ] Jira and Linear: `ticket new`, `ticket status`, `ticket comment` and `ticket ready` work
@@ -20,7 +20,7 @@ cannot: real services, a real Rex and a real vault.
   alert within an hour is held, and one summary arrives.
 - [ ] Lock 1Password: one notification arrives and tracker sync pauses. Unlock it: sync resumes
   (the locked answer is cached for up to 60 s).
-- [ ] `fleet-next setup rex`, then `rex config reload`: the Rex palette shows the fleet actions,
+- [ ] `fleet setup rex`, then `rex config reload`: the Rex palette shows the fleet actions,
   "needs you" jumps to the tab, and `setup rex --remove` takes them away.
 - [ ] In the dash on a live run: `:` palette, `s`, `r`, `x`, `/` and `tab` work.
 - [ ] With `auto_manage.enabled = true` (needs a configured Rex session), the manager tab closed

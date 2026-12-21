@@ -115,7 +115,7 @@ fn rpc_answers_while_a_slow_queue_pass_runs() {
     }
 
     let cli = |args: &[&str]| {
-        let mut c = Std::new(env!("CARGO_BIN_EXE_fleet-next"));
+        let mut c = Std::new(env!("CARGO_BIN_EXE_fleet"));
         c.env_clear().args(args).current_dir(&repo);
         for (k, v) in env
             .env_vars()
@@ -125,7 +125,7 @@ fn rpc_answers_while_a_slow_queue_pass_runs() {
             c.env(k, v);
         }
         c.stdin(Stdio::null());
-        let o = c.output().expect("run fleet-next");
+        let o = c.output().expect("run fleet");
         assert!(
             o.status.success(),
             "{args:?}: {}",

@@ -1,0 +1,16 @@
+{
+  "ticket": "T-1-review",
+  "project": "demo",
+  "root": "/nonexistent/demo",
+  "launches": 1,
+  "messages": 0,
+  "session_id": "33333333-3333-4333-8333-333333333333",
+  "launch_started": "2026-12-19 10:20:00",
+  "recorded_messages": 0,
+  "runtime": "claude",
+  "persona": "reviewer",
+  "model": "fake/model-b",
+  "effort": "",
+  "block_id": "block:demo-t1-review",
+  "window_id": "window:demo-t1-review"
+}

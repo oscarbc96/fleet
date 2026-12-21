@@ -100,7 +100,7 @@ impl Fx {
     }
 
     fn cmd(&self, args: &[&str], cwd: &Path) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_fleet-next"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_fleet"));
         c.env_clear().args(args).current_dir(cwd);
         for (k, v) in self.env.env_vars() {
             c.env(k, v);

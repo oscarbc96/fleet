@@ -80,16 +80,31 @@ args = ["--agent", "{persona}", "--permission-mode", "bypassPermissions", "-n", 
 model_flag = "--model"
 effort_flag = "--effort"
 
+[runtimes.opencode]
+command = "opencode"
+args = []
+model_flag = "--model"
+hooks = false
+
 [liveness]
 stale_after = "10m"
 tool_max = "60m"
 relaunch_max = 3
 relaunch_window = "1h"
 limit_wait = "30m"
+max_nudges = 3
+nudge_ignore = "30s"
+wait_max = "60m"
+cpu_busy = 5.0
+wait_re = 'gh (pr checks|run watch)|--watch|(^|[ /])sleep |(^|[ ;])(until|while) |tail -f|inotifywait'
 
 [power]
 battery_warn_pct = 20
 caffeinate = true
+battery_stop_pct = 20
+battery_resume_pct = 25
+battery_no_spawn = true
+cache_ttl = "30s"
 
 [janitor]
 free_gb_min = 50
@@ -108,7 +123,12 @@ retry_after = "1h"
 [auto_manage]
 enabled = false
 after = "10m"
-command = ["claude", "-n", "{project} manager"]
+healthy_after = "10m"
+max_per_day = 3
+command = ["claude", "--model", "opus", "--permission-mode", "bypassPermissions", "-n", "{project}-manager", "You are the fleet manager of this project. Load the fleet-manager skill and run its start of session."]
+
+[prune]
+days = 14
 
 [ntfy]
 enabled = false

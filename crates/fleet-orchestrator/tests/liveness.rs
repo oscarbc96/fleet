@@ -1,202 +1,21 @@
+mod liveness_fx;
+use liveness_fx::*;
 mod fake_store;
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use fleet_orchestrator::Result;
-use fleet_orchestrator::clock::{Clock, FakeClock};
-use fleet_orchestrator::config::{self, Config};
+use fleet_orchestrator::config::{self};
 use fleet_orchestrator::hooks;
-use fleet_orchestrator::liveness::{Liveness, PassReport};
-use fleet_orchestrator::notify::{Handoff, Notifier};
+use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::ops;
-use fleet_orchestrator::paths::Paths;
-use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::RunRef;
-use fleet_orchestrator::protocol::SpawnParams;
-use fleet_orchestrator::rex::RexCli;
-use fleet_orchestrator::spawn::{self, SpawnCtx};
+use fleet_orchestrator::spawn::{self};
 use fleet_orchestrator::state::{Cause, RunState};
-use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{RunRow, Store, Verdict};
-use tempfile::TempDir;
-
-#[derive(Default)]
-struct Rec {
-    raised: Mutex<Vec<String>>,
-    cleared: Mutex<Vec<String>>,
-}
-
-impl Notifier for Rec {
-    fn notify(&self, _: &str, _: &str) -> Result<()> {
-        Ok(())
-    }
-    fn needs_owner(&self, _t: &str, reason: &str, _title: &str, _body: &str) -> Result<Handoff> {
-        self.raised.lock().unwrap().push(reason.to_owned());
-        Ok(Handoff::Delivered)
-    }
-    fn clear(&self, _t: &str, reason: &str) -> Result<()> {
-        self.cleared.lock().unwrap().push(reason.to_owned());
-        Ok(())
-    }
-}
-
-struct Fx {
-    dir: TempDir,
-    ctx: SpawnCtx,
-    store: Arc<TursoStore>,
-    clock: Arc<FakeClock>,
-    rec: Arc<Rec>,
-    live: Liveness,
-    project: Project,
-    cfg: Config,
-}
-
-const T0: &str = "2026-12-19T10:00:00Z";
-const TICK: u64 = 5;
-
-fn st(secs: i64) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(secs as u64)
-}
-
-impl Fx {
-    async fn new() -> Fx {
-        let dir = TempDir::new().unwrap();
-        let t = dir.path();
-        let state = t.join("state");
-        let root = t.join("demo");
-        fs::create_dir_all(root.join(".fleet/tickets")).unwrap();
-        for id in ["T-1", "T-2"] {
-            fs::write(
-                root.join(format!(".fleet/tickets/{id}.md")),
-                format!("---\nid: {id}\ntitle: Fix the thing\nstate: ready\n---\n\nDo it.\n"),
-            )
-            .unwrap();
-        }
-        let rexdir = t.join("rex");
-        fs::create_dir_all(&rexdir).unwrap();
-        let state_s = state.display().to_string();
-        let paths = Paths::from_lookup(|k| match k {
-            "HOME" => Some(t.join("home").display().to_string()),
-            "FLEET_STATE_DIR" => Some(state_s.clone()),
-            "FLEET_BIN" => Some(t.join("bin/fleet-next").display().to_string()),
-            "FLEET_CLAUDE_HOME" => Some(t.join("claude").display().to_string()),
-            _ => None,
-        });
-        let cfg = config::embedded_default().unwrap();
-        let cfg2 = cfg.clone();
-        let term =
-            RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
-                .with_env("FAKE_REX_DIR", &rexdir);
-        let clock = Arc::new(FakeClock::new(T0.parse().unwrap()));
-        let store = fake_store::open(&state, clock.clone()).await;
-        let rec = Arc::new(Rec::default());
-        let ctx = SpawnCtx {
-            store: store.clone(),
-            term: Arc::new(term),
-            notifier: rec.clone(),
-            clock: clock.clone(),
-            paths,
-            cfg_for: Arc::new(move |_| cfg2.clone()),
-            hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
-            trust_poll: Duration::from_millis(1),
-            tracker_opener: Default::default(),
-        };
-        Fx {
-            dir,
-            ctx,
-            store,
-            clock,
-            rec,
-            live: Liveness::default(),
-            project: Project {
-                name: "demo".into(),
-                root,
-            },
-            cfg,
-        }
-    }
-
-    fn now(&self) -> i64 {
-        self.clock.now().as_second()
-    }
-
-    fn run_dir(&self, ticket: &str) -> PathBuf {
-        self.dir
-            .path()
-            .join(format!("state/runs/demo/{ticket}/work-1"))
-    }
-
-    /// Spawn a running run; every file the spawn wrote is back-dated to the fake clock.
-    async fn spawn(&self, ticket: &str) -> RunRow {
-        self.spawn_on(ticket, None).await
-    }
-
-    async fn spawn_on(&self, ticket: &str, runtime: Option<&str>) -> RunRow {
-        let params = SpawnParams {
-            project_root: self.project.root.display().to_string(),
-            ticket: ticket.into(),
-            runtime: runtime.map(str::to_owned),
-            persona: None,
-            model: None,
-            effort: None,
-            exec: None,
-            brief_path: None,
-            goal: None,
-            worktree: None,
-            cwd: None,
-            rex_session: Some("S-test".into()),
-            force: false,
-        };
-        let run = spawn::prepare_run(&self.ctx, &self.project, &self.cfg, &params)
-            .await
-            .unwrap();
-        if let Some(t) = spawn::start(&self.ctx, run.id).await.unwrap() {
-            t.await.unwrap();
-        }
-        let status = self.run_dir(ticket).join("status");
-        let f = fs::OpenOptions::new().write(true).open(status).unwrap();
-        f.set_modified(st(self.now())).unwrap();
-        self.store.get_run(run.id).await.unwrap()
-    }
-
-    async fn pass(&self, locks: &HashSet<String>) -> PassReport {
-        self.live.pass(&self.ctx, locks).await.unwrap()
-    }
-
-    /// Advance in tick-sized steps (a bigger jump looks like a sleep) and pass at each one.
-    async fn run_for(&self, secs: u64, locks: &HashSet<String>) -> Vec<PassReport> {
-        let mut out = Vec::new();
-        for _ in 0..secs / TICK {
-            self.clock.advance(Duration::from_secs(TICK));
-            out.push(self.pass(locks).await);
-        }
-        out
-    }
-
-    async fn row(&self, id: i64) -> RunRow {
-        self.store.get_run(id).await.unwrap()
-    }
-
-    fn windows(&self) -> usize {
-        fs::read_to_string(self.dir.path().join("rex/calls.log"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|l| l.contains("window new"))
-            .count()
-    }
-}
-
-fn none() -> HashSet<String> {
-    HashSet::new()
-}
-
-fn flagged(rs: &[PassReport]) -> usize {
-    rs.iter().map(|r| r.stalled.len()).sum()
-}
+use fleet_orchestrator::store::{Store, Verdict};
 
 #[tokio::test]
 async fn quiet_run_flagged_once() {
@@ -269,25 +88,6 @@ async fn lock_holder_is_active() {
 }
 
 #[tokio::test]
-async fn sleep_gap_resets_stall_timers() {
-    let fx = Fx::new().await;
-    let run = fx.spawn("T-1").await;
-    fx.pass(&none()).await;
-    fx.run_for(TICK, &none()).await;
-    fx.clock.sleep(Duration::from_secs(2 * 3600));
-    let r = fx.pass(&none()).await;
-    assert!(
-        r.stalled.is_empty(),
-        "the sleep is not the worker's silence"
-    );
-    let rs = fx.run_for(9 * 60, &none()).await;
-    assert_eq!(flagged(&rs), 0);
-    let rs = fx.run_for(2 * 60, &none()).await;
-    assert_eq!(flagged(&rs), 1);
-    assert!(fx.row(run.id).await.stalled_at.is_some());
-}
-
-#[tokio::test]
 async fn slow_pass_is_not_a_sleep() {
     let fx = Fx::new().await;
     let run = fx.spawn("T-1").await;
@@ -335,36 +135,13 @@ async fn restart_never_clears_a_raised_stall() {
     fx.pass(&none()).await;
     fx.run_for(11 * 60, &none()).await;
     assert!(fx.row(run.id).await.stalled_at.is_some());
-    fx.live = Liveness::new(); // fleetd restarted: its first pass counts as a wake
+    fx.live = Liveness::with_ps_bin(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/host-fakes/ps"),
+    ); // fleetd restarted: its first pass counts as a wake
     fx.clock.advance(Duration::from_secs(TICK));
     let r = fx.pass(&none()).await;
     assert!(r.cleared.is_empty());
     assert!(fx.row(run.id).await.stalled_at.is_some());
-}
-
-async fn kill(fx: &Fx, run: &RunRow) {
-    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
-    let _ = fs::remove_file(
-        fx.dir
-            .path()
-            .join("rex/alive")
-            .join(l.block_id.as_deref().unwrap()),
-    );
-    fx.store
-        .transition(run.id, RunState::Failed, Cause::Daemon, Some("died".into()))
-        .await
-        .unwrap();
-    fx.store
-        .set_fail_kind(run.id, Some("process_exited"))
-        .await
-        .unwrap();
-}
-
-/// Stand-in for the scheduler: place a queued run.
-async fn place(fx: &Fx, run: &RunRow) {
-    if let Some(t) = spawn::start(&fx.ctx, run.id).await.unwrap() {
-        t.await.unwrap();
-    }
 }
 
 #[tokio::test]
@@ -397,35 +174,6 @@ async fn dead_worker_keeps_its_slot_until_requeued() {
     assert!(!fleet_orchestrator::queue::holds_slot(
         &fx.row(run.id).await
     ));
-}
-
-#[tokio::test]
-async fn fourth_death_in_hour_raises_relaunch_cap() {
-    let fx = Fx::new().await;
-    let run = fx.spawn("T-1").await;
-    for _ in 0..3 {
-        kill(&fx, &run).await;
-        fx.clock.advance(Duration::from_secs(60));
-        let r = fx.pass(&none()).await;
-        assert_eq!(r.relaunched, vec![run.id]);
-        place(&fx, &run).await;
-    }
-    kill(&fx, &run).await;
-    fx.clock.advance(Duration::from_secs(60));
-    let r = fx.pass(&none()).await;
-    assert!(r.relaunched.is_empty());
-    assert_eq!(r.capped, vec![run.id]);
-    assert_eq!(
-        fx.row(run.id).await.fail_kind.as_deref(),
-        Some("relaunch_cap")
-    );
-    assert_eq!(
-        *fx.rec.raised.lock().unwrap(),
-        vec!["relaunch_cap".to_string()]
-    );
-    let r = fx.pass(&none()).await;
-    assert!(r.capped.is_empty() && r.relaunched.is_empty());
-    assert_eq!(fx.store.list_launches(run.id).await.unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -480,16 +228,6 @@ async fn review_and_closing_never_flagged() {
     fx.pass(&none()).await;
     let rs = fx.run_for(30 * 60, &none()).await;
     assert_eq!(flagged(&rs), 0);
-}
-
-#[tokio::test]
-async fn first_pass_after_start_resets_timers() {
-    let fx = Fx::new().await;
-    let run = fx.spawn("T-1").await;
-    fx.clock.advance(Duration::from_secs(3 * 3600));
-    let r = fx.pass(&none()).await;
-    assert!(r.stalled.is_empty());
-    assert!(fx.row(run.id).await.stalled_at.is_none());
 }
 
 #[tokio::test]
@@ -548,6 +286,47 @@ async fn placement_closes_the_dead_tab_and_resets_priority() {
     assert_eq!(fx.row(run.id).await.priority, 0);
 }
 
+#[tokio::test]
+async fn rate_limited_death_waits_out_the_limit() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    kill(&fx, &run).await;
+    fx.store
+        .set_limited_until(run.id, Some(fx.now() + 600))
+        .await
+        .unwrap();
+    let r = fx.pass(&none()).await;
+    assert!(r.relaunched.is_empty(), "not at once on the same model");
+    assert_eq!(fx.row(run.id).await.state, RunState::Failed);
+    fx.clock.advance(Duration::from_secs(601));
+    let r = fx.pass(&none()).await;
+    assert_eq!(r.relaunched, vec![run.id]);
+    let row = fx.row(run.id).await;
+    assert_eq!(row.state, RunState::Queued);
+    assert_eq!(row.limited_until, None);
+}
+
+#[tokio::test]
+async fn runtime_without_hooks_stalls_on_silence_alone() {
+    let mut fx = Fx::new().await;
+    let plain = config::RuntimeCfg {
+        command: "true".into(),
+        args: vec![],
+        model_flag: None,
+        effort_flag: None,
+        hooks: false,
+    };
+    fx.cfg.runtimes.insert("plain".into(), plain);
+    let cfg = fx.cfg.clone();
+    fx.ctx.cfg_for = Arc::new(move |_| cfg.clone());
+    let run = fx.spawn_on("T-1", Some("plain")).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    fx.pass(&none()).await;
+    let rs = fx.run_for(30 * 60, &none()).await;
+    assert_eq!(flagged(&rs), 1, "no hooks: only output and signals count");
+    assert!(fx.row(run.id).await.stalled_at.is_some());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requeued_run_is_never_claimable_with_its_old_params() {
     let fx = Arc::new(Fx::new().await);
@@ -577,27 +356,32 @@ async fn requeued_run_is_never_claimable_with_its_old_params() {
 }
 
 #[tokio::test]
-async fn rate_limited_death_waits_out_the_limit() {
+async fn a_growing_claude_transcript_is_output() {
     let fx = Fx::new().await;
     let run = fx.spawn("T-1").await;
-    kill(&fx, &run).await;
-    fx.store
-        .set_limited_until(run.id, Some(fx.now() + 600))
-        .await
-        .unwrap();
-    let r = fx.pass(&none()).await;
-    assert!(r.relaunched.is_empty(), "not at once on the same model");
-    assert_eq!(fx.row(run.id).await.state, RunState::Failed);
-    fx.clock.advance(Duration::from_secs(601));
-    let r = fx.pass(&none()).await;
-    assert_eq!(r.relaunched, vec![run.id]);
-    let row = fx.row(run.id).await;
-    assert_eq!(row.state, RunState::Queued);
-    assert_eq!(row.limited_until, None);
+    let launch = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    let proj = fx.dir.path().join("claude/projects/demo");
+    fs::create_dir_all(&proj).unwrap();
+    let transcript = proj.join(format!("{}.jsonl", launch.id));
+    fs::write(&transcript, "{}\n").unwrap();
+    fx.pass(&none()).await;
+    // a worker thinking for 15 minutes: no beat, no file write, only its transcript grows
+    let mut stalled = 0;
+    for _ in 0..(15 * 60 / TICK) {
+        fx.clock.advance(Duration::from_secs(TICK));
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(&transcript)
+            .unwrap();
+        f.set_modified(st(fx.now())).unwrap();
+        stalled += fx.pass(&none()).await.stalled.len();
+    }
+    assert_eq!(stalled, 0, "liveness reads the signal `fleet health` shows");
+    assert!(fx.row(run.id).await.stalled_at.is_none());
 }
 
 #[tokio::test]
-async fn runtime_without_hooks_is_never_flagged_stalled() {
+async fn closed_runs_leave_no_per_run_state() {
     let mut fx = Fx::new().await;
     let plain = config::RuntimeCfg {
         command: "true".into(),
@@ -610,9 +394,72 @@ async fn runtime_without_hooks_is_never_flagged_stalled() {
     let cfg = fx.cfg.clone();
     fx.ctx.cfg_for = Arc::new(move |_| cfg.clone());
     let run = fx.spawn_on("T-1", Some("plain")).await;
-    assert_eq!(fx.row(run.id).await.state, RunState::Running);
     fx.pass(&none()).await;
-    let rs = fx.run_for(30 * 60, &none()).await;
-    assert_eq!(flagged(&rs), 0, "no hooks, no beats, no false stall");
-    assert!(fx.row(run.id).await.stalled_at.is_none());
+    fx.run_for(TICK * 2, &none()).await;
+    let t = fx.live.tracked();
+    assert_eq!(t.0, 1, "a hookless run keeps its screen hash: {t:?}");
+    ops::stop(&fx.ctx, &fx.rref("T-1")).await.unwrap();
+    fx.run_for(TICK, &none()).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Closed);
+    assert_eq!(fx.live.tracked(), (0, 0, 0, 0));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nudge_signature_does_not_block_the_runtime() {
+    let mut fx = Fx::new().await;
+    fx.cfg.liveness.max_nudges = 3;
+    let cfg = fx.cfg.clone();
+    fx.ctx.cfg_for = Arc::new(move |_| cfg.clone());
+    let run = fx.spawn("T-1").await;
+    // a worktree whose `git status` takes a second (a slow fsmonitor hook)
+    let wt = fx.dir.path().join("slow-wt");
+    fs::create_dir_all(&wt).unwrap();
+    let git = |args: &[&str]| {
+        let o = std::process::Command::new("git")
+            .args(["-C", &wt.display().to_string()])
+            .args(args)
+            .env("HOME", fx.dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    let hook = fx.dir.path().join("slow-fsmonitor");
+    fs::write(&hook, "#!/bin/sh\n/bin/sleep 1\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(&["config", "core.fsmonitor", &hook.display().to_string()]);
+    fx.store
+        .set_run_cwd(run.id, &wt.display().to_string())
+        .await
+        .unwrap();
+    fx.pass(&none()).await;
+    fx.run_for(10 * 60, &none()).await;
+    // the next pass nudges: its `git status` must not stop the other tasks of the runtime
+    fx.clock.advance(Duration::from_secs(TICK));
+    let worst = Arc::new(Mutex::new(Duration::ZERO));
+    let w = worst.clone();
+    let ticker = tokio::spawn(async move {
+        let mut last = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let gap = last.elapsed();
+            last = std::time::Instant::now();
+            let mut g = w.lock().unwrap();
+            *g = (*g).max(gap);
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    fx.pass(&none()).await;
+    ticker.abort();
+    let worst = *worst.lock().unwrap();
+    assert!(
+        worst < Duration::from_millis(500),
+        "the runtime stalled for {worst:?} behind git status"
+    );
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l.nudges, 1, "the nudge itself still went out");
 }

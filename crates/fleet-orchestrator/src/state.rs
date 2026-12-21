@@ -44,7 +44,8 @@ impl RunState {
     }
 }
 
-/// States a worker may report. There is deliberately no `Failed`.
+/// States a worker may report. `Failed` is the worker giving up: the run ends `failed` and the
+/// owner is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkerState {
@@ -52,6 +53,7 @@ pub enum WorkerState {
     Blocked,
     Review,
     Done,
+    Failed,
 }
 
 impl WorkerState {
@@ -61,6 +63,7 @@ impl WorkerState {
             WorkerState::Blocked => RunState::Blocked,
             WorkerState::Review => RunState::Review,
             WorkerState::Done => RunState::Closing,
+            WorkerState::Failed => RunState::Failed,
         }
     }
 }
@@ -121,16 +124,16 @@ pub fn check(from: RunState, to: RunState, cause: Cause) -> Result<(), Transitio
             | (Queued, Closed, Cancel)
             | (Spawning, Running, SpawnOk)
             | (Spawning, Failed, SpawnFailed)
-            | (Spawning, Queued, SpawnAborted)
+            | (Spawning, Queued | Blocked, SpawnAborted)
             | (Running, Blocked | Review | Closing, Worker)
-            | (Running, Failed, Daemon)
+            | (Running, Failed, Daemon | Worker)
             | (Running, Closing, Close)
             | (Blocked, Running, Answered | Worker)
-            | (Blocked, Failed, Daemon)
+            | (Blocked, Failed, Daemon | Worker)
             | (Blocked, Closing, Worker | Close)
             | (Review, Running, ChangesAsked | Worker)
             | (Review, Closing, Worker | Close)
-            | (Review, Failed, Daemon)
+            | (Review, Failed, Daemon | Worker)
             | (Failed, Spawning | Queued, Relaunch)
             | (Failed, Closing, Close)
             | (Closing, Closed, Close)

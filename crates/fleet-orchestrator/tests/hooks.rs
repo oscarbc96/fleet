@@ -263,6 +263,8 @@ fn seed(env: &TestEnv) {
                 rex_session: None,
                 priority: 0,
                 review_sha: None,
+                rounds: None,
+                oc_session: None,
             })
             .await
             .unwrap();

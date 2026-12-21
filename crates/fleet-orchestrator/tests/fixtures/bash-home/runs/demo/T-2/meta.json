@@ -1,0 +1,9 @@
+{
+  "ticket": "T-2",
+  "project": "demo",
+  "runtime": "claude",
+  "persona": "coder",
+  "model": "fake/model-a",
+  "session_id": "22222222-2222-4222-8222-222222222222",
+  "launch_started": "2026-12-18 09:00:00"
+}

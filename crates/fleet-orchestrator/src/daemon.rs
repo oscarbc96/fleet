@@ -57,6 +57,8 @@ struct DaemonHandler {
     checks: Arc<crate::checks::Runner>,
     sched: Arc<Sched>,
     roots: Roots,
+    /// One manager open at a time: the `manage` RPC and the auto manage pass share it.
+    manage_gate: Arc<tokio::sync::Mutex<()>>,
     /// Runs enqueued by `spawn` whose reply is still being written.
     enqueued: std::sync::Mutex<usize>,
     replayer: Arc<Replayer>,
@@ -66,6 +68,9 @@ struct DaemonHandler {
     /// `ticket.*` and `tracker.*` RPCs.
     tracker_opener: Arc<dyn crate::tracker::TrackerOpener>,
     sync_runner: Arc<crate::tracker::sync::SyncRunner>,
+    /// When fleetd started and the unix second of its last tick (0 before the first), for `health`.
+    started: std::time::Instant,
+    last_tick: Arc<std::sync::atomic::AtomicI64>,
 }
 
 /// Spool replay, one at a time: on start, on client connect and on a timer.
@@ -102,6 +107,9 @@ struct ReviewHook(Arc<SpawnCtx>);
 impl crate::spool::SetHook for ReviewHook {
     async fn after_status(&self, p: &crate::protocol::HookStatusParams) {
         crate::failover::after_status(&self.0, p).await;
+        if p.state == "idle" {
+            crate::opencode::driver::on_idle(&self.0, p).await;
+        }
     }
 
     async fn after_set(&self, p: &crate::protocol::SetParams, was: crate::state::RunState) -> bool {
@@ -181,9 +189,10 @@ fn op_err(e: crate::Error) -> RpcError {
     match e {
         crate::Error::NotFound(m) => RpcError::new(ERR_NOT_FOUND, m),
         crate::Error::Transition(t) => RpcError::new(ERR_REFUSED_TRANSITION, t.to_string()),
-        e @ (crate::Error::Io { .. } | crate::Error::Db(_) | crate::Error::Terminal(_)) => {
-            internal(e)
-        }
+        e @ (crate::Error::Io { .. }
+        | crate::Error::Db(_)
+        | crate::Error::Busy(_)
+        | crate::Error::Terminal(_)) => internal(e),
         other => RpcError::new(ERR_BAD_PARAMS, other.to_string()),
     }
 }
@@ -350,13 +359,26 @@ impl Handler for DaemonHandler {
             "relaunch" => {
                 let p: RelaunchParams = serde_json::from_value(params).map_err(bad)?;
                 // the trust watcher keeps running detached
-                ops::relaunch(&self.spawn, &p.run, p.replace, p.if_open, &p.overrides)
-                    .await
-                    .map_err(op_err)?;
+                ops::relaunch_manual(
+                    &self.spawn,
+                    &p.run,
+                    p.replace,
+                    p.if_open,
+                    &p.overrides,
+                    p.force,
+                )
+                .await
+                .map_err(op_err)?;
                 Ok(json!({}))
             }
             "close" => {
                 let p: CloseParams = serde_json::from_value(params).map_err(bad)?;
+                // bash: closing a closed run is a no-op that says so (exit 0)
+                if ops::find(&self.spawn, &p.run).await.map_err(op_err)?.state
+                    == crate::state::RunState::Closed
+                {
+                    return Ok(json!({ "already_closed": true }));
+                }
                 ops::close(&self.spawn, &p.run, p.verdict, p.note.as_deref())
                     .await
                     .map_err(op_err)?;
@@ -376,6 +398,45 @@ impl Handler for DaemonHandler {
                 let p: LockParams = serde_json::from_value(params).map_err(bad)?;
                 self.lock_event(p).await
             }
+            "import" => {
+                let p: crate::protocol::ImportParams =
+                    serde_json::from_value(params).map_err(bad)?;
+                let bash_home = p
+                    .bash_home
+                    .as_deref()
+                    .map_or_else(|| self.paths.bash_home.clone(), std::path::PathBuf::from);
+                let plan = crate::import::plan_with_store(
+                    &bash_home,
+                    &self.paths.config_dir,
+                    &*self.store,
+                )
+                .await
+                .map_err(bad)?;
+                let res = if p.dry_run {
+                    crate::protocol::ImportResult {
+                        dry_run: true,
+                        lines: plan.render(),
+                        ..Default::default()
+                    }
+                } else {
+                    // `cfg_for` reads a project's personal config through its root
+                    self.roots.lock().expect("roots lock").extend(plan.roots());
+                    let rep = crate::import::apply(&self.spawn, &plan)
+                        .await
+                        .map_err(internal)?;
+                    crate::protocol::ImportResult {
+                        dry_run: false,
+                        lines: rep.lines,
+                        config: rep.config,
+                        review: rep.review,
+                        outcomes: rep.outcomes,
+                        runs: rep.runs,
+                        updated: rep.updated,
+                        global_written: rep.global_written,
+                    }
+                };
+                serde_json::to_value(res).map_err(internal)
+            }
             "adopt" => {
                 let p: AdoptParams = serde_json::from_value(params).map_err(bad)?;
                 let root = std::path::PathBuf::from(p.project_root);
@@ -384,7 +445,11 @@ impl Handler for DaemonHandler {
                         .await
                         .map_err(internal)?
                         .map_err(bad)?;
-                let report = crate::adopt::handle(&*self.store, &self.paths.bash_home, &project)
+                let bash_home = p
+                    .bash_home
+                    .as_deref()
+                    .map_or_else(|| self.paths.bash_home.clone(), std::path::PathBuf::from);
+                let report = crate::adopt::handle(&*self.store, &bash_home, &project)
                     .await
                     .map_err(internal)?;
                 // the next tracker sync reads this project's own `.fleet.toml`, not the defaults
@@ -419,9 +484,17 @@ impl Handler for DaemonHandler {
                 let launch = self.store.latest_launch(run.id).await.map_err(internal)?;
                 serde_json::to_value(run_view(run, launch)).map_err(internal)
             }
-            "set" | "ask" | "report" | "hook_status" => {
+            "set" | "ask" | "report" | "hook_status" | "opencode.event" => {
                 let hook = ReviewHook(self.spawn.clone());
-                crate::worker::handle_rpc_with(&*self.store, method, params, Some(&hook)).await
+                crate::worker::handle_rpc_gated(
+                    &*self.store,
+                    method,
+                    params,
+                    Some(&hook),
+                    crate::worker::SPAWN_WAIT,
+                    Some(&*self.spawn),
+                )
+                .await
             }
             m if crate::reviewq::rpc::METHODS.contains(&m) => {
                 crate::reviewq::rpc::handle(&self.spawn, &self.checks, m, params).await
@@ -455,6 +528,90 @@ impl Handler for DaemonHandler {
                     note_root: &note,
                 };
                 crate::ticket_rpc::handle(&ctx, m, params).await
+            }
+            "top" => {
+                let p: TopParams = serde_json::from_value(params).map_err(bad)?;
+                let now = self.spawn.clock.now().as_second();
+                let hub = self.hub.clone();
+                let reply = crate::top::build(&*self.store, &|c| hub.is_attached(c), now, p.all)
+                    .await
+                    .map_err(internal)?;
+                serde_json::to_value(reply).map_err(internal)
+            }
+            "health" => {
+                let now = self.spawn.clock.now().as_second();
+                let tick = self.last_tick.load(std::sync::atomic::Ordering::Relaxed);
+                let reply = crate::health::build(
+                    &*self.store,
+                    &self.paths.claude_home,
+                    now,
+                    self.started.elapsed().as_secs() as i64,
+                    (tick > 0).then(|| (now - tick).max(0)),
+                )
+                .await
+                .map_err(internal)?;
+                serde_json::to_value(reply).map_err(internal)
+            }
+            "stats" => {
+                let p: StatsParams = serde_json::from_value(params).map_err(bad)?;
+                let outs = self
+                    .store
+                    .list_outcomes_since(p.project.as_deref(), p.since)
+                    .await
+                    .map_err(internal)?;
+                serde_json::to_value(crate::stats::compute(&outs)).map_err(internal)
+            }
+            "manage" => {
+                let p: crate::protocol::ManageParams =
+                    serde_json::from_value(params).map_err(bad)?;
+                let _one = self.manage_gate.lock().await;
+                let lines = if p.all {
+                    crate::manage::manage_all(&self.spawn)
+                        .await
+                        .map_err(internal)?
+                } else {
+                    let root = std::path::PathBuf::from(p.project_root.unwrap_or_default());
+                    let project =
+                        tokio::task::spawn_blocking(move || crate::project::resolve(&root, &[]))
+                            .await
+                            .map_err(internal)?
+                            .map_err(bad)?;
+                    // register it first so `cfg_for` reads the project's own config
+                    self.store
+                        .upsert_project(&project)
+                        .await
+                        .map_err(internal)?;
+                    self.roots
+                        .lock()
+                        .expect("roots lock")
+                        .insert(project.name.clone(), project.root.clone());
+                    let row = crate::store::ProjectRow {
+                        name: project.name,
+                        root: project.root,
+                        adopted_at: None,
+                    };
+                    vec![crate::manage::open_line(&self.spawn, &row, p.session.as_deref()).await]
+                };
+                serde_json::to_value(crate::protocol::LinesReply { lines }).map_err(internal)
+            }
+            "drain" => {
+                let p: crate::protocol::DrainParams =
+                    serde_json::from_value(params).map_err(bad)?;
+                let reply = self
+                    .sched
+                    .drain(p.project.as_deref())
+                    .await
+                    .map_err(internal)?;
+                serde_json::to_value(reply).map_err(internal)
+            }
+            "prune" => {
+                let p: crate::protocol::PruneParams =
+                    serde_json::from_value(params).map_err(bad)?;
+                let days = p.days.unwrap_or(self.sched.global.prune.days);
+                let lines = crate::prune::run(&self.spawn, days, p.dry_run)
+                    .await
+                    .map_err(internal)?;
+                serde_json::to_value(crate::protocol::LinesReply { lines }).map_err(internal)
             }
             "capacity" => {
                 let mut reply = capacity_now(&self.store, &self.paths)
@@ -557,6 +714,10 @@ async fn capacity_now(store: &TursoStore, paths: &Paths) -> crate::Result<Capaci
     let sample = MacSampler.sample(&std::env::current_dir().unwrap_or_else(|_| "/".into()))?;
     let mut capacity = capacity::compute(&sample, &cfg.capacity, live, light_live, 0, 0);
     capacity.battery_warn = capacity::battery_warning(&sample, &cfg.power);
+    // the state the daemon tick keeps
+    if let Some(reason) = queue::no_spawn_reason_now(store).await? {
+        capacity::block_slots(&mut capacity, &reason);
+    }
     Ok(CapacityReply {
         capacity,
         free_gb: sample.free_gb,
@@ -659,6 +820,7 @@ struct Sched {
     store: Arc<TursoStore>,
     paths: Paths,
     global: Config,
+    cfg_cache: Arc<crate::cfgcache::ProjectCfgCache>,
     recent: RecentSpawns,
     spawner: StartSpawner,
     clock: Arc<dyn Clock>,
@@ -752,34 +914,39 @@ impl Sched {
         }
     }
 
+    /// The timer pass: a failure is logged and the next tick retries.
     async fn pass(&self) {
+        if let Err(e) = self.pass_report().await {
+            tracing::warn!(error = %e, "queue pass failed");
+        }
+    }
+
+    /// `fleet drain`: one queue pass now. With `project`, only that project's runs are
+    /// reported; every decision goes to the `drain.log` of its own project.
+    async fn drain(&self, project: Option<&str>) -> crate::Result<crate::protocol::DrainReply> {
+        let report = self.pass_report().await;
+        drain_reply(&*self.store, project, report).await
+    }
+
+    async fn pass_report(&self) -> crate::Result<queue::PassReport> {
         let _one_at_a_time = self.gate.lock().await;
         let mut per_project: HashMap<String, Config> = HashMap::new();
         match self.store.list_projects().await {
             Ok(projects) => {
                 for p in projects {
-                    let proj = crate::project::Project {
-                        name: p.name.clone(),
-                        root: p.root.clone(),
-                    };
                     self.roots
                         .lock()
                         .expect("roots lock")
-                        .insert(p.name.clone(), p.root);
-                    match config::load(&self.paths, Some(&proj), &toml::Table::new()) {
-                        Ok((c, _)) => {
-                            per_project.insert(p.name, c);
-                        }
-                        Err(e) => {
-                            tracing::warn!(project = %p.name, error = %e, "project config load failed")
-                        }
-                    }
+                        .insert(p.name.clone(), p.root.clone());
+                    // cached: a broken file warns once, not on every tick
+                    let c = self.cfg_cache.get(&p.name, Some(p.root));
+                    per_project.insert(p.name, c);
                 }
             }
             Err(e) => tracing::warn!(error = %e, "list projects failed"),
         }
         let cfg_for = |name: &str| per_project.get(name).unwrap_or(&self.global).clone();
-        match queue::pass_with(
+        let outcome = queue::pass_with(
             &*self.store,
             &MacSampler,
             &cfg_for,
@@ -790,19 +957,46 @@ impl Sched {
             &*self.hosts,
             &|name| self.global.host(name).cloned(),
         )
-        .await
-        {
+        .await;
+        match &outcome {
             Ok(r) => {
                 if !r.started.is_empty() || !r.failed.is_empty() {
                     tracing::info!(started = ?r.started, failed = ?r.failed, "queue pass");
                 }
-                if crate::janitor::disk_refused(&r) {
+                if crate::janitor::disk_refused(r) {
                     self.kick_janitor(crate::janitor::Kick::QueueDisk);
                 }
+                queue::log_decisions(&self.paths, self.clock.now(), &r.decisions);
             }
-            Err(e) => tracing::warn!(error = %e, "queue pass failed"),
+            Err(e) => tracing::debug!(error = %e, "queue pass failed"),
         }
         self.sync_caffeinate().await;
+        outcome
+    }
+
+    /// The once-per-tick battery reading: advances the no-spawn state with the global `[power]`
+    /// settings, one event and one notification per entry.
+    async fn power_tick(&self) {
+        let (on_ac, pct) = crate::power::read_power_bounded(
+            crate::power::pmset_bin(),
+            crate::power::POWER_READ_TIMEOUT,
+        )
+        .await;
+        match queue::sync_no_spawn(
+            &*self.store,
+            &self.spawner.0.hub,
+            on_ac,
+            pct,
+            &self.global.power,
+        )
+        .await
+        {
+            Ok(Some(n)) => {
+                let _ = self.spawner.0.notifier.notify("fleet", &n);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "power tick failed"),
+        }
     }
 
     /// Hold the machine awake while workers run on AC power (`power.caffeinate`).
@@ -821,7 +1015,11 @@ impl Sched {
                 return;
             }
         };
-        let (on_ac, _) = crate::power::read_power_cached(&crate::power::pmset_bin());
+        let (on_ac, _) = crate::power::read_power_bounded(
+            crate::power::pmset_bin(),
+            crate::power::POWER_READ_TIMEOUT,
+        )
+        .await;
         self.caffeinate.sync(crate::power::caffeinate_wanted(
             self.global.power.caffeinate,
             on_ac,
@@ -867,7 +1065,11 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let roots: Roots = Arc::default();
     let cfg_roots = roots.clone();
-    let (cfg_paths, cfg_global) = (paths.clone(), global.clone());
+    let cfg_cache = Arc::new(crate::cfgcache::ProjectCfgCache::new(
+        paths.clone(),
+        global.clone(),
+    ));
+    let sched_cache = cfg_cache.clone();
     let spawn_ctx = Arc::new(SpawnCtx {
         store: store.clone(),
         hub: hub.clone(),
@@ -877,26 +1079,18 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         paths: paths.clone(),
         cfg_for: Arc::new(move |name| {
             let root = cfg_roots.lock().expect("roots lock").get(name).cloned();
-            match root {
-                Some(root) => config::load(
-                    &cfg_paths,
-                    Some(&crate::project::Project {
-                        name: name.to_owned(),
-                        root,
-                    }),
-                    &toml::Table::new(),
-                )
-                .map_or_else(|_| cfg_global.clone(), |(c, _)| c),
-                None => cfg_global.clone(),
-            }
+            cfg_cache.get(name, root)
         }),
         trust_poll: Duration::from_secs(1),
         tracker_opener: Default::default(),
+        run_locks: Default::default(),
     });
+    crate::power::set_power_ttl(global.power.cache_ttl);
     let sched = Arc::new(Sched {
         store: store.clone(),
         paths: paths.clone(),
         global: global.clone(),
+        cfg_cache: sched_cache,
         recent: RecentSpawns::default(),
         spawner: StartSpawner(spawn_ctx.clone()),
         clock: clock.clone(),
@@ -965,7 +1159,10 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         )),
         Arc::new(crate::ntfy::IoregAway::from_env()),
     ));
+    let last_tick: Arc<std::sync::atomic::AtomicI64> = Arc::default();
+    let manage_gate = Arc::new(tokio::sync::Mutex::new(()));
     let handler: Arc<dyn Handler> = Arc::new(DaemonHandler {
+        manage_gate: manage_gate.clone(),
         ntfy: ntfy.clone(),
         exit: tx,
         pending: std::sync::Mutex::new(None),
@@ -982,11 +1179,14 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         reconciled_once,
         tracker_opener: tracker_opener.clone(),
         sync_runner: sync_runner.clone(),
+        started: std::time::Instant::now(),
+        last_tick: last_tick.clone(),
     });
     let replay_every = crate::spool::replay_interval_env(global.timers.spool_replay)
         .max(Duration::from_millis(20));
     let tick_every = tick.max(Duration::from_millis(50));
     let liveness = Arc::new(crate::liveness::Liveness::new());
+    let unseen = Arc::new(crate::supervise::unseen::Unseen::new());
 
     // Nothing slow runs in this task: every accept waits for the loop below, so the socket is
     // served from its own task and the periodic work from two more. Each of those loops runs
@@ -1029,7 +1229,8 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
             stop_rx.clone(),
         );
         let (store, db_path, clock) = (store.clone(), paths.db_path.clone(), clock.clone());
-        let (locks, liveness) = (locks.clone(), liveness.clone());
+        let last_tick = last_tick.clone();
+        let (locks, liveness, unseen) = (locks.clone(), liveness.clone(), unseen.clone());
         let (sync_runner, tracker_opener) = (sync_runner.clone(), tracker_opener.clone());
         let idle_every = global.timers.idle_every;
         tokio::spawn(async move {
@@ -1037,7 +1238,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                 _ = reconciled.notified() => {}
                 _ = stop.changed() => return,
             }
-            let manage_gate = Arc::new(tokio::sync::Mutex::new(()));
+            let prune_gate = Arc::new(tokio::sync::Mutex::new(()));
             let mut interval = tokio::time::interval(tick_every);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -1045,6 +1246,10 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                     _ = stop.changed() => break,
                     _ = interval.tick() => {}
                 }
+                last_tick.store(
+                    clock.now().as_second(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 // Liveness first: a dead worker is requeued with priority and the scheduler
                 // places it before anything else.
                 let held = {
@@ -1057,6 +1262,10 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                 if let Err(e) = liveness.pass(&ctx, &held).await {
                     tracing::warn!(error = %e, "liveness pass failed");
                 }
+                if let Err(e) = unseen.pass(&ctx).await {
+                    tracing::warn!(error = %e, "unseen pass failed");
+                }
+                sched.power_tick().await;
                 sched.pass().await;
                 {
                     let (r, c) = (checks_runner.clone(), ctx.clone());
@@ -1093,6 +1302,23 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                         };
                         if let Err(e) = crate::automanage::pass(&c).await {
                             tracing::warn!(error = %e, "auto manage pass failed");
+                        }
+                    });
+                }
+                {
+                    // once a day: archive old closed runs, trim drain logs
+                    let (c, gate, days) =
+                        (ctx.clone(), prune_gate.clone(), sched.global.prune.days);
+                    tokio::spawn(async move {
+                        let Ok(_one) = gate.try_lock_owned() else {
+                            return;
+                        };
+                        match crate::prune::daily(&c, days).await {
+                            Ok(Some(lines)) if !lines.is_empty() => {
+                                tracing::info!(archived = lines.len(), "daily prune");
+                            }
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!(error = %e, "daily prune failed"),
                         }
                     });
                 }
@@ -1164,4 +1390,63 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     let _ = std::fs::remove_file(&paths.socket_path);
     tracing::info!(code, "fleetd exiting");
     Ok(code)
+}
+
+/// The `drain` reply for one pass. A failed pass is an error the owner sees (the timer pass logs
+/// it and retries instead). Only `project`'s runs are reported when it is given.
+async fn drain_reply(
+    store: &dyn crate::store::Store,
+    project: Option<&str>,
+    report: crate::Result<queue::PassReport>,
+) -> crate::Result<crate::protocol::DrainReply> {
+    let report = report?;
+    let mut reply = crate::protocol::DrainReply::default();
+    let mine = |p: &str| project.is_none_or(|want| want == p);
+    for id in &report.started {
+        let r = store.get_run(*id).await?;
+        if mine(&r.project) {
+            reply.started.push(format!("{}/{}", r.project, r.ticket));
+        }
+    }
+    for (id, e) in &report.failed {
+        let r = store.get_run(*id).await?;
+        if mine(&r.project) {
+            reply
+                .failed
+                .push(format!("{}/{}: {e}", r.project, r.ticket));
+        }
+    }
+    let queued = store
+        .list_runs(RunFilter {
+            state: Some(RunState::Queued),
+            ..Default::default()
+        })
+        .await?;
+    for r in queued.into_iter().filter(|r| mine(&r.project)) {
+        let why = r.waiting_reason.as_deref().unwrap_or("queued");
+        reply
+            .queued
+            .push(format!("{}/{}: {why}", r.project, r.ticket));
+    }
+    Ok(reply)
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drain_returns_the_pass_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::clock::FakeClock::new(
+            "2020-01-01T00:00:00Z".parse().unwrap(),
+        ));
+        let store = TursoStore::open(&dir.path().join("fleet.db"), clock)
+            .await
+            .unwrap();
+        let err = drain_reply(&store, None, Err(crate::Error::Other("store gone".into()))).await;
+        assert!(err.unwrap_err().to_string().contains("store gone"));
+        let ok = drain_reply(&store, None, Ok(queue::PassReport::default())).await;
+        assert!(ok.unwrap().queued.is_empty());
+    }
 }

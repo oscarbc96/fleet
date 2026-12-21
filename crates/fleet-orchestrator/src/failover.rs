@@ -18,6 +18,10 @@ use crate::store::{LaunchRow, RunRow};
 pub enum Class {
     Failover,
     Limit,
+    /// The model refused the request: pause, never fail over.
+    Refusal,
+    /// A connectivity error: the network pause handles it, nothing to fail over.
+    Network,
     Other,
 }
 
@@ -25,8 +29,20 @@ pub fn classify(kind: &str) -> Class {
     match kind {
         "billing_error" | "authentication_failed" | "server_error" => Class::Failover,
         "rate_limit" => Class::Limit,
+        "refusal" | "model_refusal" => Class::Refusal,
+        "network" => Class::Network,
         _ => Class::Other,
     }
+}
+
+/// [`classify`], reading the error text when the kind says nothing (`unknown` or empty).
+pub fn classify_kind_or_text(kind: &str, text: Option<&str>) -> Class {
+    if (kind.is_empty() || kind == "unknown")
+        && let Some(t) = text
+    {
+        return classify(crate::classify::classify_text(t).kind());
+    }
+    classify(kind)
 }
 
 fn entry(e: &str) -> Option<(&str, &str)> {
@@ -44,26 +60,20 @@ pub fn next(
     next_excluding(cfg, persona, runtime, model, &[])
 }
 
-/// What the run's launches already ran, as `(runtime, model)`.
-///
-/// A launch with no recorded runtime/model ran the run's own, else the config defaults.
-pub fn used_entries(
-    cfg: &Config,
-    run: &RunRow,
-    launches: &[LaunchRow],
-) -> Vec<(String, Option<String>)> {
+/// What the run's launches already ran, as `(runtime, model)`, read from the launch rows only:
+/// the run's current runtime and model (which an edit or a failover may have changed since)
+/// never stand in for a launch. Every launch records its effective values; a legacy launch
+/// without them counts as `<default runtime>:<default model>` when the config names a default
+/// model, else as the runtime alone.
+pub fn used_entries(cfg: &Config, launches: &[LaunchRow]) -> Vec<(String, Option<String>)> {
     launches
         .iter()
         .map(|l| {
             (
                 l.runtime
                     .clone()
-                    .or_else(|| run.runtime.clone())
                     .unwrap_or_else(|| cfg.defaults.runtime.clone()),
-                l.model
-                    .clone()
-                    .or_else(|| run.model.clone())
-                    .or_else(|| cfg.defaults.model.clone()),
+                l.model.clone().or_else(|| cfg.defaults.model.clone()),
             )
         })
         .collect()
@@ -186,8 +196,10 @@ pub async fn on_status(
         return Ok(());
     }
     let kind = kind.unwrap_or("");
-    let class = classify(kind);
-    if class == Class::Other {
+    // an `unknown` kind with text is read from the text (the hook already does it; a status
+    // that arrived another way is classified here)
+    let class = classify_kind_or_text(kind, run.prog_msg.as_deref());
+    if matches!(class, Class::Other | Class::Network) {
         return Ok(());
     }
     // the row handed in may be stale: a run that already moved on is left alone
@@ -196,6 +208,15 @@ pub async fn on_status(
         return Ok(());
     }
     let cfg = (ctx.cfg_for)(&run.project);
+    if class == Class::Refusal {
+        return refuse(ctx, &run).await;
+    }
+    if class == Class::Failover && kind == "authentication_failed" {
+        let (rt, _, _) = current(&cfg, &run);
+        if rt == "claude" {
+            claude_login(ctx, &run, kind).await?;
+        }
+    }
     match (class, cfg.on_limit) {
         (Class::Failover, _) | (Class::Limit, OnLimit::Failover) => {
             fail_over(ctx, &cfg, &run, kind).await
@@ -212,10 +233,98 @@ pub async fn on_status(
     }
 }
 
+/// Waiting reason of a run paused on a refusal.
+pub const REFUSAL_PAUSE: &str = "paused: refusal";
+
+/// Hours between two Claude login notifications, machine-wide.
+const CLAUDE_LOGIN_EVERY_S: i64 = 6 * 3600;
+
+/// The model refused: the run is paused (no failover, no limit wait). The event, the
+/// notification and the review item come once per launch.
+async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+    ctx.store
+        .set_waiting_reason(run.id, Some(REFUSAL_PAUSE.to_owned()))
+        .await?;
+    let launch = ctx
+        .store
+        .latest_launch(run.id)
+        .await?
+        .map(|l| l.id)
+        .unwrap_or_default();
+    if !ctx
+        .store
+        .notify_once(run.id, &format!("refusal:{launch}"))
+        .await?
+    {
+        return Ok(());
+    }
+    let text = format!("{}: request refused by model safeguards", run.ticket);
+    ctx.hub
+        .emit(EventKind::Refusal.new_event(
+            Some(&run.project),
+            Some(run.id),
+            Some(&run.ticket),
+            &text,
+        ))
+        .await?;
+    if let Err(e) = ctx.notifier.notify("fleet", &text) {
+        tracing::warn!(error = %e, "refusal notification failed");
+    }
+    if let Err(e) = crate::reviewq::daemon_item(
+        &ctx.hub,
+        Some(run),
+        &run.project,
+        &run.ticket,
+        "refusal",
+        &text,
+        None,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "filing the refusal item failed");
+    }
+    Ok(())
+}
+
+/// A Claude authentication error: tell the owner to log in, at most once per 6 h on this
+/// machine, besides the failover.
+async fn claude_login(ctx: &SpawnCtx, run: &RunRow, why: &str) -> Result<()> {
+    let now = ctx.clock.now().as_second();
+    let last = ctx
+        .store
+        .meta_get("claude_login.last")
+        .await?
+        .and_then(|v| v.parse::<i64>().ok());
+    if last.is_some_and(|l| now - l < CLAUDE_LOGIN_EVERY_S) {
+        return Ok(());
+    }
+    ctx.store
+        .meta_set("claude_login.last", &now.to_string())
+        .await?;
+    let text = format!("Claude account problem ({why}): run /login in a Claude tab");
+    if let Err(e) = ctx.notifier.notify("fleet", &text) {
+        tracing::warn!(error = %e, "claude login notification failed");
+    }
+    if let Err(e) = crate::reviewq::daemon_item(
+        &ctx.hub,
+        Some(run),
+        &run.project,
+        &run.ticket,
+        "claude-login",
+        &text,
+        None,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "filing the claude-login item failed");
+    }
+    Ok(())
+}
+
 async fn fail_over(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, kind: &str) -> Result<()> {
     let (rt, model, persona) = current(cfg, run);
     let from = label(&rt, model.as_deref());
-    let used = used_entries(cfg, run, &ctx.store.list_launches(run.id).await?);
+    let used = used_entries(cfg, &ctx.store.list_launches(run.id).await?);
     match next_excluding(cfg, &persona, &rt, model.as_deref(), &used) {
         Some((to_rt, to_model)) => {
             let to = label(&to_rt, to_model.as_deref());
@@ -256,7 +365,7 @@ async fn fail_over(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, kind: &str) -> Re
                 &ctx.hub,
                 ctx.notifier.as_ref(),
                 run,
-                "failover_end",
+                crate::reviewq::Reason::FailoverEnd.as_str(),
                 &format!("{kind}: no next model or runtime"),
             )
             .await?;

@@ -101,11 +101,18 @@ pub fn map_status(hook: &Value) -> Option<Mapped> {
             t if t.starts_with("elicitation_") => m("blocked", "elicitation"),
             _ => None,
         },
-        "StopFailure" => Some((
-            "error".to_string(),
-            Some(s("error").unwrap_or_else(|| "unknown".into())),
-            s("error_details"),
-        )),
+        "StopFailure" => {
+            let details = s("error_details");
+            let kind = match s("error") {
+                Some(k) if k != "unknown" => k,
+                // no usable kind: the text decides
+                _ => details.as_deref().map_or_else(
+                    || "unknown".to_owned(),
+                    |t| crate::classify::classify_text(t).kind().to_owned(),
+                ),
+            };
+            Some(("error".to_string(), Some(kind), details))
+        }
         _ => None,
     }
 }
@@ -162,7 +169,7 @@ fn worker_word(run_dir: &Path) -> Option<String> {
 
 /// Send one status (live within the timeout, else spooled) and return the badge line to print
 /// (empty when the badge is unchanged).
-fn report(
+pub(crate) fn report(
     paths: &Paths,
     run_dir: &Path,
     launch_id: &str,

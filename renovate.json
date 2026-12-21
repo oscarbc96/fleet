@@ -41,6 +41,15 @@
       "groupName": "non-major dependencies"
     },
     {
+      "description": "0.x minor bumps of reqwest and jsonschema are breaking: own group, apart from non-major",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["reqwest", "jsonschema"],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": ["minor"],
+      "groupName": "breaking 0.x (reqwest, jsonschema)",
+      "labels": ["manual-review"]
+    },
+    {
       "description": "cargo-dist: mise.toml and dist-workspace.toml move together",
       "matchDepNames": [
         "cargo-dist",

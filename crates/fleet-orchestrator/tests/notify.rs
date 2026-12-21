@@ -59,6 +59,8 @@ fn run() -> RunRow {
         stalled_at: None,
         limited_until: None,
         fail_kind: None,
+        rounds: None,
+        oc_session: None,
     }
 }
 

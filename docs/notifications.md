@@ -29,5 +29,5 @@ Owner alerts go to three channels. Each dedupes per channel, so one problem is o
 
 ## Test
 
-    fleet-next notify test            # every channel
-    fleet-next notify test --ntfy     # only ntfy
+    fleet notify test            # every channel
+    fleet notify test --ntfy     # only ntfy

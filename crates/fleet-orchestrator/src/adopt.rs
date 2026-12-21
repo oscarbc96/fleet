@@ -17,7 +17,7 @@ pub struct AdoptReport {
     pub bash_watch_stopped: Option<u32>,
 }
 
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     let Ok(p) = i32::try_from(pid) else {
         return false;
     };
@@ -26,7 +26,7 @@ fn alive(pid: u32) -> bool {
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-fn is_fleet_watch(pid: u32) -> bool {
+pub(crate) fn is_fleet_watch(pid: u32) -> bool {
     Command::new("ps")
         .args(["-o", "command=", "-p", &pid.to_string()])
         .output()

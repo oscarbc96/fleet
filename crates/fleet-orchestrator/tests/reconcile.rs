@@ -157,6 +157,8 @@ async fn add_run(
             rex_session: Some("S-test".into()),
             priority: 0,
             review_sha: None,
+            rounds: None,
+            oc_session: None,
         })
         .await
         .unwrap();
@@ -787,6 +789,8 @@ async fn add_unlinked_spawning(s: &TursoStore, ticket: &str) -> RunId {
             rex_session: Some("S-test".into()),
             priority: 0,
             review_sha: None,
+            rounds: None,
+            oc_session: None,
         })
         .await
         .unwrap();

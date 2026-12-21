@@ -22,7 +22,7 @@ use crate::store::{MirrorChange, MirrorTicket, RunFilter, RunRow, Store, SyncRow
 /// Meta flag: 1Password is locked and the alert is up.
 pub const OP_LOCKED_META: &str = "tracker.op_locked";
 /// NEEDS_OWNER reason of the daemon-wide lock alert (run 0).
-pub const OP_LOCKED: &str = "op_locked";
+pub const OP_LOCKED: &str = crate::reviewq::Reason::OpLocked.as_str();
 const OP_LOCKED_TEXT: &str = "1Password locked: tracker sync paused";
 /// Longest backoff after errors.
 const MAX_BACKOFF_SECS: i64 = 30 * 60;
@@ -289,7 +289,7 @@ impl SyncRunner {
         self.run(ctx, opener, net_up, force).await
     }
 
-    /// `fleet-next tracker sync --full`: forget the cursor so the next pass lists everything.
+    /// `fleet tracker sync --full`: forget the cursor so the next pass lists everything.
     /// Mirror flags stay, so no second NEW_ISSUE.
     pub async fn reset(&self, ctx: &SpawnCtx, project: &str) -> Result<()> {
         let mut row = ctx.store.get_sync(project).await?.unwrap_or_default();
@@ -497,6 +497,12 @@ impl SyncRunner {
                 auto_fail_at: None,
             })
             .await?;
+        if !is_ready(t, &cfg.tracker.ready_label) {
+            // seen not ready: the next time it is ready auto start may take it again
+            ctx.store
+                .meta_delete(&crate::autostart::stamp_key(project, &t.id))
+                .await?;
+        }
         let run_state = open_tickets.get(&t.id).copied();
         let has_run = run_state.is_some();
         if is_ready(t, &cfg.tracker.ready_label)

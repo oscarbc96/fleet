@@ -144,6 +144,8 @@ fn seed(env: &TestEnv) {
                     rex_session: Some("sess-1".into()),
                     priority: 0,
                     review_sha: None,
+                    rounds: None,
+                    oc_session: None,
                 })
                 .await
                 .unwrap();
@@ -250,6 +252,32 @@ fn needs_you_run_rows_carry_run_kind() {
         .stdout
         .clone();
     let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v[0]["run_kind"], "work");
+}
+
+/// A review row (a pending review item) is not a run: it is tagged `review`, carries no
+/// `run_kind` and no window, so `--kind` cannot be misapplied to it (issue #26).
+#[test]
+fn palette_kind_review_row() {
+    let env = TestEnv::new();
+    seed(&env);
+    let out = palette(&env, &["needs-you", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    let row = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "review")
+        .expect("a review row");
+    assert_eq!(row["ref"], "#1");
+    assert!(row.get("run_kind").is_none_or(Value::is_null), "{row}");
+    assert!(row["window_id"].is_null(), "{row}");
+    // the work row next to it keeps its run kind
     assert_eq!(v[0]["run_kind"], "work");
 }
 

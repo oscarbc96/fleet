@@ -71,6 +71,10 @@ field() { # field NAME JSON -> string value of "NAME":"..."
 
 while :; do case "${1:-}" in --timeout) shift 2 ;; --autostart=false) shift ;; *) break ;; esac; done
 if [ "${1:-}" = window ] && [ -x "$d/on_window" ]; then "$d/on_window"; fi
+if [ -e "$d/down" ]; then # the hook may take Rex away mid-call
+  echo "Error: no Rex server is running at /fake/sock, and autostart is disabled" >&2
+  exit 4
+fi
 
 cmd="${1:-}"
 shift || true
@@ -181,7 +185,16 @@ case "$cmd" in
   events)
     [ -e "$d/events.jsonl" ] || : > "$d/events.jsonl"
     echo $$ > "$d/events.pid"
-    exec tail -n +1 -F "$d/events.jsonl"
+    # never outlive the caller or this shell (even on SIGKILL): an orphaned
+    # tail -F leaks one process per test
+    parent=$PPID
+    tail -n +1 -F "$d/events.jsonl" &
+    tp=$!
+    ( while kill -0 "$parent" 2>/dev/null && kill -0 $$ 2>/dev/null; do sleep 1; done
+      kill $tp 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+    trap 'kill $tp 2>/dev/null; exit 0' TERM INT HUP
+    wait $tp
+    exit 0
     ;;
   *)
     echo "fake-rex: unsupported command $cmd" >&2

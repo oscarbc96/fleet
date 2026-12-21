@@ -39,6 +39,13 @@ impl Fx {
         let home = t.join("home").display().to_string();
         let state = t.join("state").display().to_string();
         let paths = Paths::from_lookup(|k| match k {
+            "FLEET_OPENCODE_BIN" => Some(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/host-fakes/opencode"
+                )
+                .to_string(),
+            ),
             "HOME" => Some(home.clone()),
             "FLEET_STATE_DIR" => Some(state.clone()),
             _ => None,
@@ -76,6 +83,7 @@ impl Fx {
             hub: Hub::new(store.clone(), clock.clone()),
             trust_poll: Duration::from_millis(1),
             tracker_opener: Default::default(),
+            run_locks: Default::default(),
         };
         Fx {
             dir,
@@ -91,6 +99,25 @@ impl Fx {
             .append_event(EventKind::NeedsOwner.new_event(Some("demo"), None, Some("T-1"), "x"))
             .await
             .unwrap();
+    }
+
+    /// Move the clock to the next local noon: day keys follow the system time zone, and a run of
+    /// a few hours must not straddle midnight.
+    fn to_local_noon(&self) {
+        let z = self
+            .ctx
+            .clock
+            .now()
+            .to_zoned_datetime(jiff::tz::TimeZone::system());
+        let secs = u64::try_from(z.hour()).unwrap() * 3600
+            + u64::try_from(z.minute()).unwrap() * 60
+            + u64::try_from(z.second()).unwrap();
+        let noon = 12 * 3600;
+        self.advance(if secs <= noon {
+            noon - secs
+        } else {
+            86400 - secs + noon
+        });
     }
 
     fn advance(&self, secs: u64) {
@@ -207,7 +234,7 @@ async fn auto_manage_on_opens_tab_once_per_absence_then_hourly() {
     fx.pass().await;
     let w = fx.windows();
     assert_eq!(w.len(), 1, "{w:?}");
-    assert!(w[0].contains("demo manager"), "{w:?}");
+    assert!(w[0].contains("demo-manager"), "{w:?}");
     // the manager never attaches: still one tab after 30 more minutes (a pass every 5 min)
     for _ in 0..6 {
         fx.advance(300);
@@ -220,31 +247,223 @@ async fn auto_manage_on_opens_tab_once_per_absence_then_hourly() {
     assert_eq!(fx.windows().len(), 2);
 }
 
+fn attach(fx: &Fx) -> impl Sized {
+    fx.ctx.hub.subscribe(SubscribeParams {
+        consumer: Some("manager:demo".into()),
+        project: Some("demo".into()),
+        judgment_only: true,
+        tail: None,
+    })
+}
+
 #[tokio::test]
-async fn seeing_a_manager_resets_the_retry_gap() {
+async fn automanage_attach_does_not_reset_opens() {
     let fx = Fx::new(true).await;
     fx.judgment().await;
     fx.pass().await;
     fx.advance(601);
     fx.pass().await;
     assert_eq!(fx.windows().len(), 1);
-    // a manager attaches for a moment, then goes away again
-    let hub = fx.ctx.hub.clone();
-    let sub = hub.subscribe(SubscribeParams {
-        consumer: Some("manager:demo".into()),
-        project: Some("demo".into()),
-        judgment_only: true,
-        tail: None,
-    });
+    // a manager attaches for a moment, then goes away again: a crash loop, not a healthy manager
+    let sub = attach(&fx);
     fx.advance(60);
     fx.pass().await;
     drop(sub);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    // a new absence: the wait and the open both start over
+    fx.pass().await;
+    fx.advance(601);
+    fx.pass().await;
+    assert_eq!(fx.windows().len(), 1, "{:?}", fx.windows());
+    // the hourly gap since the first open still applies
+    fx.advance(3600);
+    fx.pass().await;
+    assert_eq!(fx.windows().len(), 2, "{:?}", fx.windows());
+}
+
+#[tokio::test]
+async fn automanage_healthy_manager_resets_opens() {
+    let fx = Fx::new(true).await;
+    fx.judgment().await;
+    fx.pass().await;
+    fx.advance(601);
+    fx.pass().await;
+    assert_eq!(fx.windows().len(), 1);
+    let sub = attach(&fx);
+    fx.pass().await;
+    // attached for longer than healthy_after (10m)
+    fx.advance(400);
+    fx.pass().await;
+    fx.advance(400);
+    fx.pass().await;
+    drop(sub);
+    tokio::time::sleep(Duration::from_millis(200)).await;
     fx.pass().await;
     fx.advance(601);
     fx.pass().await;
     assert_eq!(fx.windows().len(), 2, "{:?}", fx.windows());
+}
+
+#[tokio::test]
+async fn automanage_caps_three_opens_per_day_then_needs_owner() {
+    let fx = Fx::new(true).await;
+    fx.to_local_noon();
+    fx.judgment().await;
+    fx.pass().await;
+    fx.advance(601);
+    fx.pass().await;
+    for _ in 0..2 {
+        fx.advance(3600);
+        fx.pass().await;
+    }
+    assert_eq!(fx.windows().len(), 3, "{:?}", fx.windows());
+    let items = |fx: &Fx| {
+        let s = fx.store.clone();
+        async move {
+            s.list_review_items(ReviewFilter {
+                project: Some("demo".into()),
+                states: vec![ReviewState::Pending],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.reason == "manager_crash_loop")
+            .count()
+        }
+    };
+    fx.advance(3600);
+    fx.pass().await;
+    assert_eq!(fx.windows().len(), 3, "over the cap");
+    assert_eq!(items(&fx).await, 1);
+    let evs = fx
+        .store
+        .events_after(0, Default::default(), 1000)
+        .await
+        .unwrap();
+    assert!(
+        evs.iter().any(|e| e.kind == "NEEDS_OWNER"
+            && e.payload
+                .as_ref()
+                .is_some_and(|p| p.to_string().contains("manager_crash_loop"))),
+        "{evs:?}"
+    );
+    // still capped, and only one item and one notification per day
+    fx.advance(3600);
+    fx.pass().await;
+    assert_eq!(fx.windows().len(), 3);
+    assert_eq!(items(&fx).await, 1);
+    // the next day opens again
+    fx.advance(86400);
+    fx.pass().await;
+    assert_eq!(fx.windows().len(), 4, "{:?}", fx.windows());
+}
+
+fn open_run() -> fleet_orchestrator::store::NewRun {
+    use fleet_orchestrator::config::ExecLevel;
+    use fleet_orchestrator::paths::RunKind;
+    fleet_orchestrator::store::NewRun {
+        project: "demo".into(),
+        ticket: "T-1".into(),
+        kind: RunKind::Work,
+        parent_run: None,
+        exec: ExecLevel::Local,
+        exec_host: None,
+        runtime: Some("claude".into()),
+        persona: None,
+        model: None,
+        effort: None,
+        cwd: None,
+        run_dir: "/nonexistent/run".into(),
+        rex_session: None,
+        priority: 0,
+        review_sha: None,
+        rounds: None,
+        oc_session: None,
+    }
+}
+
+#[tokio::test]
+async fn automanage_uses_open_manager() {
+    let fx = Fx::new(true).await;
+    fx.judgment().await;
+    fx.pass().await;
+    fx.advance(601);
+    fx.pass().await;
+    let w = fx.windows();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("demo-manager"), "{w:?}");
+    assert!(
+        w[0].contains("--permission-mode bypassPermissions"),
+        "{w:?}"
+    );
+    assert!(
+        !fx.store
+            .meta_get("manager_opened:demo")
+            .await
+            .unwrap()
+            .unwrap_or_default()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn manage_all_skips_recent_and_attached() {
+    let fx = Fx::new(false).await;
+    async fn all(fx: &Fx) -> fleet_orchestrator::Result<Vec<String>> {
+        fleet_orchestrator::manage::manage_all(&fx.ctx).await
+    }
+    assert_eq!(all(&fx).await.unwrap(), vec!["no project needs a manager"]);
+    fx.store.insert_run(open_run()).await.unwrap();
+    let first = all(&fx).await.unwrap();
+    assert!(first[0].starts_with("opened demo"), "{first:?}");
+    assert_eq!(fx.windows().len(), 1);
+    let second = all(&fx).await.unwrap();
+    assert_eq!(second, vec!["skip demo: manager opened 0 min ago"]);
+    assert_eq!(fx.windows().len(), 1);
+    fx.advance(301);
+    let third = all(&fx).await.unwrap();
+    assert!(third[0].starts_with("opened demo"), "{third:?}");
+    // an attached manager needs no new tab
+    fx.advance(301);
+    let _sub = attach(&fx);
+    assert_eq!(all(&fx).await.unwrap(), vec!["no project needs a manager"]);
+    assert_eq!(fx.windows().len(), 2);
+}
+
+#[tokio::test]
+async fn prune_daily_once() {
+    use fleet_orchestrator::state::{Cause, RunState};
+    let fx = Fx::new(false).await;
+    let run_dir = fx.ctx.paths.runs_dir.join("demo/T-1/work-1");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(run_dir.join("report.md"), "r").unwrap();
+    let mut nr = open_run();
+    nr.run_dir = run_dir.clone();
+    let run = fx.store.insert_run(nr).await.unwrap();
+    fx.store
+        .transition(run.id, RunState::Closed, Cause::Cancel, None)
+        .await
+        .unwrap();
+    fx.advance(20 * 86400);
+    let first = fleet_orchestrator::prune::daily(&fx.ctx, 14).await.unwrap();
+    let lines = first.expect("ran");
+    assert!(
+        lines.iter().any(|l| l.starts_with("archived demo/T-1")),
+        "{lines:?}"
+    );
+    assert!(
+        fleet_orchestrator::prune::daily(&fx.ctx, 14)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fx.advance(86400 + 1);
+    assert!(
+        fleet_orchestrator::prune::daily(&fx.ctx, 14)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -305,4 +524,98 @@ async fn no_session_skips_tab_but_still_alerts() {
     assert_eq!(fx.pass().await, vec!["demo".to_string()]);
     assert_eq!(fx.alerts(), 1);
     assert!(fx.windows().is_empty());
+}
+
+#[tokio::test]
+async fn prune_refuses_dotdot_and_shallow_run_dirs() {
+    use fleet_orchestrator::state::{Cause, RunState};
+    let fx = Fx::new(false).await;
+    let runs = fx.ctx.paths.runs_dir.clone();
+    // a real run dir so the `..` path resolves, plus a victim outside the runs dir
+    let real = runs.join("demo/T-1/work-1");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("report.md"), "keep").unwrap();
+    let victim = fx.dir.path().join("state/victim");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("f"), "x").unwrap();
+    fs::write(runs.join("demo/drain.log"), "line\n").unwrap();
+    for (ticket, dir) in [
+        ("T-2", real.join("../../../../victim")),
+        ("T-3", runs.join("demo")),
+        ("T-4", runs.clone()),
+    ] {
+        let mut nr = open_run();
+        nr.ticket = ticket.into();
+        nr.run_dir = dir;
+        let run = fx.store.insert_run(nr).await.unwrap();
+        fx.store
+            .transition(run.id, RunState::Closed, Cause::Cancel, None)
+            .await
+            .unwrap();
+    }
+    fx.advance(20 * 86400);
+    let lines = fleet_orchestrator::prune::run(&fx.ctx, 14, false)
+        .await
+        .unwrap();
+    assert!(lines.is_empty(), "{lines:?}");
+    assert!(victim.join("f").is_file());
+    assert!(runs.join("demo/drain.log").is_file());
+    assert!(real.join("report.md").is_file());
+    assert!(!fx.dir.path().join("state/archive").exists());
+}
+
+#[tokio::test]
+async fn automanage_skips_while_a_manual_manager_is_recent() {
+    let fx = Fx::new(true).await;
+    fx.judgment().await;
+    fx.pass().await;
+    fx.advance(601);
+    // `fleet manage` opened a tab just now; the manager has not attached yet
+    fx.store
+        .meta_set(
+            "manager_opened:demo",
+            &fx.ctx.clock.now().as_second().to_string(),
+        )
+        .await
+        .unwrap();
+    fx.pass().await;
+    assert!(fx.windows().is_empty(), "{:?}", fx.windows());
+    // once the manual open is older than the pacing window the tick may open one
+    fx.advance(fleet_orchestrator::manage::RECENT_SECS as u64 + 1);
+    fx.pass().await;
+    assert_eq!(fx.windows().len(), 1, "{:?}", fx.windows());
+}
+
+#[tokio::test]
+async fn no_spawn_reaches_project_managers_but_is_not_waiting_judgment() {
+    use fleet_orchestrator::protocol::SubscribeParams;
+    let fx = Fx::new(false).await;
+    // the production write path: a machine-wide event with no project
+    let power = config::embedded_default().unwrap().power;
+    fleet_orchestrator::queue::sync_no_spawn(
+        &*fx.store,
+        &fx.ctx.hub,
+        Some(false),
+        Some(5.0),
+        &power,
+    )
+    .await
+    .unwrap();
+    // automanage does not count it (and the project has no manager attached yet)
+    fx.pass().await;
+    fx.advance(601);
+    assert!(fx.pass().await.is_empty());
+    assert_eq!(fx.alerts(), 0);
+    // a manager:<project> follower still receives it
+    let (mut rx, _ack) = fx.ctx.hub.subscribe(SubscribeParams {
+        consumer: Some("manager:demo".into()),
+        project: Some("demo".into()),
+        judgment_only: true,
+        tail: None,
+    });
+    let v = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("manager receives NO_SPAWN")
+        .unwrap();
+    assert!(v.to_string().contains("NO_SPAWN"), "{v}");
 }

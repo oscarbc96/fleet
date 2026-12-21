@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stand-in for the interactive opencode: dumps its environment and argv, then exits.
+{ env; echo "ARGV $*"; } > "${FAKE_OC_DUMP:-/dev/null}"
+exit 0

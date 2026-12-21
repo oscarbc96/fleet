@@ -162,3 +162,199 @@ pub fn write_personal(file: &Path, keys: &toml::Table) -> Result<()> {
     body.push_str(&toml::to_string(&wrap).map_err(|e| Error::Other(e.to_string()))?);
     std::fs::write(file, body).map_err(io)
 }
+
+/// The `init` keys, in the order the help lists them.
+pub const INIT_KEYS: &[&str] = &[
+    "backend",
+    "team",
+    "project_key",
+    "repo",
+    "base_url",
+    "email_ref",
+    "token_ref",
+    "dir",
+    "prefix",
+    "max_workers",
+    "runtime",
+    "persona",
+    "model",
+    "auto_start",
+    "auto_start_max",
+    "auto_start_every",
+    "secrets_allow",
+];
+
+fn bad(msg: String) -> Error {
+    Error::Other(msg)
+}
+
+fn sub<'a>(t: &'a mut toml::Table, name: &str) -> &'a mut toml::Table {
+    let v = t
+        .entry(name.to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if !v.is_table() {
+        *v = toml::Value::Table(toml::Table::new());
+    }
+    v.as_table_mut().expect("table")
+}
+
+/// Map `init` `key=value` pairs to the personal layer table. Pure: a later pair for the same key
+/// wins; an unknown key or a bad value is an error.
+pub fn keys_to_table(kvs: &[(String, String)]) -> Result<toml::Table> {
+    let mut out = toml::Table::new();
+    for (k, v) in kvs {
+        let s = || toml::Value::String(v.clone());
+        match k.as_str() {
+            "backend" => {
+                if !["local", "github", "jira", "linear"].contains(&v.as_str()) {
+                    return Err(bad(format!(
+                        "init key backend must be local, github, jira or linear, got {v:?}"
+                    )));
+                }
+                sub(&mut out, "tracker").insert("backend".into(), s());
+            }
+            "team" | "project_key" | "repo" | "base_url" | "dir" | "prefix" => {
+                sub(&mut out, "tracker").insert(k.clone(), s());
+            }
+            "email_ref" => {
+                sub(sub(&mut out, "tracker"), "auth").insert("email".into(), s());
+            }
+            "token_ref" => {
+                sub(sub(&mut out, "tracker"), "auth").insert("token".into(), s());
+            }
+            "max_workers" => {
+                let val = if v == "auto" {
+                    s()
+                } else {
+                    let n: u32 = v.parse().map_err(|_| {
+                        bad(format!(
+                            "init key max_workers must be auto or a number, got {v:?}"
+                        ))
+                    })?;
+                    toml::Value::Integer(i64::from(n))
+                };
+                sub(&mut out, "requires").insert("max_workers".into(), val);
+            }
+            "runtime" | "persona" | "model" => {
+                sub(&mut out, "defaults").insert(k.clone(), s());
+            }
+            "auto_start" => {
+                let b: bool = v.parse().map_err(|_| {
+                    bad(format!(
+                        "init key auto_start must be true or false, got {v:?}"
+                    ))
+                })?;
+                sub(&mut out, "auto_start").insert("enabled".into(), toml::Value::Boolean(b));
+            }
+            "auto_start_max" => {
+                let n: u32 = v.parse().map_err(|_| {
+                    bad(format!(
+                        "init key auto_start_max must be a number, got {v:?}"
+                    ))
+                })?;
+                sub(&mut out, "auto_start").insert("max".into(), toml::Value::Integer(n.into()));
+            }
+            "auto_start_every" => {
+                let n: u64 = v.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
+                    bad(format!(
+                        "init key auto_start_every must be seconds above 0, got {v:?}"
+                    ))
+                })?;
+                sub(&mut out, "auto_start").insert("every".into(), format!("{n}s").into());
+            }
+            "secrets_allow" => {
+                let list = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(|x| toml::Value::String(x.into()))
+                    .collect();
+                sub(&mut out, "guards").insert("secrets_allow".into(), toml::Value::Array(list));
+            }
+            _ => return Err(bad(format!("unknown init key {k}"))),
+        }
+    }
+    Ok(out)
+}
+
+fn edit_value(v: &toml::Value) -> toml_edit::Value {
+    match v {
+        toml::Value::String(s) => s.as_str().into(),
+        toml::Value::Integer(n) => (*n).into(),
+        toml::Value::Boolean(b) => (*b).into(),
+        toml::Value::Array(a) => a.iter().map(edit_value).collect(),
+        other => other.to_string().into(),
+    }
+}
+
+fn merge_into(into: &mut dyn toml_edit::TableLike, from: &toml::Table) {
+    for (k, v) in from {
+        if let toml::Value::Table(t) = v {
+            if !into.get(k).is_some_and(|i| i.is_table_like()) {
+                into.insert(k, toml_edit::Item::Table(toml_edit::Table::new()));
+            }
+            let slot = into.get_mut(k).expect("just ensured");
+            merge_into(slot.as_table_like_mut().expect("table like"), t);
+        } else {
+            into.insert(k, toml_edit::value(edit_value(v)));
+        }
+    }
+}
+
+/// Parse a personal layer file's text (empty is an empty document).
+pub fn parse_doc(text: &str) -> Result<toml_edit::DocumentMut> {
+    text.parse().map_err(|e| Error::Other(format!("{e}")))
+}
+
+/// Fold `kvs` into the personal layer document in place: comments and unrelated keys survive.
+/// A changed `runtime` without a `model` resets `defaults.model`: cleared for claude,
+/// `opencode_default_model` for opencode (cleared when that is empty), so a model of the old
+/// runtime never carries over.
+pub fn apply_keys(
+    doc: &mut toml_edit::DocumentMut,
+    kvs: &[(String, String)],
+    opencode_default_model: &str,
+    default_runtime: &str,
+) -> Result<()> {
+    let new = keys_to_table(kvs)?;
+    let current_runtime = doc
+        .get("defaults")
+        .and_then(|d| d.get("runtime"))
+        .and_then(|r| r.as_str())
+        .unwrap_or(default_runtime)
+        .to_string();
+    merge_into(doc.as_table_mut(), &new);
+    let last = |key: &str| kvs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v);
+    if let Some(rt) = last("runtime")
+        && *rt != current_runtime
+        && last("model").is_none()
+        && let Some(defaults) = doc.get_mut("defaults").and_then(|d| d.as_table_like_mut())
+    {
+        if rt == "opencode" && !opencode_default_model.is_empty() {
+            defaults.insert("model", toml_edit::value(opencode_default_model));
+        } else {
+            defaults.remove("model");
+        }
+    }
+    Ok(())
+}
+
+/// Write the personal layer file, creating it (and its directory) when missing.
+pub fn write_doc(file: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
+    let io = |e| Error::Io {
+        path: file.to_path_buf(),
+        source: e,
+    };
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(io)?;
+    }
+    std::fs::write(file, doc.to_string()).map_err(io)
+}
+
+/// The backend the personal layer already sets, if any.
+pub fn personal_backend(doc: &toml_edit::DocumentMut) -> Option<String> {
+    doc.get("tracker")?
+        .get("backend")?
+        .as_str()
+        .map(str::to_string)
+}

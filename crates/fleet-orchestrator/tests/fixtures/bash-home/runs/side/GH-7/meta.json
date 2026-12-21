@@ -1,0 +1,10 @@
+{
+  "ticket": "GH-7",
+  "project": "side",
+  "root": "@REPO@",
+  "cwd": "@REPO@",
+  "block_id": "",
+  "runtime": "-",
+  "persona": "-",
+  "model": "-"
+}

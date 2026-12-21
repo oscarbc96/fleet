@@ -163,7 +163,45 @@ pub fn battery_warning(s: &SystemSample, power: &crate::config::PowerCfg) -> Opt
     }
 }
 
-/// One-line human summary for `fleet-next capacity`.
+/// The battery no-spawn state after one reading. True on battery below `battery_stop_pct`;
+/// once true it holds until AC returns or the level reaches `battery_resume_pct`. Unknown power
+/// keeps `prev`. `battery_no_spawn = false` is always false.
+pub fn no_spawn_next(
+    prev: bool,
+    on_ac: Option<bool>,
+    pct: Option<f64>,
+    p: &crate::config::PowerCfg,
+) -> bool {
+    if !p.battery_no_spawn {
+        return false;
+    }
+    if on_ac == Some(true) {
+        return false;
+    }
+    if prev {
+        return !pct.is_some_and(|v| v >= p.battery_resume_pct);
+    }
+    on_ac == Some(false) && pct.is_some_and(|v| v < p.battery_stop_pct)
+}
+
+/// `battery 19% (no spawn until AC or 25%)`.
+pub fn no_spawn_reason(pct: Option<f64>, p: &crate::config::PowerCfg) -> String {
+    let now = pct.map_or_else(|| "?".to_string(), |v| format!("{v:.0}"));
+    format!(
+        "battery {now}% (no spawn until AC or {:.0}%)",
+        p.battery_resume_pct
+    )
+}
+
+/// While no-spawn holds: no free slots of any class, the reason in the limit fields.
+pub fn block_slots(c: &mut Capacity, reason: &str) {
+    c.slots = 0;
+    c.light_slots = 0;
+    c.limit = Some(reason.to_string());
+    c.light_limit = Some(reason.to_string());
+}
+
+/// One-line human summary for `fleet capacity`.
 pub fn render(c: &Capacity, s: &SystemSample) -> String {
     let mut line = format!(
         "slots {} (limited by {})  free {:.1} GB  load {:.1}/{} cpu  disk {:.0} GB  live workers {}  light workers {}  light slots {}",
@@ -172,7 +210,8 @@ pub fn render(c: &Capacity, s: &SystemSample) -> String {
         s.free_gb,
         s.load1,
         s.ncpu,
-        s.disk_free_gb,
+        // bash prints the disk as a whole number of GB (`%d`, floored)
+        s.disk_free_gb.floor(),
         c.live,
         c.light_live,
         c.light_slots
@@ -184,7 +223,7 @@ pub fn render(c: &Capacity, s: &SystemSample) -> String {
     line
 }
 
-/// Output of `fleet-next capacity [--json]`, with the sampler injected.
+/// Output of `fleet capacity [--json]`, with the sampler injected.
 /// `live` and `light_live` are the open runs holding a worker (see `queue::live_counts`).
 pub fn cli_output(
     sampler: &dyn crate::probe::Sampler,
@@ -209,13 +248,19 @@ pub fn cli_output_power(
     let mut cap = compute(&sample, cfg, live.0, live.1, 0, 0);
     cap.battery_warn = power.and_then(|p| battery_warning(&sample, p));
     if json {
-        serde_json::to_string(&cap).map_err(|e| crate::Error::Other(e.to_string()))
+        // the bash `capacity_json` keys for the raw readings, next to the computed slots
+        let mut v = serde_json::to_value(&cap).map_err(|e| crate::Error::Other(e.to_string()))?;
+        v["free_gb"] = sample.free_gb.into();
+        v["load"] = sample.load1.into();
+        v["ncpu"] = sample.ncpu.into();
+        v["disk_gb"] = sample.disk_free_gb.into();
+        Ok(v.to_string())
     } else {
         Ok(render(&cap, &sample))
     }
 }
 
-/// One remote host as shown by `fleet-next capacity`.
+/// One remote host as shown by `fleet capacity`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostCapacity {
     pub name: String,

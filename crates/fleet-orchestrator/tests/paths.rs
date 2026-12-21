@@ -59,7 +59,7 @@ fn paths_defaults() {
     assert_eq!(p.claude_home, PathBuf::from("/h/.claude"));
     assert_eq!(p.log_dir, PathBuf::from("/h/Library/Logs"));
     assert_eq!(p.rex_bin, PathBuf::from("rex"));
-    assert_eq!(p.fleet_bin.file_name().unwrap(), "fleet-next");
+    assert_eq!(p.fleet_bin.file_name().unwrap(), "fleet");
     assert_eq!(
         p.fleet_bin.parent().unwrap(),
         std::env::current_exe().unwrap().parent().unwrap()
@@ -103,11 +103,11 @@ fn fleet_bin_prefers_stable_shim_over_versioned_install() {
         std::path::Path::new("/h/.local/share/mise/installs/github-oscarbc96-fleet/0.1.0/fleetd");
     assert_eq!(
         stable_bin(Some(versioned), home),
-        PathBuf::from("/h/.local/share/mise/shims/fleet-next")
+        PathBuf::from("/h/.local/share/mise/shims/fleet")
     );
     let other = std::path::Path::new("/opt/bin/fleetd");
     assert_eq!(
         stable_bin(Some(other), home),
-        PathBuf::from("/opt/bin/fleet-next")
+        PathBuf::from("/opt/bin/fleet")
     );
 }

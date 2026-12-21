@@ -5,6 +5,7 @@
 //! flags with values), `env -S`, `python -X dev -m pytest` (interpreter flags with values) and
 //! `go -C d test` (go flags with values).
 
+pub mod shim;
 pub mod tokenize;
 
 use std::path::Path;
@@ -215,7 +216,7 @@ fn canon(argv0: &str) -> &str {
     let b = base(argv0);
     match b {
         "python" | "python2" | "python3" => "python",
-        "fleet-next" | "$FLEET_BIN" | "${FLEET_BIN}" => "fleet",
+        _ if crate::ALIAS_NAMES.contains(&b) || b == "$FLEET_BIN" || b == "${FLEET_BIN}" => "fleet",
         _ => b,
     }
 }
@@ -379,20 +380,142 @@ fn check_refs(text: &str, what: &str, allow: &[String]) -> Result<(), Deny> {
     Ok(())
 }
 
-fn check_op(
-    w: &[String],
-    text: &str,
-    spec: &GuardSpec,
+/// Read a file as text whatever its encoding (invalid UTF-8 is replaced, never skipped), so an
+/// `op://` reference in a non-UTF-8 template is still seen. `None` only when it cannot be read.
+pub fn read_lossy(p: &Path) -> Option<String> {
+    std::fs::read(p)
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// In-file values op reads from stdin; never opened by the guard (that would consume stdin).
+const STDIN_ALIASES: [&str; 4] = ["-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"];
+
+/// The in-file sources of `op inject` arguments, parsed to the end like pflag.
+#[derive(Debug, Default)]
+pub(crate) struct InjectInput<'a> {
+    /// Every non-empty in-file value, in order; all are checked.
+    pub files: Vec<&'a str>,
+    /// True when the last in-file is absent, empty or missing its value: op reads stdin.
+    pub stdin: bool,
+}
+
+/// Parse `op inject` arguments pflag style and fail closed. Value flags: short `o`, `i`; long
+/// `--out-file`, `--in-file`, `--file-mode`, `--account`, `--config`, `--session`, `--encoding`,
+/// `--format`. Bool flags: short `f`; long `--force`, `--cache`, `--debug`, `--no-color`,
+/// `--iso-timestamps`, `--help`. Short groups go letter by letter; a value letter takes the rest of
+/// the token (minus a leading `=`) or the next argument; `--` ends flags. Any other long flag or
+/// short letter is denied. The one place that decides this, for the hook and the shim alike.
+pub(crate) fn inject_input(args: &[String]) -> Result<InjectInput<'_>, Deny> {
+    const LONG_VALUE: [&str; 8] = [
+        "out-file",
+        "in-file",
+        "file-mode",
+        "account",
+        "config",
+        "session",
+        "encoding",
+        "format",
+    ];
+    const LONG_BOOL: [&str; 6] = [
+        "force",
+        "cache",
+        "debug",
+        "no-color",
+        "iso-timestamps",
+        "help",
+    ];
+    let unknown = |f: &str| op_deny(&format!("op inject: unknown flag {f}"));
+    // `None` = no in-file seen; `Some(None)` = last in-file had no value.
+    let mut last: Option<Option<&str>> = None;
+    let mut files = Vec::new();
+    let mut k = 0;
+    while k < args.len() {
+        let a = args[k].as_str();
+        k += 1;
+        if a == "--" {
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            if LONG_BOOL.contains(&name) {
+                continue;
+            }
+            if !LONG_VALUE.contains(&name) {
+                return Err(unknown(a));
+            }
+            let value = match inline {
+                Some(v) => Some(v),
+                None => {
+                    let v = args.get(k).map(String::as_str);
+                    k += 1;
+                    v
+                }
+            };
+            if name == "in-file" {
+                files.extend(value.filter(|v| !v.is_empty() && !STDIN_ALIASES.contains(v)));
+                last = Some(value);
+            }
+            continue;
+        }
+        let Some(group) = a.strip_prefix('-').filter(|g| !g.is_empty()) else {
+            continue;
+        };
+        for (pos, c) in group.char_indices() {
+            let rest = &group[pos + c.len_utf8()..];
+            match c {
+                'f' => {
+                    if rest.starts_with('=') {
+                        break;
+                    }
+                }
+                'o' | 'i' => {
+                    let rest = rest.strip_prefix('=').unwrap_or(rest);
+                    let value = if rest.is_empty() {
+                        let v = args.get(k).map(String::as_str);
+                        k += 1;
+                        v
+                    } else {
+                        Some(rest)
+                    };
+                    if c == 'i' {
+                        files.extend(value.filter(|v| !v.is_empty() && !STDIN_ALIASES.contains(v)));
+                        last = Some(value);
+                    }
+                    break;
+                }
+                _ => return Err(unknown(&format!("-{c}"))),
+            }
+        }
+    }
+    let stdin = match last {
+        None => true,
+        Some(v) => v.is_none_or(|v| v.is_empty() || STDIN_ALIASES.contains(&v)),
+    };
+    Ok(InjectInput { files, stdin })
+}
+
+/// The one `op` rule set, shared by the hook (`check_op`) and the PATH shim. `argv` is the whole
+/// command (`op`, subcommand, arguments); `env` is the process environment (only `run` and
+/// `inject` look at it) and `stdin` the template for `inject` without `-i`/`--in-file`.
+pub fn check_op_argv(
+    argv: &[String],
+    env: &[(String, String)],
+    stdin: Option<&[u8]>,
+    allow: &[String],
     read_file: &dyn Fn(&Path) -> Option<String>,
 ) -> Result<(), Deny> {
-    let sub = w.get(1).map(String::as_str).unwrap_or("");
-    let allow = &spec.secrets_allow;
+    let sub = argv.get(1).map(String::as_str).unwrap_or("");
+    let args = argv.get(2..).unwrap_or(&[]);
     match sub {
         "read" => {
             if allow.is_empty() {
                 return Ok(());
             }
-            let found: Vec<&str> = w[2..].iter().flat_map(|a| refs(a)).collect();
+            let found: Vec<&str> = args.iter().flat_map(|a| refs(a)).collect();
             if found.is_empty() {
                 return Err(op_deny("op read without an op:// reference"));
             }
@@ -409,15 +532,18 @@ fn check_op(
             if allow.is_empty() {
                 return Ok(());
             }
-            check_refs(text, &format!("op {sub}"), allow)?;
-            for (k, a) in w.iter().enumerate().skip(2) {
-                let f = if let Some(v) = a
-                    .strip_prefix("--env-file=")
-                    .or_else(|| a.strip_prefix("--in-file="))
-                {
+            let what = format!("op {sub}");
+            for a in args {
+                check_refs(a, &what, allow)?;
+            }
+            for (k, v) in env {
+                check_refs(v, &format!("{what} environment {k}"), allow)?;
+            }
+            for (k, a) in args.iter().enumerate() {
+                let f = if let Some(v) = a.strip_prefix("--env-file=") {
                     Some(v)
-                } else if matches!(a.as_str(), "--env-file" | "--in-file" | "-i") {
-                    w.get(k + 1).map(String::as_str)
+                } else if a == "--env-file" {
+                    args.get(k + 1).map(String::as_str)
                 } else {
                     None
                 };
@@ -425,7 +551,20 @@ fn check_op(
                     .filter(|f| !f.is_empty())
                     .and_then(|f| read_file(Path::new(f)))
                 {
-                    check_refs(&content, &format!("op {sub} file"), allow)?;
+                    check_refs(&content, &format!("{what} file"), allow)?;
+                }
+            }
+            if sub == "inject" {
+                let input = inject_input(args)?;
+                for f in &input.files {
+                    if let Some(content) = read_file(Path::new(f)) {
+                        check_refs(&content, &format!("{what} file"), allow)?;
+                    }
+                }
+                if input.stdin
+                    && let Some(bytes) = stdin
+                {
+                    check_refs(&String::from_utf8_lossy(bytes), "op inject stdin", allow)?;
                 }
             }
             Ok(())
@@ -433,6 +572,21 @@ fn check_op(
         "whoami" | "--version" | "-v" | "--help" | "-h" | "help" | "" => Ok(()),
         other => Err(op_deny(&format!("op {other}"))),
     }
+}
+
+/// Hook front end: the same rules, plus the references in the raw command text (this is where
+/// `VAR=op://... op run` prefixes are visible).
+fn check_op(
+    w: &[String],
+    text: &str,
+    spec: &GuardSpec,
+    read_file: &dyn Fn(&Path) -> Option<String>,
+) -> Result<(), Deny> {
+    let sub = w.get(1).map(String::as_str).unwrap_or("");
+    if matches!(sub, "run" | "inject") && !spec.secrets_allow.is_empty() {
+        check_refs(text, &format!("op {sub}"), &spec.secrets_allow)?;
+    }
+    check_op_argv(w, &[], None, &spec.secrets_allow, read_file)
 }
 
 fn check_text(
@@ -585,9 +739,20 @@ pub fn load_with(run_dir: &Path, env_exec: Option<&str>) -> GuardSpec {
             exec.as_str()
         ));
     });
+    // An adopted bash run has no guard.json but may hold a secrets_allow file: keep it, so a
+    // relaunch never widens the guard. An empty list stays "any reference" as everywhere else.
+    let secrets_allow = std::fs::read_to_string(run_dir.join("secrets_allow"))
+        .map(|t| {
+            t.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     GuardSpec {
         exec,
-        secrets_allow: Vec::new(),
+        secrets_allow,
         block,
         host: None,
     }
@@ -610,7 +775,7 @@ pub fn hook(run_dir: &Path, stdin: &str) -> i32 {
         return 0;
     };
     let spec = load(run_dir);
-    let result = check(cmd, &spec, &|p| std::fs::read_to_string(p).ok());
+    let result = check(cmd, &spec, &read_lossy);
     // The one-line fallback warning goes after any deny line, which stays first on stderr.
     let warn = || {
         if let Some(w) = FALLBACK_WARNING.with(|w| w.borrow_mut().take()) {

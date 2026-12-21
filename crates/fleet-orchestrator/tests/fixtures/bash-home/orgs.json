@@ -1,0 +1,9 @@
+{
+  "example-org": {
+    "backend": "github",
+    "if_public": "local"
+  },
+  "*": {
+    "backend": "local"
+  }
+}

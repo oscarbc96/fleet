@@ -11,8 +11,9 @@ use crate::Result;
 use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
 use crate::protocol::RunRef;
 use crate::spawn::SpawnCtx;
-use crate::state::{Cause, RunState};
-use crate::store::{LaunchRow, RunFilter, RunParams, RunRow};
+use crate::state::RunState;
+use crate::store::{LaunchRow, RunFilter, RunRow};
+use crate::supervise::{holder, mtime, nudge, signals};
 
 /// What one pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -30,6 +31,37 @@ pub struct Liveness {
     reset_at: Mutex<Option<Timestamp>>,
     /// Failed `continue` attempts per run since its limit wait ended.
     say_fails: Mutex<std::collections::HashMap<i64, u32>>,
+    /// Owning run, last screen hash and when it changed, per launch (hookless runtimes only).
+    screens: Mutex<std::collections::HashMap<String, (i64, u64, i64)>>,
+    holders: holder::Windows,
+    /// When CPU or a wait command last showed a run busy: the quiet clock restarts there.
+    busy_at: Mutex<std::collections::HashMap<i64, i64>>,
+    /// `ps` override for tests; `None` resolves `FLEET_PS_BIN` at use.
+    ps: Option<std::path::PathBuf>,
+    /// How the network is probed (`Off` for fixtures that do not test it).
+    net: NetProbe,
+    /// When the network went down; set while liveness is paused for the outage.
+    down_since: Mutex<Option<i64>>,
+}
+
+/// Where the network state comes from.
+#[derive(Debug, Default, Clone)]
+enum NetProbe {
+    /// `route -n get default` through `FLEET_ROUTE_BIN` or the system one.
+    #[default]
+    Real,
+    /// Never probed: the network counts as up.
+    Off,
+    Bin(std::path::PathBuf),
+}
+
+/// What the signals beyond the lock and the tool marker say about a run.
+#[derive(Debug, Clone, Copy)]
+struct Observed {
+    at: Timestamp,
+    cpu_busy: bool,
+    /// Last second CPU or a live wait child was seen; never clamped by a nudge.
+    busy: Option<Timestamp>,
 }
 
 /// How much further the wall clock may move than the monotonic clock between two passes
@@ -54,18 +86,20 @@ pub fn live_holder_dirs(
         .collect()
 }
 
-fn mtime(p: &Path) -> Option<Timestamp> {
-    let m = std::fs::metadata(p).ok()?.modified().ok()?;
-    Timestamp::try_from(m).ok()
-}
-
 /// The newest sign of life: the launch start, the last progress, and the mtimes of `beat`,
 /// `status` and `report.md` in the run dir.
 pub fn last_activity(run: &RunRow, launch: &LaunchRow, run_dir: &Path) -> Timestamp {
     let secs = |s: Option<i64>| s.and_then(|s| Timestamp::from_second(s).ok());
+    // A repeated `idle` report says the worker sits at its prompt: never progress.
+    let prog = if run.prog_state.as_deref() == Some("idle") {
+        None
+    } else {
+        run.prog_at
+    };
     [
         secs(launch.started_at),
-        secs(run.prog_at),
+        secs(prog),
+        secs(launch.plugin_seen_at),
         mtime(&run_dir.join("beat")),
         mtime(&run_dir.join("status")),
         mtime(&run_dir.join("report.md")),
@@ -78,13 +112,284 @@ pub fn last_activity(run: &RunRow, launch: &LaunchRow, run_dir: &Path) -> Timest
 
 /// Timestamp (seconds) written by the `tool` marker: `<secs> <command>`.
 fn tool_started(run_dir: &Path) -> Option<i64> {
-    let text = std::fs::read_to_string(run_dir.join("tool")).ok()?;
-    text.split_whitespace().next()?.parse().ok()
+    holder::tool_marker(run_dir).map(|(secs, _)| secs)
 }
 
 impl Liveness {
     pub fn new() -> Liveness {
         Liveness::default()
+    }
+
+    /// A liveness that reads process snapshots from `bin` instead of `FLEET_PS_BIN`.
+    pub fn with_ps_bin(bin: std::path::PathBuf) -> Liveness {
+        Liveness {
+            ps: Some(bin),
+            net: NetProbe::Off,
+            ..Liveness::default()
+        }
+    }
+
+    /// Probe the network with `bin` (a `route` stand-in) instead of leaving it unprobed.
+    pub fn with_route_bin(mut self, bin: std::path::PathBuf) -> Liveness {
+        self.net = NetProbe::Bin(bin);
+        self
+    }
+
+    /// Forget the per-run state of runs that are no longer open, so a long-lived daemon does
+    /// not keep a screen hash, a busy mark, a failed-continue count or a holder window for
+    /// every run it ever judged.
+    fn prune(&self, open: &HashSet<i64>) {
+        self.screens
+            .lock()
+            .expect("screens lock")
+            .retain(|_, (run, _, _)| open.contains(run));
+        self.busy_at
+            .lock()
+            .expect("busy_at lock")
+            .retain(|run, _| open.contains(run));
+        self.say_fails
+            .lock()
+            .expect("say_fails lock")
+            .retain(|run, _| open.contains(run));
+        self.holders.retain_open(open);
+    }
+
+    /// How much per-run state is held: screens, busy marks, failed-continue counts, holder
+    /// windows. For tests of the pruning.
+    pub fn tracked(&self) -> (usize, usize, usize, usize) {
+        (
+            self.screens.lock().expect("screens lock").len(),
+            self.busy_at.lock().expect("busy_at lock").len(),
+            self.say_fails.lock().expect("say_fails lock").len(),
+            self.holders.len(),
+        )
+    }
+
+    async fn network_up(&self) -> Option<bool> {
+        let bin = match &self.net {
+            NetProbe::Off => return None,
+            NetProbe::Real => crate::power::route_bin(),
+            NetProbe::Bin(b) => b.clone(),
+        };
+        tokio::task::spawn_blocking(move || crate::power::network_up(&bin))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn ps_text(&self, cell: &tokio::sync::OnceCell<Option<String>>) -> Option<String> {
+        cell.get_or_init(|| async {
+            let bin = self.ps.clone().unwrap_or_else(signals::ps_bin);
+            signals::snapshot(&bin).await
+        })
+        .await
+        .clone()
+    }
+
+    /// The pid of the run's worker, `None` when Rex cannot say.
+    async fn root_pid(ctx: &SpawnCtx, run: &RunRow, launch: &LaunchRow) -> Option<u32> {
+        let session = run
+            .rex_session
+            .clone()
+            .or((ctx.cfg_for)(&run.project).rex_session)?;
+        match ctx
+            .term
+            .process(&session, launch.block_id.as_deref()?)
+            .await
+        {
+            Ok(crate::rex::ProcState::Running { pid }) => Some(pid),
+            _ => None,
+        }
+    }
+
+    /// Whether an opencode launch has a talking plugin. One that stays silent for the
+    /// configured `plugin_wait` files the review item `opencode_plugin` once; the run is then
+    /// read like a hookless one.
+    async fn plugin_hooks(
+        &self,
+        ctx: &SpawnCtx,
+        run: &RunRow,
+        launch: &LaunchRow,
+        cfg: &crate::config::Config,
+        now_s: i64,
+    ) -> bool {
+        if launch.plugin_seen_at.is_some() {
+            return true;
+        }
+        let started = launch.started_at.unwrap_or(now_s);
+        if now_s - started < cfg.opencode.plugin_wait.as_secs() as i64 {
+            return false;
+        }
+        // one item per launch, even after the owner resolved it
+        let key = format!("oc-plugin-item:{}", launch.id);
+        if ctx.store.meta_get(&key).await.ok().flatten().is_some() {
+            return false;
+        }
+        match crate::reviewq::daemon_item(
+            &ctx.hub,
+            Some(run),
+            &run.project,
+            &run.ticket,
+            crate::reviewq::Reason::OpencodePlugin.as_str(),
+            "plugin sent no event; liveness falls back to output",
+            None,
+        )
+        .await
+        {
+            Ok(_) => {
+                if let Err(e) = ctx.store.meta_set(&key, "1").await {
+                    tracing::warn!(error = %e, "recording the opencode_plugin item failed");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "filing the opencode_plugin item failed"),
+        }
+        false
+    }
+
+    /// Hookless runtimes send no beats: a change of the screen is their output.
+    async fn screen_output(
+        &self,
+        ctx: &SpawnCtx,
+        run: &RunRow,
+        launch: &LaunchRow,
+        now_s: i64,
+    ) -> Option<i64> {
+        let session = run
+            .rex_session
+            .clone()
+            .or((ctx.cfg_for)(&run.project).rex_session)?;
+        let screen = ctx
+            .term
+            .capture(&session, launch.block_id.as_deref()?, 60)
+            .await
+            .ok()?;
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        screen.hash(&mut h);
+        let h = h.finish();
+        let mut m = self.screens.lock().expect("screens lock");
+        match m.get_mut(&launch.id) {
+            Some(e) if e.1 == h => Some(e.2).filter(|t| *t > 0),
+            Some(e) => {
+                e.1 = h;
+                e.2 = now_s;
+                Some(now_s)
+            }
+            None => {
+                // a relaunch starts a new launch: the run's older screens are dead weight
+                m.retain(|_, (r, _, _)| *r != run.id);
+                m.insert(launch.id.clone(), (run.id, h, 0));
+                None
+            }
+        }
+    }
+
+    /// The cheap signals: beats, status, report, progress, plugin events and, for a hookless
+    /// runtime, the screen.
+    async fn observe(
+        &self,
+        ctx: &SpawnCtx,
+        run: &RunRow,
+        launch: &LaunchRow,
+        hooks: bool,
+        now_s: i64,
+    ) -> Observed {
+        // the same output signal `fleet health` reports: transcripts and opencode logs count
+        let mut at = {
+            let (r, l, home) = (run.clone(), launch.clone(), ctx.paths.claude_home.clone());
+            tokio::task::spawn_blocking(move || crate::health::last_output_cheap(&r, &l, &home))
+                .await
+                .unwrap_or_else(|_| last_activity(run, launch, Path::new(&run.run_dir)))
+        };
+        if !hooks
+            && let Some(t) = self.screen_output(ctx, run, launch, now_s).await
+            && let Ok(t) = Timestamp::from_second(t)
+        {
+            at = at.max(t);
+        }
+        let mut busy = None;
+        if let Some(b) = self.busy_at.lock().expect("busy_at lock").get(&run.id)
+            && let Ok(b) = Timestamp::from_second(*b)
+        {
+            at = at.max(b);
+            busy = Some(b);
+        }
+        Observed {
+            at,
+            cpu_busy: false,
+            busy,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// The costly signals, read only once the cheap ones say quiet: process CPU, a live wait
+    /// command and writes to the worktree.
+    async fn deepen(
+        &self,
+        ctx: &SpawnCtx,
+        run: &RunRow,
+        launch: &LaunchRow,
+        cfg: &crate::config::LivenessCfg,
+        now: Timestamp,
+        ps: &tokio::sync::OnceCell<Option<String>>,
+        obs: &mut Observed,
+    ) {
+        if run.cwd.is_some() {
+            let (r, now_s) = (run.clone(), now.as_second());
+            // files stamped in the future are clock skew, dropped per file
+            if let Ok(Some(t)) =
+                tokio::task::spawn_blocking(move || crate::health::worktree_output(&r, now_s)).await
+            {
+                obs.at = obs.at.max(t);
+            }
+        }
+        let Some(root) = Self::root_pid(ctx, run, launch).await else {
+            return;
+        };
+        let Some(text) = self.ps_text(ps).await else {
+            return;
+        };
+        if signals::tree_cpu(&text, root) >= cfg.cpu_busy {
+            obs.cpu_busy = true;
+            obs.at = now;
+            obs.busy = Some(now);
+            self.busy_at
+                .lock()
+                .expect("busy_at lock")
+                .insert(run.id, now.as_second());
+        }
+        let Ok(re) = regex::Regex::new(&cfg.wait_re) else {
+            return;
+        };
+        if let Some((cmd, age)) = signals::wait_child(&text, root, &re) {
+            if age < cfg.wait_max.as_secs() {
+                obs.at = now;
+                obs.busy = Some(now);
+                self.busy_at
+                    .lock()
+                    .expect("busy_at lock")
+                    .insert(run.id, now.as_second());
+            } else if ctx
+                .store
+                .notify_once(run.id, &format!("wait_overdue:{}", launch.id))
+                .await
+                .unwrap_or(false)
+            {
+                let detail = format!("{} min in `{}`", age / 60, crate::redact::redact(&cmd));
+                if let Err(e) = ctx
+                    .hub
+                    .emit(EventKind::WaitOverdue.new_event(
+                        Some(&run.project),
+                        Some(run.id),
+                        Some(&run.ticket),
+                        &detail,
+                    ))
+                    .await
+                {
+                    tracing::warn!(error = %e, "wait overdue event failed");
+                }
+            }
+        }
     }
 
     /// One liveness pass. `lock_run_dirs` are the run dirs that hold a build slot (a waiter is
@@ -115,24 +420,103 @@ impl Liveness {
             }
             *last = Some((now, mono));
         }
+        // A network outage pauses the judgment of every run; when the network is back the timers
+        // restart (like after a sleep) and a run that was quiet for the whole outage is nudged.
+        let net = self.network_up().await;
+        let mut net_back: Option<i64> = None;
+        {
+            let mut down = self.down_since.lock().expect("down_since lock");
+            match (net, *down) {
+                (Some(false), None) => *down = Some(now_s),
+                (Some(false), Some(_)) => {}
+                (_, Some(since)) => {
+                    *down = None;
+                    net_back = Some(since);
+                    *self.reset_at.lock().expect("reset_at lock") = Some(now);
+                }
+                _ => {}
+            }
+            if down.is_some() {
+                return Ok(report);
+            }
+        }
         let reset_at = *self.reset_at.lock().expect("reset_at lock");
+        let ps: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::new();
+        let mut holders: Vec<(RunRow, LaunchRow, Observed, bool)> = Vec::new();
+        let mut waiters: Vec<RunRow> = Vec::new();
 
-        for run in ctx
+        let open = ctx
             .store
             .list_runs(RunFilter {
                 open_only: true,
                 ..Default::default()
             })
-            .await?
-        {
+            .await?;
+        self.prune(&open.iter().map(|r| r.id).collect());
+        for run in open {
             let cfg = (ctx.cfg_for)(&run.project).liveness;
             if run.state != RunState::Running && run.stalled_at.is_some() {
                 ctx.store.set_stalled(run.id, None).await?;
-                clear_needs_owner(ctx.notifier.as_ref(), &run, "stalled");
+                clear_needs_owner(
+                    ctx.notifier.as_ref(),
+                    &run,
+                    crate::reviewq::Reason::Stalled.as_str(),
+                );
                 report.cleared.push(run.id);
+            }
+            // A deferred relaunch (a transient failure, see `ops::relaunch_or_fail`) is retried
+            // once its backoff is over; until then the run is not judged for its quiet.
+            if run.state == RunState::Running
+                && let Some(v) = ctx
+                    .store
+                    .meta_get(&crate::ops::relaunch_retry_key(run.id))
+                    .await?
+                && let Some((_, next_at)) = crate::ops::parse_relaunch_retry(&v)
+            {
+                if next_at > now_s {
+                    continue;
+                }
+                // a run with a live launch has nothing to retry: the key is stale (a launch
+                // started some other way), so it goes and the run is judged normally
+                let live = match crate::spawn::live_launch(ctx, &run).await {
+                    Ok(l) => l.is_some(),
+                    // Rex unreachable: leave the key, look again next pass
+                    Err(_) => continue,
+                };
+                if live {
+                    ctx.store
+                        .meta_delete(&crate::ops::relaunch_retry_key(run.id))
+                        .await?;
+                } else {
+                    let r = RunRef {
+                        project: run.project.clone(),
+                        ticket: run.ticket.clone(),
+                        kind: run.kind,
+                    };
+                    // the detached trust watcher of a started launch needs nothing here
+                    if let Err(e) = crate::ops::relaunch_or_fail(
+                        ctx,
+                        &r,
+                        &crate::protocol::SpawnOverrides::default(),
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %e, ticket = %run.ticket, "relaunch retry failed");
+                    }
+                    continue;
+                }
             }
             match run.state {
                 RunState::Running => {
+                    // paused on a refusal: no stall judgment, no continue nudge, until the
+                    // worker reports real progress (a new turn: `working`); the idle prompt the
+                    // refused turn leaves behind is not progress
+                    if run.waiting_reason.as_deref() == Some(crate::failover::REFUSAL_PAUSE) {
+                        if run.prog_state.as_deref() != Some("working") {
+                            continue;
+                        }
+                        ctx.store.set_waiting_reason(run.id, None).await?;
+                    }
                     if let Some(until) = run.limited_until {
                         if until > now_s {
                             continue;
@@ -182,7 +566,7 @@ impl Liveness {
                                         &ctx.hub,
                                         ctx.notifier.as_ref(),
                                         &run,
-                                        "stalled",
+                                        crate::reviewq::Reason::Stalled.as_str(),
                                         &format!(
                                             "could not send continue after the limit ({n} attempts)"
                                         ),
@@ -198,42 +582,91 @@ impl Liveness {
                         continue;
                     };
                     let dir = Path::new(&run.run_dir);
-                    // Real activity only: a reset (sleep, restart) moves the stall timer
-                    // forward but is never a sign of life, so it cannot clear a raised stall.
-                    let mut real = last_activity(&run, &launch, dir);
-                    if lock_run_dirs.contains(&run.run_dir) {
-                        real = now;
-                    }
-                    if let Some(ts) = tool_started(dir)
-                        && now_s - ts >= 0
-                        && ((now_s - ts) as u64) < cfg.tool_max.as_secs()
+                    if let Some(since) = net_back
+                        && last_activity(&run, &launch, dir).as_second() <= since
                     {
-                        real = now;
+                        self.network_back_nudge(ctx, &run).await;
                     }
-                    let timer = reset_at.map_or(real, |r| real.max(r));
-                    let quiet = now_s - timer.as_second();
                     let hooks = {
                         let full = (ctx.cfg_for)(&run.project);
                         let (rt, _, _) = crate::failover::current(&full, &run);
-                        full.runtimes.get(&rt).is_none_or(|r| r.hooks)
+                        if rt == "opencode" {
+                            // the plugin is the hook: until it reports in, the screen is the output
+                            self.plugin_hooks(ctx, &run, &launch, &full, now_s).await
+                        } else {
+                            full.runtimes.get(&rt).is_none_or(|r| r.hooks)
+                        }
                     };
-                    // A runtime without hooks sends no beats: its silence says nothing.
-                    let stale = hooks && quiet > cfg.stale_after.as_secs() as i64;
+                    let stale_s = cfg.stale_after.as_secs() as i64;
+                    // Real activity only: a reset (sleep, restart) moves the stall timer
+                    // forward but is never a sign of life, so it cannot clear a raised stall.
+                    let mut obs = self.observe(ctx, &run, &launch, hooks, now_s).await;
+                    let held = lock_run_dirs.contains(&run.run_dir);
+                    let tool_active = tool_started(dir).is_some_and(|ts| {
+                        now_s - ts >= 0 && ((now_s - ts) as u64) < cfg.tool_max.as_secs()
+                    });
+                    // One timer for both the deepen gate and the stale test: the nudge-ignore
+                    // clamp applies to output only, never to CPU or wait-child time.
+                    let timer_of = |obs: &Observed| {
+                        let mut real = obs.at;
+                        if let Some(n) = launch.nudged_at
+                            && real.as_second() > n
+                            && real.as_second() <= n + cfg.nudge_ignore.as_secs() as i64
+                            && !obs.cpu_busy
+                            && let Ok(t) = Timestamp::from_second(n)
+                        {
+                            real = t;
+                        }
+                        if let Some(b) = obs.busy {
+                            real = real.max(b);
+                        }
+                        if held || tool_active {
+                            real = now;
+                        }
+                        let mut timer = reset_at.map_or(real, |r| real.max(r));
+                        if launch.nudges > 0
+                            && let Some(t) = launch
+                                .nudged_at
+                                .and_then(|n| Timestamp::from_second(n).ok())
+                        {
+                            timer = timer.max(t);
+                        }
+                        (real, timer)
+                    };
+                    if !held && !tool_active && now_s - timer_of(&obs).1.as_second() > stale_s {
+                        self.deepen(ctx, &run, &launch, &cfg, now, &ps, &mut obs)
+                            .await;
+                    }
+                    let (real, timer) = timer_of(&obs);
+                    let quiet = now_s - timer.as_second();
+                    let stale = quiet > stale_s;
                     if stale && run.stalled_at.is_none() {
-                        ctx.store.set_stalled(run.id, Some(now_s)).await?;
-                        raise_needs_owner(
-                            &ctx.hub,
-                            ctx.notifier.as_ref(),
+                        self.stalled_flow(
+                            ctx,
                             &run,
-                            "stalled",
-                            &format!("no activity for {} min", quiet / 60),
+                            &launch,
+                            &cfg,
+                            real,
+                            quiet,
+                            now_s,
+                            &mut report,
                         )
                         .await?;
-                        report.stalled.push(run.id);
                     } else if !stale && run.stalled_at.is_some_and(|at| real.as_second() > at) {
                         ctx.store.set_stalled(run.id, None).await?;
-                        clear_needs_owner(ctx.notifier.as_ref(), &run, "stalled");
+                        clear_needs_owner(
+                            ctx.notifier.as_ref(),
+                            &run,
+                            crate::reviewq::Reason::Stalled.as_str(),
+                        );
                         report.cleared.push(run.id);
+                    }
+                    if held {
+                        holders.push((run.clone(), launch.clone(), obs, hooks));
+                    } else if tool_active
+                        && holder::tool_command(dir).is_some_and(|c| holder::is_slot_wait(&c))
+                    {
+                        waiters.push(run.clone());
                     }
                 }
                 RunState::Blocked if run.limited_until.is_some_and(|u| u <= now_s) => {
@@ -262,32 +695,24 @@ impl Liveness {
                         let cfg_full = (ctx.cfg_for)(&run.project);
                         let used = crate::failover::used_entries(
                             &cfg_full,
-                            &run,
                             &ctx.store.list_launches(run.id).await?,
                         );
                         let o = crate::failover::on_exit_excluding(&cfg_full, &run, &used);
-                        ctx.store
-                            .update_run_params(
-                                run.id,
-                                RunParams {
-                                    priority: Some(RELAUNCH_PRIORITY),
-                                    runtime: o.runtime.clone(),
-                                    model: o.model.clone(),
-                                    ..Default::default()
-                                },
-                            )
-                            .await?;
-                        ctx.store.set_limited_until(run.id, None).await?;
-                        ctx.store
-                            .transition(
-                                run.id,
-                                RunState::Queued,
-                                Cause::Relaunch,
-                                Some("worker died, requeued".into()),
-                            )
-                            .await?;
-                        // The kind is only a label now; a crash before this leaves it set.
-                        ctx.store.set_fail_kind(run.id, None).await?;
+                        // params and the move to `queued` are one transaction: a crash can
+                        // never leave the next entry written on a run that is still `failed`
+                        let params = serde_json::json!({
+                            "priority": RELAUNCH_PRIORITY,
+                            "runtime": o.runtime,
+                            "model": o.model,
+                        })
+                        .to_string();
+                        if !ctx
+                            .store
+                            .requeue_with_params(run.id, &params, now_s)
+                            .await?
+                        {
+                            continue;
+                        }
                         if let Some(rt) = &o.runtime {
                             let (cur_rt, cur_model, _) = crate::failover::current(&cfg_full, &run);
                             let from = crate::failover::label(&cur_rt, cur_model.as_deref());
@@ -310,7 +735,7 @@ impl Liveness {
                             &ctx.hub,
                             ctx.notifier.as_ref(),
                             &run,
-                            "relaunch_cap",
+                            crate::reviewq::Reason::RelaunchCap.as_str(),
                             &format!("{n} relaunches in {} min", window / 60),
                         )
                         .await?;
@@ -323,6 +748,239 @@ impl Liveness {
                 _ => {}
             }
         }
+        self.holder_pass(ctx, &holders, &waiters, reset_at, now, &ps)
+            .await?;
         Ok(report)
     }
+
+    /// The network is back and the run said nothing during the outage: tell it to go on.
+    async fn network_back_nudge(&self, ctx: &SpawnCtx, run: &RunRow) {
+        let r = RunRef {
+            project: run.project.clone(),
+            ticket: run.ticket.clone(),
+            kind: run.kind,
+        };
+        if let Err(e) = crate::ops::say(ctx, &r, "continue").await {
+            tracing::warn!(error = %e, ticket = %run.ticket, "continue after the network came back failed");
+            return;
+        }
+        if let Err(e) = ctx
+            .hub
+            .emit(EventKind::Nudge.new_event(
+                Some(&run.project),
+                Some(run.id),
+                Some(&run.ticket),
+                "network back: continue",
+            ))
+            .await
+        {
+            tracing::warn!(error = %e, "network back event failed");
+        }
+    }
+
+    /// A run that waits on a build slot whose holder is quiet and idle on the CPU gets an
+    /// event; the holder gets a review item, once per stall window. A holder whose process is
+    /// gone never reaches here (`live_holder_dirs` drops it): the build lock heals itself.
+    async fn holder_pass(
+        &self,
+        ctx: &SpawnCtx,
+        holders: &[(RunRow, LaunchRow, Observed, bool)],
+        waiters: &[RunRow],
+        reset_at: Option<Timestamp>,
+        now: Timestamp,
+        ps: &tokio::sync::OnceCell<Option<String>>,
+    ) -> Result<()> {
+        let now_s = now.as_second();
+        for (run, launch, obs, _hooks) in holders {
+            let cfg = (ctx.cfg_for)(&run.project).liveness;
+            let mut obs = *obs;
+            let cheap = reset_at.map_or(obs.at, |r| obs.at.max(r));
+            if waiters.is_empty() || now_s - cheap.as_second() <= cfg.stale_after.as_secs() as i64 {
+                self.holders.end(run.id);
+                continue;
+            }
+            self.deepen(ctx, run, launch, &cfg, now, ps, &mut obs).await;
+            let at = reset_at.map_or(obs.at, |r| obs.at.max(r));
+            let quiet = now_s - at.as_second();
+            if obs.cpu_busy || quiet <= cfg.stale_after.as_secs() as i64 {
+                self.holders.end(run.id);
+                continue;
+            }
+            let mut first_for_holder = false;
+            for w in waiters.iter().filter(|w| w.id != run.id) {
+                if !self.holders.first(w, run) {
+                    continue;
+                }
+                first_for_holder = true;
+                ctx.hub
+                    .emit(EventKind::HolderStalled.new_event(
+                        Some(&w.project),
+                        Some(w.id),
+                        Some(&w.ticket),
+                        &format!(
+                            "waiting on the build slot of {}, quiet for {} min",
+                            run.ticket,
+                            quiet / 60
+                        ),
+                    ))
+                    .await?;
+            }
+            if first_for_holder
+                && let Err(e) = crate::reviewq::daemon_item(
+                    &ctx.hub,
+                    Some(run),
+                    &run.project,
+                    &run.ticket,
+                    crate::reviewq::Reason::HolderStalled.as_str(),
+                    &format!(
+                        "{} holds a build slot and has been quiet for {} min while other runs wait",
+                        run.ticket,
+                        quiet / 60
+                    ),
+                    None,
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "filing the holder_stalled item failed");
+            }
+        }
+        Ok(())
+    }
+
+    /// A quiet run: nudge it, flag it stalled when the nudge went unanswered, or stop nudging
+    /// a worker that answers without changing anything.
+    #[allow(clippy::too_many_arguments)]
+    async fn stalled_flow(
+        &self,
+        ctx: &SpawnCtx,
+        run: &RunRow,
+        launch: &LaunchRow,
+        cfg: &crate::config::LivenessCfg,
+        real: Timestamp,
+        quiet: i64,
+        now_s: i64,
+        report: &mut PassReport,
+    ) -> Result<()> {
+        if cfg.max_nudges == 0 {
+            return flag_stalled(
+                ctx,
+                run,
+                now_s,
+                report,
+                format!("no activity for {} min", quiet / 60),
+            )
+            .await;
+        }
+        let dir = Path::new(&run.run_dir);
+        // `git status` can be slow: off the runtime thread, and a timeout keeps the last count
+        let sig = {
+            let (r, d, prev) = (run.clone(), dir.to_path_buf(), launch.nudge_sig.clone());
+            tokio::task::spawn_blocking(move || nudge::signature_keeping(&r, &d, prev.as_deref()))
+                .await
+                .map_err(|e| crate::Error::Other(format!("nudge signature: {e}")))?
+        };
+        match nudge::decide(launch, real.as_second(), &sig, cfg.max_nudges) {
+            nudge::Step::Nudge { n, reset } => {
+                let why = format!("{n} of {}", cfg.max_nudges);
+                let r = RunRef {
+                    project: run.project.clone(),
+                    ticket: run.ticket.clone(),
+                    kind: run.kind,
+                };
+                let sent = crate::ops::say(ctx, &r, &nudge::text(quiet / 60, &why)).await;
+                if let Err(e) = &sent {
+                    tracing::warn!(error = %e, ticket = %run.ticket, "nudge failed");
+                }
+                // the first nudge of a count records the signature later nudges compare to
+                let keep = if n == 1 || reset {
+                    Some(sig.as_str())
+                } else {
+                    launch.nudge_sig.as_deref()
+                };
+                ctx.store
+                    .set_launch_nudge(&launch.id, n, now_s, keep.or(Some(&sig)))
+                    .await?;
+                if sent.is_ok() {
+                    ctx.hub
+                        .emit(EventKind::Nudge.new_event(
+                            Some(&run.project),
+                            Some(run.id),
+                            Some(&run.ticket),
+                            &format!("quiet for {} min, nudge {why}", quiet / 60),
+                        ))
+                        .await?;
+                }
+            }
+            nudge::Step::Stalled => {
+                flag_stalled(
+                    ctx,
+                    run,
+                    now_s,
+                    report,
+                    format!("no activity for {} min after a nudge", quiet / 60),
+                )
+                .await?;
+            }
+            nudge::Step::Cap => {
+                if ctx
+                    .store
+                    .notify_once(run.id, &format!("nudge_cap:{}", launch.id))
+                    .await?
+                {
+                    let text = format!(
+                        "{} nudges with no change to the status, report or worktree",
+                        launch.nudges
+                    );
+                    ctx.hub
+                        .emit(EventKind::NudgeCap.new_event(
+                            Some(&run.project),
+                            Some(run.id),
+                            Some(&run.ticket),
+                            &text,
+                        ))
+                        .await?;
+                    if let Err(e) = ctx
+                        .notifier
+                        .notify("fleet", &format!("{} ignores nudges", run.ticket))
+                    {
+                        tracing::warn!(error = %e, "nudge cap notification failed");
+                    }
+                    if let Err(e) = crate::reviewq::daemon_item(
+                        &ctx.hub,
+                        Some(run),
+                        &run.project,
+                        &run.ticket,
+                        crate::reviewq::Reason::NudgeCap.as_str(),
+                        &text,
+                        None,
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %e, "filing the nudge_cap item failed");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn flag_stalled(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    now_s: i64,
+    report: &mut PassReport,
+    why: String,
+) -> Result<()> {
+    ctx.store.set_stalled(run.id, Some(now_s)).await?;
+    raise_needs_owner(
+        &ctx.hub,
+        ctx.notifier.as_ref(),
+        run,
+        crate::reviewq::Reason::Stalled.as_str(),
+        &why,
+    )
+    .await?;
+    report.stalled.push(run.id);
+    Ok(())
 }

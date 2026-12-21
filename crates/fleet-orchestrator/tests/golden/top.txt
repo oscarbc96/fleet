@@ -1,0 +1,9 @@
+demo
+  T-1          work-1    running   claude/coder/fake/model-a          local      2m
+side: 2 queued
+capacity: 2 of 4 slots free
+review queue: 3 pending, 1 changes, 4 fyi
+MANAGERS
+PROJECT          LAST_SEEN  STATE  OPEN  QUEUED
+demo             5s         up     1     0
+side             -          down   0     2

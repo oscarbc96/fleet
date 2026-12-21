@@ -44,6 +44,125 @@ pub struct PassReport {
     pub waiting: Vec<(RunId, String)>,
     /// Runs claimed but whose spawner failed: `(run, error)`.
     pub failed: Vec<(RunId, String)>,
+    /// One entry per decision, for `drain.log`.
+    pub decisions: Vec<Decision>,
+}
+
+/// Meta key of the battery no-spawn state: the reason text while blocked, `0` or absent when not.
+pub const NO_SPAWN_KEY: &str = "power.no_spawn";
+
+/// The reason spawns are paused for the battery, from the state the daemon tick keeps.
+pub async fn no_spawn_reason_now(store: &dyn Store) -> Result<Option<String>> {
+    Ok(store
+        .meta_get(NO_SPAWN_KEY)
+        .await?
+        .filter(|v| !v.is_empty() && v != "0"))
+}
+
+/// Advance the persisted no-spawn state with one power reading. Called once per daemon tick;
+/// the queue pass and auto start only read it. One event per change; the returned text is the
+/// notification on entry. Events are appended to `store` and `hub` wakes its followers, so a
+/// manager sees the change at once (the same effect as `Hub::emit`).
+pub async fn sync_no_spawn(
+    store: &dyn Store,
+    hub: &crate::events::Hub,
+    on_ac: Option<bool>,
+    battery_pct: Option<f64>,
+    power: &crate::config::PowerCfg,
+) -> Result<Option<String>> {
+    use crate::events::EventKind;
+    let prev_val = no_spawn_reason_now(store).await?;
+    let prev = prev_val.is_some();
+    let next = capacity::no_spawn_next(prev, on_ac, battery_pct, power);
+    let pct = battery_pct.map_or_else(|| "?".to_string(), |v| format!("{v:.0}"));
+    if next {
+        let reason = capacity::no_spawn_reason(battery_pct, power);
+        if prev_val.as_deref() != Some(reason.as_str()) {
+            store.meta_set(NO_SPAWN_KEY, &reason).await?;
+        }
+        if !prev {
+            store
+                .append_event(EventKind::NoSpawn.new_event(None, None, None, &reason))
+                .await?;
+            hub.wake_followers();
+            return Ok(Some(format!("Battery {pct}%: fleet spawn paused")));
+        }
+    } else if prev {
+        store.meta_set(NO_SPAWN_KEY, "0").await?;
+        store
+            .append_event(EventKind::NoSpawnCleared.new_event(
+                None,
+                None,
+                None,
+                &format!("battery {pct}%"),
+            ))
+            .await?;
+        hub.wake_followers();
+    }
+    Ok(None)
+}
+
+/// One queue or auto start decision about a ticket: a line of its project's `drain.log`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub project: String,
+    pub ticket: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+/// The calendar day (`YYYY-MM-DD`) of `at` in the system time zone: the day keys of the manager
+/// cap and the prune archive names use the same clock as `drain.log`.
+pub fn local_day(at: Timestamp) -> String {
+    at.to_zoned_datetime(TimeZone::system())
+        .strftime("%Y-%m-%d")
+        .to_string()
+}
+
+/// `<state_dir>/runs/<project>/drain.log`.
+pub fn drain_log_path(paths: &crate::paths::Paths, project: &str) -> PathBuf {
+    paths.runs_dir.join(project).join("drain.log")
+}
+
+/// Append `YYYY-MM-DD HH:MM:SS <KIND> <ticket> <detail>` (local time) to the project's
+/// `drain.log`. A write failure is logged, never raised: the log is a record, not a gate.
+pub fn append_drain_log(
+    paths: &crate::paths::Paths,
+    project: &str,
+    at: Timestamp,
+    kind: &str,
+    ticket: &str,
+    detail: &str,
+) {
+    use std::io::Write;
+    let when = at
+        .to_zoned_datetime(TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = format!("{when} {kind} {ticket} {}\n", flat(detail));
+    let path = drain_log_path(paths, project);
+    let res = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+        })
+        .and_then(|mut f| f.write_all(line.as_bytes()));
+    if let Err(e) = res {
+        tracing::warn!(error = %e, path = %path.display(), "drain.log write failed");
+    }
+}
+
+/// Write a pass's decisions. Each goes to the log of its own project, whichever project the
+/// pass was started for (`fleet drain --project` only filters the report).
+pub fn log_decisions(paths: &crate::paths::Paths, at: Timestamp, decisions: &[Decision]) {
+    for d in decisions {
+        append_drain_log(paths, &d.project, at, &d.kind, &d.ticket, &d.detail);
+    }
 }
 
 /// Spawn times kept in memory per class, for the `recent` terms of the capacity formula.
@@ -257,15 +376,23 @@ pub async fn pass_with(
         .map_or_else(|| PathBuf::from("/"), PathBuf::from);
     let sample = sampler.sample(&disk_path)?;
     let now = clock.now();
+    let no_spawn_reason = no_spawn_reason_now(store).await?;
     let (mut recent_local, mut recent_light) =
         recent.counts(now, Duration::from_secs(machine.recent_spawn_secs));
     let recompute = |live, light_live, rl, rli| -> Capacity {
-        capacity::compute(&sample, machine, live, light_live, rl, rli)
+        let mut c = capacity::compute(&sample, machine, live, light_live, rl, rli);
+        if let Some(r) = &no_spawn_reason {
+            capacity::block_slots(&mut c, r);
+        }
+        c
     };
     let mut cap = recompute(live, light_live, recent_local, recent_light);
     let (mut free_local, mut free_light) = (cap.slots, cap.light_slots);
     // the gate that holds a class at zero, with its measured and configured values
     let slot_reason = |class: SlotClass, cap: &Capacity| -> String {
+        if let Some(r) = &no_spawn_reason {
+            return r.clone();
+        }
         let (limit, light) = match class {
             SlotClass::Local => (cap.limit.as_deref(), false),
             SlotClass::Light => (cap.light_limit.as_deref(), true),
@@ -336,6 +463,12 @@ pub async fn pass_with(
 
         if let Some(reason) = reason {
             if run.waiting_reason.as_deref() != Some(reason.as_str()) {
+                report.decisions.push(Decision {
+                    project: run.project.clone(),
+                    ticket: run.ticket.clone(),
+                    kind: "WAITING".into(),
+                    detail: reason.clone(),
+                });
                 store
                     .set_waiting_reason(run.id, Some(reason.clone()))
                     .await?;
@@ -366,9 +499,25 @@ pub async fn pass_with(
         (free_local, free_light) = (cap.slots, cap.light_slots);
         *per_project.entry(run.project.clone()).or_default() += 1;
         recent.record(now, class);
+        let decision = |kind: &str, detail: String| Decision {
+            project: run.project.clone(),
+            ticket: run.ticket.clone(),
+            kind: kind.into(),
+            detail,
+        };
         match spawner.start(run.id).await {
-            Ok(()) => report.started.push(run.id),
-            Err(e) => report.failed.push((run.id, e.to_string())),
+            Ok(()) => {
+                report
+                    .decisions
+                    .push(decision("STARTED", format!("run {}", run.id)));
+                report.started.push(run.id);
+            }
+            Err(e) => {
+                report
+                    .decisions
+                    .push(decision("START_FAILED", e.to_string()));
+                report.failed.push((run.id, e.to_string()));
+            }
         }
     }
     Ok(report)

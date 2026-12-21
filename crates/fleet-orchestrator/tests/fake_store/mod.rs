@@ -62,7 +62,7 @@ pub async fn launches(s: &TursoStore) -> Vec<LaunchRow> {
 pub async fn has_outcome(s: &TursoStore, launch: &LaunchRow, run: RunId) -> bool {
     let probe = Outcome {
         launch_id: launch.id.clone(),
-        run_id: run,
+        run_id: Some(run),
         ts: 0,
         project: String::new(),
         ticket: String::new(),
@@ -79,6 +79,7 @@ pub async fn has_outcome(s: &TursoStore, launch: &LaunchRow, run: RunId) -> bool
         messages: 0,
         note: None,
         tokens: None,
+        source: None,
     };
     !s.insert_outcome(probe).await.unwrap()
 }

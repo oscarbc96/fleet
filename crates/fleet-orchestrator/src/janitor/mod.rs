@@ -6,6 +6,22 @@
 //! filesystem and process work; the daemon runs it under `spawn_blocking`.
 
 mod run;
+
+/// The canonical run dir of a store row, only when it is `runs/<project>/<ticket>/<kind>-<n>` or
+/// deeper under `runs_dir` (itself canonical): a malformed row (`..`, a shallow path) must not
+/// reach sibling runs or project dirs. Shared by the janitor and `fleet prune`.
+pub fn run_dir_under(run_dir: &Path, runs_dir: &Path) -> Option<PathBuf> {
+    if run_dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let dir = canon(run_dir);
+    dir.strip_prefix(runs_dir)
+        .is_ok_and(|rest| rest.components().count() >= 3)
+        .then_some(dir)
+}
 mod safety;
 
 pub(crate) use run::reserved_run;
@@ -26,12 +42,17 @@ use crate::paths::Paths;
 use crate::state::RunState;
 use crate::store::{JanitorAction, RunFilter, RunRow, Store};
 
+pub use safety::canon;
 pub use safety::dir_size;
-use safety::{Safety, canon, checkout_recent, git_text, git_text_limit, linked_worktree_main};
+use safety::{Safety, checkout_recent, git_text, git_text_limit, linked_worktree_main};
 pub use safety::{git_command, output_timeout};
 
 /// Run data files that are kept when a run's logs expire.
-const KEEP_IN_RUN_DIR: [&str; 2] = ["brief.md", "report.md"];
+/// What the janitor may delete in an open run's dir: log files (`*.log`, `*.jsonl`) and the
+/// opencode log dir. An allowlist: `spawn.json`, `status`, `meta.json`, `inbox.md`, brief/report
+/// and the guard files are what a queued or blocked run needs to start or resume.
+const LOG_EXTENSIONS: [&str; 2] = ["log", "jsonl"];
+const LOG_DIRS: [&str; 1] = [crate::health::OPENCODE_LOG_DIR];
 const CHROMIUM_TEMP_PREFIX: &str = "org.chromium.Chromium.scoped_dir.";
 const APP_DATA_EXT: [&str; 3] = ["img", "qcow2", "vmdk"];
 const BUILD_DIR_DEPTH: usize = 4;
@@ -302,21 +323,21 @@ impl Planner<'_> {
         if secs(self.safety.now) - updated <= keep.as_secs() as i64 {
             return;
         }
-        let dir = canon(Path::new(&run.run_dir));
-        // Exactly `runs/<project>/<ticket>/<kind>-<n>` or deeper: a malformed row must not
-        // reach sibling runs.
-        if !dir
-            .strip_prefix(runs_dir)
-            .is_ok_and(|rest| rest.components().count() >= 3)
-        {
+        let Some(dir) = run_dir_under(Path::new(&run.run_dir), runs_dir) else {
             return;
-        }
+        };
         let Ok(rd) = fs::read_dir(&dir) else { return };
         let mut entries: Vec<PathBuf> = rd
             .flatten()
-            .filter(|e| !KEEP_IN_RUN_DIR.iter().any(|k| e.file_name() == *k))
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
             .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| LOG_EXTENSIONS.contains(&x))
+            })
             .collect();
+        entries.extend(LOG_DIRS.iter().map(|d| dir.join(d)).filter(|d| d.is_dir()));
         entries.sort();
         for e in entries {
             self.consider(ActionKind::RunData, &e);
@@ -539,9 +560,9 @@ pub async fn plan(
         pl.checkout(&c);
     }
 
-    // 3. Run data of runs closed longer than keep_run_logs.
+    // 3. Run data of open runs untouched longer than keep_run_logs (closed runs are `fleet prune`).
     let runs_dir = canon(&paths.runs_dir);
-    for r in runs.iter().filter(|r| r.state == RunState::Closed) {
+    for r in runs.iter().filter(|r| r.state != RunState::Closed) {
         pl.run_data(r, &runs_dir, cfg.keep_run_logs);
     }
 

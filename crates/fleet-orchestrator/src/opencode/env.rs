@@ -1,0 +1,166 @@
+//! The isolated environment of an opencode worker: no mise shims, no LSP, an empty ZDOTDIR,
+//! its own data and config dirs.
+
+use std::path::{Path, PathBuf};
+
+use crate::config::ExecLevel;
+use crate::config::OpencodeCfg;
+use crate::paths::Paths;
+use crate::store::RunRow;
+
+/// `OPENCODE_CONFIG_CONTENT`: no LSP and no formatter (the fleet plugin is auto-loaded from the
+/// run's config dir, so there is no plugin entry here).
+const CONFIG_CONTENT: &str = r#"{"lsp":false,"formatter":false}"#;
+
+fn is_shim(p: &Path) -> bool {
+    p.components().any(|c| c.as_os_str() == "shims") && p.to_string_lossy().contains("mise")
+}
+
+/// The real path of `tool`: `$FLEET_MISE_BIN which <tool>` in `cwd`, then PATH.
+pub fn system_which(tool: &str, cwd: &Path) -> Option<PathBuf> {
+    let mise = std::env::var("FLEET_MISE_BIN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "mise".into());
+    let out = std::process::Command::new(mise)
+        .args(["which", tool])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    if out.as_deref().is_some_and(|p| !is_shim(p)) {
+        return out;
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(tool))
+        .find(|p| p.is_file() && !is_shim(p))
+}
+
+/// The env of an opencode run (see the module doc). The caller must `env_clear()` the child
+/// before applying it, so nothing of the owner's environment (opencode config, XDG dirs, mise)
+/// leaks in. `which` resolves a tool name to its binary
+/// in the run's cwd; shim results are dropped.
+pub fn build_env(
+    paths: &Paths,
+    cfg: &OpencodeCfg,
+    run: &RunRow,
+    guardbin: Option<&Path>,
+    which: &dyn Fn(&str, &Path) -> Option<PathBuf>,
+) -> Vec<(String, String)> {
+    let run_dir = PathBuf::from(&run.run_dir);
+    let cwd = run
+        .cwd
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let kit = if cfg.kit_dir.is_empty() {
+        paths.oc_kit_dir.clone()
+    } else {
+        crate::paths::absolute_path(&cfg.kit_dir).unwrap_or_else(|_| PathBuf::from(&cfg.kit_dir))
+    };
+    let zdot = kit.join("zdot");
+    let _ = std::fs::create_dir_all(&zdot);
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut real_op = None;
+    for tool in &cfg.tools {
+        let Some(p) = which(tool, &cwd).filter(|p| !is_shim(p)) else {
+            continue;
+        };
+        if tool == "op" {
+            real_op = Some(p.clone());
+        }
+        if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty())
+            && !dirs.iter().any(|x| x == d)
+        {
+            dirs.push(d.to_path_buf());
+        }
+    }
+    let fleet_bin =
+        std::path::absolute(&paths.fleet_bin).unwrap_or_else(|_| paths.fleet_bin.clone());
+    let mut path: Vec<PathBuf> = Vec::new();
+    path.extend(guardbin.map(Path::to_path_buf));
+    path.extend(dirs);
+    // workers call $FLEET_BIN; a shims dir never goes on PATH
+    if let Some(d) = fleet_bin.parent().filter(|d| !is_shim(d)) {
+        path.push(d.to_path_buf());
+    }
+    path.push(paths.home.join(".local/bin"));
+    path.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
+    let mut seen = Vec::new();
+    path.retain(|d| {
+        let new = !seen.contains(d);
+        seen.push(d.clone());
+        new
+    });
+    let path = path
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":");
+
+    let mut env: Vec<(String, String)> = vec![
+        ("PATH".into(), path),
+        ("ZDOTDIR".into(), zdot.display().to_string()),
+        ("SHELL".into(), "/bin/bash".into()),
+        ("MISE_DISABLED".into(), "1".into()),
+        ("GOTOOLCHAIN".into(), "local".into()),
+        ("HK".into(), "0".into()),
+        (
+            "XDG_DATA_HOME".into(),
+            run_dir.join("data").display().to_string(),
+        ),
+        (
+            "XDG_CONFIG_HOME".into(),
+            run_dir.join("config").display().to_string(),
+        ),
+        (
+            "XDG_STATE_HOME".into(),
+            run_dir.join("state").display().to_string(),
+        ),
+        (
+            "XDG_CACHE_HOME".into(),
+            run_dir.join("cache").display().to_string(),
+        ),
+        ("OPENCODE_CONFIG_CONTENT".into(), CONFIG_CONTENT.into()),
+        ("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()),
+        ("OPENCODE_DISABLE_MODELS_FETCH".into(), "1".into()),
+        ("FLEET_RUN".into(), run.run_dir.clone()),
+        ("FLEET_TICKET".into(), run.ticket.clone()),
+        ("FLEET_EXEC".into(), run.exec.as_str().into()),
+        ("FLEET_BIN".into(), fleet_bin.display().to_string()),
+    ];
+    if let Some(id) = launch_id(&run_dir) {
+        env.push(("FLEET_LAUNCH".into(), id));
+    }
+    if run.exec != ExecLevel::Local {
+        env.push(("FLEET_LIGHT".into(), "1".into()));
+    }
+    if let (Some(g), Some(op)) = (guardbin, real_op)
+        && g.join("op").exists()
+    {
+        env.push(("FLEET_REAL_OP".into(), op.display().to_string()));
+        env.push((
+            "FLEET_SECRETS_ALLOW".into(),
+            run_dir.join("secrets_allow").display().to_string(),
+        ));
+    }
+    env.extend(paths.worker_env());
+    env
+}
+
+/// The launch id spawn wrote to the run's `meta.json`.
+fn launch_id(run_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(run_dir.join("meta.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("launch_id")?.as_str().map(String::from)
+}

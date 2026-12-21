@@ -1,0 +1,15 @@
+{
+  "name": "side",
+  "root": "@REPO@",
+  "max_workers": "auto",
+  "defaults": {
+    "runtime": "claude",
+    "persona": "coder",
+    "model": "fake/model-a"
+  },
+  "tickets": {
+    "backend": "local",
+    "dir": "tickets",
+    "prefix": "S"
+  }
+}

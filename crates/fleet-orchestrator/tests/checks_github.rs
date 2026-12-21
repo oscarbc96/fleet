@@ -92,7 +92,7 @@ async fn fleetd_watches_pr_and_says_on_red() {
         vars.iter()
             .find(|(n, _)| n == k)
             .map(|(_, v)| v.clone())
-            .or_else(|| (k == "FLEET_BIN").then(|| t.join("bin/fleet-next").display().to_string()))
+            .or_else(|| (k == "FLEET_BIN").then(|| t.join("bin/fleet").display().to_string()))
     });
     fs::create_dir_all(&paths.state_dir).unwrap();
     let run_dir;
@@ -111,6 +111,7 @@ async fn fleetd_watches_pr_and_says_on_red() {
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock),
             trust_poll: Duration::from_millis(1),
             tracker_opener: Default::default(),
+            run_locks: Default::default(),
         };
         let project = Project {
             name: "demo".into(),
@@ -130,6 +131,7 @@ async fn fleetd_watches_pr_and_says_on_red() {
             cwd: Some(root.display().to_string()),
             rex_session: Some("S-test".into()),
             force: false,
+            rounds: None,
         };
         let run = spawn::prepare_run(&ctx, &project, &cfg, &p).await.unwrap();
         if let Some(h) = spawn::start(&ctx, run.id).await.unwrap() {
@@ -385,6 +387,7 @@ async fn review_sync_runs_without_open_run_and_is_throttled() {
         hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
         trust_poll: Duration::from_millis(1),
         tracker_opener: Default::default(),
+        run_locks: Default::default(),
     };
     let runner = Runner::new();
     async fn calls(gh: &MockServer) -> usize {

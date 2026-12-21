@@ -398,25 +398,42 @@ impl Ntfy {
 /// The listener hands NEEDS_OWNER over first within a batch, so the high-priority one wins.
 #[derive(Default)]
 pub struct Pairing {
-    sent: std::collections::HashMap<(RunId, String, bool), i64>,
+    sent: std::collections::HashMap<PairKey, i64>,
 }
 
 const PAIR_WINDOW: i64 = 60;
 
-/// `(run, reason, is_review)` when `e` is half of a decision pair.
-fn pair_key(e: &EventRow) -> Option<(RunId, String, bool)> {
-    let run = e.run_id?;
+/// `(project, run, reason, is_review)`. A decision without a run (a manager crash loop) pairs on
+/// its project.
+type PairKey = (Option<String>, Option<RunId>, String, bool);
+
+/// The key when `e` is half of a decision pair.
+fn pair_key(e: &EventRow) -> Option<PairKey> {
+    let (project, run) = (e.project.clone(), e.run_id);
+    if project.is_none() && run.is_none() {
+        return None;
+    }
     match e.kind.as_str() {
         "NEEDS_OWNER" => {
             let d = detail(e);
             let reason = d.split(": ").next().unwrap_or("");
-            crate::reviewq::DECISION_REASONS
-                .contains(&reason)
-                .then(|| (run, reason.to_owned(), false))
+            crate::reviewq::is_decision(reason).then(|| {
+                (
+                    project,
+                    run,
+                    crate::reviewq::normalize(reason).to_owned(),
+                    false,
+                )
+            })
         }
         REVIEW_ADDED => {
             let reason = e.payload.as_ref()?.get("reason")?.as_str()?;
-            Some((run, reason.to_owned(), true))
+            Some((
+                project,
+                run,
+                crate::reviewq::normalize(reason).to_owned(),
+                true,
+            ))
         }
         _ => None,
     }
@@ -426,8 +443,9 @@ impl Pairing {
     /// `true` when the other half of `e`'s decision was already pushed.
     pub fn skip(&mut self, e: &EventRow, now: i64) -> bool {
         self.sent.retain(|_, ts| now - *ts <= PAIR_WINDOW);
-        pair_key(e)
-            .is_some_and(|(run, reason, review)| self.sent.contains_key(&(run, reason, !review)))
+        pair_key(e).is_some_and(|(project, run, reason, review)| {
+            self.sent.contains_key(&(project, run, reason, !review))
+        })
     }
 
     /// `e` was pushed (`SendResult::Sent`).

@@ -8,8 +8,7 @@ use fleet_orchestrator::project::Project;
 use support::TestEnv;
 
 fn paths(env: &TestEnv) -> Paths {
-    let vars = env.env_vars();
-    Paths::from_lookup(|k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+    env.paths()
 }
 
 fn write(p: &std::path::Path, s: &str) {
@@ -455,9 +454,22 @@ fn defaults_m3() {
     assert_eq!(c.auto_start.retry_after, Duration::from_secs(3600));
     assert!(!c.auto_manage.enabled);
     assert_eq!(c.auto_manage.after, Duration::from_secs(600));
+    assert_eq!(c.auto_manage.healthy_after, Duration::from_secs(600));
+    assert_eq!(c.auto_manage.max_per_day, 3);
+    assert_eq!(c.prune.days, 14);
     assert_eq!(
         c.auto_manage.command,
-        vec!["claude", "-n", "{project} manager"]
+        [
+            "claude",
+            "--model",
+            "opus",
+            "--permission-mode",
+            "bypassPermissions",
+            "-n",
+            "{project}-manager",
+            "You are the fleet manager of this project. Load the fleet-manager skill and run its \
+             start of session."
+        ]
     );
     assert!(!c.ntfy.enabled);
     assert_eq!(c.ntfy.server, "https://ntfy.sh");
@@ -590,4 +602,105 @@ fn auto_brief_template_has_placeholders() {
     ] {
         assert!(t.contains(p), "missing {p}");
     }
+}
+
+#[test]
+fn defaults_m4() {
+    let env = TestEnv::new();
+    let (c, w) = config::load(&paths(&env), None, &none()).unwrap();
+    assert!(w.is_empty());
+    let rt = &c.runtimes["opencode"];
+    assert_eq!(rt.command, "opencode");
+    assert!(rt.args.is_empty());
+    assert_eq!(rt.model_flag.as_deref(), Some("--model"));
+    assert_eq!(rt.effort_flag, None);
+    assert!(!rt.hooks);
+    let o = &c.opencode;
+    assert_eq!(o.rounds, 8);
+    assert_eq!(o.backoff_start, Duration::from_secs(30));
+    assert_eq!(o.backoff_max, Duration::from_secs(600));
+    assert_eq!(o.retry_cap, 6);
+    assert_eq!(o.plugin_wait, Duration::from_secs(60));
+    assert_eq!(o.default_model, "");
+    assert_eq!(o.kit_dir, "");
+    assert_eq!(
+        o.tools,
+        [
+            "rg",
+            "rtk",
+            "sccache",
+            "cargo-nextest",
+            "uv",
+            "aws",
+            "terraform",
+            "tofu",
+            "rex",
+            "ast-grep",
+            "go",
+            "op",
+            "gh",
+            "node",
+            "bun"
+        ]
+    );
+    let l = &c.liveness;
+    assert_eq!(l.max_nudges, 3);
+    assert_eq!(l.nudge_ignore, Duration::from_secs(30));
+    assert_eq!(l.wait_max, Duration::from_secs(60 * 60));
+    assert_eq!(l.cpu_busy, 5.0);
+    assert_eq!(
+        l.wait_re,
+        r"gh (pr checks|run watch)|--watch|(^|[ /])sleep |(^|[ ;])(until|while) |tail -f|inotifywait"
+    );
+    assert_eq!(c.power.battery_stop_pct, 20.0);
+    assert_eq!(c.power.battery_resume_pct, 25.0);
+    assert!(c.power.battery_no_spawn);
+    assert_eq!(c.power.cache_ttl, Duration::from_secs(30));
+}
+
+#[test]
+fn battery_resume_must_exceed_stop() {
+    let e = load_global("[power]\nbattery_stop_pct = 30\nbattery_resume_pct = 30\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("battery_resume_pct"), "{e}");
+    load_global("[power]\nbattery_stop_pct = 30\nbattery_resume_pct = 31\n").unwrap();
+}
+
+#[test]
+fn wait_re_compiles() {
+    let env = TestEnv::new();
+    let (c, _) = config::load(&paths(&env), None, &none()).unwrap();
+    let re = regex::Regex::new(&c.liveness.wait_re).unwrap();
+    assert!(re.is_match("gh pr checks 12"));
+    assert!(re.is_match("sleep 30"));
+    assert!(re.is_match("cd x; until test -f y; do :; done"));
+    assert!(!re.is_match("cargo build"));
+    let e = load_global("[liveness]\nwait_re = \"(\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("wait_re"), "{e}");
+}
+
+#[test]
+fn power_global_only_warns_in_project() {
+    let env = TestEnv::new();
+    let p = paths(&env);
+    let root = env.temp.path().join("demo");
+    write(
+        &root.join(".fleet.toml"),
+        "[power]\nbattery_no_spawn = false\nbattery_stop_pct = 5.0\n",
+    );
+    let proj = Project {
+        name: "demo".into(),
+        root,
+    };
+    let (c, w) = config::load(&p, Some(&proj), &none()).unwrap();
+    assert!(c.power.battery_no_spawn);
+    assert_eq!(c.power.battery_stop_pct, 20.0);
+    assert!(
+        w.iter()
+            .any(|m| m.ends_with(".fleet.toml: [power] is global only; ignored")),
+        "{w:?}"
+    );
 }

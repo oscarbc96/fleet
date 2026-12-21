@@ -23,8 +23,10 @@ use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::state::WorkerState;
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{ApplyResult, OutboxRow, RunRow, SpoolOp, Store, Verdict};
-use fleet_orchestrator::tracker::outbox::{self, DrainReport, OutboxOp};
-use fleet_orchestrator::tracker::{FakeTracker, FixedOpener, Ticket, TicketState, TrackerError};
+use fleet_orchestrator::tracker::outbox::{self, DrainReport, Explicit, OutboxOp};
+use fleet_orchestrator::tracker::{
+    FakeTracker, FixedOpener, Ticket, TicketState, Tracker, TrackerError,
+};
 use tempfile::TempDir;
 
 const REPORT: &str = "Result: ok\n- `cargo test` -> pass\n";
@@ -122,9 +124,16 @@ impl Fx {
         let state = t.join("state");
         let state_s = state.display().to_string();
         let paths = Paths::from_lookup(|k| match k {
+            "FLEET_OPENCODE_BIN" => Some(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/host-fakes/opencode"
+                )
+                .to_string(),
+            ),
             "HOME" => Some(t.join("home").display().to_string()),
             "FLEET_STATE_DIR" => Some(state_s.clone()),
-            "FLEET_BIN" => Some(t.join("bin/fleet-next").display().to_string()),
+            "FLEET_BIN" => Some(t.join("bin/fleet").display().to_string()),
             _ => None,
         });
         let mut cfg = config::embedded_default().unwrap();
@@ -146,6 +155,7 @@ impl Fx {
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
             trust_poll: Duration::from_millis(1),
             tracker_opener: Default::default(),
+            run_locks: Default::default(),
         };
         let tracker = Arc::new(FakeTracker::with(vec![ticket("T-1")]));
         let opener = FixedOpener(tracker.clone());
@@ -186,6 +196,7 @@ impl Fx {
             cwd: Some(self.project.root.display().to_string()),
             rex_session: Some("S-test".into()),
             force: false,
+            rounds: None,
         }
     }
 
@@ -484,7 +495,7 @@ async fn gives_up_with_one_review_item() {
     assert!(fx.rows().await.is_empty());
     let items = fx.items().await;
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].reason, "tracker-write-failed");
+    assert_eq!(items[0].reason, "tracker_write_failed");
     assert!(items[0].note.contains("set_state T-1"), "{}", items[0].note);
     // a later write of the same ticket that also gives up adds no second item
     fx.push(OutboxOp::Comment("again".into())).await;
@@ -730,4 +741,211 @@ async fn hand_merge_then_close_queues_one_done() {
         .filter(|w| w.ends_with("done"))
         .count();
     assert_eq!(dones, 1, "{:?}", fx.tracker.writes());
+}
+
+async fn yield_a_lot() {
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn explicit_status_not_overwritten_by_stale_drain() {
+    let fx = Fx::new().await;
+    fx.push(OutboxOp::SetState(TicketState::InProgress)).await;
+    let gate = fx.tracker.gate_next_set_state();
+    let explicit = async {
+        gate.entered.notified().await;
+        // the drain is mid-send: `fleet ticket status T-1 done` arrives now, and the
+        // send is released only after it had every chance to run
+        let mut write = Box::pin(outbox::set_state_explicit(
+            &fx.ctx,
+            "demo",
+            fx.tracker.clone(),
+            "T-1",
+            TicketState::Done,
+        ));
+        // poll once so the task exists, give it every chance to run, then look
+        assert!(futures_util::FutureExt::now_or_never(&mut write).is_none());
+        yield_a_lot().await;
+        assert!(
+            futures_util::FutureExt::now_or_never(&mut write).is_none(),
+            "the explicit write waits for the drain's send"
+        );
+        assert!(
+            fx.tracker.writes().is_empty(),
+            "nothing landed while the gate is held"
+        );
+        gate.release.notify_one();
+        write.await.unwrap();
+    };
+    let (rep, ()) = tokio::join!(
+        async { outbox::drain(&fx.ctx, &fx.opener, 50).await.unwrap() },
+        explicit
+    );
+    assert_eq!(rep.done, 1, "{rep:?}");
+    assert_eq!(
+        fx.tracker.writes(),
+        ["set_state T-1 in_progress", "set_state T-1 done"]
+    );
+    assert_eq!(
+        fx.tracker.get("T-1").await.unwrap().state,
+        TicketState::Done
+    );
+}
+
+#[tokio::test]
+async fn failed_explicit_write_keeps_queued_rows() {
+    let fx = Fx::new().await;
+    fx.push(OutboxOp::SetState(TicketState::InProgress)).await;
+    // a definite failure (not a transport one, which queues the explicit write)
+    fx.tracker.fail_next(http());
+    let r = outbox::set_state_explicit(
+        &fx.ctx,
+        "demo",
+        fx.tracker.clone(),
+        "T-1",
+        TicketState::Done,
+    )
+    .await;
+    assert!(r.is_err());
+    assert_eq!(fx.queued().await.len(), 1, "the queued write stays open");
+    assert_eq!(fx.drain().await.done, 1);
+    assert_eq!(fx.tracker.writes(), ["set_state T-1 in_progress"]);
+}
+
+#[tokio::test]
+async fn superseded_in_flight_row_never_aborts_the_drain() {
+    for err in [
+        TrackerError::Network("down".into()),
+        TrackerError::RateLimited { retry_at: 99 },
+        http(),
+    ] {
+        let fx = Fx::new().await;
+        fx.push(OutboxOp::SetState(TicketState::InProgress)).await;
+        let gate = fx.tracker.gate_next_set_state();
+        let hit = async {
+            gate.entered.notified().await;
+            fx.store
+                .outbox_supersede("demo", "T-1", "set_state", 5, "superseded by ticket status")
+                .await
+                .unwrap();
+            // the send fails after the row was superseded
+            fx.tracker.fail_next(err.clone());
+            gate.release.notify_one();
+        };
+        let (rep, ()) = tokio::join!(
+            async { outbox::drain(&fx.ctx, &fx.opener, 50).await.unwrap() },
+            hit
+        );
+        assert_eq!(rep.dropped, 1, "{err:?} {rep:?}");
+        assert!(fx.rows().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn timed_out_explicit_status_still_supersedes() {
+    let fx = Fx::new().await;
+    fx.push(OutboxOp::SetState(TicketState::InProgress)).await;
+    let gate = fx.tracker.gate_next_set_state();
+    // the tracker is slow: the caller gives up (drops its future, as a timeout does) before
+    // the write is accepted; no tokio timer is involved
+    let mut write = Box::pin(outbox::set_state_explicit(
+        &fx.ctx,
+        "demo",
+        fx.tracker.clone(),
+        "T-1",
+        TicketState::Done,
+    ));
+    assert!(futures_util::FutureExt::now_or_never(&mut write).is_none());
+    drop(write);
+    gate.entered.notified().await;
+    assert_eq!(fx.queued().await.len(), 1, "write not accepted yet");
+    gate.release.notify_one();
+    // the write completes and supersedes although nobody waits for it
+    for _ in 0..10_000 {
+        if fx.queued().await.is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(fx.queued().await.is_empty(), "queued row superseded");
+    assert_eq!(fx.tracker.writes(), ["set_state T-1 done"]);
+    assert_eq!(fx.drain().await, DrainReport::default());
+}
+
+/// Paused time: the inner write limit is the only tokio timer in this test and firing it is
+/// the point, so auto-advance (even while a store call waits on another thread) cannot fire
+/// it early relative to anything else.
+#[tokio::test(start_paused = true)]
+async fn hung_explicit_write_releases_the_drain_lock() {
+    let fx = Fx::new().await;
+    fx.push(OutboxOp::SetState(TicketState::InProgress)).await;
+    // the tracker call never returns
+    let _gate = fx.tracker.gate_next_set_state();
+    let r = outbox::set_state_explicit(
+        &fx.ctx,
+        "demo",
+        fx.tracker.clone(),
+        "T-1",
+        TicketState::Done,
+    )
+    .await;
+    assert_eq!(
+        r,
+        Ok(Explicit::Queued),
+        "the bounded write gave up and queued"
+    );
+    // the lock is free again: a later drain runs; the stale state write was superseded and
+    // the explicit one goes first
+    fx.push(OutboxOp::Comment("hello".into())).await;
+    assert_eq!(fx.drain().await.done, 2);
+    assert_eq!(fx.tracker.writes().len(), 2, "{:?}", fx.tracker.writes());
+    assert_eq!(fx.tracker.writes()[0], "set_state T-1 done");
+    assert!(fx.tracker.writes()[1].starts_with("comment T-1"));
+}
+
+/// Paused time: the inner write limit is the only tokio timer in this test and firing it is
+/// the point, so auto-advance (even while a store call waits on another thread) cannot fire
+/// it early relative to anything else; the outbox schedule runs on the fake clock.
+#[tokio::test(start_paused = true)]
+async fn timed_out_explicit_status_is_queued_and_delivered() {
+    let fx = Fx::new().await;
+    // the owner closed T-1: a run-driven write leaves it closed
+    fx.tracker.push_change(Ticket {
+        state: TicketState::Done,
+        ..ticket("T-1")
+    });
+    fx.push(OutboxOp::SetState(TicketState::InProgress)).await;
+    assert_eq!(fx.drain().await.done, 1);
+    assert_eq!(
+        fx.tracker.get("T-1").await.unwrap().state,
+        TicketState::Done,
+        "a queued run write never reopens"
+    );
+    // another run write is queued, then `fleet ticket status T-1 review` meets a tracker
+    // that never answers
+    fx.push(OutboxOp::SetState(TicketState::InProgress)).await;
+    let _gate = fx.tracker.gate_next_set_state();
+    let r = outbox::set_state_explicit(
+        &fx.ctx,
+        "demo",
+        fx.tracker.clone(),
+        "T-1",
+        TicketState::Review,
+    )
+    .await;
+    assert_eq!(r, Ok(Explicit::Queued));
+    assert_eq!(
+        fx.queued().await,
+        ["set_state_explicit \"review\""],
+        "stale row superseded, explicit intent queued ({r:?})"
+    );
+    assert_eq!(fx.drain().await.done, 1);
+    assert!(fx.queued().await.is_empty());
+    assert_eq!(
+        fx.tracker.get("T-1").await.unwrap().state,
+        TicketState::Review,
+        "the queued explicit write reopens"
+    );
 }

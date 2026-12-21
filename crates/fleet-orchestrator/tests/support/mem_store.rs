@@ -88,6 +88,8 @@ impl MemStore {
                 rex_session: None,
                 priority,
                 review_sha: None,
+                rounds: None,
+                oc_session: None,
             })
             .await
             .expect("insert run");

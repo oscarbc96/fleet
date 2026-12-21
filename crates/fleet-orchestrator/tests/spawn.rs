@@ -48,9 +48,16 @@ impl Fx {
         fs::create_dir_all(&rexdir).unwrap();
         let state_s = state.display().to_string();
         let paths = Paths::from_lookup(|k| match k {
+            "FLEET_OPENCODE_BIN" => Some(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/host-fakes/opencode"
+                )
+                .to_string(),
+            ),
             "HOME" => Some(t.join("home").display().to_string()),
             "FLEET_STATE_DIR" => Some(state_s.clone()),
-            "FLEET_BIN" => Some(t.join("bin/fleet-next").display().to_string()),
+            "FLEET_BIN" => Some(t.join("bin/fleet").display().to_string()),
             _ => None,
         });
         let mut cfg = config::embedded_default().unwrap();
@@ -74,6 +81,7 @@ impl Fx {
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
             trust_poll: std::time::Duration::from_millis(1),
             tracker_opener: Default::default(),
+            run_locks: Default::default(),
         };
         Fx {
             dir,
@@ -108,6 +116,7 @@ impl Fx {
             cwd: None,
             rex_session: Some("S-test".into()),
             force: false,
+            rounds: None,
         }
     }
 
@@ -158,7 +167,7 @@ async fn spawn_opens_one_tab() {
         "--env FLEET_EXEC=local".to_string(),
         format!(
             "--env FLEET_BIN={}",
-            fx.dir.path().join("bin/fleet-next").display()
+            fx.dir.path().join("bin/fleet").display()
         ),
         format!("--settings {}/settings.json", rd.display()),
         format!("--session-id {launch}"),
@@ -815,6 +824,7 @@ fn echo_ctx_probe(fx: &Fx) -> (SpawnCtx, Arc<std::sync::Mutex<Vec<RunState>>>) {
         hub: fx.ctx.hub.clone(),
         trust_poll: fx.ctx.trust_poll,
         tracker_opener: Default::default(),
+        run_locks: Default::default(),
     };
     (ctx, states)
 }
@@ -894,6 +904,13 @@ async fn a_new_launch_starts_without_the_old_launchs_program_status() {
 async fn relaunch_that_cannot_open_its_tab_says_so() {
     let fx = Fx::new().await;
     let run = fx.spawn("T-1").await;
+    // the old tab is already gone and its launch over: only the open fails
+    let l = fx.ctx.store.latest_launch(run.id).await.unwrap().unwrap();
+    fx.ctx
+        .store
+        .end_launch(&l.id, fleet_orchestrator::store::Verdict::Abandoned, None)
+        .await
+        .unwrap();
     fs::write(fx.rex().join("down"), "").unwrap();
     let e = spawn::launch(&fx.ctx, run.id, Cause::RelaunchReplace)
         .await
@@ -904,6 +921,22 @@ async fn relaunch_that_cannot_open_its_tab_says_so() {
         fx.ctx.store.get_run(run.id).await.unwrap().state,
         RunState::Failed
     );
+}
+
+#[tokio::test]
+async fn relaunch_whose_old_tab_cannot_be_closed_changes_nothing() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fs::write(fx.rex().join("down"), "").unwrap();
+    let e = spawn::launch(&fx.ctx, run.id, Cause::RelaunchReplace)
+        .await
+        .unwrap_err();
+    assert!(e.is_transient(), "{e}");
+    assert_eq!(
+        fx.ctx.store.get_run(run.id).await.unwrap().state,
+        RunState::Running
+    );
+    assert!(fx.ctx.store.list_outcomes(run.id).await.unwrap().is_empty());
 }
 
 fn vm_host() -> config::HostCfg {
@@ -1219,4 +1252,21 @@ async fn worker_env_has_no_path_overrides_when_the_daemon_has_none() {
     for k in ["FLEET_STATE_DIR", "FLEET_CONFIG_DIR", "FLEET_LOG_DIR"] {
         assert!(!calls.contains(k), "{k} leaked: {calls}");
     }
+}
+
+#[tokio::test]
+async fn buildlock_dir_override_reaches_a_claude_worker() {
+    let mut fx = Fx::new().await;
+    let base = fx.ctx.paths.clone();
+    let mut p = lookup_with(&[("FLEET_BUILDLOCK_DIR", "/locks/side")]);
+    p.state_dir = base.state_dir.clone();
+    p.runs_dir = base.runs_dir.clone();
+    p.fleet_bin = base.fleet_bin.clone();
+    fx.ctx.paths = p;
+    fx.spawn("T-1").await;
+    let calls = fx.calls();
+    assert!(
+        calls.contains("--env FLEET_BUILDLOCK_DIR=/locks/side"),
+        "{calls}"
+    );
 }

@@ -1,0 +1,22 @@
+{
+  "ticket": "DEMO-12",
+  "project": "side",
+  "root": "@REPO@",
+  "launches": 1,
+  "messages": 0,
+  "launch_id": "55555555-5555-4555-8555-555555555555",
+  "launch_started": "2026-12-19 10:30:00",
+  "session_id": "",
+  "recorded_messages": 0,
+  "oc_base": 1200,
+  "rex_session": "session:side-1",
+  "runtime": "opencode",
+  "persona": "coder",
+  "model": "",
+  "effort": "",
+  "cwd": "@REPO@",
+  "block_id": "block:side-demo12",
+  "window_id": "window:side-demo12",
+  "rounds": 6,
+  "oc_session": "ses_fleetdemo12"
+}

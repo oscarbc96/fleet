@@ -77,9 +77,16 @@ impl Fx {
         let state = t.join("state");
         let state_s = state.display().to_string();
         let paths = Paths::from_lookup(|k| match k {
+            "FLEET_OPENCODE_BIN" => Some(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/host-fakes/opencode"
+                )
+                .to_string(),
+            ),
             "HOME" => Some(t.join("home").display().to_string()),
             "FLEET_STATE_DIR" => Some(state_s.clone()),
-            "FLEET_BIN" => Some(t.join("bin/fleet-next").display().to_string()),
+            "FLEET_BIN" => Some(t.join("bin/fleet").display().to_string()),
             _ => None,
         });
         let mut cfg = config::embedded_default().unwrap();
@@ -102,6 +109,7 @@ impl Fx {
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
             trust_poll: std::time::Duration::from_millis(1),
             tracker_opener: Default::default(),
+            run_locks: Default::default(),
         };
         Fx {
             dir,
@@ -161,6 +169,7 @@ impl Fx {
             cwd: Some(cwd.display().to_string()),
             rex_session: Some("S-test".into()),
             force: false,
+            rounds: None,
         };
         let run = spawn::prepare_run(&self.ctx, &self.project, &self.cfg, &p)
             .await
@@ -670,4 +679,38 @@ async fn second_review_round_starts_without_old_verdict() {
         .await;
     let w = fx.store.get_run(work.id).await.unwrap();
     assert_eq!((w.state, w.verdict), (RunState::Review, None));
+}
+
+#[tokio::test]
+async fn worker_failed_raises_needs_owner() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    assert_eq!(
+        fx.set(&work, WorkerState::Failed, None, "disk full").await,
+        ApplyResult::Applied
+    );
+    let run = fx.store.get_run(work.id).await.unwrap();
+    assert_eq!(run.state, RunState::Failed);
+    assert_eq!(run.fail_kind.as_deref(), Some("worker_failed"));
+    assert!(fx.review_runs().await.is_empty());
+    // like failover_end, it files an owner decision item
+    let items = fx
+        .store
+        .list_review_items(fleet_orchestrator::store::ReviewFilter {
+            ticket: Some("T-1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].reason, "worker_failed");
+    assert_eq!(items[0].run_id, Some(work.id));
+    let ev = fake_store::events(&fx.store).await;
+    let lines: Vec<String> = ev.iter().map(format_line).collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("NEEDS_OWNER T-1 worker_failed: disk full")),
+        "{lines:?}"
+    );
 }

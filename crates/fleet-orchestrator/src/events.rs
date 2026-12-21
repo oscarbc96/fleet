@@ -53,6 +53,24 @@ pub enum EventKind {
     AutoStartFailed,
     /// The review queue changed (no alert of its own): the dash refreshes its review rows.
     ReviewChanged,
+    /// Battery below the stop level: spawns paused. Machine-wide (no project): a judgment event
+    /// that every `manager:<project>` follower receives, but no project's own queries count.
+    NoSpawn,
+    /// Spawns allowed again (AC or the resume level).
+    NoSpawnCleared,
+    /// The supervisor nudged a quiet worker.
+    Nudge,
+    /// A worker kept ignoring nudges while nothing changed.
+    NudgeCap,
+    /// A run waits on a build slot whose holder is quiet.
+    HolderStalled,
+    /// A run sat in a wait command past `wait_max`.
+    WaitOverdue,
+    /// The model refused the request; the run is paused for the owner.
+    Refusal,
+    /// A run waits in `blocked`, `failed` or `review` with no manager attached (no alert of its
+    /// own: the review item and the notification are the alert).
+    Unseen,
 }
 
 impl EventKind {
@@ -88,6 +106,14 @@ impl EventKind {
             EventKind::TrackerSync => "tracker_sync",
             EventKind::AutoStartFailed => "auto_start_failed",
             EventKind::ReviewChanged => "review_changed",
+            EventKind::NoSpawn => "NO_SPAWN",
+            EventKind::NoSpawnCleared => "NO_SPAWN_CLEARED",
+            EventKind::Nudge => "NUDGE",
+            EventKind::NudgeCap => "NUDGE_CAP",
+            EventKind::HolderStalled => "HOLDER_STALLED",
+            EventKind::WaitOverdue => "WAIT_OVERDUE",
+            EventKind::Refusal => "REFUSAL",
+            EventKind::Unseen => "unseen",
         }
     }
 
@@ -107,6 +133,11 @@ impl EventKind {
                 | EventKind::Undelivered
                 | EventKind::Merged
                 | EventKind::TicketClosed
+                | EventKind::NudgeCap
+                | EventKind::HolderStalled
+                | EventKind::Refusal
+                | EventKind::NoSpawn
+                | EventKind::NoSpawnCleared
         )
     }
 
@@ -260,8 +291,13 @@ impl Hub {
     /// Append an event and wake the subscribers.
     pub async fn emit(&self, e: NewEvent) -> Result<EventId> {
         let id = self.store.append_event(e).await?;
-        self.wake.send_modify(|v| *v += 1);
+        self.wake_followers();
         Ok(id)
+    }
+
+    /// Wake the subscribers after an event was appended straight to the store.
+    pub fn wake_followers(&self) {
+        self.wake.send_modify(|v| *v += 1);
     }
 
     fn touch(&self, name: &str) {
@@ -339,6 +375,10 @@ impl Hub {
         let filter = EventFilter {
             project: p.project.clone(),
             judgment_only: p.judgment_only,
+            // managers also see the machine-wide power events
+            with_global: name
+                .as_deref()
+                .is_some_and(|n| manager_project(n).is_some()),
             ..Default::default()
         };
         let tail = p.tail;
@@ -576,7 +616,7 @@ pub async fn raise_needs_owner(
         &detail,
     ))
     .await?;
-    if crate::reviewq::DECISION_REASONS.contains(&reason)
+    if crate::reviewq::is_decision(reason)
         && let Err(e) = crate::reviewq::daemon_item(
             hub,
             Some(run),
@@ -682,6 +722,183 @@ pub struct FollowOpts {
     pub last: usize,
 }
 
+/// The daemon announced another protocol major: `fleet events --follow` exits 2.
+#[derive(Debug)]
+pub struct MajorMismatch(pub String);
+
+impl std::fmt::Display for MajorMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MajorMismatch {}
+
+extern "C" fn exit_on_signal(_: libc::c_int) {
+    // SAFETY: `_exit` is async-signal-safe; every printed line is already flushed.
+    unsafe { libc::_exit(0) }
+}
+
+/// `--follow` retries forever, so it must not outlive what it serves. It exits (status 1, one
+/// stderr line) on a change from its starting state only: the parent pid differs from the one
+/// at start (the parent died and we were reparented), or the state dir existed at start and is
+/// now gone. A follower started under launchd (parent 1) or before the state dir exists keeps
+/// running on its own rules.
+fn spawn_orphan_watch(state_dir: std::path::PathBuf) {
+    // SAFETY: plain getppid.
+    let parent = unsafe { libc::getppid() };
+    let had_state_dir = state_dir.exists();
+    let spawned = std::thread::Builder::new()
+        .name("follow-orphan-watch".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                // SAFETY: plain getppid.
+                let now = unsafe { libc::getppid() };
+                let why = if now != parent {
+                    "parent process gone"
+                } else if had_state_dir && !state_dir.exists() {
+                    "state dir removed"
+                } else {
+                    continue;
+                };
+                eprintln!("fleet: events --follow: {why}, exiting");
+                // SAFETY: `_exit` skips destructors; a stdout line in flight could be cut, which
+                // a consumer reading lines treats as a closed stream.
+                unsafe { libc::_exit(1) }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("follow orphan watch not started: {e}");
+    }
+}
+
+/// First wait between reconnect attempts of `fleet events --follow`.
+const RECONNECT_FIRST: Duration = Duration::from_millis(200);
+/// Longest wait between reconnect attempts.
+const RECONNECT_MAX: Duration = Duration::from_secs(5);
+/// Down this long, `--follow` says so once on stderr.
+const UNREACHABLE_AFTER: Duration = Duration::from_secs(30);
+
+fn consumer_name(opts: &FollowOpts) -> String {
+    opts.consumer.clone().unwrap_or_else(|| {
+        if !opts.follow {
+            return format!("look:{}", std::process::id());
+        }
+        match &opts.project {
+            Some(p) => format!("manager:{p}"),
+            None => "manager".to_owned(),
+        }
+    })
+}
+
+/// `fleet events --follow`: print events until a signal. Survives fleetd restarts: on EOF or a
+/// reset it reconnects through `connect_upgrading` (200 ms doubling to 5 s, no cap on attempts)
+/// and subscribes again under the same consumer, so the daemon resumes from its cursor. An
+/// event already printed is not printed twice. Nothing is printed on reconnect, except one
+/// stderr line after 30 s down. A protocol major mismatch is the only error after the start.
+fn follow_events(paths: &Paths, opts: &FollowOpts, out: &mut dyn Write) -> anyhow::Result<()> {
+    use crate::rpc::client::{ConnectError, connect_upgrading};
+    // SAFETY: the handler only calls `_exit`.
+    unsafe {
+        libc::signal(libc::SIGINT, exit_on_signal as *const () as usize);
+        libc::signal(libc::SIGTERM, exit_on_signal as *const () as usize);
+    }
+    spawn_orphan_watch(paths.state_dir.clone());
+    let consumer = consumer_name(opts);
+    let no_ack = std::env::var("FLEET_TEST_NO_ACK").is_ok_and(|v| v == "1");
+    let mut last_id = 0i64;
+    let mut ever_connected = false;
+    let mut down_since: Option<std::time::Instant> = None;
+    let mut warned = false;
+    let mut backoff = RECONNECT_FIRST;
+    loop {
+        let client = match connect_upgrading(paths) {
+            Ok(c) => c,
+            Err(ConnectError::VersionMismatch { .. }) => {
+                return Err(MajorMismatch(crate::hints::restart_fleetd()).into());
+            }
+            Err(ConnectError::Down) if !ever_connected => {
+                anyhow::bail!(crate::hints::NOT_RUNNING)
+            }
+            Err(e) if !ever_connected => anyhow::bail!("{e}"),
+            Err(_) => {
+                let since = *down_since.get_or_insert_with(std::time::Instant::now);
+                if !warned && since.elapsed() >= UNREACHABLE_AFTER {
+                    eprintln!("fleet: fleetd unreachable, retrying");
+                    warned = true;
+                }
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(RECONNECT_MAX);
+                continue;
+            }
+        };
+        ever_connected = true;
+        warned = false;
+        backoff = RECONNECT_FIRST;
+        follow_session(client, opts, &consumer, no_ack, &mut last_id, out)?;
+        // the stream ended or broke: down until a connect works again
+        down_since = Some(std::time::Instant::now());
+        std::thread::sleep(backoff);
+    }
+}
+
+/// One connection of `follow_events`. Returns when the stream ends or breaks; `Err` only for a
+/// refused subscription or a failed write to `out`.
+fn follow_session(
+    client: crate::rpc::client::Client,
+    opts: &FollowOpts,
+    consumer: &str,
+    no_ack: bool,
+    last_id: &mut i64,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let mut stream = client.into_stream();
+    let _ = stream.set_read_timeout(None);
+    let Ok(clone) = stream.try_clone() else {
+        return Ok(());
+    };
+    let mut reader = BufReader::new(clone);
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "subscribe", "params": {
+        "consumer": consumer, "project": opts.project, "judgment_only": !opts.all,
+        "tail": null}});
+    if writeln!(stream, "{req}").is_err() {
+        return Ok(());
+    }
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return Ok(()),
+            Ok(_) => {}
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(err) = v.get("error") {
+            anyhow::bail!("subscribe refused: {err}");
+        }
+        if v.get("method").and_then(Value::as_str) != Some("event") {
+            continue;
+        }
+        let row: EventRow = serde_json::from_value(v["params"].clone()).context("bad event")?;
+        // redelivered after a reconnect because its ack was lost: already printed
+        if row.id > *last_id {
+            writeln!(out, "{}", format_line(&row))?;
+            out.flush()?;
+            *last_id = row.id;
+        }
+        if !no_ack {
+            let ack =
+                json!({"jsonrpc": "2.0", "method": "subscribe.ack", "params": {"id": row.id}});
+            if writeln!(stream, "{ack}").is_err() {
+                return Ok(());
+            }
+        }
+    }
+}
+
 /// `fleet events --follow`: subscribe as a consumer (default `manager:<project>`), print each event
 /// line, ack after printing. Without `--follow` it is a read-only look: no ack, no cursor write, a
 /// throwaway `look:<pid>` consumer unless `--consumer` is given; it prints the last `last` lines and
@@ -689,6 +906,9 @@ pub struct FollowOpts {
 /// `FLEET_TEST_NO_ACK=1` skips the ack (test hook for at-least-once delivery).
 pub fn run_events(paths: &Paths, opts: &FollowOpts, out: &mut dyn Write) -> anyhow::Result<()> {
     use anyhow::Context;
+    if opts.follow {
+        return follow_events(paths, opts, out);
+    }
     let mut stream = match crate::rpc::client::Client::connect(paths) {
         Ok(c) => c.into_stream(),
         Err(crate::rpc::client::ConnectError::VersionMismatch { .. }) => {

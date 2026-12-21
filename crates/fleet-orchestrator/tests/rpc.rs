@@ -12,8 +12,7 @@ use serde_json::{Value, json};
 use support::TestEnv;
 
 fn paths(env: &TestEnv) -> Paths {
-    let vars = env.env_vars();
-    Paths::from_lookup(|k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+    env.paths()
 }
 
 fn raw(socket: &std::path::Path, line: &str) -> Value {
@@ -46,7 +45,7 @@ fn major_mismatch_says_restart() {
         v["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("fleet-next daemon restart")
+            .contains("fleet daemon restart")
     );
     env.fleet(&["ls"])
         .env("FLEET_TEST_PROTOCOL", "2.0")
@@ -121,7 +120,7 @@ fn nc_style_line() {
         &d.socket,
         r#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"client_version":"nc","protocol":[1,0]}}"#,
     );
-    assert_eq!(v["result"]["protocol"], json!([1, 2]));
+    assert_eq!(v["result"]["protocol"], json!([1, 3]));
 }
 
 #[test]
@@ -243,7 +242,7 @@ fn wire_shapes_are_pinned() {
     let mut keys: Vec<_> = r.keys().cloned().collect();
     keys.sort();
     assert_eq!(keys, ["daemon_version", "pid", "protocol", "socket"]);
-    assert_eq!(r["protocol"], json!([1, 2]));
+    assert_eq!(r["protocol"], json!([1, 3]));
     assert_eq!(
         serde_json::to_value(ShutdownParams { restart: true }).unwrap(),
         json!({"restart": true})
@@ -453,6 +452,8 @@ fn seed_running(env: &TestEnv) -> String {
                 rex_session: None,
                 priority: 0,
                 review_sha: None,
+                rounds: None,
+                oc_session: None,
             })
             .await
             .unwrap();

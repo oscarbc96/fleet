@@ -76,6 +76,8 @@ impl Fx {
                 rex_session: None,
                 priority: 0,
                 review_sha: None,
+                rounds: None,
+                oc_session: None,
             })
             .await
             .unwrap()
@@ -371,7 +373,7 @@ async fn needs_owner_reason_files_decision_once() {
             .await
             .unwrap();
     }
-    raise_needs_owner(&f.hub, &n, &run, "stalled", "not a decision reason")
+    raise_needs_owner(&f.hub, &n, &run, "spawn_failed", "not a decision reason")
         .await
         .unwrap();
     let items = f.items().await;
@@ -389,6 +391,41 @@ async fn needs_owner_reason_files_decision_once() {
 }
 
 #[tokio::test]
+async fn kebab_item_from_an_older_store_dedupes_and_parses() {
+    use fleet_orchestrator::reviewq::{Reason, is_decision, normalize};
+    assert_eq!(Reason::parse("ready-to-merge"), Some(Reason::ReadyToMerge));
+    assert_eq!(
+        Reason::parse("manager-crash-loop"),
+        Some(Reason::ManagerCrashLoop)
+    );
+    assert_eq!(Reason::parse("unseen-review"), None);
+    assert_eq!(normalize("nudge-cap"), "nudge_cap");
+    assert_eq!(normalize("unseen-review"), "unseen-review");
+    assert!(is_decision("tracker-write-failed") && is_decision("tracker_write_failed"));
+    let f = fx().await;
+    // a pending item as v0.3.x stored it
+    let mut old = item("", ReviewState::Pending);
+    old.ticket = "T-1".into();
+    old.kind = ReviewKind::Decision;
+    old.reason = "tracker-write-failed".into();
+    old.title = "tracker-write-failed".into();
+    let id = f.store.add_review_item(old).await.unwrap();
+    let again = daemon_item(
+        &f.hub,
+        None,
+        "demo",
+        "T-1",
+        "tracker_write_failed",
+        "x",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(again, id);
+    assert_eq!(f.items().await.len(), 1);
+}
+
+#[tokio::test]
 async fn daemon_item_without_run_dedupes_per_ticket_and_reason() {
     let f = fx().await;
     let a = daemon_item(
@@ -396,7 +433,7 @@ async fn daemon_item_without_run_dedupes_per_ticket_and_reason() {
         None,
         "demo",
         "T-1",
-        "tracker-write-failed",
+        "tracker_write_failed",
         "x",
         None,
     )
@@ -407,7 +444,7 @@ async fn daemon_item_without_run_dedupes_per_ticket_and_reason() {
         None,
         "demo",
         "T-1",
-        "tracker-write-failed",
+        "tracker_write_failed",
         "x",
         None,
     )
@@ -420,7 +457,7 @@ async fn daemon_item_without_run_dedupes_per_ticket_and_reason() {
         None,
         "demo",
         "GH-7",
-        "tracker-write-failed",
+        "tracker_write_failed",
         "x",
         None,
     )
@@ -433,7 +470,7 @@ async fn daemon_item_without_run_dedupes_per_ticket_and_reason() {
         None,
         "side",
         "T-1",
-        "tracker-write-failed",
+        "tracker_write_failed",
         "x",
         None,
     )
@@ -449,7 +486,7 @@ async fn daemon_item_without_run_dedupes_per_ticket_and_reason() {
         None,
         "demo",
         "T-1",
-        "tracker-write-failed",
+        "tracker_write_failed",
         "x",
         None,
     )
@@ -661,7 +698,7 @@ fn render_golden() {
     let want = "# Review queue
 
 Updated 2026-12-19 10:00:00 UTC. **Pending** waits for you. **FYI** is work the fleet finished on its own: read, then mark seen.
-Commands: `fleet-next review ls`, `fleet-next review done '#n' [note]`, `fleet-next review changes '#n' 'note'`, `fleet-next review seen '#n'|--all`.
+Commands: `fleet review ls`, `fleet review done '#n' [note]`, `fleet review changes '#n' 'note'`, `fleet review seen '#n'|--all`.
 
 ## Pending
 

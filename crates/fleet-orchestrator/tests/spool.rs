@@ -193,7 +193,7 @@ fn concurrent_appends_keep_lines_whole() {
     let note = "x".repeat(2000);
     let kids: Vec<_> = (0..50)
         .map(|_| {
-            let mut c = std::process::Command::new(assert_cmd::cargo::cargo_bin("fleet-next"));
+            let mut c = std::process::Command::new(assert_cmd::cargo::cargo_bin("fleet"));
             c.env_clear()
                 .args(["set", "blocked", &note])
                 .env("FLEET_RUN", &run)

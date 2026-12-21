@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stand-in for `ps -Ao pid=,ppid=,pcpu=,etime=,command=`: prints the file named by
+# $FLEET_FAKE_PS_FILE (nothing when unset), so no test reads a real process table.
+[ -n "${FLEET_FAKE_PS_FILE:-}" ] && cat "$FLEET_FAKE_PS_FILE" 2>/dev/null
+exit 0

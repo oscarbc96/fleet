@@ -248,7 +248,7 @@ fn battery_warning_rendered() {
 
 mod support;
 
-/// `fleet-next capacity` against a fleetd whose host `vm` is a fake-rex directory.
+/// `fleet capacity` against a fleetd whose host `vm` is a fake-rex directory.
 fn capacity_with_host(down: bool) -> String {
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
@@ -289,7 +289,7 @@ fn capacity_with_host(down: bool) -> String {
     let mut text = String::new();
     let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while std::time::Instant::now() < until {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_fleet-next"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_fleet"));
         c.env_clear().arg("capacity").current_dir(t);
         for (k, v) in env.env_vars() {
             c.env(k, v);
@@ -358,4 +358,16 @@ fn render_host_lines() {
         ..down
     };
     assert_eq!(render_host(&unknown), "host vm: unknown");
+}
+
+#[test]
+fn block_slots_zeroes_both_classes_with_reason() {
+    let mut c = compute(&sample(), &cfg(), 0, 0, 0, 0);
+    assert!(c.slots > 0);
+    fleet_orchestrator::capacity::block_slots(&mut c, "battery 19% (no spawn until AC or 25%)");
+    assert_eq!((c.slots, c.light_slots), (0, 0));
+    assert_eq!(
+        c.limit.as_deref(),
+        Some("battery 19% (no spawn until AC or 25%)")
+    );
 }

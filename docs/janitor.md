@@ -1,12 +1,12 @@
 # Disk janitor
 
-fleetd frees disk space on its own and `fleet-next janitor` does it on demand.
+fleetd frees disk space on its own and `fleet janitor` does it on demand.
 
 ## When it runs
 
 - On the tick, when free disk is below `janitor.free_gb_min` (default 50 GB), at most once per `janitor.min_interval` (default 1 h).
 - After a queue pass that held a start back because of disk space (`waiting: disk ...`), once per interval.
-- On demand: `fleet-next janitor [--dry-run] [--force]`. `--dry-run` lists what would be removed and deletes nothing; `--force` ignores the threshold and the interval. The threshold also gates a dry run: with free disk above `janitor.free_gb_min`, `--dry-run` without `--force` prints a note and lists nothing, so use `--dry-run --force` to see the plan on a machine with free space. With fleetd down, only `--dry-run` works (it reads the database read-only); a real run asks you to start fleetd.
+- On demand: `fleet janitor [--dry-run] [--force]`. `--dry-run` lists what would be removed and deletes nothing; `--force` ignores the threshold and the interval. The threshold also gates a dry run: with free disk above `janitor.free_gb_min`, `--dry-run` without `--force` prints a note and lists nothing, so use `--dry-run --force` to see the plan on a machine with free space. With fleetd down, only `--dry-run` works (it reads the database read-only); a real run asks you to start fleetd.
 - `mise prune --yes` runs at most once a week on the tick (`janitor.mise_prune = "weekly"`), whatever the disk level. Set `FLEET_MISE_BIN` to use another binary.
 
 ## What it removes
@@ -31,6 +31,6 @@ Removed paths are first moved into `<state dir>/janitor-trash`, then deleted.
 
 ## Notes
 
-- `fleet-next janitor` waits for fleetd to finish; a real run can take minutes on a large disk.
+- `fleet janitor` waits for fleetd to finish; a real run can take minutes on a large disk.
 - The janitor runs in its own task inside fleetd, so queue passes, checks and backups keep going meanwhile.
 - `[janitor]` is read when fleetd starts: restart fleetd after editing it.

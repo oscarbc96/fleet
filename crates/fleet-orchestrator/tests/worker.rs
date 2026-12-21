@@ -3,14 +3,13 @@ mod support;
 use std::fs;
 use std::time::{Duration, SystemTime};
 
-use fleet_orchestrator::protocol::SetParams;
 use fleet_orchestrator::spool::{ApplyResult, SpoolOp};
 use fleet_orchestrator::state::{RunState, WorkerState};
 use fleet_orchestrator::store::Store;
 use fleet_orchestrator::worker::{handle_rpc, report_gate, write_status};
 use jiff::Timestamp;
 use support::TestEnv;
-use support::fake_store::FakeStore;
+use support::fake_store::{FakeStore, set_params};
 use uuid::Uuid;
 
 fn long_ago() -> Timestamp {
@@ -116,17 +115,6 @@ async fn ask_emits_blocked_event() {
     assert_eq!(ev[0].kind, "BLOCKED");
     assert_eq!(ev[0].payload.as_ref().unwrap()["detail"], "which db?");
     assert!(ev[0].judgment);
-}
-
-fn set_params(launch: &str, state: WorkerState) -> SetParams {
-    SetParams {
-        run_dir: "/r".into(),
-        launch_id: launch.into(),
-        state,
-        note: None,
-        verdict: None,
-        entry: Uuid::new_v4().to_string(),
-    }
 }
 
 #[tokio::test]
@@ -344,4 +332,18 @@ fn live_set_waits_out_a_spawning_run_past_the_default_read_timeout() {
     assert!(!paths.spool_path.exists(), "nothing was spooled");
     let st = rt.block_on(store.state("/r"));
     assert_eq!(st, RunState::Blocked, "the transition applied once running");
+}
+
+#[tokio::test]
+async fn set_failed_needs_no_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let rd = dir.path().to_str().unwrap();
+    let store = FakeStore::with_run(rd, RunState::Running, "l1").await;
+    assert!(!dir.path().join("report.md").exists());
+    let mut p = set_params("l1", WorkerState::Failed);
+    p.run_dir = rd.into();
+    handle_rpc(&store.s, "set", serde_json::to_value(p).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(store.state(rd).await, RunState::Failed);
 }

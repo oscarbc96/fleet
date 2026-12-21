@@ -189,7 +189,7 @@ fn entry(ctx: &SpawnCtx, text: &str) -> String {
 }
 
 /// Rex session and latest launch of a run.
-async fn target(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(String, LaunchRow)>> {
+pub(crate) async fn target(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(String, LaunchRow)>> {
     let cfg = (ctx.cfg_for)(&run.project);
     let Some(session) = run.rex_session.clone().or(cfg.rex_session) else {
         return Ok(None);
@@ -276,6 +276,22 @@ pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
     };
     let Some((session, launch)) = tgt.filter(|_| live) else {
         append(&dir.join("inbox.md"), &entry(ctx, text))?;
+        // The liveness check, the decision and the launch are one step under the run's lock: a
+        // relaunch that raced in is seen as the live worker and is never retired by this one.
+        let lock = ctx.run_locks.lock_for(run.id);
+        let _guard = lock.lock().await;
+        let run = ctx.store.get_run(run.id).await?;
+        if run.state == RunState::Closed {
+            return Err(closed(&run.ticket));
+        }
+        if let Some((session, l)) = target(ctx, &run).await?
+            && alive(ctx, &session, l.block_id.as_deref().unwrap_or("")).await?
+        {
+            return Ok(res(
+                SayOutcome::Inboxed,
+                "worker relaunched meanwhile: message saved to inbox".into(),
+            ));
+        }
         let cause = match run.state {
             RunState::Failed => Some(Cause::Relaunch),
             RunState::Running | RunState::Blocked => Some(Cause::RelaunchReplace),
@@ -289,7 +305,7 @@ pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
         return match cause {
             Some(c) => {
                 // the trust watcher runs detached
-                spawn::launch(ctx, run.id, c).await?;
+                spawn::launch_locked(ctx, run.id, c, false).await?;
                 Ok(res(
                     SayOutcome::InboxedRelaunched,
                     format!(
@@ -305,18 +321,25 @@ pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
         };
     };
     let block = launch.block_id.clone().unwrap_or_default();
-    let idle = ctx
-        .term
-        .program_status(&session, &block)
-        .await
-        .map_err(rex)?
-        .iter()
-        // fleet's own tab badge is not the program's state
-        .filter(|s| !s.is_fleet_badge())
-        // Done = the program finished its turn and waits for input, same as Idle
-        .all(|s| matches!(s.state, ProgStatus::Idle | ProgStatus::Done));
-    let screen = ctx.term.capture(&session, &block, 60).await.map_err(rex)?;
-    if !(idle && prompt_is_empty(&screen)) {
+    let is_oc = run.runtime.as_deref() == Some("opencode");
+    let (idle, screen) = if is_oc {
+        // the plugin reports the end of every turn: no screen to read
+        (run.prog_state.as_deref() == Some("idle"), String::new())
+    } else {
+        let idle = ctx
+            .term
+            .program_status(&session, &block)
+            .await
+            .map_err(rex)?
+            .iter()
+            // fleet's own tab badge is not the program's state
+            .filter(|s| !s.is_fleet_badge())
+            // Done = the program finished its turn and waits for input, same as Idle
+            .all(|s| matches!(s.state, ProgStatus::Idle | ProgStatus::Done));
+        let screen = ctx.term.capture(&session, &block, 60).await.map_err(rex)?;
+        (idle, screen)
+    };
+    if !(idle && (is_oc || prompt_is_empty(&screen))) {
         append(&dir.join("inbox.md"), &entry(ctx, text))?;
         return Ok(res(
             SayOutcome::Inboxed,
@@ -329,7 +352,7 @@ pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
         RunState::Review => Some((Cause::ChangesAsked, "review")),
         _ => None,
     };
-    if resume.is_some() {
+    if resume.is_some() && !is_oc {
         // the worker's /goal cleared itself on blocked or review: set it again FIRST, while the
         // worker is idle, so it is not queued behind the message and run a second time
         let goal = spawn::goal_command(ctx, &run)?;
@@ -349,20 +372,46 @@ pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
             }
         }
     }
-    ctx.term.paste(&session, &block, text).await.map_err(rex)?;
-    ctx.term.key(&session, &block, "enter").await.map_err(rex)?;
-    append(&dir.join("inbox.delivered.md"), &entry(ctx, text))?;
-    ctx.store.bump_launch_messages(&launch.id, 1).await?;
-    if let Some((cause, reason)) = resume {
-        // the hook badge reads this word: without it Rex keeps showing the old blocked state
-        set_status_word(&run, "working");
-        if run.state == RunState::Review {
-            resume_from_review(ctx, &run).await?;
-        } else {
-            ctx.store
-                .transition(run.id, RunState::Running, cause, None)
-                .await?;
+    {
+        // The paste and its enter are one step under the run's lock, so an opencode `idle`
+        // continue (same lock) never types into the tab between them. Released before the
+        // resume below, which takes the lock again.
+        let lock = ctx.run_locks.lock_for(run.id);
+        let _guard = lock.lock().await;
+        if is_oc {
+            // a continue may have started the next turn while this waited for the lock
+            let now = ctx.store.get_run(run.id).await?;
+            if now.prog_state.as_deref() != Some("idle") {
+                append(&dir.join("inbox.md"), &entry(ctx, text))?;
+                return Ok(res(
+                    SayOutcome::Inboxed,
+                    "busy: message saved to inbox".into(),
+                ));
+            }
         }
+        ctx.term.paste(&session, &block, text).await.map_err(rex)?;
+        ctx.term.key(&session, &block, "enter").await.map_err(rex)?;
+        append(&dir.join("inbox.delivered.md"), &entry(ctx, text))?;
+        ctx.store.bump_launch_messages(&launch.id, 1).await?;
+    }
+    if let Some((cause, reason)) = resume {
+        // Under the run's lock, with the store first: a worker `set` (it takes the same lock)
+        // either landed before and the run is no longer in the state this answer was for (left
+        // alone), or lands after and moves a run that is `working` again (#17).
+        let lock = ctx.run_locks.lock_for(run.id);
+        let _guard = lock.lock().await;
+        if ctx.store.get_run(run.id).await?.state == run.state {
+            if run.state == RunState::Review {
+                resume_from_review(ctx, &run).await?;
+            } else {
+                ctx.store
+                    .transition(run.id, RunState::Running, cause, None)
+                    .await?;
+            }
+            // the hook badge reads this word: without it Rex keeps showing the old blocked state
+            set_status_word(&run, "working");
+        }
+        // also when the worker already moved on: nothing else clears the owner's alert
         clear_needs_owner(ctx.notifier.as_ref(), &run, reason);
     }
     Ok(res(SayOutcome::Typed, format!("sent to {}", run.ticket)))
@@ -424,16 +473,7 @@ async fn book_launch(
     final_state: &str,
     note: Option<&str>,
 ) -> Result<bool> {
-    let tokens: Option<Tokens> = match launch.tokens {
-        Some(t) => Some(t),
-        None if run.runtime.as_deref() == Some("claude") => {
-            crate::tokens::claude(&ctx.paths.claude_home, &launch.id)
-                .inspect_err(|e| tracing::warn!(error = %e, "token read failed"))
-                .ok()
-                .flatten()
-        }
-        None => None,
-    };
+    let tokens: Option<Tokens> = spawn::launch_tokens(ctx, run, launch).await;
     if launch.ended_at.is_none() {
         ctx.store.end_launch(&launch.id, verdict, tokens).await?;
     }
@@ -443,7 +483,7 @@ async fn book_launch(
         .store
         .insert_outcome(Outcome {
             launch_id: launch.id.clone(),
-            run_id: run.id,
+            run_id: Some(run.id),
             ts: now,
             project: run.project.clone(),
             ticket: run.ticket.clone(),
@@ -461,6 +501,7 @@ async fn book_launch(
             messages: launch.messages,
             note: note.map(str::to_owned),
             tokens,
+            source: None,
         })
         .await?;
     if fresh {
@@ -527,6 +568,7 @@ pub async fn stop(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
     ctx.store
         .transition(run.id, RunState::Closed, Cause::Stop, None)
         .await?;
+    ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
     ctx.store
         .set_run_verdict(run.id, Some(Verdict::Stopped))
         .await?;
@@ -544,37 +586,93 @@ pub async fn stop(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
     Ok(())
 }
 
-/// `relaunch --replace --if-open` for the daemon's own callers (red CI, failover). A refusal
-/// must not leave the run `running` with no launch: it ends `failed` and raises NEEDS_OWNER.
+/// Backoff of the `attempt`th (1-based) deferred relaunch: 1, 2, 4 ... minutes, at most 30.
+pub fn relaunch_backoff_secs(attempt: u32) -> i64 {
+    (60_i64 << attempt.saturating_sub(1).min(5)).min(30 * 60)
+}
+
+/// Meta key of a run's pending relaunch retry: `<attempt>:<next_at>` (unix seconds).
+pub fn relaunch_retry_key(run: i64) -> String {
+    format!("relaunch_retry:{run}")
+}
+
+/// Parse a [`relaunch_retry_key`] value.
+pub fn parse_relaunch_retry(v: &str) -> Option<(u32, i64)> {
+    let (a, t) = v.split_once(':')?;
+    Some((a.parse().ok()?, t.parse().ok()?))
+}
+
+/// `relaunch --replace --if-open` for the daemon's own callers (red CI, failover, the liveness
+/// retry). A transient refusal (Rex unreachable, a busy lock, no capacity, I/O) keeps the run
+/// as it was and schedules a retry (`relaunch_retry:<run>`, backoff 1, 2, 4 ... 30 min, driven
+/// by the liveness tick); the first one of a streak files the review item `failover_relaunch`
+/// once. A permanent refusal (config, unknown runtime or model, missing brief) ends the run
+/// `failed` and raises NEEDS_OWNER.
 pub async fn relaunch_or_fail(
     ctx: &SpawnCtx,
     r: &RunRef,
     o: &SpawnOverrides,
 ) -> Result<Option<TrustTask>> {
-    let e = match relaunch(ctx, r, true, true, o).await {
-        Ok(v) => return Ok(v),
+    let e = match relaunch_inner(ctx, r, true, true, o, true).await {
+        Ok(v) => {
+            if let Some(run) = ctx.store.find_run(&r.project, &r.ticket, r.kind).await? {
+                ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
+            }
+            return Ok(v);
+        }
         Err(e) => e,
     };
-    if let Some(run) = ctx.store.find_run(&r.project, &r.ticket, r.kind).await?
-        && matches!(
-            run.state,
-            RunState::Running | RunState::Blocked | RunState::Review
-        )
-    {
-        let text = format!("relaunch refused: {e}");
-        let failed = ctx
-            .store
-            .transition(run.id, RunState::Failed, Cause::Daemon, Some(text.clone()))
-            .await?;
-        raise_needs_owner(
-            &ctx.hub,
-            ctx.notifier.as_ref(),
-            &failed,
-            "relaunch_refused",
-            &text,
-        )
-        .await?;
+    let Some(run) = ctx.store.find_run(&r.project, &r.ticket, r.kind).await? else {
+        return Err(e);
+    };
+    if !matches!(
+        run.state,
+        RunState::Running | RunState::Blocked | RunState::Review
+    ) {
+        return Err(e);
     }
+    let key = relaunch_retry_key(run.id);
+    if e.is_transient() {
+        let attempt = match ctx.store.meta_get(&key).await? {
+            Some(v) => parse_relaunch_retry(&v).map_or(1, |(n, _)| n.saturating_add(1)),
+            None => 1,
+        };
+        let next_at = ctx.clock.now().as_second() + relaunch_backoff_secs(attempt);
+        ctx.store
+            .meta_set(&key, &format!("{attempt}:{next_at}"))
+            .await?;
+        if attempt == 1 {
+            let text = format!("relaunch failed, retrying with backoff: {e}");
+            if let Err(err) = crate::reviewq::daemon_item(
+                &ctx.hub,
+                Some(&run),
+                &run.project,
+                &run.ticket,
+                crate::reviewq::Reason::FailoverRelaunch.as_str(),
+                &text,
+                None,
+            )
+            .await
+            {
+                tracing::warn!(error = %err, "filing the relaunch item failed");
+            }
+        }
+        return Ok(None);
+    }
+    ctx.store.meta_delete(&key).await?;
+    let text = format!("relaunch refused: {e}");
+    let failed = ctx
+        .store
+        .transition(run.id, RunState::Failed, Cause::Daemon, Some(text.clone()))
+        .await?;
+    raise_needs_owner(
+        &ctx.hub,
+        ctx.notifier.as_ref(),
+        &failed,
+        "relaunch_refused",
+        &text,
+    )
+    .await?;
     Err(e)
 }
 
@@ -590,6 +688,66 @@ pub async fn relaunch(
     if_open: bool,
     o: &SpawnOverrides,
 ) -> Result<Option<TrustTask>> {
+    relaunch_inner(ctx, r, replace, if_open, o, false).await
+}
+
+/// A manual relaunch (the RPC): [`relaunch`], but refused with the battery no-spawn reason
+/// while it holds, as the queue does, unless `force`. Only a relaunch that would start a launch
+/// is refused.
+pub async fn relaunch_manual(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    replace: bool,
+    if_open: bool,
+    o: &SpawnOverrides,
+    force: bool,
+) -> Result<Option<TrustTask>> {
+    if !force {
+        let run = find(ctx, r).await?;
+        let will_launch = match run.state {
+            RunState::Queued | RunState::Failed => true,
+            RunState::Running | RunState::Blocked | RunState::Review => replace,
+            _ => false,
+        };
+        if will_launch && let Some(why) = crate::queue::no_spawn_reason_now(&*ctx.store).await? {
+            return Err(err(format!(
+                "{} not relaunched, spawns are paused: {why} (pass --force to launch anyway)",
+                run.ticket
+            )));
+        }
+    }
+    relaunch(ctx, r, replace, if_open, o).await
+}
+
+/// [`relaunch`] under the run's lock for the whole retire-and-launch. Relaunches that raced for
+/// the lock do not stack: one that waited while another relaunch started a launch of the run
+/// is satisfied by it and does nothing. `defer` is `relaunch_or_fail`'s transient handling.
+async fn relaunch_inner(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    replace: bool,
+    if_open: bool,
+    o: &SpawnOverrides,
+    defer: bool,
+) -> Result<Option<TrustTask>> {
+    let run = find(ctx, r).await?;
+    let seen = ctx.store.latest_launch(run.id).await?.map(|l| l.id);
+    let lock = ctx.run_locks.lock_for(run.id);
+    let _guard = lock.lock().await;
+    let now_latest = ctx.store.latest_launch(run.id).await?.map(|l| l.id);
+    if seen != now_latest {
+        // another relaunch started a launch while this one waited: it satisfies a plain
+        // relaunch, but never swallows overrides (model, runtime, persona, effort, exec): those
+        // are applied by relaunching under the lock again
+        let plain = o.runtime.is_none()
+            && o.persona.is_none()
+            && o.model.is_none()
+            && o.effort.is_none()
+            && o.exec.is_none();
+        if plain {
+            return Ok(None);
+        }
+    }
     let run = find(ctx, r).await?;
     if run.state == RunState::Closed {
         if if_open {
@@ -652,6 +810,23 @@ pub async fn relaunch(
         }
         None => (None, None),
     };
+    // a runtime switch without a model starts the new runtime on its own default
+    let model = match (&o.model, &o.runtime) {
+        (None, Some(rt)) if run.runtime.as_deref() != Some(rt.as_str()) => {
+            let persona = o.persona.as_deref().or(run.persona.as_deref());
+            let persona = persona.unwrap_or(&cfg.defaults.persona);
+            match crate::opencode::driver::default_model_for(&cfg, persona, rt) {
+                Some(m) => Some(m),
+                None if rt == "opencode" => {
+                    return Err(err(
+                        "opencode needs a model: pass --model or set opencode.default_model",
+                    ));
+                }
+                None => None,
+            }
+        }
+        _ => o.model.clone(),
+    };
     if exec.is_some()
         || o.runtime.is_some()
         || o.persona.is_some()
@@ -666,7 +841,7 @@ pub async fn relaunch(
                     exec_host: exec_host.clone(),
                     runtime: o.runtime.clone(),
                     persona: o.persona.clone(),
-                    model: o.model.clone(),
+                    model,
                     effort: o.effort.clone(),
                     ..Default::default()
                 },
@@ -681,7 +856,7 @@ pub async fn relaunch(
     // A manual relaunch retires a stale failure kind (`relaunch_cap`, `process_exited`).
     ctx.store.set_fail_kind(run.id, None).await?;
     ctx.store.set_limited_until(run.id, None).await?;
-    spawn::launch(ctx, run.id, cause).await
+    spawn::launch_locked(ctx, run.id, cause, defer).await
 }
 
 /// Close a run: the worker's `done` (closing) or any open state goes to closed through
@@ -729,6 +904,7 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
     let verdict = resolve_verdict(verdict, &run);
     book_all(ctx, &run, verdict, final_state, note).await?;
     ctx.store.set_run_verdict(run.id, Some(verdict)).await?;
+    ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
     cancel_review(ctx, &run).await?;
     redact_logs(Path::new(&run.run_dir));
     if let Some((session, l)) = target(ctx, &run).await?
@@ -736,6 +912,10 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
         && let Err(e) = ctx.term.close_window(&session, w).await
     {
         tracing::warn!(error = %e, ticket = %run.ticket, "closing the tab failed");
+    }
+    // only after the tab is gone: the live opencode keeps its db and shim until then
+    if run.runtime.as_deref() == Some("opencode") {
+        crate::opencode::driver::remove_private_dirs(Path::new(&run.run_dir));
     }
     let now = ctx.store.get_run(run.id).await?;
     if now.state == RunState::Closing {
@@ -750,6 +930,9 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
     }
     let closed_run = ctx.store.get_run(run.id).await?;
     enqueue_close_state(ctx, &closed_run, verdict).await;
+    if let Err(e) = crate::reviewq::close_unseen(&ctx.hub, &closed_run).await {
+        tracing::warn!(error = %e, ticket = %run.ticket, "closing unseen items failed");
+    }
     if let Err(e) = crate::reviewq::auto_fyi(&ctx.hub, &ctx.store.get_run(run.id).await?).await {
         tracing::warn!(error = %e, ticket = %run.ticket, "auto fyi failed");
     }

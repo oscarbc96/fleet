@@ -10,6 +10,7 @@ github-attestations = true
 checksum = "sha256"
 unix-archive = ".tar.gz"
 allow-dirty = ["ci"]
+include = ["plugins/fleet-opencode/index.ts"]
 
 [dist.github-custom-runners]
 global = "ubuntu-latest"

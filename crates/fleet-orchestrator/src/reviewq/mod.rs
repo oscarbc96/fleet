@@ -22,15 +22,109 @@ use crate::store::{
 };
 use crate::{Error, Result};
 
-/// Reasons `raise_needs_owner` files a decision item for.
+/// Every reason a review decision item carries. One wire spelling (snake_case) for the item
+/// reason, the NEEDS_OWNER slot key, the `review_added` payload and ntfy pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    ReadyToMerge,
+    RelaunchCap,
+    FailoverEnd,
+    WorkerFailed,
+    TrackerWriteFailed,
+    OpLocked,
+    DiskLow,
+    NoManager,
+    Stalled,
+    NudgeCap,
+    HolderStalled,
+    FailoverRelaunch,
+    ManagerCrashLoop,
+    OpencodePlugin,
+}
+
+impl Reason {
+    /// The wire spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadyToMerge => "ready_to_merge",
+            Self::RelaunchCap => "relaunch_cap",
+            Self::FailoverEnd => "failover_end",
+            Self::WorkerFailed => "worker_failed",
+            Self::TrackerWriteFailed => "tracker_write_failed",
+            Self::OpLocked => "op_locked",
+            Self::DiskLow => "disk_low",
+            Self::NoManager => "no_manager",
+            Self::Stalled => "stalled",
+            Self::NudgeCap => "nudge_cap",
+            Self::HolderStalled => "holder_stalled",
+            Self::FailoverRelaunch => "failover_relaunch",
+            Self::ManagerCrashLoop => "manager_crash_loop",
+            Self::OpencodePlugin => "opencode_plugin",
+        }
+    }
+}
+
+const ALL: &[Reason] = &[
+    Reason::ReadyToMerge,
+    Reason::RelaunchCap,
+    Reason::FailoverEnd,
+    Reason::WorkerFailed,
+    Reason::TrackerWriteFailed,
+    Reason::OpLocked,
+    Reason::DiskLow,
+    Reason::NoManager,
+    Reason::Stalled,
+    Reason::NudgeCap,
+    Reason::HolderStalled,
+    Reason::FailoverRelaunch,
+    Reason::ManagerCrashLoop,
+    Reason::OpencodePlugin,
+];
+
+impl Reason {
+    /// Parse either spelling: the snake_case wire form or the kebab-case one that v0.3.x
+    /// stores and bash-imported items carry.
+    pub fn parse(s: &str) -> Option<Reason> {
+        let snake = s.replace('-', "_");
+        ALL.iter().copied().find(|r| r.as_str() == snake)
+    }
+}
+
+/// The canonical spelling of a known reason; anything else comes back unchanged.
+pub fn normalize(reason: &str) -> &str {
+    match Reason::parse(reason) {
+        Some(r) => r.as_str(),
+        None => reason,
+    }
+}
+
+/// Is `reason` (either spelling) one `raise_needs_owner` files a decision item for?
+pub fn is_decision(reason: &str) -> bool {
+    DECISION_REASONS.iter().any(|d| *d == normalize(reason))
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Reasons filed as decision items whose NEEDS_OWNER (when one is raised) and `review_added`
+/// pair into a single ntfy push. `OpencodePlugin` is a plain item with no NEEDS_OWNER.
 pub const DECISION_REASONS: &[&str] = &[
-    "ready-to-merge",
-    "relaunch_cap",
-    "failover_end",
-    "tracker-write-failed",
-    "op_locked",
-    "disk_low",
-    "no_manager",
+    Reason::ReadyToMerge.as_str(),
+    Reason::RelaunchCap.as_str(),
+    Reason::FailoverEnd.as_str(),
+    Reason::WorkerFailed.as_str(),
+    Reason::TrackerWriteFailed.as_str(),
+    Reason::OpLocked.as_str(),
+    Reason::DiskLow.as_str(),
+    Reason::NoManager.as_str(),
+    Reason::Stalled.as_str(),
+    Reason::NudgeCap.as_str(),
+    Reason::HolderStalled.as_str(),
+    Reason::FailoverRelaunch.as_str(),
+    Reason::ManagerCrashLoop.as_str(),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,10 +444,9 @@ pub async fn daemon_item(
             ..Default::default()
         })
         .await?;
-    if let Some(e) = pending
-        .iter()
-        .find(|i| i.run_id == run_id && i.ticket == ticket && i.reason == reason)
-    {
+    if let Some(e) = pending.iter().find(|i| {
+        i.run_id == run_id && i.ticket == ticket && normalize(&i.reason) == normalize(reason)
+    }) {
         return Ok(e.id);
     }
     let url = match (url, run) {
@@ -367,16 +460,46 @@ pub async fn daemon_item(
         ticket,
         kind: ReviewKind::Decision,
         url,
-        title: reason.to_owned(),
+        title: normalize(reason).to_owned(),
         note: redact(text),
         state: ReviewState::Pending,
-        reason: reason.to_owned(),
+        reason: normalize(reason).to_owned(),
     };
     // the item's own dedupe is on (run, reason); a URL clash must not drop a new decision
     let id = hub.store().add_review_item(item).await?;
     let added = get(store, id).await?;
     announce(hub, &added).await?;
     Ok(id)
+}
+
+/// Close the daemon's pending `unseen-*` items of a run that ended, whatever the verdict.
+pub async fn close_unseen(hub: &Hub, run: &RunRow) -> Result<()> {
+    let store = hub.store().as_ref();
+    let mut any = false;
+    for i in store
+        .list_review_items(ReviewFilter {
+            run_id: Some(run.id),
+            ..Default::default()
+        })
+        .await?
+        .iter()
+        .filter(|i| i.reason.starts_with("unseen-") && i.state == ReviewState::Pending)
+    {
+        store
+            .update_review_item(
+                i.id,
+                ReviewUpdate {
+                    state: Some(ReviewState::Closed),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        any = true;
+    }
+    if any {
+        changed(hub, &run.project).await;
+    }
+    Ok(())
 }
 
 /// On close with verdict pass, fail, abandoned or unverified and no item for the run (or for its
@@ -397,6 +520,10 @@ pub async fn auto_fyi(hub: &Hub, run: &RunRow) -> Result<Option<i64>> {
             ..Default::default()
         })
         .await?;
+    // the daemon's "nobody is watching" items end with the run: they never stand for the
+    // closing item
+    let mut by_run = by_run;
+    by_run.retain(|i| !i.reason.starts_with("unseen-"));
     if !by_run.is_empty() {
         return Ok(None);
     }
@@ -411,7 +538,7 @@ pub async fn auto_fyi(hub: &Hub, run: &RunRow) -> Result<Option<i64>> {
             ..Default::default()
         })
         .await?;
-    if !by_url.is_empty() {
+    if by_url.iter().any(|i| !i.reason.starts_with("unseen-")) {
         return Ok(None);
     }
     let title = match store.get_mirror(&run.project, &run.ticket).await {
@@ -449,4 +576,40 @@ pub fn bash_pending_count(bash_home: &Path) -> Option<usize> {
             .filter(|v| v.get("state").and_then(|s| s.as_str()) == Some("pending"))
             .count(),
     )
+}
+
+#[cfg(test)]
+mod reason_tests {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant fails to compile here until it is added to `ALL`.
+    fn index(r: Reason) -> usize {
+        match r {
+            Reason::ReadyToMerge => 0,
+            Reason::RelaunchCap => 1,
+            Reason::FailoverEnd => 2,
+            Reason::WorkerFailed => 3,
+            Reason::TrackerWriteFailed => 4,
+            Reason::OpLocked => 5,
+            Reason::DiskLow => 6,
+            Reason::NoManager => 7,
+            Reason::Stalled => 8,
+            Reason::NudgeCap => 9,
+            Reason::HolderStalled => 10,
+            Reason::FailoverRelaunch => 11,
+            Reason::ManagerCrashLoop => 12,
+            Reason::OpencodePlugin => 13,
+        }
+    }
+
+    #[test]
+    fn all_covers_every_variant_and_round_trips() {
+        let mut seen: Vec<usize> = ALL.iter().map(|r| index(*r)).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..14).collect::<Vec<_>>(), "ALL misses a variant");
+        for r in ALL {
+            assert_eq!(Reason::parse(r.as_str()), Some(*r));
+            assert_eq!(Reason::parse(&r.as_str().replace('_', "-")), Some(*r));
+        }
+    }
 }

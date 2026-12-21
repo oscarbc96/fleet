@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stand-in for `opencode run --standalone -m fleet/none x`: migrates an empty data dir by copying
+# the template db named in $FAKE_OC_TEMPLATE to $XDG_DATA_HOME/opencode/opencode.db. Calls go to
+# $FLEET_TEST_HOST_LOG with the isolation vars the caller set.
+echo "opencode $* XDG_DATA_HOME=$XDG_DATA_HOME DISABLE_AUTOUPDATE=$OPENCODE_DISABLE_AUTOUPDATE" >> "${FLEET_TEST_HOST_LOG:-/dev/null}"
+mkdir -p "$XDG_DATA_HOME/opencode"
+cp "$FAKE_OC_TEMPLATE" "$XDG_DATA_HOME/opencode/opencode.db"
+exit 1

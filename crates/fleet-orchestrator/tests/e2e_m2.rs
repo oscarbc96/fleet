@@ -1,5 +1,5 @@
 //! M2 acceptance: remote execution, liveness, failover, host outage and the janitor through the
-//! real `fleetd` and `fleet-next` binaries. The fake rex stands in for Rex and the host `vm`
+//! real `fleetd` and `fleet` binaries. The fake rex stands in for Rex and the host `vm`
 //! (`vm.example.com`); the host tools are the checked-in host fakes. Nothing outside the one temp
 //! directory is read or written.
 
@@ -115,7 +115,7 @@ impl Rig {
             format!(
                 "[capacity]\nreserve_gb = 0.1\nper_worker_gb = 0.1\nlight_worker_gb = 0.1\n\
                  max_load_ratio = 1000.0\nmin_disk_gb = 0.01\nlight_min_free_gb = 0.1\n\n\
-                 [janitor]\nfree_gb_min = 0.01\n\n[timers]\ntick = \"200ms\"\n\n[liveness]\nstale_after = \"2s\"\n\n\
+                 [janitor]\nfree_gb_min = 0.01\n\n[timers]\ntick = \"200ms\"\n\n[liveness]\nstale_after = \"2s\"\nnudge_ignore = \"100ms\"\n\n\
                  [failover_chain]\ncoder = [\"claude:sonnet\", \"claude:opus\"]\n\n\
                  [[hosts]]\nname = \"vm\"\nrex = \"{REX_HOST}\"\nroot = \"{}\"\ntmp = \"{}\"\n",
                 t.join("hostroot").display(),
@@ -158,7 +158,7 @@ impl Rig {
     }
 
     fn cli(&self, cwd: &Path, extra: &[(String, String)], args: &[&str]) -> std::process::Output {
-        let mut c = Std::new(env!("CARGO_BIN_EXE_fleet-next"));
+        let mut c = Std::new(env!("CARGO_BIN_EXE_fleet"));
         c.env_clear().args(args).current_dir(cwd);
         for (k, v) in self.env.env_vars().into_iter().chain(self.extra_env()) {
             c.env(k, v);
@@ -167,14 +167,14 @@ impl Rig {
             c.env(k, v);
         }
         c.stdin(Stdio::null());
-        c.output().expect("run fleet-next")
+        c.output().expect("run fleet")
     }
 
     fn ok(&self, args: &[&str]) -> String {
         let o = self.cli(&self.side, &[], args);
         assert!(
             o.status.success(),
-            "fleet-next {args:?} failed: {}{}",
+            "fleet {args:?} failed: {}{}",
             String::from_utf8_lossy(&o.stdout),
             String::from_utf8_lossy(&o.stderr)
         );
@@ -294,9 +294,9 @@ fn listing(dir: &Path) -> BTreeSet<(String, u64, u128)> {
     out
 }
 
-/// Pipes `stdin` into `fleet-next args` run as the worker `env`; returns the exit code.
+/// Pipes `stdin` into `fleet args` run as the worker `env`; returns the exit code.
 fn as_worker(rig: &Rig, env: &[(String, String)], args: &[&str], stdin: &str) -> (i32, String) {
-    let mut c = Std::new(env!("CARGO_BIN_EXE_fleet-next"));
+    let mut c = Std::new(env!("CARGO_BIN_EXE_fleet"));
     c.env_clear()
         .args(args)
         .current_dir(&rig.side)

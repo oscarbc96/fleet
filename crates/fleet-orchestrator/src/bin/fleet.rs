@@ -20,7 +20,7 @@ use fleet_orchestrator::worker::{self, Sent, WorkerEnv};
 
 #[derive(Parser)]
 #[command(
-    name = "fleet-next",
+    name = "fleet",
     version,
     about = "Fleet CLI",
     arg_required_else_help = true
@@ -43,12 +43,25 @@ enum Cmd {
         json: bool,
     },
     /// Inspect configuration.
+    #[command(args_conflicts_with_subcommands = true)]
     Config {
         #[command(subcommand)]
-        cmd: ConfigCmd,
+        cmd: Option<ConfigCmd>,
+        /// Print the personal layer file of this project.
+        #[arg(long)]
+        path: bool,
+        /// Print the name of this project.
+        #[arg(long)]
+        project: bool,
     },
     /// Print a shell completion script.
     Completions { shell: Sh },
+    /// Print the opencode seed db (migrated, with the owner's credentials); built when missing.
+    Seed {
+        /// Rebuild the credential tables from the owner's opencode db.
+        #[arg(long)]
+        rebuild: bool,
+    },
     /// Print the state of a run.
     State { ticket: String },
     /// Print the run directory of a run.
@@ -97,6 +110,9 @@ enum Cmd {
         /// Shorthand for `--exec light`.
         #[arg(long, conflicts_with = "exec")]
         light: bool,
+        /// Launch even while the battery no-spawn state holds.
+        #[arg(long)]
+        force: bool,
     },
     /// Close a run: book its launches, redact its logs, close the tab.
     Close {
@@ -169,6 +185,12 @@ enum Cmd {
         /// Shorthand for `--exec light`.
         #[arg(long, conflicts_with = "exec")]
         light: bool,
+        /// Shorthand for `--exec local`.
+        #[arg(long, conflicts_with_all = ["exec", "light"])]
+        heavy: bool,
+        /// opencode prompt rounds (opencode runs only).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        rounds: Option<u32>,
         /// Goal condition (the text after `/goal `); the standard sentences stay.
         #[arg(long)]
         goal: Option<String>,
@@ -205,6 +227,53 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// One view of runs, queue, capacity, owner queue and managers.
+    Top {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// How quiet each open run is.
+    Health {
+        #[arg(long)]
+        json: bool,
+    },
+    /// How launches ended, by runtime, persona and model.
+    Stats {
+        /// Every project, not just the current one.
+        #[arg(long)]
+        all_projects: bool,
+        /// Only outcomes closed on or after this date (YYYY-MM-DD).
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open the manager tab of a project (or of every project that needs one).
+    Manage {
+        /// Project directory (default: the current one).
+        dir: Option<PathBuf>,
+        /// Rex session to open the tab in (default: the project's `rex_session`).
+        session: Option<String>,
+        /// Every project with open or queued runs and no attached manager.
+        #[arg(long, conflicts_with_all = ["dir", "session"])]
+        all: bool,
+    },
+    /// Run one queue pass now and print what started and what still waits.
+    Drain {
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Archive closed runs older than N days and trim the drain logs.
+    Prune {
+        /// Default: `[prune] days`.
+        #[arg(long)]
+        days: Option<u32>,
+        /// Print what would be archived; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Auto start: take ready tickets now.
     AutoStart {
         #[command(subcommand)]
@@ -231,6 +300,13 @@ enum Cmd {
     },
     /// Take over the current project from the bash fleet watcher.
     Adopt,
+    /// Import the bash fleet's runs, outcomes, review queue and config (idempotent; the bash
+    /// home is only read).
+    Import {
+        /// Print what would be imported; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Pick this project's tracker backend from the `[orgs]` rules and write it to the personal
     /// layer (never the repository), then adopt the project.
     Init {
@@ -243,8 +319,13 @@ enum Cmd {
         /// Print the choice; write and adopt nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Keys to write to the personal layer: backend team project_key repo base_url
+        /// email_ref token_ref dir prefix max_workers runtime persona model auto_start
+        /// auto_start_max auto_start_every secrets_allow.
+        #[arg(value_name = "KEY=VALUE")]
+        kvs: Vec<String>,
     },
-    /// Worker: set the run state (working, blocked, review, done).
+    /// Worker: set the run state (working, blocked, review, done, failed).
     Set {
         #[arg(value_parser = parse_state)]
         state: WorkerState,
@@ -491,7 +572,8 @@ fn parse_state(s: &str) -> Result<WorkerState, String> {
         "blocked" => Ok(WorkerState::Blocked),
         "review" => Ok(WorkerState::Review),
         "done" => Ok(WorkerState::Done),
-        _ => Err("state must be one of: working blocked review done".into()),
+        "failed" => Ok(WorkerState::Failed),
+        _ => Err("state must be one of: working blocked review done failed".into()),
     }
 }
 
@@ -533,11 +615,46 @@ enum Hook {
         #[arg(long)]
         run: PathBuf,
     },
+    /// opencode plugin events (one JSON on stdin). Always exits 0.
+    Opencode {
+        #[arg(long)]
+        run: PathBuf,
+    },
+}
+
+/// The paths from the env; a relative override that cannot be resolved ends the command.
+fn paths_from_env() -> Paths {
+    Paths::from_env().unwrap_or_else(|e| {
+        eprintln!("{}: {e}", fleet_orchestrator::BIN_NAME);
+        std::process::exit(2)
+    })
 }
 
 fn main() -> anyhow::Result<()> {
+    // The `op` guard shim: reached as argv0 `op` or through the guardbin script's `op-shim`.
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let argv0 = raw
+        .first()
+        .and_then(|a| std::path::Path::new(a).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let is_shim = argv0 == "op" || raw.get(1).is_some_and(|a| a == "op-shim");
+    if is_shim {
+        let skip = if argv0 == "op" { 1 } else { 2 };
+        let mut argv = vec!["op".to_string()];
+        for a in raw.into_iter().skip(skip) {
+            match a.into_string() {
+                Ok(a) => argv.push(a),
+                Err(_) => {
+                    eprintln!("fleet: op arguments must be UTF-8");
+                    std::process::exit(126);
+                }
+            }
+        }
+        std::process::exit(fleet_orchestrator::guard::shim::main(argv));
+    }
     let cli = Cli::parse();
-    let paths = Paths::from_env();
+    let paths = paths_from_env();
     match cli.command {
         Some(Cmd::Hook {
             hook: Hook::Guard { run },
@@ -590,6 +707,20 @@ fn main() -> anyhow::Result<()> {
                 &input,
             );
             print!("{out}");
+        }
+        Some(Cmd::Hook {
+            hook: Hook::Opencode { run },
+        }) => {
+            let mut input = String::new();
+            let _ = std::io::stdin().read_to_string(&mut input);
+            let env = |k: &str| std::env::var(k).unwrap_or_default();
+            fleet_orchestrator::opencode::events::run_hook(
+                &paths,
+                &run,
+                &env("FLEET_LAUNCH"),
+                &env("FLEET_TICKET"),
+                &input,
+            );
         }
         Some(Cmd::Ls { project, all, json }) => ls(&paths, project, all, json)?,
         Some(Cmd::Review { cmd }) => review(&paths, cmd),
@@ -674,6 +805,7 @@ fn main() -> anyhow::Result<()> {
             effort,
             exec,
             light,
+            force,
         }) => {
             let mut c = connect_long(&paths);
             let _: serde_json::Value = call_or_exit(
@@ -690,6 +822,7 @@ fn main() -> anyhow::Result<()> {
                         effort,
                         exec: if light { Some("light".into()) } else { exec },
                     },
+                    force,
                 },
             );
             println!("relaunched {ticket}");
@@ -708,7 +841,7 @@ fn main() -> anyhow::Result<()> {
                 fail("verdict must be pass, fail, abandoned or unverified");
             };
             let mut c = connect_long(&paths);
-            let _: serde_json::Value = call_or_exit(
+            let v: serde_json::Value = call_or_exit(
                 &mut c,
                 "close",
                 &CloseParams {
@@ -717,10 +850,14 @@ fn main() -> anyhow::Result<()> {
                     note,
                 },
             );
-            println!("closed {ticket}");
+            if v["already_closed"] == true {
+                println!("already closed: outcome not recorded again");
+            } else {
+                println!("closed {ticket}");
+            }
         }
         // Config commands read files only: they never talk to fleetd.
-        Some(Cmd::Config { cmd }) => config_cmd(&paths, cmd)?,
+        Some(Cmd::Config { cmd, path, project }) => config_cmd(&paths, cmd, path, project)?,
         Some(Cmd::Ticket { cmd }) => ticket_cmd(&paths, cmd)?,
         Some(Cmd::Tracker { cmd }) => tracker_cmd(&paths, cmd)?,
         Some(Cmd::Daemon {
@@ -746,12 +883,22 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Some(Cmd::Capacity { json }) => capacity(json)?,
+        Some(Cmd::Top { all, json }) => top(&paths, all, json)?,
+        Some(Cmd::Health { json }) => health(&paths, json)?,
+        Some(Cmd::Stats {
+            all_projects,
+            since,
+            json,
+        }) => stats(&paths, all_projects, since, json)?,
+        Some(Cmd::Manage { dir, session, all }) => manage(&paths, dir, session, all)?,
+        Some(Cmd::Drain { project }) => drain(&paths, project)?,
+        Some(Cmd::Prune { days, dry_run }) => prune(&paths, days, dry_run)?,
         Some(Cmd::Janitor { dry_run, force }) => janitor(dry_run, force)?,
         Some(Cmd::AutoStart {
             cmd: AutoStartCmd::Run { project, dry_run },
         }) => auto_start_run(project, dry_run)?,
         Some(Cmd::Lock { argv }) => {
-            let paths = Paths::from_env();
+            let paths = paths_from_env();
             match fleet_orchestrator::buildlock::run_locked(&paths, &argv, &SystemClock) {
                 Ok(code) => std::process::exit(code),
                 Err(e) => {
@@ -761,7 +908,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Some(Cmd::Vm { cmd }) => {
-            let paths = Paths::from_env();
+            let paths = paths_from_env();
             let code = match cmd {
                 VmCmd::Run { host, dir, argv } => {
                     fleet_orchestrator::vm::run(&paths, host.as_deref(), dir.as_deref(), &argv)
@@ -783,6 +930,40 @@ fn main() -> anyhow::Result<()> {
             };
             std::process::exit(code);
         }
+        Some(Cmd::Import { dry_run }) => {
+            let mut c = connect_long(&paths);
+            let res: fleet_orchestrator::protocol::ImportResult = call_or_exit(
+                &mut c,
+                "import",
+                &fleet_orchestrator::protocol::ImportParams {
+                    dry_run,
+                    bash_home: Some(paths.bash_home.display().to_string()),
+                },
+            );
+            for l in &res.lines {
+                println!("{l}");
+            }
+            if !res.dry_run {
+                if res.config + res.review + res.outcomes + res.runs == 0 {
+                    if res.updated == 0 {
+                        println!("nothing new");
+                    } else {
+                        println!("updated: {} existing review items", res.updated);
+                    }
+                } else {
+                    println!(
+                        "imported: {} config, {} review, {} outcomes, {} runs",
+                        res.config, res.review, res.outcomes, res.runs
+                    );
+                }
+                if res.global_written {
+                    println!(
+                        "global config changed: restart fleetd to apply: {} daemon restart",
+                        fleet_orchestrator::BIN_NAME
+                    );
+                }
+            }
+        }
         Some(Cmd::Adopt) => {
             let cwd = std::env::current_dir()?;
             let project = fleet_orchestrator::project::resolve(&cwd, &[])?;
@@ -795,7 +976,8 @@ fn main() -> anyhow::Result<()> {
             auto: _,
             backend,
             dry_run,
-        }) => init_cmd(&paths, backend, dry_run)?,
+            kvs,
+        }) => init_cmd(&paths, backend, kvs, dry_run)?,
         Some(Cmd::Events {
             project,
             consumer,
@@ -803,7 +985,7 @@ fn main() -> anyhow::Result<()> {
             follow,
             last,
         }) => {
-            let paths = fleet_orchestrator::paths::Paths::from_env();
+            let paths = paths_from_env();
             let opts = fleet_orchestrator::events::FollowOpts {
                 project,
                 consumer,
@@ -815,7 +997,8 @@ fn main() -> anyhow::Result<()> {
                 fleet_orchestrator::events::run_events(&paths, &opts, &mut std::io::stdout())
             {
                 eprintln!("{e}");
-                std::process::exit(1);
+                let mismatch = e.is::<fleet_orchestrator::events::MajorMismatch>();
+                std::process::exit(if mismatch { 2 } else { 1 });
             }
         }
         Some(Cmd::Worktree {
@@ -840,6 +1023,8 @@ fn main() -> anyhow::Result<()> {
             effort,
             exec,
             light,
+            heavy,
+            rounds,
             goal,
             cwd,
             worktree,
@@ -848,6 +1033,20 @@ fn main() -> anyhow::Result<()> {
             force,
         }) => {
             use fleet_orchestrator::protocol::{SpawnParams, WorktreeReq};
+            if rounds.is_some() {
+                let here = std::env::current_dir()?;
+                let project = fleet_orchestrator::project::resolve(&here, &[])?;
+                let (cfg, _) = fleet_orchestrator::config::load(
+                    &paths_from_env(),
+                    Some(&project),
+                    &toml::Table::new(),
+                )?;
+                let rt = runtime.as_deref().unwrap_or(&cfg.defaults.runtime);
+                if rt != "opencode" {
+                    eprintln!("--rounds is for opencode runs");
+                    std::process::exit(2);
+                }
+            }
             // Fail fast when fleetd is down, before resolving anything else.
             let mut client = match connect_upgrading(&paths) {
                 Ok(c) => c,
@@ -864,7 +1063,14 @@ fn main() -> anyhow::Result<()> {
                 persona,
                 model,
                 effort,
-                exec: if light { Some("light".into()) } else { exec },
+                exec: if light {
+                    Some("light".into())
+                } else if heavy {
+                    Some("local".into())
+                } else {
+                    exec
+                },
+                rounds,
                 brief_path: brief.map(abs).transpose()?.map(|p| p.display().to_string()),
                 goal,
                 worktree: worktree.map(|branch| WorktreeReq { branch, base }),
@@ -872,7 +1078,7 @@ fn main() -> anyhow::Result<()> {
                 rex_session: session,
                 force,
             };
-            let paths = fleet_orchestrator::paths::Paths::from_env();
+            let paths = paths_from_env();
             // the caller resolves the Rex session; fleetd never runs `whoami`
             let mut params = params;
             if params.rex_session.is_none() {
@@ -904,19 +1110,24 @@ fn main() -> anyhow::Result<()> {
             verdict,
         }) => {
             let env = worker_env();
-            worker_exit(worker::cmd_set(
-                &Paths::from_env(),
+            let r = worker::cmd_set(
+                &paths_from_env(),
                 &env,
                 state,
                 &note.join(" "),
                 verdict,
                 jiff::Timestamp::now(),
-            ));
+            );
+            if r.is_ok() {
+                // Bash prints this after writing the status file.
+                println!("status={}", worker::worker_word(state));
+            }
+            worker_exit(r);
         }
         Some(Cmd::Ask { question }) => {
             let env = worker_env();
             worker_exit(worker::cmd_ask(
-                &Paths::from_env(),
+                &paths_from_env(),
                 &env,
                 &question.join(" "),
                 jiff::Timestamp::now(),
@@ -934,7 +1145,7 @@ fn main() -> anyhow::Result<()> {
                 Some(f) => Some(std::fs::read(f)?),
             };
             worker_exit(worker::cmd_report(
-                &Paths::from_env(),
+                &paths_from_env(),
                 &env,
                 content.as_deref(),
                 jiff::Timestamp::now(),
@@ -944,8 +1155,9 @@ fn main() -> anyhow::Result<()> {
             cmd: SetupCmd::Rex { remove },
         }) => setup_rex(&paths, remove),
         Some(Cmd::Doctor) => doctor(&paths),
+        Some(Cmd::Seed { rebuild }) => seed(&paths, rebuild)?,
         Some(Cmd::Dash) => {
-            let paths = fleet_orchestrator::paths::Paths::from_env();
+            let paths = paths_from_env();
             let term = fleet_orchestrator::rex::RexCli::new(paths.rex_bin.clone());
             fleet_orchestrator::dash::run(&paths, &term)?;
         }
@@ -982,37 +1194,31 @@ fn setup_rex(paths: &Paths, remove: bool) {
 }
 
 /// Exit 1 when any check fails.
+fn seed(paths: &Paths, rebuild: bool) -> anyhow::Result<()> {
+    let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
+    let paths = paths.clone().with_oc_kit(&cfg.opencode.kit_dir);
+    let db = fleet_orchestrator::opencode::seed_db_path(&paths);
+    if !rebuild && db.is_file() {
+        println!("{}", db.display());
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let made = rt.block_on(fleet_orchestrator::opencode::rebuild_seed(
+        &paths,
+        &paths.opencode_bin,
+    ))?;
+    println!("{}", made.display());
+    Ok(())
+}
+
 fn doctor(paths: &Paths) {
-    use fleet_orchestrator::palette::rex::{self, RexStatus};
-    let mut bad = false;
-    let hello = Client::connect_raw(paths).ok().and_then(|mut c| {
-        c.call::<_, HelloResult>("status", &serde_json::json!({}))
-            .ok()
-    });
-    match hello {
-        Some(h) => println!("ok fleetd {}", h.daemon_version),
-        None => {
-            println!("FAIL fleetd not running");
-            bad = true;
-        }
+    let list = fleet_orchestrator::doctor::run_checks(paths, &|k| std::env::var(k).ok());
+    for c in &list {
+        println!("{c}");
     }
-    let current = rex::render_current(&paths.fleet_bin, env!("CARGO_PKG_VERSION"));
-    match rex::status(&paths.rex_config_dir, &current) {
-        RexStatus::Current => println!("ok rex-actions current"),
-        s => {
-            let what = if s == RexStatus::Missing {
-                "missing"
-            } else {
-                "outdated"
-            };
-            println!(
-                "FAIL rex-actions {what}: run '{}' setup rex",
-                paths.fleet_bin.to_string_lossy().replace('\'', "'\\''")
-            );
-            bad = true;
-        }
-    }
-    if bad {
+    if fleet_orchestrator::doctor::any_miss(&list) {
         std::process::exit(1);
     }
 }
@@ -1094,6 +1300,7 @@ fn adopt_project(paths: &Paths, project: &Project) -> anyhow::Result<Option<Adop
         "adopt",
         &AdoptParams {
             project_root: project.root.to_string_lossy().into_owned(),
+            bash_home: Some(paths.bash_home.display().to_string()),
         },
     )?;
     Ok(Some(report))
@@ -1106,7 +1313,86 @@ fn print_adopted(report: &AdoptReport) {
     }
 }
 
-fn init_cmd(paths: &Paths, backend: Option<String>, dry_run: bool) -> anyhow::Result<()> {
+fn personal_layer(paths: &Paths, project: &str) -> PathBuf {
+    paths
+        .config_dir
+        .join("projects")
+        .join(format!("{project}.toml"))
+}
+
+/// `init k=v ...`: fold the keys into the personal layer and print its path and content.
+fn init_keys_cmd(
+    paths: &Paths,
+    backend: Option<String>,
+    kvs: Vec<String>,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    use fleet_orchestrator::init;
+    let mut pairs = Vec::new();
+    if let Some(b) = backend {
+        pairs.push(("backend".to_string(), b));
+    }
+    for kv in &kvs {
+        let Some((k, v)) = kv.split_once('=') else {
+            eprintln!("init arguments are key=value, got {kv:?}");
+            std::process::exit(2);
+        };
+        pairs.push((k.to_string(), v.to_string()));
+    }
+    // validate before anything is read or written
+    if let Err(e) = init::keys_to_table(&pairs) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+    let cwd = std::env::current_dir()?;
+    let project = project::resolve(&cwd, &[])?;
+    let in_repo = project.root.join(".fleet.toml");
+    if in_repo.exists() {
+        fail(&format!(
+            "{} exists, so the personal layer would be ignored: not written",
+            in_repo.display()
+        ));
+    }
+    let file = personal_layer(paths, &project.name);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(anyhow::anyhow!("{}: {e}", file.display())),
+    };
+    let mut doc = init::parse_doc(&text).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+    if let Some(old) = init::personal_backend(&doc)
+        && let Some((_, new)) = pairs.iter().rev().find(|(k, _)| k == "backend")
+        && *new != old
+    {
+        fail(&format!(
+            "fleet: personal tracker already set to {old}; edit {} or run init without keys",
+            file.display()
+        ));
+    }
+    let (oc_model, default_rt) = config::load(paths, Some(&project), &toml::Table::new())
+        .map(|(c, _)| (c.opencode.default_model, c.defaults.runtime))
+        .unwrap_or_default();
+    if let Err(e) = init::apply_keys(&mut doc, &pairs, &oc_model, &default_rt) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+    if !dry_run {
+        init::write_doc(&file, &doc)?;
+    }
+    println!("{}", file.display());
+    print!("{doc}");
+    Ok(())
+}
+
+fn init_cmd(
+    paths: &Paths,
+    backend: Option<String>,
+    kvs: Vec<String>,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    if !kvs.is_empty() {
+        return init_keys_cmd(paths, backend, kvs, dry_run);
+    }
     use fleet_orchestrator::config::TrackerBackend;
     use fleet_orchestrator::init;
     let cwd = std::env::current_dir()?;
@@ -1216,8 +1502,16 @@ fn connect_raw_or_exit(paths: &Paths) -> Client {
 }
 
 fn capacity(json: bool) -> anyhow::Result<()> {
+    println!("{}", capacity_render(json, false)?);
+    Ok(())
+}
+
+/// What `capacity` prints: the JSON object (with `hosts`, null when fleetd is down) or the text.
+///
+/// `lenient` treats a broken socket like a stopped fleetd (read the file) instead of exiting.
+fn capacity_render(json: bool, lenient: bool) -> anyhow::Result<String> {
     use fleet_orchestrator::probe::MacSampler;
-    let paths = fleet_orchestrator::paths::Paths::from_env();
+    let paths = paths_from_env();
     let (cfg, _) = fleet_orchestrator::config::load(&paths, None, &toml::Table::new())?;
     let disk = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     // Only fleetd opens the database while it runs: ask it first, read the file only when it is down.
@@ -1230,6 +1524,7 @@ fn capacity(json: bool) -> anyhow::Result<()> {
             (reply.capacity.live, reply.capacity.light_live)
         }
         Err(ConnectError::Down) => capacity_live_offline(&paths)?,
+        Err(ConnectError::Other(_)) if lenient => capacity_live_offline(&paths)?,
         Err(e @ (ConnectError::VersionMismatch { .. } | ConnectError::Other(_))) => {
             fail(&e.to_string())
         }
@@ -1246,17 +1541,130 @@ fn capacity(json: bool) -> anyhow::Result<()> {
         // `hosts` is null when fleetd is down: a consumer can tell that from no hosts
         let mut v: serde_json::Value = serde_json::from_str(&out)?;
         v["hosts"] = serde_json::to_value(&hosts)?;
-        println!("{v}");
-        return Ok(());
+        return Ok(v.to_string());
     }
-    println!("{out}");
+    let mut text = out;
     match &hosts {
         Some(hs) => {
             for h in hs {
-                println!("{}", fleet_orchestrator::capacity::render_host(h));
+                text.push('\n');
+                text.push_str(&fleet_orchestrator::capacity::render_host(h));
             }
         }
-        None => println!("hosts: fleetd not running"),
+        None => text.push_str("\nhosts: fleetd not running"),
+    }
+    Ok(text)
+}
+
+fn now_s() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+fn open_ro(paths: &Paths) -> Option<(tokio::runtime::Runtime, TursoStore)> {
+    if !paths.db_path.exists() {
+        return None;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| fail(&e.to_string()));
+    match rt.block_on(TursoStore::open_read_only(&paths.db_path)) {
+        Ok(s) => Some((rt, s)),
+        Err(_) => fail("fleetd is starting, retry"),
+    }
+}
+
+fn top(paths: &Paths, all: bool, json: bool) -> anyhow::Result<()> {
+    use fleet_orchestrator::protocol::{TopParams, TopReply};
+    let reply: TopReply = match connect_upgrading(paths) {
+        Ok(mut c) => call_or_exit(&mut c, "top", &TopParams { all }),
+        Err(ConnectError::Down | ConnectError::Other(_)) => {
+            eprintln!("{DOWN_NOTICE}");
+            match open_ro(paths) {
+                Some((rt, s)) => rt
+                    .block_on(fleet_orchestrator::top::build(&s, &|_| false, now_s(), all))
+                    .unwrap_or_else(|_| fail("fleetd is starting, retry")),
+                None => TopReply::default(),
+            }
+        }
+        Err(e @ ConnectError::VersionMismatch { .. }) => fail(&e.to_string()),
+    };
+    let now = now_s();
+    if json {
+        let cap: serde_json::Value = serde_json::from_str(&capacity_render(true, true)?)?;
+        println!("{}", fleet_orchestrator::top::to_json(&reply, cap, now));
+    } else {
+        let text = capacity_render(false, true)?;
+        let line = text.lines().next().unwrap_or("");
+        print!("{}", fleet_orchestrator::top::render(&reply, line, now));
+    }
+    Ok(())
+}
+
+fn health(paths: &Paths, json: bool) -> anyhow::Result<()> {
+    let mut c = match connect_upgrading(paths) {
+        Ok(c) => c,
+        Err(ConnectError::Down) => fail(NOT_RUNNING),
+        Err(e) => fail(&e.to_string()),
+    };
+    let reply: fleet_orchestrator::protocol::HealthReply =
+        call_or_exit(&mut c, "health", &serde_json::json!({}));
+    if json {
+        println!("{}", serde_json::to_string(&reply)?);
+    } else {
+        print!("{}", fleet_orchestrator::health::render(&reply));
+    }
+    Ok(())
+}
+
+fn stats(
+    paths: &Paths,
+    all_projects: bool,
+    since: Option<String>,
+    json: bool,
+) -> anyhow::Result<()> {
+    use fleet_orchestrator::stats::{StatsGroup, compute, render};
+    let project = if all_projects {
+        None
+    } else {
+        let cwd = std::env::current_dir()?;
+        match project::resolve(&cwd, &[]) {
+            Ok(p) => Some(p.name),
+            Err(_) => fail("not in a project; use --all-projects"),
+        }
+    };
+    let since = since.map(|d| {
+        d.parse::<jiff::civil::Date>()
+            .ok()
+            .and_then(|d| {
+                d.at(0, 0, 0, 0)
+                    .to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .ok()
+            })
+            .map(|z| z.timestamp().as_second())
+            .unwrap_or_else(|| fail("--since takes a date like 2026-01-31"))
+    });
+    let params = fleet_orchestrator::protocol::StatsParams { project, since };
+    let groups: Vec<StatsGroup> = match connect_upgrading(paths) {
+        Ok(mut c) => call_or_exit(&mut c, "stats", &params),
+        Err(ConnectError::Down | ConnectError::Other(_)) => {
+            eprintln!("{DOWN_NOTICE}");
+            match open_ro(paths) {
+                Some((rt, s)) => {
+                    let outs = rt
+                        .block_on(s.list_outcomes_since(params.project.as_deref(), params.since))
+                        .unwrap_or_else(|_| fail("fleetd is starting, retry"));
+                    compute(&outs)
+                }
+                None => Vec::new(),
+            }
+        }
+        Err(e @ ConnectError::VersionMismatch { .. }) => fail(&e.to_string()),
+    };
+    if json {
+        println!("{}", serde_json::to_string(&groups)?);
+    } else {
+        print!("{}", render(&groups));
     }
     Ok(())
 }
@@ -1276,7 +1684,7 @@ enum AutoStartCmd {
 fn auto_start_run(project: Option<String>, dry_run: bool) -> anyhow::Result<()> {
     use fleet_orchestrator::autostart::AutoReport;
     use fleet_orchestrator::protocol::AutoStartRunParams;
-    let paths = Paths::from_env();
+    let paths = paths_from_env();
     let mut c = match connect_upgrading(&paths) {
         Ok(c) => c,
         Err(ConnectError::Down) => fail(NOT_RUNNING),
@@ -1305,9 +1713,78 @@ fn auto_start_run(project: Option<String>, dry_run: bool) -> anyhow::Result<()> 
     Ok(())
 }
 
+fn manage(
+    paths: &Paths,
+    dir: Option<PathBuf>,
+    session: Option<String>,
+    all: bool,
+) -> anyhow::Result<()> {
+    use fleet_orchestrator::protocol::{LinesReply, ManageParams};
+    let project_root = if all {
+        None
+    } else {
+        let dir = match dir {
+            Some(d) => d,
+            None => std::env::current_dir()?,
+        };
+        Some(std::path::absolute(dir)?.display().to_string())
+    };
+    let mut c = connect_or_exit(paths);
+    // the daemon asks Rex for a window: it answers when that is done
+    c.clear_read_timeout();
+    let reply: LinesReply = call_or_exit(
+        &mut c,
+        "manage",
+        &ManageParams {
+            project_root,
+            session,
+            all,
+        },
+    );
+    for l in reply.lines {
+        println!("{l}");
+    }
+    Ok(())
+}
+
+fn drain(paths: &Paths, project: Option<String>) -> anyhow::Result<()> {
+    use fleet_orchestrator::protocol::{DrainParams, DrainReply};
+    let mut c = connect_or_exit(paths);
+    // a pass starts runs: fleetd answers when it is done
+    c.clear_read_timeout();
+    let r: DrainReply = call_or_exit(&mut c, "drain", &DrainParams { project });
+    for t in &r.started {
+        println!("started {t}");
+    }
+    for t in &r.failed {
+        println!("failed {t}");
+    }
+    for t in &r.queued {
+        println!("queued {t}");
+    }
+    if r.started.is_empty() && r.failed.is_empty() && r.queued.is_empty() {
+        println!("nothing queued");
+    }
+    Ok(())
+}
+
+fn prune(paths: &Paths, days: Option<u32>, dry_run: bool) -> anyhow::Result<()> {
+    use fleet_orchestrator::protocol::{LinesReply, PruneParams};
+    let mut c = connect_or_exit(paths);
+    c.clear_read_timeout();
+    let r: LinesReply = call_or_exit(&mut c, "prune", &PruneParams { days, dry_run });
+    for l in &r.lines {
+        println!("{l}");
+    }
+    if r.lines.is_empty() {
+        println!("nothing to archive");
+    }
+    Ok(())
+}
+
 fn janitor(dry_run: bool, force: bool) -> anyhow::Result<()> {
     use fleet_orchestrator::protocol::{JanitorParams, JanitorReply};
-    let paths = Paths::from_env();
+    let paths = paths_from_env();
     let reply: JanitorReply = match connect_upgrading(&paths) {
         Ok(mut c) => {
             // A run walks and deletes gigabytes; fleetd answers when it is done.
@@ -1475,8 +1952,32 @@ fn resolve_project(arg: Option<String>) -> anyhow::Result<Option<Project>> {
     }
 }
 
-fn config_cmd(paths: &Paths, cmd: ConfigCmd) -> anyhow::Result<()> {
+fn config_cmd(
+    paths: &Paths,
+    cmd: Option<ConfigCmd>,
+    path: bool,
+    project: bool,
+) -> anyhow::Result<()> {
     let flags = toml::Table::new();
+    let Some(cmd) = cmd else {
+        if !path && !project {
+            eprintln!("usage: config <show|check|path> or config --path or config --project");
+            std::process::exit(2);
+        }
+        let Some(p) = resolve_project(None)? else {
+            fail("not inside a project");
+        };
+        if project {
+            println!("{}", p.name);
+        }
+        if path {
+            if p.root.join(".fleet.toml").exists() {
+                eprintln!("note: .fleet.toml exists, so the personal layer is ignored");
+            }
+            println!("{}", personal_layer(paths, &p.name).display());
+        }
+        return Ok(());
+    };
     match cmd {
         ConfigCmd::Show { project } => {
             let proj = resolve_project(project)?;
@@ -1587,7 +2088,7 @@ fn ticket_cmd(paths: &Paths, cmd: TicketCmd) -> anyhow::Result<()> {
         }
         TicketCmd::Ready => "ticket.ready",
     };
-    // a tracker write may take seconds; fleetd bounds each call at 30 s
+    // a tracker write may take seconds; the client bounds each call at 60 s (connect_long)
     let mut client = connect_long(paths);
     let here = std::env::current_dir()?;
     let project = project::resolve(&here, &[])?;
@@ -1972,6 +2473,7 @@ fn palette(
                     replace: false,
                     if_open: false,
                     overrides: SpawnOverrides::default(),
+                    force: false,
                 },
             );
             println!("relaunched {target}");

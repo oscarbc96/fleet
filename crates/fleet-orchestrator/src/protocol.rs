@@ -7,7 +7,7 @@ use crate::state::{RunState, WorkerState};
 use crate::store::{Uuid, Verdict};
 
 /// (major, minor). A major mismatch is refused by `hello`.
-pub const PROTOCOL_VERSION: (u32, u32) = (1, 2);
+pub const PROTOCOL_VERSION: (u32, u32) = (1, 3);
 
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
@@ -139,6 +139,9 @@ pub struct SpawnParams {
     pub rex_session: Option<String>,
     #[serde(default)]
     pub force: bool,
+    /// opencode prompt rounds (opencode runs only).
+    #[serde(default)]
+    pub rounds: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -201,6 +204,16 @@ pub struct HookStatusParams {
     pub entry: Uuid,
 }
 
+/// `opencode.event`: an opencode plugin event that fleetd applies (plugin seen, token usage,
+/// inbox delivered). `action` is never `Beat`, `Status` or `Ignore`: those are handled in the hook.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpencodeEventParams {
+    pub run_dir: String,
+    pub launch_id: String,
+    pub action: crate::opencode::events::OcAction,
+    pub entry: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SayParams {
     pub run: RunRef,
@@ -229,6 +242,9 @@ pub struct RelaunchParams {
     pub if_open: bool,
     #[serde(default)]
     pub overrides: SpawnOverrides,
+    /// Launch even while the battery no-spawn state holds.
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,9 +271,38 @@ pub struct LockParams {
     pub cmd: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImportParams {
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The CLI's resolved bash home (its `FLEET_BASH_HOME`); the daemon's own is the fallback.
+    #[serde(default)]
+    pub bash_home: Option<String>,
+}
+
+/// Result of the `import` RPC: the plan (dry run) or what was done, one line each.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportResult {
+    pub dry_run: bool,
+    pub lines: Vec<String>,
+    pub config: usize,
+    pub review: usize,
+    pub outcomes: usize,
+    pub runs: usize,
+    /// Existing review items updated from bash since an earlier import.
+    #[serde(default)]
+    pub updated: usize,
+    /// The global config file was written; a running fleetd needs a restart to read it.
+    #[serde(default)]
+    pub global_written: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdoptParams {
     pub project_root: String,
+    /// The CLI's resolved bash home (its `FLEET_BASH_HOME`); the daemon's own is the fallback.
+    #[serde(default)]
+    pub bash_home: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,7 +366,7 @@ pub struct RunView {
     /// Tab badge from the last hook status: `running`, `blocked`, `review` or `failed`.
     #[serde(default)]
     pub badge: Option<String>,
-    /// Why a failed run failed (`process_exited`, `relaunch_cap`, `failover_end`).
+    /// Why a failed run failed (`process_exited`, `relaunch_cap`, `failover_end`, `worker_failed`).
     #[serde(default)]
     pub fail_kind: Option<String>,
 }
@@ -342,10 +387,16 @@ impl RunView {
     /// The run needs the owner although its state alone would not say so.
     pub fn needs_attention(&self) -> bool {
         self.stalled
-            || matches!(
-                self.fail_kind.as_deref(),
-                Some("relaunch_cap" | "failover_end")
-            )
+            || self.fail_kind.as_deref().is_some_and(|k| {
+                use crate::reviewq::Reason;
+                [
+                    Reason::RelaunchCap,
+                    Reason::FailoverEnd,
+                    Reason::WorkerFailed,
+                ]
+                .iter()
+                .any(|r| r.as_str() == k)
+            })
     }
 }
 
@@ -614,4 +665,121 @@ impl From<&crate::store::Outcome> for OutcomeView {
             closed: o.closed,
         }
     }
+}
+
+/// Params of the `top` RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TopParams {
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// Owner-queue counts shown by `top`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCounts {
+    pub pending: u32,
+    pub changes: u32,
+    pub fyi: u32,
+}
+
+/// One manager line of `top`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerRow {
+    pub project: String,
+    /// `up`, `stale` or `down`.
+    pub state: String,
+    /// Seconds since the consumer was last seen; `None` when never seen.
+    pub last_seen_s: Option<i64>,
+    pub open: u32,
+    pub queued: u32,
+}
+
+/// Reply of the `top` RPC. `runs` holds the open runs that are not queued.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TopReply {
+    pub runs: Vec<RunView>,
+    pub queued: std::collections::BTreeMap<String, u32>,
+    pub review: ReviewCounts,
+    pub managers: Vec<ManagerRow>,
+}
+
+/// One row of `health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthRow {
+    /// Project name (ticket ids repeat across projects).
+    #[serde(default)]
+    pub project: String,
+    pub ticket: String,
+    pub runtime: String,
+    pub state: String,
+    /// Unix seconds of the newest sign of life.
+    pub last_signal: i64,
+    /// Minutes since `last_signal`.
+    pub quiet: i64,
+    pub nudges: u32,
+    /// Unix seconds the rate limit ends; `None` when not limited.
+    pub limited_until: Option<i64>,
+}
+
+/// Reply of the `health` RPC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthReply {
+    pub uptime_s: i64,
+    /// Seconds since the last daemon tick; `None` before the first one.
+    pub last_tick_s: Option<i64>,
+    pub now: i64,
+    pub rows: Vec<HealthRow>,
+}
+
+/// Params of the `stats` RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StatsParams {
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Unix seconds; outcomes closed before it are left out.
+    #[serde(default)]
+    pub since: Option<i64>,
+}
+
+/// Params of `manage`: a project root (the CLI's directory) or `all`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManageParams {
+    #[serde(default)]
+    pub project_root: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// Reply of `manage` and `prune`: the lines to print.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinesReply {
+    pub lines: Vec<String>,
+}
+
+/// Params of `drain`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DrainParams {
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+/// Reply of `drain`: `<project>/<ticket>` of the runs the pass started, and of those still
+/// queued with their waiting reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainReply {
+    pub started: Vec<String>,
+    pub queued: Vec<String>,
+    #[serde(default)]
+    pub failed: Vec<String>,
+}
+
+/// Params of `prune`; `days` defaults to `[prune] days`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PruneParams {
+    #[serde(default)]
+    pub days: Option<u32>,
+    #[serde(default)]
+    pub dry_run: bool,
 }

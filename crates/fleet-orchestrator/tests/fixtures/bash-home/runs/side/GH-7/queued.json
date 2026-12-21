@@ -1,0 +1,16 @@
+{
+  "args": [
+    "GH-7",
+    "--runtime",
+    "opencode",
+    "--model",
+    "fake/model-b"
+  ],
+  "cwd": "@REPO@",
+  "brief": "@HOME@/runs/side/GH-7/brief.md",
+  "rex_session": "session:side-1",
+  "at": 1797678000,
+  "why": "capacity",
+  "reason": "no free slot",
+  "light": false
+}

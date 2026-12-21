@@ -609,6 +609,8 @@ fn events_run() -> fleet_orchestrator::store::RunRow {
         stalled_at: None,
         limited_until: None,
         fail_kind: None,
+        rounds: None,
+        oc_session: None,
     }
 }
 
@@ -715,6 +717,53 @@ fn pairing_only_decision_reasons_and_only_after_a_send() {
     assert!(!p.skip(&review_added("disk_low"), 101));
 }
 
+#[test]
+fn pairing_covers_runless_decisions_and_the_judgment_reasons() {
+    use fleet_orchestrator::ntfy::Pairing;
+    use fleet_orchestrator::reviewq::{DECISION_REASONS, Reason};
+    // a manager crash loop has a project and no run: one push, either order
+    let mut na = needs_owner("manager_crash_loop");
+    let mut ra = review_added("manager_crash_loop");
+    for e in [&mut na, &mut ra] {
+        e.run_id = None;
+        e.ticket = None;
+    }
+    ra.ticket = Some("-".into());
+    let mut p = Pairing::default();
+    p.sent(&na, 100);
+    assert!(p.skip(&ra, 101));
+    // another project's loop still goes out
+    let mut other = ra.clone();
+    other.project = Some("side".into());
+    assert!(!p.skip(&other, 101));
+    // every reason that gets both a NEEDS_OWNER and a review item pairs
+    for r in [
+        Reason::Stalled,
+        Reason::NudgeCap,
+        Reason::HolderStalled,
+        Reason::FailoverRelaunch,
+        Reason::ManagerCrashLoop,
+    ] {
+        assert!(DECISION_REASONS.contains(&r.as_str()), "{r}");
+        let mut p = Pairing::default();
+        p.sent(&needs_owner(r.as_str()), 100);
+        assert!(p.skip(&review_added(r.as_str()), 101), "{r}");
+    }
+    // one wire spelling: no kebab case
+    assert!(DECISION_REASONS.iter().all(|r| !r.contains('-')));
+}
+
+#[test]
+fn pairing_accepts_kebab_reasons_from_older_items() {
+    use fleet_orchestrator::ntfy::Pairing;
+    let mut p = Pairing::default();
+    p.sent(&needs_owner("tracker_write_failed"), 100);
+    assert!(p.skip(&review_added("tracker-write-failed"), 101));
+    let mut p = Pairing::default();
+    p.sent(&review_added("ready-to-merge"), 100);
+    assert!(p.skip(&needs_owner("ready_to_merge"), 101));
+}
+
 struct Listener {
     server: MockServer,
     hub: Arc<fleet_orchestrator::events::Hub>,
@@ -812,6 +861,85 @@ async fn unrelated_needs_owner_is_not_paired_with_a_review() {
     l.emit(&needs_owner("stalled")).await;
     assert_eq!(l.requests().await.len(), 2);
     l.finish();
+}
+
+struct NullNotifier;
+
+impl fleet_orchestrator::notify::Notifier for NullNotifier {
+    fn notify(&self, _title: &str, _body: &str) -> fleet_orchestrator::Result<()> {
+        Ok(())
+    }
+}
+
+/// The real stalled path: `raise_needs_owner` emits NEEDS_OWNER and files the decision item
+/// (`review_added`). The listener pushes once.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_stalled_path_pushes_once() {
+    use fleet_orchestrator::config::ExecLevel;
+    use fleet_orchestrator::paths::RunKind;
+    use fleet_orchestrator::reviewq::Reason;
+    use fleet_orchestrator::store::NewRun;
+    let server = ok_server().await;
+    let store: Arc<MemStore> = mem().await;
+    let clock = fake_clock();
+    let hub = fleet_orchestrator::events::Hub::new(store.clone(), clock.clone());
+    let dir = tempfile::tempdir().unwrap();
+    hub.set_state_dir(dir.path().to_path_buf());
+    let (stop, stop_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(fleet_orchestrator::ntfy::run_listener(
+        Arc::new(ntfy(cfg(&server))),
+        store.clone(),
+        clock.clone(),
+        Duration::from_millis(20),
+        stop_rx,
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rd = dir.path().join("runs").join("T-1");
+    std::fs::create_dir_all(&rd).unwrap();
+    let run = store
+        .insert_run(NewRun {
+            project: "demo".into(),
+            ticket: "T-1".into(),
+            kind: RunKind::Work,
+            parent_run: None,
+            exec: ExecLevel::Local,
+            exec_host: None,
+            runtime: None,
+            persona: None,
+            model: None,
+            effort: None,
+            cwd: None,
+            run_dir: rd,
+            rex_session: None,
+            priority: 0,
+            review_sha: None,
+            rounds: None,
+            oc_session: None,
+        })
+        .await
+        .unwrap();
+    fleet_orchestrator::events::raise_needs_owner(
+        &hub,
+        &NullNotifier,
+        &run,
+        Reason::Stalled.as_str(),
+        "no activity",
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let kinds: Vec<String> = store
+        .events_after(0, Default::default(), 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(kinds.contains(&"NEEDS_OWNER".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"review_added".to_string()), "{kinds:?}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let _ = stop.send(true);
+    task.abort();
 }
 
 #[test]

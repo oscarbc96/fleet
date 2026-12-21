@@ -48,13 +48,15 @@ fn new_run(ticket: &str) -> NewRun {
         rex_session: None,
         priority: 0,
         review_sha: None,
+        rounds: None,
+        oc_session: None,
     }
 }
 
 fn outcome(launch: &str, run: RunId) -> Outcome {
     Outcome {
         launch_id: launch.into(),
-        run_id: run,
+        run_id: Some(run),
         ts: 1,
         project: "demo".into(),
         ticket: "T-1".into(),
@@ -71,6 +73,7 @@ fn outcome(launch: &str, run: RunId) -> Outcome {
         messages: 0,
         note: None,
         tokens: None,
+        source: None,
     }
 }
 
@@ -1439,7 +1442,7 @@ async fn migrates_v3_to_v4() {
     assert_eq!(user_version(&p).await, 3);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 5);
+    assert_eq!(user_version(&p).await, 6);
     // the pre-migration copy is what a downgrade restores
     let bak = dir.path().join("fleet.db.v3.bak");
     assert!(bak.exists(), "backup of the v3 file");
@@ -1748,7 +1751,7 @@ fn new_item(project: &str, run: Option<RunId>, note: &str) -> NewReviewItem {
         title: "ready to merge".into(),
         note: note.into(),
         state: ReviewState::Pending,
-        reason: "ready-to-merge".into(),
+        reason: "ready_to_merge".into(),
     }
 }
 
@@ -1810,7 +1813,7 @@ async fn migrates_v4_to_v5_with_review_rows() {
     assert_eq!(user_version(&p).await, 4);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 5);
+    assert_eq!(user_version(&p).await, 6);
     let bak = dir.path().join("fleet.db.v4.bak");
     assert_eq!(user_version(&bak).await, 4, "downgrade copy");
     // reopening a v5 file is a no-op
@@ -1821,7 +1824,8 @@ async fn migrates_v4_to_v5_with_review_rows() {
     assert_eq!(items[0].state, ReviewState::Pending);
     assert_eq!(items[0].note, "open item");
     assert_eq!(items[0].ticket, "T-1");
-    assert_eq!(items[0].title, "ready-to-merge");
+    assert_eq!(items[0].title, "ready_to_merge");
+    assert_eq!(items[0].reason, "ready_to_merge");
     assert_eq!(items[0].url, "");
     assert_eq!(items[0].run_id, Some(1));
     assert_eq!((items[0].created_at, items[0].updated_at), (10, 10));
@@ -2123,8 +2127,8 @@ fn review_enums_round_trip() {
 }
 
 #[test]
-fn protocol_is_1_2() {
-    assert_eq!(fleet_orchestrator::protocol::PROTOCOL_VERSION, (1, 2));
+fn protocol_is_1_3() {
+    assert_eq!(fleet_orchestrator::protocol::PROTOCOL_VERSION, (1, 3));
 }
 
 #[tokio::test]
@@ -2171,4 +2175,335 @@ async fn outbox_defer_keeps_attempts() {
         s.outbox_defer(a, "x", 1).await.is_err(),
         "a finished row is not rescheduled"
     );
+}
+
+// ---- schema v6 ----
+
+/// A populated v5 database (the v4 fixture plus the v5 migration).
+async fn make_v5(p: &std::path::Path) {
+    make_v4(p).await;
+    let db = ::turso::Builder::new_local(&p.to_string_lossy())
+        .build()
+        .await
+        .unwrap();
+    let c = db.connect().unwrap();
+    for stmt in include_str!("../src/store/schema_v5.sql")
+        .split(";\n")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        c.execute(stmt, ()).await.unwrap();
+    }
+    c.execute("PRAGMA user_version = 5", ()).await.unwrap();
+}
+
+#[tokio::test]
+async fn migrates_v5_to_v6() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("fleet.db");
+    make_v5(&p).await;
+    assert_eq!(user_version(&p).await, 5);
+    let s = TursoStore::open(&p, clock()).await.unwrap();
+    drop(s);
+    assert_eq!(user_version(&p).await, 6);
+    assert_eq!(
+        user_version(&dir.path().join("fleet.db.v5.bak")).await,
+        5,
+        "downgrade copy"
+    );
+    let s = TursoStore::open(&p, clock()).await.unwrap();
+    let r = s.get_run(1).await.unwrap();
+    assert_eq!((r.rounds, r.oc_session), (None, None));
+    let l = s.latest_launch(1).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            l.nudges,
+            l.nudged_at,
+            l.nudge_sig,
+            l.oc_base,
+            l.plugin_seen_at,
+            l.round
+        ),
+        (0, None, None, None, None, 0)
+    );
+    assert_eq!(
+        s.list_review_items(Default::default()).await.unwrap().len(),
+        2
+    );
+    assert_eq!(s.import_seen("bash", "k").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn run_rounds_and_session_roundtrip() {
+    let (_d, s, _) = open().await;
+    let mut n = new_run("T-1");
+    n.rounds = Some(5);
+    n.oc_session = Some("ses_1".into());
+    let r = s.insert_run(n).await.unwrap();
+    assert_eq!(
+        (r.rounds, r.oc_session.as_deref()),
+        (Some(5), Some("ses_1"))
+    );
+    let r = s
+        .update_run_params(
+            r.id,
+            RunParams {
+                rounds: Some(9),
+                oc_session: Some("ses_2".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.rounds, r.oc_session.as_deref()),
+        (Some(9), Some("ses_2"))
+    );
+    let r = s
+        .update_run_params(r.id, RunParams::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.rounds, r.oc_session.as_deref()),
+        (Some(9), Some("ses_2"))
+    );
+}
+
+#[tokio::test]
+async fn import_mark_is_once() {
+    let (_d, s, _) = open().await;
+    assert_eq!(s.import_seen("bash", "a").await.unwrap(), None);
+    assert!(s.import_mark("bash", "a", "run:1", 10).await.unwrap());
+    assert!(!s.import_mark("bash", "a", "run:2", 11).await.unwrap());
+    assert_eq!(
+        s.import_seen("bash", "a").await.unwrap().as_deref(),
+        Some("run:1")
+    );
+    assert!(s.import_mark("other", "a", "x", 12).await.unwrap());
+}
+
+#[tokio::test]
+async fn review_item_keeps_free_id() {
+    let (_d, s, _) = open().await;
+    let id = s
+        .add_review_item_at(Some(7), new_item("demo", None, "n"), 100, 200)
+        .await
+        .unwrap();
+    assert_eq!(id, 7);
+    let it = s
+        .list_review_items(Default::default())
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!((it.id, it.created_at, it.updated_at), (7, 100, 200));
+}
+
+#[tokio::test]
+async fn review_item_id_taken_gets_new() {
+    let (_d, s, _) = open().await;
+    let first = s
+        .add_review_item_at(Some(7), new_item("demo", None, "a"), 100, 100)
+        .await
+        .unwrap();
+    let second = s
+        .add_review_item_at(Some(7), new_item("demo", None, "b"), 101, 101)
+        .await
+        .unwrap();
+    assert_eq!(first, 7);
+    assert_ne!(second, 7);
+    let none = s
+        .add_review_item_at(None, new_item("demo", None, "c"), 102, 102)
+        .await
+        .unwrap();
+    assert!(none != 7 && none != second);
+}
+
+#[tokio::test]
+async fn launch_nudge_roundtrip() {
+    let (_d, s, _) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    s.insert_launch(NewLaunch {
+        id: "l1".into(),
+        run_id: r.id,
+        account: None,
+        runtime: None,
+        model: None,
+    })
+    .await
+    .unwrap();
+    s.set_launch_nudge("l1", 2, 500, Some("sig")).await.unwrap();
+    s.set_launch_round("l1", 3).await.unwrap();
+    s.set_launch_oc_base("l1", 77).await.unwrap();
+    s.touch_plugin("l1", 600).await.unwrap();
+    let l = s.latest_launch(r.id).await.unwrap().unwrap();
+    assert_eq!(l.nudges, 2);
+    assert_eq!(l.nudged_at, Some(500));
+    assert_eq!(l.nudge_sig.as_deref(), Some("sig"));
+    assert_eq!(
+        (l.round, l.oc_base, l.plugin_seen_at),
+        (3, Some(77), Some(600))
+    );
+    s.set_launch_nudge("l1", 0, 0, None).await.unwrap();
+    let l = s.latest_launch(r.id).await.unwrap().unwrap();
+    assert_eq!((l.nudges, l.nudge_sig), (0, None));
+    assert!(matches!(
+        s.set_launch_round("nope", 1).await,
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn add_launch_tokens_sums() {
+    let (_d, s, _) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    s.insert_launch(NewLaunch {
+        id: "l1".into(),
+        run_id: r.id,
+        account: None,
+        runtime: None,
+        model: None,
+    })
+    .await
+    .unwrap();
+    let t = |i, o, cr, cw| Tokens {
+        input: i,
+        output: o,
+        cache_read: cr,
+        cache_write: cw,
+    };
+    s.add_launch_tokens("l1", t(1, 2, 3, 4)).await.unwrap();
+    s.add_launch_tokens("l1", t(10, 20, 30, 40)).await.unwrap();
+    let l = s.latest_launch(r.id).await.unwrap().unwrap();
+    assert_eq!(l.tokens, Some(t(11, 22, 33, 44)));
+    assert!(matches!(
+        s.add_launch_tokens("nope", t(1, 1, 1, 1)).await,
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn outcomes_since_filters_project_and_time() {
+    let (_d, s, _) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    for (launch, project, ts) in [("l1", "demo", 10), ("l2", "other", 20), ("l3", "demo", 30)] {
+        let mut o = outcome(launch, r.id);
+        o.project = project.into();
+        o.ts = ts;
+        assert!(s.insert_outcome(o).await.unwrap());
+    }
+    let ids = |v: Vec<Outcome>| v.into_iter().map(|o| o.launch_id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(s.list_outcomes_since(None, None).await.unwrap()),
+        ["l1", "l2", "l3"]
+    );
+    assert_eq!(
+        ids(s.list_outcomes_since(Some("demo"), None).await.unwrap()),
+        ["l1", "l3"]
+    );
+    assert_eq!(
+        ids(s.list_outcomes_since(None, Some(20)).await.unwrap()),
+        ["l2", "l3"]
+    );
+    assert_eq!(
+        ids(s.list_outcomes_since(Some("demo"), Some(20)).await.unwrap()),
+        ["l3"]
+    );
+}
+
+#[tokio::test]
+async fn outcome_source_and_null_run_roundtrip() {
+    let (_d, s, _) = open().await;
+    let mut o = outcome("l1", 0);
+    o.run_id = None;
+    o.source = Some("bash".into());
+    assert!(s.insert_outcome(o).await.unwrap());
+    let all = s.list_outcomes_since(None, None).await.unwrap();
+    assert_eq!(
+        (all[0].run_id, all[0].source.as_deref()),
+        (None, Some("bash"))
+    );
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    assert!(s.insert_outcome(outcome("l2", r.id)).await.unwrap());
+    assert_eq!(s.list_outcomes(r.id).await.unwrap()[0].source, None);
+}
+
+#[tokio::test]
+async fn list_consumers_seen_returns_seen_at() {
+    let (_d, s, _) = open().await;
+    s.touch_consumer("zeta", 5).await.unwrap();
+    s.touch_consumer("alpha", 9).await.unwrap();
+    s.touch_consumer("zeta", 6).await.unwrap();
+    assert_eq!(
+        s.list_consumers_seen().await.unwrap(),
+        vec![
+            ("alpha".to_string(), Some(9)),
+            ("zeta".to_string(), Some(6))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn finish_after_supersede_keeps_supersede() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("fleet.db");
+    let s = TursoStore::open(&p, clock()).await.unwrap();
+    s.upsert_project(&Project {
+        name: "demo".into(),
+        root: PathBuf::from("/x"),
+    })
+    .await
+    .unwrap();
+    let a = s.outbox_push(ob("T-1", 0)).await.unwrap();
+    assert!(
+        s.outbox_finish(a, 5, None).await.unwrap(),
+        "an open row finishes"
+    );
+    let b = s.outbox_push(ob("T-2", 0)).await.unwrap();
+    let n = s
+        .outbox_supersede("demo", "T-2", "comment", 6, "superseded by ticket status")
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    assert!(
+        !s.outbox_finish(b, 7, None).await.unwrap(),
+        "a late finish loses"
+    );
+    assert!(
+        !s.outbox_finish(b, 8, Some("other")).await.unwrap(),
+        "and so does a late failure"
+    );
+    let db = ::turso::Builder::new_local(&p.to_string_lossy())
+        .build()
+        .await
+        .unwrap();
+    let c = db.connect().unwrap();
+    let mut rows = c
+        .query(
+            &format!("SELECT done_at, error FROM tracker_outbox WHERE id={b}"),
+            (),
+        )
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get_value(0).unwrap().as_integer().copied(), Some(6));
+    assert_eq!(
+        row.get_value(1).unwrap().as_text().map(String::as_str),
+        Some("superseded by ticket status")
+    );
+}
+
+#[tokio::test]
+async fn retry_and_defer_skip_a_superseded_row() {
+    let (_d, s, _) = open().await;
+    let a = s.outbox_push(ob("T-1", 0)).await.unwrap();
+    s.outbox_supersede("demo", "T-1", "comment", 6, "superseded by ticket status")
+        .await
+        .unwrap();
+    assert!(s.outbox_retry(a, "http 500", 50).await.is_err());
+    assert!(s.outbox_defer(a, "net", 50).await.is_err());
+    let rows = s.outbox_due(i64::MAX, 10).await.unwrap();
+    assert!(rows.is_empty(), "closed rows are not due");
+    s.meta_set("k", "v").await.unwrap();
+    s.meta_delete("k").await.unwrap();
+    assert_eq!(s.meta_get("k").await.unwrap(), None);
 }

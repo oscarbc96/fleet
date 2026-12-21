@@ -137,7 +137,10 @@ pub trait SetHook: Send + Sync {
 /// Only these sets start follow-up work (a reviewer, a verdict), so only they are tracked.
 fn hook_tracked(p: &crate::protocol::SetParams) -> bool {
     use crate::state::WorkerState;
-    matches!(p.state, WorkerState::Review | WorkerState::Done)
+    matches!(
+        p.state,
+        WorkerState::Review | WorkerState::Done | WorkerState::Failed
+    )
 }
 
 fn hook_done_key(uuid: &str) -> String {
@@ -168,6 +171,32 @@ pub async fn apply_op_at(
     ts: Option<Timestamp>,
     hook: Option<&dyn SetHook>,
 ) -> Result<ApplyResult> {
+    apply_op_gated(store, uuid, op, ts, hook, None).await
+}
+
+/// Serializes the store apply of a worker op with the daemon's own changes to the run (`say`,
+/// relaunch): the guard it returns for a run dir is held across the apply, never across the hook.
+#[async_trait::async_trait]
+pub trait ApplyGate: Send + Sync {
+    async fn enter(&self, run_dir: &str) -> Option<tokio::sync::OwnedMutexGuard<()>>;
+}
+
+/// [`apply_op_at`] with the store apply of a `set` or `ask` held under `gate`.
+pub async fn apply_op_gated(
+    store: &dyn Store,
+    uuid: &str,
+    op: SpoolOp,
+    ts: Option<Timestamp>,
+    hook: Option<&dyn SetHook>,
+    gate: Option<&dyn ApplyGate>,
+) -> Result<ApplyResult> {
+    let gated_dir = match (&op, gate) {
+        (SpoolOp::Set(crate::protocol::SetParams { run_dir, .. }), Some(_))
+        | (SpoolOp::Ask(crate::protocol::AskParams { run_dir, .. }), Some(_)) => {
+            Some(run_dir.clone())
+        }
+        _ => None,
+    };
     let set = match (&op, hook) {
         (SpoolOp::Set(p), Some(_)) => {
             let was = store.run_by_dir(&p.run_dir).await?.map(|r| r.state);
@@ -183,9 +212,15 @@ pub async fn apply_op_at(
         (SpoolOp::Set(p), Some(_)) if hook_tracked(p) => Some(p.clone()),
         _ => None,
     };
-    let res = store
-        .apply_spool_at(uuid, op, ts.map(|t| t.as_millisecond()))
-        .await?;
+    let res = {
+        let _held = match (&gated_dir, gate) {
+            (Some(d), Some(g)) => g.enter(d).await,
+            _ => None,
+        };
+        store
+            .apply_spool_at(uuid, op, ts.map(|t| t.as_millisecond()))
+            .await?
+    };
     match (&res, hook) {
         (ApplyResult::Applied, Some(h)) => {
             if let Some(p) = status {

@@ -30,13 +30,17 @@ fn base_delay_secs(test_ms: Option<&str>) -> i64 {
 /// Longest retry delay.
 const MAX_DELAY_SECS: i64 = 30 * 60;
 /// Review item reason for a write that gave up.
-pub const WRITE_FAILED: &str = "tracker-write-failed";
+pub const WRITE_FAILED: &str = crate::reviewq::Reason::TrackerWriteFailed.as_str();
 
 /// One queued write. The store keeps the name in `op` and the value as JSON in `payload`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "payload", rename_all = "snake_case")]
 pub enum OutboxOp {
+    /// A run-driven state write: never reopens a ticket the owner closed.
     SetState(TicketState),
+    /// An explicit `ticket status` the tracker did not take in time, queued for retry: it is
+    /// delivered with `set_state_explicit`, so it may reopen a closed ticket.
+    SetStateExplicit(TicketState),
     LinkPr(String),
     Comment(String),
 }
@@ -59,6 +63,7 @@ impl OutboxOp {
     fn label(&self) -> &'static str {
         match self {
             OutboxOp::SetState(_) => "set_state",
+            OutboxOp::SetStateExplicit(_) => "set_state_explicit",
             OutboxOp::LinkPr(_) => "link_pr",
             OutboxOp::Comment(_) => "comment",
         }
@@ -111,6 +116,74 @@ pub async fn enqueue_logged(
     if let Err(e) = enqueue(store, clock, project, ticket, op).await {
         tracing::warn!(project, ticket, error = %e, "queueing a tracker write failed");
     }
+}
+
+/// Longest an explicit status write may hold the drain lock.
+pub const EXPLICIT_WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How an explicit status write ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Explicit {
+    /// The tracker took it.
+    Written,
+    /// The tracker was unreachable (timeout, transport error, rate limit): the write is queued
+    /// and the outbox delivers it.
+    Queued,
+}
+
+/// An explicit `ticket status`: waits out a drain that is mid-send, writes, and closes the
+/// queued state writes it replaces. A definite failure leaves them queued and is returned. An
+/// unreachable tracker closes them too and queues the explicit write instead (it may have
+/// landed; writing it again is harmless). The work runs in its own task: a caller that gives up
+/// waiting (a timeout) never cuts it between the write and the supersede.
+pub async fn set_state_explicit(
+    ctx: &SpawnCtx,
+    project: &str,
+    tracker: std::sync::Arc<dyn Tracker>,
+    ticket: &str,
+    state: TicketState,
+) -> std::result::Result<Explicit, TrackerError> {
+    let store = ctx.store.clone();
+    let clock = ctx.clock.clone();
+    let (project, ticket) = (project.to_string(), ticket.to_string());
+    tokio::spawn(async move {
+        let _one = DRAINING.lock().await;
+        // bounded, so the lock is always released
+        let sent = tokio::time::timeout(
+            EXPLICIT_WRITE_LIMIT,
+            tracker.set_state_explicit(&ticket, state),
+        )
+        .await;
+        let outcome = match sent {
+            Ok(Ok(())) => Explicit::Written,
+            Ok(Err(TrackerError::Network(_) | TrackerError::RateLimited { .. })) | Err(_) => {
+                Explicit::Queued
+            }
+            Ok(Err(e)) => return Err(e),
+        };
+        let other = |e: Error| TrackerError::Other(e.to_string());
+        let now = clock.now().as_second();
+        for op in ["set_state", "set_state_explicit"] {
+            store
+                .outbox_supersede(&project, &ticket, op, now, "superseded by ticket status")
+                .await
+                .map_err(other)?;
+        }
+        if outcome == Explicit::Queued {
+            enqueue(
+                &*store,
+                &*clock,
+                &project,
+                &ticket,
+                OutboxOp::SetStateExplicit(state),
+            )
+            .await
+            .map_err(other)?;
+        }
+        Ok(outcome)
+    })
+    .await
+    .map_err(|e| TrackerError::Other(format!("status write task: {e}")))?
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -188,6 +261,32 @@ pub async fn drain(ctx: &SpawnCtx, opener: &dyn TrackerOpener, limit: u32) -> Re
     Ok(rep)
 }
 
+/// Close a row; `false` when a newer explicit write superseded it while it was in flight.
+async fn finish_row(
+    ctx: &SpawnCtx,
+    row: &OutboxRow,
+    now: i64,
+    error: Option<&str>,
+) -> Result<bool> {
+    let open = ctx.store.outbox_finish(row.id, now, error).await?;
+    if !open {
+        tracing::debug!("outbox {} already superseded", row.id);
+    }
+    Ok(open)
+}
+
+/// Push a row's next try back; `false` when it was superseded meanwhile.
+async fn defer_row(ctx: &SpawnCtx, row: &OutboxRow, error: &str, next_at: i64) -> Result<bool> {
+    match ctx.store.outbox_defer(row.id, error, next_at).await {
+        Ok(()) => Ok(true),
+        Err(crate::error::Error::NotFound(_)) => {
+            tracing::debug!("outbox {} already superseded", row.id);
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 async fn deliver(
     ctx: &SpawnCtx,
     opener: &dyn TrackerOpener,
@@ -198,31 +297,43 @@ async fn deliver(
     let op = match OutboxOp::from_row(&row.op, &row.payload) {
         Ok(op) => op,
         Err(e) => {
-            ctx.store
-                .outbox_finish(row.id, now, Some(&e.to_string()))
-                .await?;
+            finish_row(ctx, row, now, Some(&e.to_string())).await?;
             return Ok(Step::Dropped);
         }
     };
     let Some(root) = projects.get(&row.project) else {
-        ctx.store
-            .outbox_finish(row.id, now, Some("project not found"))
-            .await?;
+        finish_row(ctx, row, now, Some("project not found")).await?;
         return Ok(Step::Dropped);
     };
     let cfg = (ctx.cfg_for)(&row.project);
-    let sent = async {
-        let tracker: std::sync::Arc<dyn Tracker> = opener.open(&cfg.tracker, root).await?;
-        match &op {
-            OutboxOp::SetState(s) => tracker.set_state(&row.ticket, *s).await,
-            OutboxOp::LinkPr(url) => tracker.link_pr(&row.ticket, url).await,
-            OutboxOp::Comment(text) => tracker.comment(&row.ticket, text).await,
+    let opened: std::result::Result<std::sync::Arc<dyn Tracker>, TrackerError> =
+        opener.open(&cfg.tracker, root).await;
+    let sent = match opened {
+        Ok(tracker) => {
+            // an explicit status may have superseded the row while the tracker was opening
+            if ctx
+                .store
+                .outbox_first_open(&row.project, &row.ticket)
+                .await?
+                != Some(row.id)
+            {
+                tracing::debug!("outbox {} already superseded", row.id);
+                return Ok(Step::Dropped);
+            }
+            match &op {
+                OutboxOp::SetState(s) => tracker.set_state(&row.ticket, *s).await,
+                OutboxOp::SetStateExplicit(s) => tracker.set_state_explicit(&row.ticket, *s).await,
+                OutboxOp::LinkPr(url) => tracker.link_pr(&row.ticket, url).await,
+                OutboxOp::Comment(text) => tracker.comment(&row.ticket, text).await,
+            }
         }
-    }
-    .await;
+        Err(e) => Err(e),
+    };
     let e = match sent {
         Ok(()) => {
-            ctx.store.outbox_finish(row.id, now, None).await?;
+            if !finish_row(ctx, row, now, None).await? {
+                return Ok(Step::Dropped);
+            }
             return Ok(Step::Done);
         }
         Err(e) => e,
@@ -230,22 +341,20 @@ async fn deliver(
     match e {
         TrackerError::Locked => Ok(Step::Stop),
         TrackerError::NotFound(_) => {
-            ctx.store
-                .outbox_finish(row.id, now, Some("ticket not in tracker"))
-                .await?;
+            finish_row(ctx, row, now, Some("ticket not in tracker")).await?;
             Ok(Step::Dropped)
         }
         // a transport error says nothing about the write: wait, never give up
         TrackerError::Network(_) => {
-            ctx.store
-                .outbox_defer(row.id, &e.to_string(), now + OFFLINE_DELAY_SECS)
-                .await?;
+            if !defer_row(ctx, row, &e.to_string(), now + OFFLINE_DELAY_SECS).await? {
+                return Ok(Step::Dropped);
+            }
             Ok(Step::Retry)
         }
         TrackerError::RateLimited { retry_at } => {
-            ctx.store
-                .outbox_defer(row.id, &e.to_string(), retry_at)
-                .await?;
+            if !defer_row(ctx, row, &e.to_string(), retry_at).await? {
+                return Ok(Step::Dropped);
+            }
             Ok(Step::Retry)
         }
         e => {
@@ -256,7 +365,9 @@ async fn deliver(
             let msg = e.to_string();
             let tries = row.attempts.saturating_add(1);
             if tries >= cfg.tracker.write_retries {
-                ctx.store.outbox_finish(row.id, now, Some(&msg)).await?;
+                if !finish_row(ctx, row, now, Some(&msg)).await? {
+                    return Ok(Step::Dropped);
+                }
                 give_up(ctx, row, &op, &msg).await?;
                 return Ok(Step::Failed);
             }
@@ -264,8 +375,14 @@ async fn deliver(
             let delay = base
                 .saturating_mul(1i64 << row.attempts.min(16))
                 .min(MAX_DELAY_SECS);
-            ctx.store.outbox_retry(row.id, &msg, now + delay).await?;
-            Ok(Step::Retry)
+            match ctx.store.outbox_retry(row.id, &msg, now + delay).await {
+                Ok(_) => Ok(Step::Retry),
+                Err(crate::error::Error::NotFound(_)) => {
+                    tracing::debug!("outbox {} already superseded", row.id);
+                    Ok(Step::Dropped)
+                }
+                Err(e) => Err(e),
+            }
         }
     }
 }

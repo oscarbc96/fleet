@@ -7,7 +7,10 @@ struct Cli {}
 
 fn main() -> anyhow::Result<()> {
     let _cli = Cli::parse();
-    let paths = Paths::from_env();
+    let paths = Paths::from_env().unwrap_or_else(|e| {
+        eprintln!("fleetd: {e}");
+        std::process::exit(2)
+    });
     fleet_orchestrator::daemon::init_logging(&paths)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

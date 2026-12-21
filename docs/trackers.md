@@ -43,7 +43,7 @@ Ticket ids are `GH-<n>` on GitHub, the issue key on Jira and Linear, `T-<n>` for
 
 A Jira or Linear transition that does not exist prints the ones that are available.
 
-GitHub and closed issues: `todo` always reopens. An explicit `fleet-next ticket status GH-7 <state>`
+GitHub and closed issues: `todo` always reopens. An explicit `fleet ticket status GH-7 <state>`
 (by you or a worker) also reopens a closed issue for `ready`, `in_progress`, `blocked` and `review`.
 Writes that follow run state (the outbox: a run starts, goes to review, and so on) only change
 labels, so an issue you closed outside fleet stays closed and `TICKET_CLOSED` is the signal.
@@ -67,7 +67,7 @@ fallback. Keys: `backend`, `if_public` (backend used when the repo is public), `
     [orgs."*"]
     backend = "local"
 
-`fleet-next init --auto` matches the owner of `origin` (any git host), then writes `[tracker]` to the
+`fleet init --auto` matches the owner of `origin` (any git host), then writes `[tracker]` to the
 personal layer, never into the repository. With no rule the backend is `local`. If the repo
 already has a `.fleet.toml` it refuses and prints a block to paste. `--dry-run` shows the choice.
 
@@ -79,7 +79,7 @@ that becomes ready raises `NEW_ISSUE` once. A ticket closed while its run is liv
 
 State changes, PR links and comments are queued in the store and delivered after each sync, in
 order per ticket, so a tracker outage never blocks a run. Failed writes back off and retry. After
-`write_retries` failures the write is dropped and one `tracker-write-failed` review item is
+`write_retries` failures the write is dropped and one `tracker_write_failed` review item is
 raised. A network error waits and never gives up. While `op` is locked the outbox pauses.
 
 ## Auto start
@@ -93,21 +93,21 @@ raised. A network error waits and never gives up. While `op` is locked the outbo
 Every `every`, fleetd starts the oldest ready tickets of each project, up to `max` runs, with a
 brief built from the ticket. It raises `AUTO-STARTED <id>` (or `AUTO-QUEUED <id>` when the
 slots are taken) instead of `NEW_ISSUE`. A ticket whose run failed is not tried again before
-`retry_after`. `fleet-next auto-start run` runs a pass by hand (`--dry-run` shows what would start).
+`retry_after`. `fleet auto-start run` runs a pass by hand (`--dry-run` shows what would start).
 
 `[auto_manage]` (off by default) opens a manager tab running `auto_manage.command` (default
-`["claude", "-n", "{project} manager"]`; a `fleet-next manage` command comes with a later release)
+`["claude", "-n", "{project} manager"]`; a `fleet manage` command comes with a later release)
 when a judgment event has waited for `after` and no manager is open: one
 alert, one review item, one tab. Without a Rex session the tab is skipped; the alert and the
 item still fire.
 
 ## Commands
 
-    fleet-next ticket new "title" [--body ...] [--type bug|feature|chore] [--priority n]
-    fleet-next ticket get GH-7
-    fleet-next ticket list [--status ready]
-    fleet-next ticket ready            # ready tickets without an open run: ID, title, URL
-    fleet-next ticket status GH-7 review
-    fleet-next ticket comment GH-7 "text"
-    fleet-next tracker status          # last sync, errors, outbox size
-    fleet-next tracker sync [--full]
+    fleet ticket new "title" [--body ...] [--type bug|feature|chore] [--priority n]
+    fleet ticket get GH-7
+    fleet ticket list [--status ready]
+    fleet ticket ready            # ready tickets without an open run: ID, title, URL
+    fleet ticket status GH-7 review
+    fleet ticket comment GH-7 "text"
+    fleet tracker status          # last sync, errors, outbox size
+    fleet tracker sync [--full]

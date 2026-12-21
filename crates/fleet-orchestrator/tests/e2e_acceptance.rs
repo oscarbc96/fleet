@@ -1,5 +1,5 @@
 //! M1 acceptance: one ticket through the whole worker life against the real `fleetd` and
-//! `fleet-next` binaries, a fake rex and a fake Claude transcript. Everything lives in one
+//! `fleet` binaries, a fake rex and a fake Claude transcript. Everything lives in one
 //! temp directory; the real fleet homes and Rex are never touched.
 
 mod support;
@@ -127,9 +127,9 @@ impl Rig {
         Fleetd { child, socket }
     }
 
-    /// `fleet-next` in `cwd` with the test environment plus `extra` variables.
+    /// `fleet` in `cwd` with the test environment plus `extra` variables.
     fn cli(&self, cwd: &Path, extra: &[(String, String)], args: &[&str]) -> std::process::Output {
-        let mut c = Std::new(env!("CARGO_BIN_EXE_fleet-next"));
+        let mut c = Std::new(env!("CARGO_BIN_EXE_fleet"));
         c.env_clear().args(args).current_dir(cwd);
         for (k, v) in self.env.env_vars().into_iter().chain(self.extra_env()) {
             c.env(k, v);
@@ -138,14 +138,14 @@ impl Rig {
             c.env(k, v);
         }
         c.stdin(Stdio::null());
-        c.output().expect("run fleet-next")
+        c.output().expect("run fleet")
     }
 
     fn ok(&self, args: &[&str]) -> String {
         let o = self.cli(&self.repo, &[], args);
         assert!(
             o.status.success(),
-            "fleet-next {args:?} failed: {}{}",
+            "fleet {args:?} failed: {}{}",
             String::from_utf8_lossy(&o.stdout),
             String::from_utf8_lossy(&o.stderr)
         );
@@ -304,7 +304,7 @@ fn m1_ticket_end_to_end() {
     let settings = fs::read_to_string(run_dir.join("settings.json")).unwrap();
     assert!(settings.contains("PreToolUse"), "{settings}");
     let guard = {
-        let mut c = Std::new(env!("CARGO_BIN_EXE_fleet-next"));
+        let mut c = Std::new(env!("CARGO_BIN_EXE_fleet"));
         c.env_clear()
             .args(["hook", "guard", "--run"])
             .arg(&run_dir)
@@ -424,7 +424,7 @@ fn m1_ticket_end_to_end() {
         String::from_utf8_lossy(&o.stdout),
         String::from_utf8_lossy(&o.stderr)
     );
-    let mut follow = Std::new(env!("CARGO_BIN_EXE_fleet-next"));
+    let mut follow = Std::new(env!("CARGO_BIN_EXE_fleet"));
     follow
         .env_clear()
         .args(["events", "--project", "side", "--follow"])
@@ -434,7 +434,7 @@ fn m1_ticket_end_to_end() {
     for (k, v) in rig.env.env_vars().into_iter().chain(rig.extra_env()) {
         follow.env(k, v);
     }
-    let mut child = follow.spawn().unwrap();
+    let mut child = support::ChildGuard(follow.spawn().unwrap());
     let (tx, rx) = mpsc::channel();
     let so = child.stdout.take().unwrap();
     std::thread::spawn(move || {
@@ -456,8 +456,6 @@ fn m1_ticket_end_to_end() {
             }
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
     assert!(found, "no REVIEW_DONE line; saw {seen:?}");
 
     // 7. transcript, close, outcome

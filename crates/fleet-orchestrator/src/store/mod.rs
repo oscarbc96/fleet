@@ -10,7 +10,7 @@ use crate::config::ExecLevel;
 use crate::forge::CheckState;
 use crate::paths::RunKind;
 use crate::project::Project;
-use crate::protocol::{AskParams, HookStatusParams, ReportParams, SetParams};
+use crate::protocol::{AskParams, HookStatusParams, OpencodeEventParams, ReportParams, SetParams};
 use crate::state::{Cause, RunState};
 
 pub mod gate;
@@ -87,6 +87,10 @@ pub struct NewRun {
     pub priority: i64,
     /// Commit a review run judges; `None` for work runs.
     pub review_sha: Option<String>,
+    /// opencode prompt rounds override (`None` uses the config value).
+    pub rounds: Option<u32>,
+    /// opencode session to continue.
+    pub oc_session: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +137,8 @@ pub struct RunRow {
     pub limited_until: Option<i64>,
     /// Classified failure kind (for example `billing_error`).
     pub fail_kind: Option<String>,
+    pub rounds: Option<u32>,
+    pub oc_session: Option<String>,
 }
 
 macro_rules! str_enum {
@@ -282,6 +288,8 @@ pub struct RunParams {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub priority: Option<i64>,
+    pub rounds: Option<u32>,
+    pub oc_session: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -310,6 +318,19 @@ pub struct NewLaunch {
     pub model: Option<String>,
 }
 
+/// The launch of a run imported from the bash fleet (`fleet import`).
+#[derive(Debug, Clone)]
+pub struct ImportedLaunch {
+    pub id: LaunchId,
+    pub window_id: Option<String>,
+    pub block_id: Option<String>,
+    pub started_at: Option<i64>,
+    pub messages: i64,
+    pub oc_base: Option<i64>,
+    pub runtime: Option<String>,
+    pub model: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchRow {
     pub id: LaunchId,
@@ -325,6 +346,17 @@ pub struct LaunchRow {
     pub account: Option<String>,
     pub runtime: Option<String>,
     pub model: Option<String>,
+    /// Nudges sent to the launch so far.
+    pub nudges: u32,
+    pub nudged_at: Option<i64>,
+    /// Signature of the activity the last nudge saw.
+    pub nudge_sig: Option<String>,
+    /// opencode token baseline at launch.
+    pub oc_base: Option<i64>,
+    /// When the opencode plugin last reported in.
+    pub plugin_seen_at: Option<i64>,
+    /// opencode prompt round the driver is on.
+    pub round: u32,
 }
 
 /// One janitor log row (`janitor_actions`).
@@ -368,12 +400,15 @@ pub struct EventFilter {
     pub run_id: Option<RunId>,
     pub kind: Option<String>,
     pub judgment_only: bool,
+    /// With `project`: also match the machine-wide power events (no project).
+    pub with_global: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct Outcome {
     pub launch_id: LaunchId,
-    pub run_id: RunId,
+    /// `None` for an imported row whose run no longer exists.
+    pub run_id: Option<RunId>,
     pub ts: i64,
     pub project: String,
     pub ticket: String,
@@ -390,6 +425,8 @@ pub struct Outcome {
     pub messages: i64,
     pub note: Option<String>,
     pub tokens: Option<Tokens>,
+    /// `None` = booked by fleetd, `bash` = imported from the bash fleet.
+    pub source: Option<String>,
 }
 
 /// One spooled operation. The store owns this type (and the params above); the spool and
@@ -401,6 +438,8 @@ pub enum SpoolOp {
     Ask(AskParams),
     Report(ReportParams),
     Status(HookStatusParams),
+    #[serde(rename = "opencode_event")]
+    OpencodeEvent(OpencodeEventParams),
 }
 
 /// Outcome of applying a spooled op. The first result for a uuid is stored in
@@ -419,6 +458,16 @@ pub trait Store: Send + Sync {
     /// Set `adopted_at` to now (`upsert_project` keeps the old value on conflict).
     async fn mark_adopted(&self, project: &str) -> Result<()>;
     async fn insert_run(&self, run: NewRun) -> Result<RunRow>;
+    /// Insert a run adopted from the bash fleet straight into `state`, with its first launch
+    /// (none for a queued run), in one transaction. `enqueued_at` stamps a queued run; the
+    /// other states keep the insert time. Fails with `RunExists` while the ticket has an open run.
+    async fn insert_imported_run(
+        &self,
+        run: NewRun,
+        state: RunState,
+        enqueued_at: Option<i64>,
+        launch: Option<ImportedLaunch>,
+    ) -> Result<(RunRow, Option<LaunchRow>)>;
     async fn get_run(&self, id: RunId) -> Result<RunRow>;
     /// Latest attempt for `(project, ticket, kind)`.
     async fn find_run(&self, project: &str, ticket: &str, kind: RunKind) -> Result<Option<RunRow>>;
@@ -441,6 +490,12 @@ pub trait Store: Send + Sync {
         steps: &[(RunState, Cause)],
         note: Option<String>,
     ) -> Result<RunRow>;
+    /// A dead worker's requeue in one transaction: write the failover `params` (a JSON object
+    /// with optional `priority`, `runtime`, `model`), clear the rate-limit wait and the failure
+    /// kind, and move the run `failed` to `queued` at `now` (unix seconds). All apply or none
+    /// does, so a crash can never leave params written for a run that is still `failed` (and
+    /// would skip a chain entry). `false`, with nothing written, when the run is not `failed`.
+    async fn requeue_with_params(&self, run: RunId, params: &str, now: i64) -> Result<bool>;
     /// Atomically move `queued` to `spawning`; true for exactly one caller.
     async fn claim_queued(&self, id: RunId) -> Result<bool>;
     async fn insert_launch(&self, launch: NewLaunch) -> Result<LaunchRow>;
@@ -475,6 +530,15 @@ pub trait Store: Send + Sync {
     async fn set_merged_at(&self, id: RunId) -> Result<()>;
     /// Add an owner-queue row; returns its id.
     async fn add_review_item(&self, item: NewReviewItem) -> Result<i64>;
+    /// [`Store::add_review_item`] with explicit timestamps and, when `id` is free, that id
+    /// (otherwise a new one). Used by imports.
+    async fn add_review_item_at(
+        &self,
+        id: Option<i64>,
+        item: NewReviewItem,
+        created_at: i64,
+        updated_at: i64,
+    ) -> Result<i64>;
     /// Ordered by id.
     async fn list_review_items(&self, f: ReviewFilter) -> Result<Vec<ReviewItem>>;
     /// Applies the set fields and stamps `updated_at`.
@@ -503,6 +567,13 @@ pub trait Store: Send + Sync {
         &self,
         project: Option<&str>,
         limit: u32,
+    ) -> Result<Vec<Outcome>>;
+    /// Outcome rows with `ts >= since` (all when `None`), of one project (all for `None`),
+    /// oldest first.
+    async fn list_outcomes_since(
+        &self,
+        project: Option<&str>,
+        since: Option<i64>,
     ) -> Result<Vec<Outcome>>;
     /// Apply a worker op once per `uuid` (live or replayed).
     async fn apply_spool_once(&self, uuid: &str, op: SpoolOp) -> Result<ApplyResult> {
@@ -540,8 +611,11 @@ pub trait Store: Send + Sync {
     /// Small key/value settings (`None` when unset).
     async fn meta_get(&self, key: &str) -> Result<Option<String>>;
     async fn meta_set(&self, key: &str, value: &str) -> Result<()>;
+    async fn meta_delete(&self, key: &str) -> Result<()>;
     /// Names of every event consumer that has a cursor, sorted.
     async fn list_consumers(&self) -> Result<Vec<String>>;
+    /// Every consumer with the time it was last seen, sorted by name.
+    async fn list_consumers_seen(&self) -> Result<Vec<(String, Option<i64>)>>;
     /// Highest `n` launch of the run.
     async fn latest_launch(&self, run: RunId) -> Result<Option<LaunchRow>>;
     /// Flag a run as stalled at `at`; `None` clears the flag.
@@ -555,6 +629,24 @@ pub trait Store: Send + Sync {
     /// `since`. Hook failovers and owner relaunches are not counted. A launch with no recorded
     /// cause counts.
     async fn count_scheduler_relaunches(&self, run: RunId, since: i64) -> Result<u32>;
+    /// Record nudge bookkeeping of a launch; `sig` `None` clears the signature.
+    async fn set_launch_nudge(
+        &self,
+        launch: &str,
+        n: u32,
+        at: i64,
+        sig: Option<&str>,
+    ) -> Result<()>;
+    async fn set_launch_round(&self, launch: &str, round: u32) -> Result<()>;
+    async fn set_launch_oc_base(&self, launch: &str, base: i64) -> Result<()>;
+    /// Record that the opencode plugin reported in at `at`.
+    async fn touch_plugin(&self, launch: &str, at: i64) -> Result<()>;
+    /// Add `t` to the tokens of the launch (a launch without tokens starts from zero).
+    async fn add_launch_tokens(&self, launch: &str, t: Tokens) -> Result<()>;
+    /// Mark `(source, key)` as imported into `target`; true the first time.
+    async fn import_mark(&self, source: &str, key: &str, target: &str, at: i64) -> Result<bool>;
+    /// The target recorded by [`Store::import_mark`], `None` when never imported.
+    async fn import_seen(&self, source: &str, key: &str) -> Result<Option<String>>;
     /// Log a janitor action; returns its id (the `id` field of `a` is ignored).
     async fn insert_janitor_action(&self, a: JanitorAction) -> Result<i64>;
     /// Newest first.
@@ -581,7 +673,7 @@ pub trait Store: Send + Sync {
     /// Reschedule a row and record `error` without counting an attempt (a rate limit).
     async fn outbox_defer(&self, id: i64, error: &str, next_at: i64) -> Result<()>;
     /// Close the row (`error` set means it gave up).
-    async fn outbox_finish(&self, id: i64, now: i64, error: Option<&str>) -> Result<()>;
+    async fn outbox_finish(&self, id: i64, now: i64, error: Option<&str>) -> Result<bool>;
     /// Close the open rows of one op kind for a ticket as superseded; returns how many.
     async fn outbox_supersede(
         &self,

@@ -97,8 +97,15 @@ impl Fx {
         let state = t.join("state");
         let state_s = state.display().to_string();
         let home = t.join("home").display().to_string();
-        let bin = t.join("bin/fleet-next").display().to_string();
+        let bin = t.join("bin/fleet").display().to_string();
         let paths = Paths::from_lookup(|k| match k {
+            "FLEET_OPENCODE_BIN" => Some(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/host-fakes/opencode"
+                )
+                .to_string(),
+            ),
             "HOME" => Some(home.clone()),
             "FLEET_STATE_DIR" => Some(state_s.clone()),
             "FLEET_BIN" => Some(bin.clone()),
@@ -131,6 +138,7 @@ impl Fx {
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
             trust_poll: Duration::from_millis(1),
             tracker_opener: Default::default(),
+            run_locks: Default::default(),
         };
         let alert = Arc::new(OpLockAlert::from_ctx(&ctx));
         Fx {
@@ -189,6 +197,8 @@ impl Fx {
                 rex_session: None,
                 priority: 0,
                 review_sha: None,
+                rounds: None,
+                oc_session: None,
             })
             .await
             .unwrap()
@@ -719,4 +729,35 @@ async fn cursor_from_another_backend_forces_a_full_sync() {
     fx.advance(61);
     tr.push_change(ticket("GH-2", TicketState::Ready));
     assert_eq!(fx.pass().await.new_issues, ["GH-2"]);
+}
+
+#[tokio::test]
+async fn sync_seeing_a_ticket_not_ready_clears_its_auto_start_stamp() {
+    let fx = Fx::new(&["demo"]).await;
+    let tr = fx.opener.tracker("demo");
+    tr.push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    fx.store
+        .meta_set("autostarted.demo.GH-1", "10:abc")
+        .await
+        .unwrap();
+    // still ready: the stamp stays
+    fx.advance(61);
+    tr.push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    assert!(
+        fx.store
+            .meta_get("autostarted.demo.GH-1")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // closed, seen by sync only
+    fx.advance(61);
+    tr.push_change(ticket("GH-1", TicketState::Done));
+    fx.pass().await;
+    assert_eq!(
+        fx.store.meta_get("autostarted.demo.GH-1").await.unwrap(),
+        None
+    );
 }

@@ -1,6 +1,6 @@
 # fleet
 
-A daemon (`fleetd`) and a CLI that run coding agents in Rex terminal tabs, one ticket per tab, with a queue, capacity limits and a read-only dashboard. Early development; the CLI ships as `fleet-next` while it overlaps with the shell version.
+A daemon (`fleetd`) and a CLI that run coding agents in Rex terminal tabs, one ticket per tab, with a queue, capacity limits and a read-only dashboard. Early development; the CLI is `fleet`; `fleet-next` stays as an alias for one release.
 
 ## Install
 
@@ -11,7 +11,7 @@ mise install
 mise bootstrap services apply
 ```
 
-The release holds one archive per macOS target with both `fleet-next` and `fleetd`.
+The release holds one archive per macOS target with both `fleet` and `fleetd`.
 
 ## Liveness and failover
 
@@ -19,7 +19,7 @@ fleetd watches each running worker through Claude hooks. A worker quiet for long
 
 ## Janitor
 
-When free disk drops below a threshold, fleetd removes what is safe to delete: worktrees of closed runs, idle build directories and old run logs. `fleet-next janitor --dry-run --force` shows what would go (a dry run is also held back above the free-disk threshold unless you pass `--force`). See [docs/janitor.md](docs/janitor.md).
+When free disk drops below a threshold, fleetd removes what is safe to delete: worktrees of closed runs, idle build directories and old run logs. `fleet janitor --dry-run --force` shows what would go (a dry run is also held back above the free-disk threshold unless you pass `--force`). See [docs/janitor.md](docs/janitor.md).
 
 ## Remote hosts
 
@@ -31,7 +31,7 @@ A project can mirror its tickets from GitHub issues, Jira or Linear (`[tracker]`
 
 ## Review queue
 
-Finished runs land in a queue (`fleet-next review ls`, rendered to `REVIEW.md`) as pull requests, tickets and decisions that need you. You mark them reviewed, ask for changes, or mark them seen; a pass close adds an FYI item. See [docs/review.md](docs/review.md).
+Finished runs land in a queue (`fleet review ls`, rendered to `REVIEW.md`) as pull requests, tickets and decisions that need you. You mark them reviewed, ask for changes, or mark them seen; a pass close adds an FYI item. See [docs/review.md](docs/review.md).
 
 ## Notifications
 
@@ -39,4 +39,15 @@ Finished runs land in a queue (`fleet-next review ls`, rendered to `REVIEW.md`) 
 
 ## Palette
 
-Rex gets a fleet palette (focus, peek, say, needs you, dashboard, review queue) through `fleet-next setup rex`, and the dash has the same list under `:`. See [docs/palette.md](docs/palette.md).
+Rex gets a fleet palette (focus, peek, say, needs you, dashboard, review queue) through `fleet setup rex`, and the dash has the same list under `:`. See [docs/palette.md](docs/palette.md).
+
+## Migrating from the bash fleet
+
+`fleet import` copies the bash fleet's config, review queue, outcomes and open runs into fleet. It only reads the bash home (`~/.claude/fleet`) and is safe to repeat.
+
+```sh
+fleet import --dry-run   # print the plan, write nothing
+fleet import             # do it; a second run imports nothing new
+```
+
+If a bash `fleet watch` is still running for a project, run `fleet adopt` in that project first. See [docs/import.md](docs/import.md) for what is imported and how to roll back, and [docs/cutover.md](docs/cutover.md) for the full switch-over runbook.

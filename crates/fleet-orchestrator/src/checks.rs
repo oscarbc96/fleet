@@ -564,7 +564,7 @@ async fn green(
                     Some(run),
                     &run.project,
                     &run.ticket,
-                    "ready-to-merge",
+                    crate::reviewq::Reason::ReadyToMerge.as_str(),
                     &text,
                     Some(crate::reviewq::pr_url(repo, pr.number)),
                 )

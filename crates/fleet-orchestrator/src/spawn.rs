@@ -56,6 +56,36 @@ pub struct SpawnCtx {
     /// Builds the project's tracker (title and brief of a tracked ticket). Set once by the
     /// daemon; empty means the local folder tracker.
     pub tracker_opener: std::sync::OnceLock<Arc<dyn crate::tracker::TrackerOpener>>,
+    /// One lock per run: relaunch, launch and (later) the worker apply serialize on it.
+    pub run_locks: RunLocks,
+}
+
+/// Per-run async locks. `lock_for(run)` returns the run's mutex; hold its guard for the whole
+/// retire-and-launch (or any other read-modify-write of the run's launches). Daemon code
+/// takes the same lock for the same run, so two operations on one run never interleave. Locks
+/// of different runs are independent. Never take the lock of a run while holding another's.
+#[derive(Default)]
+pub struct RunLocks {
+    map: std::sync::Mutex<std::collections::HashMap<RunId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl RunLocks {
+    /// The run's lock (created on first use). Unused locks of other runs are dropped here.
+    pub fn lock_for(&self, run: RunId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut m = self.map.lock().expect("run locks map");
+        m.retain(|k, v| *k == run || Arc::strong_count(v) > 1);
+        m.entry(run).or_default().clone()
+    }
+}
+
+/// The daemon applies a worker's `set` or `ask` under the run's lock, so it never interleaves
+/// with `say` or a relaunch of the same run.
+#[async_trait]
+impl crate::spool::ApplyGate for SpawnCtx {
+    async fn enter(&self, run_dir: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let run = self.store.run_by_dir(run_dir).await.ok().flatten()?;
+        Some(self.run_locks.lock_for(run.id).lock_owned().await)
+    }
 }
 
 /// What `prepare_run` records for `launch`: the store has no columns for these.
@@ -152,7 +182,7 @@ fn write(path: &Path, text: &str) -> Result<()> {
     std::fs::write(path, text).map_err(|e| io(path, e))
 }
 
-fn new_uuid() -> Result<String> {
+pub(crate) fn new_uuid() -> Result<String> {
     use std::io::Read;
     let mut b = [0u8; 16];
     let p = Path::new("/dev/urandom");
@@ -252,6 +282,9 @@ pub async fn prepare_run(
     if !cfg.runtimes.contains_key(&runtime) {
         return Err(err(format!("unknown runtime {runtime:?}")));
     }
+    if p.rounds.is_some() && runtime != "opencode" {
+        return Err(err("--rounds is for opencode runs".to_string()));
+    }
     if let Some(w) = &p.worktree
         && (w.branch.is_empty() || w.branch.starts_with('-'))
     {
@@ -322,6 +355,8 @@ pub async fn prepare_run(
         run_dir: run_dir.clone(),
         priority: 0,
         review_sha: None,
+        rounds: p.rounds,
+        oc_session: None,
     };
     let sf = SpawnFile {
         title,
@@ -400,7 +435,7 @@ pub(crate) async fn enqueue_run(
     Ok(run)
 }
 
-fn write_run_dir(
+pub(crate) fn write_run_dir(
     ctx: &SpawnCtx,
     run_dir: &Path,
     brief: &str,
@@ -524,7 +559,7 @@ struct Progress {
 }
 
 /// The launch of this run that is still alive: its tab has a running process.
-async fn live_launch(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<LaunchRow>> {
+pub(crate) async fn live_launch(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<LaunchRow>> {
     let cfg = (ctx.cfg_for)(&run.project);
     let Some(session) = run.rex_session.clone().or(cfg.rex_session) else {
         return Ok(None);
@@ -561,6 +596,9 @@ async fn adopt_live(ctx: &SpawnCtx, run: RunRow, live: LaunchRow) -> Result<Opti
         return Ok(None);
     }
     tracing::warn!(ticket = %run.ticket, launch = %live.id, "run has a live launch; adopting it");
+    ctx.store
+        .meta_delete(&crate::ops::relaunch_retry_key(run.id))
+        .await?;
     ctx.store
         .transition(run.id, RunState::Running, Cause::SpawnOk, None)
         .await?;
@@ -604,7 +642,22 @@ async fn adopt_live(ctx: &SpawnCtx, run: RunRow, live: LaunchRow) -> Result<Opti
 /// while it waited stays closed and opens nothing. Any error after the claim fails the run,
 /// ends the launch and raises NEEDS_OWNER `spawn_failed`: no run is left in `spawning`.
 pub async fn launch(ctx: &SpawnCtx, id: RunId, cause: Cause) -> Result<Option<TrustTask>> {
+    let lock = ctx.run_locks.lock_for(id);
+    let _guard = lock.lock().await;
+    launch_locked(ctx, id, cause, false).await
+}
+
+/// [`launch`] with the run's lock already held by the caller (`ops::relaunch`). With `defer`, a
+/// transient failure of a relaunch (Rex unreachable, a busy lock) leaves the run where it was
+/// instead of failing it: the error is returned and the caller schedules a retry.
+pub(crate) async fn launch_locked(
+    ctx: &SpawnCtx,
+    id: RunId,
+    cause: Cause,
+    defer: bool,
+) -> Result<Option<TrustTask>> {
     let run = ctx.store.get_run(id).await?;
+    let prior = run.state;
     let run = if cause == Cause::Scheduler {
         if matches!(run.state, RunState::Queued | RunState::Spawning)
             && let Some(live) = live_launch(ctx, &run).await?
@@ -641,17 +694,51 @@ pub async fn launch(ctx: &SpawnCtx, id: RunId, cause: Cause) -> Result<Option<Tr
             return Ok(None);
         }
         crate::state::check(run.state, RunState::Spawning, cause)?;
+        // The old tab closes while the run is still running: Rex's exit event for it must
+        // never find a `spawning` run. The run's lock is held, so this is the only retire.
         let cfg = (ctx.cfg_for)(&run.project);
         if let Some(session) = run.rex_session.clone().or_else(|| cfg.rex_session.clone()) {
-            retire_previous(ctx, &run, &session).await?;
+            let unbooked = unbooked_launches(ctx, id).await?;
+            retire_previous(ctx, &run, &session, &unbooked).await?;
         }
         ctx.store
             .transition(id, RunState::Spawning, cause, None)
             .await?
     };
+    // The launches still unbooked now (the lock is held): the only ones this launch retires.
+    // A relaunch retired its own above, so `launch_inner` has nothing left to retire.
+    let unbooked = if cause == Cause::Scheduler {
+        unbooked_launches(ctx, id).await?
+    } else {
+        Vec::new()
+    };
     let mut progress = Progress::default();
-    match launch_inner(ctx, &run, cause, &mut progress).await {
-        Ok(()) => Ok(progress.trust.take()),
+    match launch_inner(ctx, &run, cause, &unbooked, &mut progress).await {
+        Ok(()) => {
+            // any launch that starts ends a deferred-relaunch streak
+            ctx.store
+                .meta_delete(&crate::ops::relaunch_retry_key(id))
+                .await?;
+            Ok(progress.trust.take())
+        }
+        Err(e) if defer && cause != Cause::Scheduler && e.is_transient() => {
+            tracing::warn!(ticket = %run.ticket, error = %e, "relaunch deferred");
+            undo_launch(ctx, &progress).await;
+            // back where it was: a failed run stays failed and a blocked one stays blocked (it
+            // waits on the owner: showing it running would hide the question); any other
+            // relaunchable run was running
+            let (to, why) = match prior {
+                RunState::Failed => (RunState::Failed, Cause::SpawnFailed),
+                RunState::Blocked => (RunState::Blocked, Cause::SpawnAborted),
+                _ => (RunState::Running, Cause::SpawnOk),
+            };
+            if ctx.store.get_run(id).await?.state == RunState::Spawning {
+                ctx.store
+                    .transition(id, to, why, Some(format!("relaunch deferred: {e}")))
+                    .await?;
+            }
+            Err(e)
+        }
         Err(e) => {
             let reason = e.to_string();
             fail_launch(ctx, &run, progress, reason.clone()).await?;
@@ -666,6 +753,35 @@ pub async fn launch(ctx: &SpawnCtx, id: RunId, cause: Cause) -> Result<Option<Tr
     }
 }
 
+/// Close what a failed launch had opened: its tab, and its launch row (abandoned).
+async fn undo_launch(ctx: &SpawnCtx, progress: &Progress) {
+    if let Some((session, window)) = &progress.window {
+        let _ = ctx.term.close_window(session, window).await;
+    }
+    if let Some(l) = &progress.launch_id {
+        let _ = ctx.store.end_launch(l, Verdict::Abandoned, None).await;
+    }
+}
+
+/// Ids of the run's launches with no outcome yet (still open, or abandoned by a failed spawn).
+async fn unbooked_launches(ctx: &SpawnCtx, id: RunId) -> Result<Vec<String>> {
+    let booked: std::collections::HashSet<String> = ctx
+        .store
+        .list_outcomes(id)
+        .await?
+        .into_iter()
+        .map(|o| o.launch_id)
+        .collect();
+    Ok(ctx
+        .store
+        .list_launches(id)
+        .await?
+        .into_iter()
+        .filter(|l| !booked.contains(&l.id))
+        .map(|l| l.id)
+        .collect())
+}
+
 async fn fail_launch(
     ctx: &SpawnCtx,
     run: &RunRow,
@@ -674,12 +790,7 @@ async fn fail_launch(
 ) -> Result<()> {
     let text = format!("spawn failed: {reason}");
     tracing::warn!(ticket = %run.ticket, %text, "launch failed");
-    if let Some((session, window)) = &progress.window {
-        let _ = ctx.term.close_window(session, window).await;
-    }
-    if let Some(l) = &progress.launch_id {
-        let _ = ctx.store.end_launch(l, Verdict::Abandoned, None).await;
-    }
+    undo_launch(ctx, &progress).await;
     // `spawning` fails by SpawnFailed, `running` (a late error) by Daemon; anything else was
     // closed meanwhile and stays as it is
     let cause = match ctx.store.get_run(run.id).await?.state {
@@ -727,20 +838,31 @@ pub fn goal_command(ctx: &SpawnCtx, run: &RunRow) -> Result<String> {
     })
 }
 
+/// The launch's token use: stored (usage events), or read from the runtime's own record: the
+/// Claude transcripts, or the opencode session's total in the run's db minus the launch baseline.
+pub(crate) async fn launch_tokens(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    prev: &LaunchRow,
+) -> Option<crate::store::Tokens> {
+    if let Some(t) = prev.tokens {
+        return Some(t);
+    }
+    match prev.runtime.as_deref().or(run.runtime.as_deref()) {
+        Some("claude") => crate::tokens::claude(&ctx.paths.claude_home, &prev.id)
+            .inspect_err(|e| tracing::warn!(error = %e, "token read failed"))
+            .ok()
+            .flatten(),
+        Some("opencode") => crate::opencode::driver::tokens_from_db(run, prev).await,
+        _ => None,
+    }
+}
+
 /// Book the previous launch of a run that never closed it. A launch a failed spawn already
 /// ended keeps its own verdict (`abandoned`) in the outcome row; an open one is `relaunched`.
 async fn book_relaunched(ctx: &SpawnCtx, run: &RunRow, prev: &LaunchRow) -> Result<()> {
     let now = ctx.clock.now().as_second();
-    let tokens = match prev.tokens {
-        Some(t) => Some(t),
-        None if run.runtime.as_deref() == Some("claude") => {
-            crate::tokens::claude(&ctx.paths.claude_home, &prev.id)
-                .inspect_err(|e| tracing::warn!(error = %e, "token read failed"))
-                .ok()
-                .flatten()
-        }
-        None => None,
-    };
+    let tokens = launch_tokens(ctx, run, prev).await;
     let verdict = if prev.ended_at.is_none() {
         ctx.store
             .end_launch(&prev.id, Verdict::Relaunched, tokens)
@@ -753,7 +875,7 @@ async fn book_relaunched(ctx: &SpawnCtx, run: &RunRow, prev: &LaunchRow) -> Resu
     ctx.store
         .insert_outcome(Outcome {
             launch_id: prev.id.clone(),
-            run_id: run.id,
+            run_id: Some(run.id),
             ts: now,
             project: run.project.clone(),
             ticket: run.ticket.clone(),
@@ -771,36 +893,71 @@ async fn book_relaunched(ctx: &SpawnCtx, run: &RunRow, prev: &LaunchRow) -> Resu
             messages: prev.messages,
             note: Some("relaunched without a close".into()),
             tokens,
+            source: None,
         })
         .await?;
     Ok(())
 }
 
-/// Book every launch without an outcome (one still open, or one a failed spawn abandoned) and
-/// close the tab of an open one. Idempotent: a launch with an outcome is left alone. A
-/// relaunch runs it before the run moves to `spawning`, so a Rex exit event for the old tab
-/// can never find a `spawning` run with its old launch still open and fail it.
-async fn retire_previous(ctx: &SpawnCtx, run: &RunRow, session: &str) -> Result<()> {
+/// Book the given launches (those without an outcome when the run's lock was taken) and close
+/// the tab of an open one. Idempotent: a launch with an outcome is left alone. It runs once per
+/// launch, inside `launch_inner`, and never touches a launch of another relaunch: the new
+/// launch is not in `unbooked`, and the run's lock keeps two relaunches apart. The old launch is
+/// ended first and booked only after its tab closed (or is confirmed gone), so a failed close is retried.
+async fn retire_previous(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    session: &str,
+    unbooked: &[String],
+) -> Result<()> {
     let id = run.id;
-    if let Some(prev) = ctx.store.latest_launch(id).await?
-        && ctx
-            .store
-            .list_outcomes(id)
-            .await?
-            .iter()
-            .all(|o| o.launch_id != prev.id)
-    {
-        // End the old launch first: Rex reports the window it is about to lose, and the
-        // reconcile join key (the latest launch) must already be closed by then, or the run
-        // would be failed for a worker we closed on purpose.
-        book_relaunched(ctx, run, &prev).await?;
+    let booked: std::collections::HashSet<String> = ctx
+        .store
+        .list_outcomes(id)
+        .await?
+        .into_iter()
+        .map(|o| o.launch_id)
+        .collect();
+    for prev in ctx.store.list_launches(id).await? {
+        if !unbooked.contains(&prev.id) || booked.contains(&prev.id) {
+            continue;
+        }
+        // The launch ends first, so Rex's exit event for its tab finds nothing to fail. Its
+        // outcome is booked only once the tab is closed (or confirmed gone): a failed close
+        // leaves the launch without an outcome, and the next attempt closes the tab again.
+        let was_open = prev.ended_at.is_none();
+        if was_open {
+            ctx.store
+                .end_launch(
+                    &prev.id,
+                    Verdict::Relaunched,
+                    launch_tokens(ctx, run, &prev).await,
+                )
+                .await?;
+        }
         // A dead worker's tab goes before its replacement opens (placement of a requeued
         // run included); a live one was adopted above and never reaches here.
-        if prev.ended_at.is_none()
+        if (was_open || prev.verdict == Some(Verdict::Relaunched))
             && let Some(w) = &prev.window_id
         {
-            let _ = ctx.term.close_window(session, w).await;
+            match ctx.term.close_window(session, w).await {
+                Ok(()) | Err(crate::rex::RexError::NotFound { .. }) => {}
+                Err(e) => {
+                    return Err(match e {
+                        crate::rex::RexError::Unreachable(_) => Error::Terminal(e.to_string()),
+                        e => err(format!("closing the old tab failed: {e}")),
+                    });
+                }
+            }
         }
+        let ended = ctx
+            .store
+            .list_launches(id)
+            .await?
+            .into_iter()
+            .find(|l| l.id == prev.id)
+            .unwrap_or(prev);
+        book_relaunched(ctx, run, &ended).await?;
     }
     Ok(())
 }
@@ -809,6 +966,7 @@ async fn launch_inner(
     ctx: &SpawnCtx,
     run: &RunRow,
     cause: Cause,
+    unbooked: &[String],
     progress: &mut Progress,
 ) -> Result<()> {
     let id = run.id;
@@ -825,7 +983,7 @@ async fn launch_inner(
         resolve_exec(&cfg, &run.project, run.exec, Some(h), None)?;
     }
 
-    retire_previous(ctx, run, &session).await?;
+    retire_previous(ctx, run, &session, unbooked).await?;
 
     let run_dir = PathBuf::from(&run.run_dir);
     let sf_path = run_dir.join("spawn.json");
@@ -880,8 +1038,13 @@ async fn launch_inner(
             id: launch_id.clone(),
             run_id: id,
             account: None,
-            runtime: run.runtime.clone(),
-            model: run.model.clone(),
+            // the effective runtime and model, never `None`: failover reads them back
+            runtime: Some(
+                run.runtime
+                    .clone()
+                    .unwrap_or_else(|| cfg.defaults.runtime.clone()),
+            ),
+            model: run.model.clone().or_else(|| cfg.defaults.model.clone()),
         })
         .await?;
     progress.launch_id = Some(launch_id.clone());
@@ -908,13 +1071,24 @@ async fn launch_inner(
         sf.goal.as_deref(),
         host,
     );
-    let argv = build_argv(&cfg, run, &launch_id, &goal)?;
+    let is_oc = run.runtime.as_deref().unwrap_or(&cfg.defaults.runtime) == "opencode";
+    let mut argv = if is_oc {
+        Vec::new()
+    } else {
+        build_argv(&cfg, run, &launch_id, &goal)?
+    };
     let started = stamp(ctx.clock.as_ref());
     write(
         &run_dir.join("status"),
         &format!("working\nspawned {started}\n"),
     )?;
     write_meta(run, &launch_id, &started, None)?;
+    if is_oc {
+        // the real cwd (a worktree is known only now) and the session the run already holds
+        let mut oc_run = ctx.store.get_run(id).await?;
+        oc_run.cwd = Some(cwd.clone());
+        argv = crate::opencode::driver::prepare(ctx, &cfg, &oc_run, &launch).await?;
+    }
 
     let fleet_bin =
         std::path::absolute(&ctx.paths.fleet_bin).unwrap_or_else(|_| ctx.paths.fleet_bin.clone());
@@ -926,7 +1100,7 @@ async fn launch_inner(
         ("FLEET_BIN".into(), fleet_bin.display().to_string()),
     ];
     // A daemon on overridden paths: the worker's hooks and CLI must reach it, not the default.
-    env.extend(ctx.paths.overrides.iter().cloned());
+    env.extend(ctx.paths.worker_env());
     if let (ExecLevel::Remote, Some(h)) = (run.exec, &run.exec_host) {
         env.push(("FLEET_HOST".into(), h.clone()));
     }
@@ -941,8 +1115,11 @@ async fn launch_inner(
             argv,
         })
         .await
-        .map_err(|e| e.to_string())
-        .map_err(err)?;
+        .map_err(|e| match e {
+            // Rex not there: may pass; any other answer is a refusal
+            crate::rex::RexError::Unreachable(_) => Error::Terminal(e.to_string()),
+            e => err(e.to_string()),
+        })?;
     progress.window = Some((session.clone(), w.window_id.clone()));
     ctx.store
         .set_launch_rex(&launch_id, Some(&w.window_id), &w.block_id)
@@ -1012,7 +1189,7 @@ fn trust_on_yes(screen: &str) -> bool {
 /// press `enter` on every poll while the cursor is on "Yes, trust", else move with `down`.
 /// Stops when the goal started. Best effort: capture errors are ignored, nothing is raised when
 /// it gives up.
-async fn accept_trust(
+pub(crate) async fn accept_trust(
     term: &dyn Terminal,
     poll: Duration,
     session: &str,

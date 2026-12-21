@@ -1,18 +1,18 @@
 # Install
 
-fleet ships as a GitHub release built with cargo-dist for macOS (arm64 and x86_64). Each archive holds both binaries, `fleet-next` and `fleetd`. Installs go through mise, and `fleetd` runs as a mise user service.
+fleet ships as a GitHub release built with cargo-dist for macOS (arm64 and x86_64). Each archive holds both binaries, `fleet` and `fleetd`. Installs go through mise, and `fleetd` runs as a mise user service.
 
 Add this to the global mise config, `~/.config/mise/config.toml`. It must be the global file, because the service runs from `/` and does not see project configs:
 
 ```toml
 [tools]
-"github:oscarbc96/fleet" = { version = "0.3.0", postinstall = "fleet-next daemon restart || true" }
+"github:oscarbc96/fleet" = { version = "0.4.0", postinstall = "ln -sf fleet \"$MISE_TOOL_INSTALL_PATH/fleet-next\"; mise reshim; fleet daemon restart || true" }
 
 [bootstrap.services.fleetd]
 scope = "user"
 command = "<HOME>/.local/share/mise/shims/fleetd"
 requires_tools = true
-environment = { PATH = "<HOME>/.local/share/mise/shims:/usr/bin:/bin:/usr/sbin:/sbin", FLEET_BIN = "<HOME>/.local/share/mise/shims/fleet-next" }
+environment = { PATH = "<HOME>/.local/share/mise/shims:/usr/bin:/bin:/usr/sbin:/sbin", FLEET_BIN = "<HOME>/.local/share/mise/shims/fleet" }
 ```
 
 Replace `<HOME>` with your absolute home directory: mise passes `environment` through unexpanded, so `~` would not resolve. `FLEET_BIN` is the path workers use to call back; it must be the stable shim, because the versioned install directory is removed after an upgrade (fleetd also defaults to the shim when it runs from a mise install directory). `PATH` must let fleetd find `rex`, `git`, `gh` and `op`; add the directories where those live on your machine.
@@ -27,12 +27,12 @@ mise bootstrap services apply
 mise bootstrap services status
 ```
 
-The `postinstall` hook restarts fleetd after every `mise install` or `mise upgrade` of fleet, so the daemon runs the new version. `|| true` keeps the install green when fleetd is not running.
+The `postinstall` hook keeps a `fleet-next` link next to `fleet` (hooks that v0.3.0 wrote into live runs call that name; the link goes away one release later), reshims and restarts fleetd after every `mise install` or `mise upgrade` of fleet, so the daemon runs the new version. `|| true` keeps the install green when fleetd is not running.
 
 If the hook did not run (for example the tool was installed some other way), the CLI covers it: when a command finds a fleetd older than itself, or one whose protocol major differs, it asks fleetd to restart once, waits up to 10 seconds for it to return and carries on, printing `fleetd upgraded a.b.c -> x.y.z` on stderr. A newer or equal daemon is never restarted, and a failed attempt is not repeated for the same CLI version. Auto-restart needs the mise service, because a fleetd started by hand just exits instead of coming back. Set `FLEET_NO_AUTO_RESTART=1` to turn this off. As a last resort restart by hand:
 
 ```sh
-fleet-next daemon restart
+fleet daemon restart
 ```
 
 ## Why a user service and not a LaunchDaemon
@@ -46,3 +46,7 @@ migration to an existing database, fleet copies it to `<state dir>/fleet.db.v<ol
 (for example `fleet.db.v3.bak`); only the latest copy is kept. An older build refuses a
 newer database, so to downgrade: stop `fleetd`, restore that file over `fleet.db`, then
 install the older version. Changes made after the upgrade are lost.
+
+## Upgrading from 0.3.0
+
+Replace the whole `"github:oscarbc96/fleet"` line and the service's `FLEET_BIN` (now `.../shims/fleet`), not just `version`. With the old `postinstall` there is no `fleet-next` link, `mise reshim` drops the `fleet-next` shim, and runs started by 0.3.0 call a hook command that no longer exists.

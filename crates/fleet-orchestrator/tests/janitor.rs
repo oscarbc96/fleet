@@ -141,6 +141,8 @@ impl Fx {
                 rex_session: None,
                 priority: 0,
                 review_sha: None,
+                rounds: None,
+                oc_session: None,
             })
             .await
             .unwrap()
@@ -480,15 +482,21 @@ async fn run_logs_keep_brief_and_report() {
     let fx = Fx::new().await;
     fx.project("demo").await;
     let rd = fx.paths.run_dir("demo", "T-1", RunKind::Work, 1);
-    fs::create_dir_all(rd.join("sub")).unwrap();
-    for f in ["brief.md", "report.md", "stream.jsonl", "sub/x.log"] {
+    fs::create_dir_all(rd.join("data/opencode/log")).unwrap();
+    for f in [
+        "brief.md",
+        "report.md",
+        "stream.jsonl",
+        "data/opencode/log/x.log",
+        "data/opencode/session.db",
+    ] {
         fs::write(rd.join(f), "data").unwrap();
     }
     age_all(&rd, 30 * DAY);
-    let id = fx.run("demo", "T-1", None, &rd).await;
-    fx.close(id).await;
+    // keep_run_logs covers open runs; closed ones are `fleet prune`'s
+    fx.run("demo", "T-1", None, &rd).await;
     let mut probe = FakeProbe::idle();
-    // The fake clock stamped the close at 1_800_000_000 s.
+    // The fake clock stamped the run at 1_800_000_000 s.
     probe.now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000) + 10 * DAY;
     let p = fx.plan(&fx.cfg(), &probe).await;
     let mut got: Vec<_> = p
@@ -498,9 +506,61 @@ async fn run_logs_keep_brief_and_report() {
         .map(|a| a.path.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
     got.sort();
-    assert_eq!(got, ["stream.jsonl", "sub"]);
-    // Closed more recently than keep_run_logs: nothing.
+    assert_eq!(got, ["log", "stream.jsonl"]);
+    // Touched more recently than keep_run_logs: nothing.
     probe.now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000) + DAY;
+    let p = fx.plan(&fx.cfg(), &probe).await;
+    assert!(!p.actions.iter().any(|a| a.kind == ActionKind::RunData));
+}
+
+#[tokio::test]
+async fn idle_open_run_keeps_its_state_files() {
+    let fx = Fx::new().await;
+    fx.project("demo").await;
+    let rd = fx.paths.run_dir("demo", "T-1", RunKind::Work, 1);
+    fs::create_dir_all(rd.join("data/opencode/log")).unwrap();
+    let keep = [
+        "spawn.json",
+        "status",
+        "meta.json",
+        "inbox.md",
+        "brief.md",
+        "report.md",
+        "guard.json",
+    ];
+    let logs = ["stream.jsonl", "transcript.log"];
+    for f in keep.iter().chain(logs.iter()) {
+        fs::write(rd.join(f), "data").unwrap();
+    }
+    fs::write(rd.join("data/opencode/log/x.log"), "data").unwrap();
+    age_all(&rd, 40 * DAY);
+    // a queued run, idle for longer than keep_run_logs
+    fx.run("demo", "T-1", None, &rd).await;
+    let mut probe = FakeProbe::idle();
+    probe.now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000) + 40 * DAY;
+    let p = fx.plan(&fx.cfg(), &probe).await;
+    let mut got: Vec<_> = p
+        .actions
+        .iter()
+        .filter(|a| a.kind == ActionKind::RunData)
+        .map(|a| a.path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    got.sort();
+    assert_eq!(got, ["log", "stream.jsonl", "transcript.log"]);
+}
+
+#[tokio::test]
+async fn run_logs_of_closed_runs_are_left_to_prune() {
+    let fx = Fx::new().await;
+    fx.project("demo").await;
+    let rd = fx.paths.run_dir("demo", "T-1", RunKind::Work, 1);
+    fs::create_dir_all(&rd).unwrap();
+    fs::write(rd.join("stream.jsonl"), "data").unwrap();
+    age_all(&rd, 30 * DAY);
+    let id = fx.run("demo", "T-1", None, &rd).await;
+    fx.close(id).await;
+    let mut probe = FakeProbe::idle();
+    probe.now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000) + 40 * DAY;
     let p = fx.plan(&fx.cfg(), &probe).await;
     assert!(!p.actions.iter().any(|a| a.kind == ActionKind::RunData));
 }
@@ -991,6 +1051,7 @@ mod daemon_side {
                 cfg_for: Arc::new(|_| embedded_default().unwrap()),
                 trust_poll: Duration::from_millis(1),
                 tracker_opener: Default::default(),
+                run_locks: Default::default(),
             };
             Rx {
                 _t: t,
@@ -1275,6 +1336,7 @@ mod daemon_side {
             cfg_for: rx.ctx.cfg_for.clone(),
             trust_poll: rx.ctx.trust_poll,
             tracker_opener: Default::default(),
+            run_locks: Default::default(),
         });
         let running = Arc::new(AtomicBool::new(false));
         let free: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(|| 10.0);
@@ -1413,6 +1475,8 @@ fn seed_live_run(env: &TestEnv) {
                 rex_session: None,
                 priority: 0,
                 review_sha: None,
+                rounds: None,
+                oc_session: None,
             })
             .await
             .unwrap();

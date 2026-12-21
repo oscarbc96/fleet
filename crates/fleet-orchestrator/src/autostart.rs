@@ -72,9 +72,11 @@ pub fn started_key(project: &str) -> String {
     format!("autostart.started_at.{project}")
 }
 
-/// Meta key: the ticket's tracker `updated_at` when auto start took it. Auto start takes a
-/// ticket again only after the tracker changed it since (a reopen), so a failed `in_progress`
-/// write cannot make a closed ticket start again.
+/// Meta key: `<updated_at secs>:<ready_sig>` of the ticket when auto start took it. Auto start
+/// takes a ticket again only when its readiness signature changed since (a reopen, a label),
+/// so a failed `in_progress` write, or fleet's own PR link comment bumping `updated_at`,
+/// cannot make a closed ticket start again. A plain `<secs>` value is the older format and
+/// carries no signature.
 pub fn stamp_key(project: &str, ticket: &str) -> String {
     format!("autostarted.{project}.{ticket}")
 }
@@ -120,6 +122,37 @@ fn is_candidate(t: &MirrorTicket, ready_label: &str) -> bool {
         updated_at: t.updated_at,
     };
     crate::tracker::is_ready(&tk, ready_label)
+}
+
+/// Hash of what makes a ticket ready: state, sorted labels and title. Stable across runs.
+pub fn ready_sig(t: &MirrorTicket) -> String {
+    let mut labels = t.labels.clone();
+    labels.sort();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for b in bytes.iter().chain(&[0u8]) {
+            h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    feed(t.state.as_bytes());
+    for l in &labels {
+        feed(l.as_bytes());
+    }
+    feed(b"");
+    feed(t.title.as_bytes());
+    format!("{h:016x}")
+}
+
+/// The stored stamp: `(secs, sig)`; `sig` is `None` for the older plain value.
+fn parse_stamp(v: &str) -> Option<(i64, Option<String>)> {
+    match v.split_once(':') {
+        Some((secs, sig)) => Some((secs.parse().ok()?, Some(sig.to_string()))),
+        None => Some((v.parse().ok()?, None)),
+    }
+}
+
+fn stamp_value(t: &MirrorTicket) -> String {
+    format!("{}:{}", t.updated_at.unwrap_or(0), ready_sig(t))
 }
 
 async fn meta_secs(ctx: &SpawnCtx, key: &str) -> Result<Option<i64>> {
@@ -188,6 +221,9 @@ pub async fn pass(
     {
         return Ok(AutoReport::skipped("project has a queued run"));
     }
+    if let Some(why) = queue::no_spawn_reason_now(&*ctx.store).await? {
+        return Ok(AutoReport::skipped(why));
+    }
     let class = queue::slot_class(cfg.exec.level);
     let recent_counts = recent.counts(
         ctx.clock.now(),
@@ -206,17 +242,32 @@ pub async fn pass(
     let retry = i64::try_from(auto.retry_after.as_secs()).unwrap_or(i64::MAX);
     let mut cands: Vec<MirrorTicket> = Vec::new();
     for t in ctx.store.list_mirror(&project.name, None).await? {
-        if !is_candidate(&t, &cfg.tracker.ready_label)
-            || busy.contains(t.id.as_str())
-            || !t.auto_fail_at.is_none_or(|at| now - at >= retry)
-        {
+        let key = stamp_key(&project.name, &t.id);
+        if !is_candidate(&t, &cfg.tracker.ready_label) {
             continue;
         }
-        let stamp = meta_secs(ctx, &stamp_key(&project.name, &t.id)).await?;
-        if stamp.is_some_and(|s| t.updated_at.unwrap_or(0) <= s) {
+        if busy.contains(t.id.as_str()) || !t.auto_fail_at.is_none_or(|at| now - at >= retry) {
             continue;
         }
-        cands.push(t);
+        let stamp = ctx
+            .store
+            .meta_get(&key)
+            .await?
+            .as_deref()
+            .and_then(parse_stamp);
+        match stamp {
+            None => cands.push(t),
+            Some((_, Some(sig))) if sig != ready_sig(&t) => cands.push(t),
+            Some((secs, None)) => {
+                // older plain value: remember the signature, never re-arm on it
+                if !opts.dry_run {
+                    ctx.store
+                        .meta_set(&key, &format!("{secs}:{}", ready_sig(&t)))
+                        .await?;
+                }
+            }
+            Some(_) => {}
+        }
     }
     cands.sort_by(|a, b| a.first_seen.cmp(&b.first_seen).then(a.id.cmp(&b.id)));
     cands.truncate(auto.max as usize);
@@ -271,10 +322,7 @@ pub async fn pass(
             Ok(()) => {
                 ctx.store.mark_new_issue(&project.name, &t.id, now).await?;
                 ctx.store
-                    .meta_set(
-                        &stamp_key(&project.name, &t.id),
-                        &t.updated_at.unwrap_or(0).to_string(),
-                    )
+                    .meta_set(&stamp_key(&project.name, &t.id), &stamp_value(t))
                     .await?;
                 ctx.store
                     .meta_set(&started_key(&project.name), &now.to_string())
@@ -285,12 +333,28 @@ pub async fn pass(
                     (EventKind::AutoQueued, &mut rep.queued)
                 };
                 bucket.push(format!("{} {line}", kind.wire()));
+                queue::append_drain_log(
+                    &ctx.paths,
+                    &project.name,
+                    ctx.clock.now(),
+                    kind.wire(),
+                    &t.id,
+                    &t.title,
+                );
                 ctx.hub
                     .emit(kind.new_event(Some(&project.name), None, Some(&t.id), &line))
                     .await?;
             }
             Err(e) => {
                 let msg = last_line(&e.to_string());
+                queue::append_drain_log(
+                    &ctx.paths,
+                    &project.name,
+                    ctx.clock.now(),
+                    EventKind::AutoStartFailed.wire(),
+                    &t.id,
+                    &msg,
+                );
                 ctx.store
                     .set_auto_fail(&project.name, &t.id, Some(now))
                     .await?;
@@ -361,6 +425,7 @@ async fn start_one(
         cwd: None,
         rex_session: None,
         force: false,
+        rounds: None,
     };
     let r = spawn::prepare_run(ctx, project, cfg, &params).await;
     let _ = std::fs::remove_file(&file);

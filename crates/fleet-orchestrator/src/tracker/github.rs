@@ -119,7 +119,11 @@ impl GithubTracker {
         ready_label: String,
         base_uri: Option<String>,
     ) -> R<GithubTracker> {
-        let mut b = Octocrab::builder().personal_token(token);
+        let limit = Some(std::time::Duration::from_secs(30));
+        let mut b = Octocrab::builder()
+            .personal_token(token)
+            .set_connect_timeout(limit)
+            .set_read_timeout(limit);
         if let Some(base) = base_uri.filter(|b| !b.is_empty()) {
             b = b
                 .base_uri(base)

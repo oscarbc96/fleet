@@ -4,9 +4,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use fleet_orchestrator::clock::SystemClock;
-use fleet_orchestrator::events::{Hub, serve_subscription};
+use fleet_orchestrator::events::{Hub, IdleProbe, serve_subscription};
 use fleet_orchestrator::protocol::SubscribeParams;
+use fleet_orchestrator::store::Store;
 use fleet_orchestrator::store::turso::TursoStore;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixListener;
@@ -64,4 +66,23 @@ pub fn serve(socket: &Path, hub: Arc<Hub>) -> JoinHandle<()> {
             });
         }
     })
+}
+
+pub struct Probe(pub std::sync::Mutex<(u32, u32)>);
+
+#[async_trait]
+impl IdleProbe for Probe {
+    async fn state(&self, _project: &str) -> fleet_orchestrator::Result<(u32, u32)> {
+        Ok(*self.0.lock().unwrap())
+    }
+}
+
+pub async fn idle_count(store: &MemStore) -> usize {
+    store
+        .events_after(0, Default::default(), 100)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "IDLE")
+        .count()
 }

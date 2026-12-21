@@ -147,6 +147,38 @@ pub struct LivenessCfg {
     pub relaunch_window: Duration,
     #[serde(deserialize_with = "duration")]
     pub limit_wait: Duration,
+    /// Nudges sent to a quiet run before it is flagged stalled.
+    #[serde(default = "default_max_nudges")]
+    pub max_nudges: u32,
+    /// How long a nudge may go unanswered before the next one.
+    #[serde(default = "default_nudge_ignore", deserialize_with = "duration")]
+    pub nudge_ignore: Duration,
+    /// Longest a run may sit in a recognised wait command.
+    #[serde(default = "default_wait_max", deserialize_with = "duration")]
+    pub wait_max: Duration,
+    /// Process-tree CPU percent above which a quiet run counts as busy.
+    #[serde(default = "default_cpu_busy")]
+    pub cpu_busy: f64,
+    /// Regex of commands that are a legitimate wait.
+    #[serde(default = "default_wait_re")]
+    pub wait_re: String,
+}
+
+fn default_max_nudges() -> u32 {
+    3
+}
+fn default_nudge_ignore() -> Duration {
+    Duration::from_secs(30)
+}
+fn default_wait_max() -> Duration {
+    Duration::from_secs(60 * 60)
+}
+fn default_cpu_busy() -> f64 {
+    5.0
+}
+fn default_wait_re() -> String {
+    r"gh (pr checks|run watch)|--watch|(^|[ /])sleep |(^|[ ;])(until|while) |tail -f|inotifywait"
+        .into()
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -154,6 +186,106 @@ pub struct LivenessCfg {
 pub struct PowerCfg {
     pub battery_warn_pct: f64,
     pub caffeinate: bool,
+    /// Battery percent at or below which running work is stopped.
+    #[serde(default = "default_battery_stop")]
+    pub battery_stop_pct: f64,
+    /// Battery percent at or above which stopped work resumes.
+    #[serde(default = "default_battery_resume")]
+    pub battery_resume_pct: f64,
+    /// Refuse new spawns while on battery at or below the stop level.
+    #[serde(default = "yes")]
+    pub battery_no_spawn: bool,
+    /// How long a `pmset` reading stays good.
+    #[serde(default = "default_power_ttl", deserialize_with = "duration")]
+    pub cache_ttl: Duration,
+}
+
+fn default_power_ttl() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn default_battery_stop() -> f64 {
+    20.0
+}
+fn default_battery_resume() -> f64 {
+    25.0
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpencodeCfg {
+    /// Prompt rounds the driver runs before it gives up.
+    #[serde(default = "default_oc_rounds")]
+    pub rounds: u32,
+    #[serde(default = "default_oc_backoff_start", deserialize_with = "duration")]
+    pub backoff_start: Duration,
+    #[serde(default = "default_oc_backoff_max", deserialize_with = "duration")]
+    pub backoff_max: Duration,
+    #[serde(default = "default_oc_retry_cap")]
+    pub retry_cap: u32,
+    /// How long the driver waits for the plugin to report in.
+    #[serde(default = "default_oc_plugin_wait", deserialize_with = "duration")]
+    pub plugin_wait: Duration,
+    /// Empty means no default: a spawn then requires `--model`.
+    #[serde(default)]
+    pub default_model: String,
+    /// Empty means `<state_dir>/opencode-kit`.
+    #[serde(default)]
+    pub kit_dir: String,
+    #[serde(default = "default_oc_tools")]
+    pub tools: Vec<String>,
+}
+
+fn default_oc_rounds() -> u32 {
+    8
+}
+fn default_oc_backoff_start() -> Duration {
+    Duration::from_secs(30)
+}
+fn default_oc_backoff_max() -> Duration {
+    Duration::from_secs(600)
+}
+fn default_oc_retry_cap() -> u32 {
+    6
+}
+fn default_oc_plugin_wait() -> Duration {
+    Duration::from_secs(60)
+}
+fn default_oc_tools() -> Vec<String> {
+    [
+        "rg",
+        "rtk",
+        "sccache",
+        "cargo-nextest",
+        "uv",
+        "aws",
+        "terraform",
+        "tofu",
+        "rex",
+        "ast-grep",
+        "go",
+        "op",
+        "gh",
+        "node",
+        "bun",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+impl Default for OpencodeCfg {
+    fn default() -> Self {
+        OpencodeCfg {
+            rounds: default_oc_rounds(),
+            backoff_start: default_oc_backoff_start(),
+            backoff_max: default_oc_backoff_max(),
+            retry_cap: default_oc_retry_cap(),
+            plugin_wait: default_oc_plugin_wait(),
+            default_model: String::new(),
+            kit_dir: String::new(),
+            tools: default_oc_tools(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -540,13 +672,60 @@ pub struct AutoManageCfg {
     pub after: Duration,
     #[serde(default = "default_manage_command")]
     pub command: Vec<String>,
+    /// A manager counts as healthy only after it stayed attached this long.
+    #[serde(
+        default = "default_manage_healthy_after",
+        deserialize_with = "duration"
+    )]
+    pub healthy_after: Duration,
+    /// Automatic manager tabs per project and day.
+    #[serde(default = "default_manage_max_per_day")]
+    pub max_per_day: u32,
+}
+
+fn default_manage_healthy_after() -> Duration {
+    Duration::from_secs(600)
+}
+fn default_manage_max_per_day() -> u32 {
+    3
+}
+
+/// `[prune]`: archiving of closed runs.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PruneCfg {
+    #[serde(default = "default_prune_days")]
+    pub days: u32,
+}
+
+fn default_prune_days() -> u32 {
+    14
+}
+
+impl Default for PruneCfg {
+    fn default() -> Self {
+        PruneCfg {
+            days: default_prune_days(),
+        }
+    }
 }
 
 fn default_manage_after() -> Duration {
     Duration::from_secs(600)
 }
 fn default_manage_command() -> Vec<String> {
-    vec!["claude".into(), "-n".into(), "{project} manager".into()]
+    [
+        "claude",
+        "--model",
+        "opus",
+        "--permission-mode",
+        "bypassPermissions",
+        "-n",
+        "{project}-manager",
+        "You are the fleet manager of this project. Load the fleet-manager skill and run its start of session.",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 impl Default for AutoManageCfg {
@@ -555,6 +734,8 @@ impl Default for AutoManageCfg {
             enabled: false,
             after: default_manage_after(),
             command: default_manage_command(),
+            healthy_after: default_manage_healthy_after(),
+            max_per_day: default_manage_max_per_day(),
         }
     }
 }
@@ -672,11 +853,15 @@ pub struct Config {
     #[serde(default)]
     pub auto_manage: AutoManageCfg,
     #[serde(default)]
+    pub prune: PruneCfg,
+    #[serde(default)]
     pub ntfy: NtfyCfg,
     #[serde(default)]
     pub hosts: Vec<HostCfg>,
     pub liveness: LivenessCfg,
     pub power: PowerCfg,
+    #[serde(default)]
+    pub opencode: OpencodeCfg,
     pub janitor: JanitorCfg,
     #[serde(default)]
     pub failover_chain: BTreeMap<String, Vec<String>>,
@@ -700,12 +885,13 @@ fn merge_into(base: &mut toml::Table, over: toml::Table) {
     }
 }
 
-/// `[janitor]`, `[[hosts]]` and `[orgs]` belong to the machine, not a project.
+/// `[janitor]`, `[[hosts]]`, `[orgs]` and `[power]` belong to the machine, not a project.
 fn drop_global_only(t: &mut toml::Table, file: &str, warnings: &mut Vec<String>) {
     for (key, shown) in [
         ("janitor", "[janitor]"),
         ("hosts", "[[hosts]]"),
         ("orgs", "[orgs]"),
+        ("power", "[power]"),
     ] {
         if t.remove(key).is_some() {
             warnings.push(format!("{file}: {shown} is global only; ignored"));
@@ -826,6 +1012,7 @@ fn validate(cfg: &Config) -> Result<()> {
         return bad("github.token must be an op:// reference".into());
     }
     validate_m3(cfg)?;
+    validate_m4(cfg)?;
     if let Some(w) = &cfg.requires.window
         && parse_window(w).is_none()
     {
@@ -872,6 +1059,21 @@ fn validate(cfg: &Config) -> Result<()> {
     }
     if cfg.weight.is_nan() || cfg.weight <= 0.0 {
         return bad("weight must be greater than 0".into());
+    }
+    Ok(())
+}
+
+fn validate_m4(cfg: &Config) -> Result<()> {
+    let bad = |m: String| Err(Error::Other(format!("config: {m}")));
+    let p = &cfg.power;
+    if p.battery_resume_pct.is_nan()
+        || p.battery_stop_pct.is_nan()
+        || p.battery_resume_pct <= p.battery_stop_pct
+    {
+        return bad("power.battery_resume_pct must be greater than power.battery_stop_pct".into());
+    }
+    if let Err(e) = regex::Regex::new(&cfg.liveness.wait_re) {
+        return bad(format!("liveness.wait_re is not a valid regex: {e}"));
     }
     Ok(())
 }

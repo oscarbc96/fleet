@@ -80,6 +80,13 @@ fn call_limit() -> std::time::Duration {
         )
 }
 
+/// Limit for `ticket.status`: above the explicit write's own bound (plus room to wait out a
+/// drain), so the caller normally sees its definite outcome, and still below the CLI's 60 s.
+fn status_limit() -> std::time::Duration {
+    call_limit()
+        .max(crate::tracker::outbox::EXPLICIT_WRITE_LIMIT + std::time::Duration::from_secs(15))
+}
+
 /// Run one tracker call under the time limit. An auth failure drops the cached adapter so the
 /// next call re-reads the token; a locked 1Password raises the shared alert.
 async fn guard<T>(
@@ -87,12 +94,21 @@ async fn guard<T>(
     root: &Path,
     fut: impl std::future::Future<Output = Result<T, TrackerError>>,
 ) -> Result<T, RpcError> {
-    let limit = call_limit();
+    guard_within(ctx, root, call_limit(), fut).await
+}
+
+/// `guard` with an explicit limit.
+async fn guard_within<T>(
+    ctx: &Ctx<'_>,
+    root: &Path,
+    limit: std::time::Duration,
+    fut: impl std::future::Future<Output = Result<T, TrackerError>>,
+) -> Result<T, RpcError> {
     match tokio::time::timeout(limit, fut).await {
         Err(_) => Err(RpcError::new(
             ERR_TRACKER_TIMEOUT,
             format!(
-                "tracker call timed out after {}s",
+                "tracker call timed out after {}s; a write may still land",
                 limit.as_secs_f64().ceil()
             ),
         )),
@@ -234,25 +250,27 @@ async fn ticket(ctx: &Ctx<'_>, method: &str, p: TicketParams) -> Result<Value, R
             let s = need(&p.status, "status")?;
             let state =
                 TicketState::parse(s).ok_or_else(|| bad(format!("unknown status {s:?}")))?;
-            // an older queued state write must not land after this one and undo it
-            ctx.spawn
-                .store
-                .outbox_supersede(
-                    &o.project.name,
-                    id,
-                    "set_state",
-                    ctx.spawn.clock.now().as_second(),
-                    "superseded by ticket status",
-                )
-                .await
-                .map_err(internal)?;
-            guard(
+            // serialized with the drain; queued state writes are closed once this lands or is
+            // queued itself (tracker unreachable)
+            let outcome = guard_within(
                 ctx,
                 &o.project.root,
-                o.tracker.set_state_explicit(id, state),
+                status_limit(),
+                crate::tracker::outbox::set_state_explicit(
+                    ctx.spawn,
+                    &o.project.name,
+                    o.tracker.clone(),
+                    id,
+                    state,
+                ),
             )
             .await?;
-            reply.text = Some(format!("{id} status={s}"));
+            reply.text = Some(match outcome {
+                crate::tracker::outbox::Explicit::Written => format!("{id} status={s}"),
+                crate::tracker::outbox::Explicit::Queued => {
+                    format!("{id} status={s} (tracker unreachable; queued for retry)")
+                }
+            });
         }
         "ticket.ready" => {
             // live from the tracker, not the mirror

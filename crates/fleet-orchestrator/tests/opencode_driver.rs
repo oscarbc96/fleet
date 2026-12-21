@@ -1,0 +1,378 @@
+mod fake_store;
+mod opencode_db;
+mod opencode_fx;
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use async_trait::async_trait;
+use fleet_orchestrator::rex::{
+    BlockInfo, OpenWindow, ProcState, ProgramStatus, Result as RexResult, ResumeRecord, RexError,
+    RexEvent, Terminal, WindowRef,
+};
+use std::fs;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fleet_orchestrator::clock::Clock;
+use fleet_orchestrator::liveness::Liveness;
+use fleet_orchestrator::opencode;
+use fleet_orchestrator::ops::{self};
+use fleet_orchestrator::protocol::SetParams;
+use fleet_orchestrator::state::{Cause, RunState, WorkerState};
+use fleet_orchestrator::store::{ReviewFilter, SpoolOp, Store};
+use uuid::Uuid;
+
+use opencode_fx::{Fx, host_fake};
+
+#[tokio::test]
+async fn interrupted_execution_gets_no_continue() {
+    let fx = Fx::new().await;
+    let run = fx.spawn(Some(3)).await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    fs::write(fx.run_dir().join("status"), "working\n").unwrap();
+    let mut p = fx.idle(&run, &l.id);
+    p.kind = Some("interrupted".into());
+    opencode::driver::on_idle(&fx.ctx, &p).await;
+    assert!(!fx.sent().contains("Continue ticket"), "{}", fx.sent());
+    let l2 = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l2.round, l.round, "an interrupt does not use a round");
+}
+
+/// True when `fut` is still pending after a grace period. The futures do real async work
+/// (store, fake rex) before they reach the lock, so a single poll proves nothing; a slow machine
+/// only makes this check weaker, never flaky.
+async fn pending_after_grace<F: std::future::Future + Unpin>(fut: &mut F) -> bool {
+    tokio::time::timeout(Duration::from_millis(400), fut)
+        .await
+        .is_err()
+}
+
+#[tokio::test]
+async fn idle_waits_for_the_run_lock() {
+    let fx = Fx::new().await;
+    let run = fx.spawn(Some(3)).await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    fs::write(fx.run_dir().join("status"), "working\n").unwrap();
+    let held = fx.ctx.run_locks.lock_for(run.id);
+    let guard = held.lock().await;
+    let p = fx.idle(&run, &l.id);
+    let mut idle = Box::pin(opencode::driver::on_idle(&fx.ctx, &p));
+    assert!(
+        pending_after_grace(&mut idle).await,
+        "on_idle ran while the run lock was held"
+    );
+    assert!(!fx.sent().contains("Continue ticket"));
+    drop(guard);
+    idle.await;
+    assert!(fx.sent().contains("Continue ticket T-1"), "{}", fx.sent());
+}
+
+#[tokio::test]
+async fn say_and_idle_are_serialized() {
+    let fx = Fx::new().await;
+    let run = fx.spawn(Some(3)).await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    fs::write(fx.run_dir().join("status"), "working\n").unwrap();
+    fx.store
+        .set_program_status(run.id, Some("idle"), None, None)
+        .await
+        .unwrap();
+    let held = fx.ctx.run_locks.lock_for(run.id);
+    let guard = held.lock().await;
+    let p = fx.idle(&run, &l.id);
+    let mut idle = Box::pin(opencode::driver::on_idle(&fx.ctx, &p));
+    let say_run = fx.r();
+    let mut say = Box::pin(ops::say(&fx.ctx, &say_run, "rebase now"));
+    assert!(pending_after_grace(&mut idle).await);
+    assert!(
+        pending_after_grace(&mut say).await,
+        "say pasted while the run lock was held"
+    );
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    drop(guard);
+    let (_, out) = tokio::join!(idle, say);
+    out.unwrap();
+    // each paste is followed by its own enter: the two never interleave
+    let sent = fx.sent();
+    assert!(
+        sent.contains("rebase now") && sent.contains("Continue ticket T-1"),
+        "{sent}"
+    );
+}
+
+#[tokio::test]
+async fn idle_after_terminal_status_types_nothing() {
+    let fx = Fx::new().await;
+    let run = fx.spawn(Some(3)).await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    fs::write(fx.run_dir().join("status"), "review\nready\n").unwrap();
+    opencode::driver::on_idle(&fx.ctx, &fx.idle(&run, &l.id)).await;
+    assert!(!fx.sent().contains("Continue ticket"), "{}", fx.sent());
+}
+
+#[tokio::test]
+async fn say_races_set_review_never_reverts() {
+    for i in 0..50 {
+        let fx = Arc::new(Fx::new().await);
+        let run = fx.spawn(None).await;
+        fx.store
+            .transition(run.id, RunState::Blocked, Cause::Worker, Some("q".into()))
+            .await
+            .unwrap();
+        fx.store
+            .set_program_status(run.id, Some("idle"), None, None)
+            .await
+            .unwrap();
+        fs::write(fx.run_dir().join("status"), "blocked\nq\n").unwrap();
+        fs::write(
+            fx.run_dir().join("report.md"),
+            "# Report\n\nChecked with `cargo test`.\n",
+        )
+        .unwrap();
+        let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+        let set = SpoolOp::Set(SetParams {
+            run_dir: run.run_dir.clone(),
+            launch_id: l.id.clone(),
+            state: WorkerState::Review,
+            note: Some("ready".into()),
+            verdict: None,
+            entry: Uuid::new_v4().to_string(),
+        });
+        let f1 = fx.clone();
+        let say = tokio::spawn(async move {
+            for _ in 0..(i % 5) {
+                tokio::task::yield_now().await;
+            }
+            ops::say(&f1.ctx, &f1.r(), "use b").await.unwrap()
+        });
+        let f2 = fx.clone();
+        let setter = tokio::spawn(async move {
+            // the worker answers as soon as it sees the status word flip, like the real one
+            let status = f2.run_dir().join("status");
+            for _ in 0..100_000 {
+                if fs::read_to_string(&status).is_ok_and(|t| t.starts_with("working")) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            for _ in 0..(i % 7) {
+                tokio::task::yield_now().await;
+            }
+            let gate: &dyn fleet_orchestrator::spool::ApplyGate = &f2.ctx;
+            let res = fleet_orchestrator::spool::apply_op_gated(
+                &*f2.store,
+                &Uuid::new_v4().to_string(),
+                set,
+                None,
+                None,
+                Some(gate),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(res, fleet_orchestrator::store::ApplyResult::Applied),
+                "set review not applied: {res:?}"
+            );
+        });
+        say.await.unwrap();
+        setter.await.unwrap();
+        assert_eq!(fx.state(&run).await, RunState::Review, "interleaving {i}");
+    }
+}
+
+#[tokio::test]
+async fn plugin_absent_falls_back_and_files_item() {
+    let fx = Fx::new().await;
+    let run = fx.spawn(None).await;
+    let live = Liveness::with_ps_bin(host_fake("ps"));
+    let locks = HashSet::new();
+    let items = |fx: &Fx| {
+        let s = fx.store.clone();
+        let id = run.id;
+        async move {
+            s.list_review_items(ReviewFilter {
+                run_id: Some(id),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|i| {
+                i.title.contains("plugin sent no event") || i.note.contains("plugin sent no event")
+            })
+            .count()
+        }
+    };
+    for _ in 0..5 {
+        fx.clock.advance(Duration::from_secs(5));
+        live.pass(&fx.ctx, &locks).await.unwrap();
+    }
+    assert_eq!(items(&fx).await, 0, "before plugin_wait");
+    fx.clock.advance(Duration::from_secs(61));
+    live.pass(&fx.ctx, &locks).await.unwrap();
+    for _ in 0..3 {
+        fx.clock.advance(Duration::from_secs(5));
+        live.pass(&fx.ctx, &locks).await.unwrap();
+    }
+    assert_eq!(items(&fx).await, 1, "exactly one item");
+    // the owner resolves it: later passes must not file it again
+    let all = fx
+        .store
+        .list_review_items(ReviewFilter {
+            run_id: Some(run.id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let item = all.iter().find(|i| i.reason == "opencode_plugin").unwrap();
+    fx.store
+        .update_review_item(
+            item.id,
+            fleet_orchestrator::store::ReviewUpdate {
+                state: Some(fleet_orchestrator::store::ReviewState::Reviewed),
+                note: None,
+                review_note: None,
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        fx.clock.advance(Duration::from_secs(5));
+        live.pass(&fx.ctx, &locks).await.unwrap();
+    }
+    let pending = fx
+        .store
+        .list_review_items(ReviewFilter {
+            run_id: Some(run.id),
+            states: vec![fleet_orchestrator::store::ReviewState::Pending],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        pending.iter().all(|i| i.reason != "opencode_plugin"),
+        "re-filed after resolve: {pending:?}"
+    );
+    let _ = fx.clock.now();
+}
+
+/// The fake Rex with `paste` made to fail on demand.
+struct FailPaste {
+    inner: Arc<dyn Terminal>,
+    fail: Arc<AtomicBool>,
+    /// A file that gets a note appended while the paste is in flight.
+    append: Option<std::path::PathBuf>,
+}
+
+#[async_trait]
+impl Terminal for FailPaste {
+    async fn whoami(&self) -> RexResult<String> {
+        self.inner.whoami().await
+    }
+    async fn open_window(&self, w: OpenWindow) -> RexResult<WindowRef> {
+        self.inner.open_window(w).await
+    }
+    async fn set_label(&self, s: &str, w: &str, l: &str) -> RexResult<()> {
+        self.inner.set_label(s, w, l).await
+    }
+    async fn close_window(&self, s: &str, w: &str) -> RexResult<()> {
+        self.inner.close_window(s, w).await
+    }
+    async fn focus(&self, s: &str, w: &str) -> RexResult<()> {
+        self.inner.focus(s, w).await
+    }
+    async fn list_blocks(&self, s: Option<&str>) -> RexResult<Vec<BlockInfo>> {
+        self.inner.list_blocks(s).await
+    }
+    async fn process(&self, s: &str, b: &str) -> RexResult<ProcState> {
+        self.inner.process(s, b).await
+    }
+    async fn resume_records(&self, s: &str, b: &str) -> RexResult<Vec<ResumeRecord>> {
+        self.inner.resume_records(s, b).await
+    }
+    async fn program_status(&self, s: &str, b: &str) -> RexResult<Vec<ProgramStatus>> {
+        self.inner.program_status(s, b).await
+    }
+    async fn capture(&self, s: &str, b: &str, n: u32) -> RexResult<String> {
+        self.inner.capture(s, b, n).await
+    }
+    async fn paste(&self, s: &str, b: &str, t: &str) -> RexResult<()> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(RexError::Call {
+                method: "block.paste".into(),
+                msg: "injected".into(),
+            });
+        }
+        if let Some(f) = &self.append {
+            use std::io::Write;
+            let mut h = fs::OpenOptions::new().append(true).open(f).unwrap();
+            h.write_all(b"late note\n").unwrap();
+        }
+        self.inner.paste(s, b, t).await
+    }
+    async fn key(&self, s: &str, b: &str, k: &str) -> RexResult<()> {
+        self.inner.key(s, b, k).await
+    }
+    async fn events(&self) -> RexResult<tokio::sync::mpsc::Receiver<RexEvent>> {
+        self.inner.events().await
+    }
+}
+
+#[tokio::test]
+async fn failed_paste_keeps_inbox_and_round_then_retries() {
+    let mut fx = Fx::new().await;
+    let run = fx.spawn(Some(3)).await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    let dir = fx.run_dir();
+    fs::write(dir.join("status"), "working\n").unwrap();
+    fs::write(dir.join("inbox.md"), "rebase on main\n").unwrap();
+    let fail = Arc::new(AtomicBool::new(true));
+    fx.ctx.term = Arc::new(FailPaste {
+        inner: fx.ctx.term.clone(),
+        fail: fail.clone(),
+        append: None,
+    });
+    opencode::driver::on_idle(&fx.ctx, &fx.idle(&run, &l.id)).await;
+    assert_eq!(
+        fs::read_to_string(dir.join("inbox.md")).unwrap(),
+        "rebase on main\n"
+    );
+    assert!(!dir.join("inbox.delivered.md").exists());
+    let l1 = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l1.round, l.round, "a failed paste spends no round");
+    fail.store(false, Ordering::SeqCst);
+    opencode::driver::on_idle(&fx.ctx, &fx.idle(&run, &l.id)).await;
+    assert!(fx.sent().contains("rebase on main"), "{}", fx.sent());
+    assert_eq!(fs::read_to_string(dir.join("inbox.md")).unwrap(), "");
+    assert_eq!(
+        fs::read_to_string(dir.join("inbox.delivered.md")).unwrap(),
+        "rebase on main\n"
+    );
+    let l2 = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l2.round, l.round + 1);
+}
+
+#[tokio::test]
+async fn note_appended_during_paste_survives_for_next_idle() {
+    let mut fx = Fx::new().await;
+    let run = fx.spawn(Some(3)).await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    let dir = fx.run_dir();
+    fs::write(dir.join("status"), "working\n").unwrap();
+    fs::write(dir.join("inbox.md"), "first note\n").unwrap();
+    fx.ctx.term = Arc::new(FailPaste {
+        inner: fx.ctx.term.clone(),
+        fail: Arc::new(AtomicBool::new(false)),
+        append: Some(dir.join("inbox.md")),
+    });
+    opencode::driver::on_idle(&fx.ctx, &fx.idle(&run, &l.id)).await;
+    assert_eq!(
+        fs::read_to_string(dir.join("inbox.md")).unwrap(),
+        "late note\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("inbox.delivered.md")).unwrap(),
+        "first note\n"
+    );
+}

@@ -6,7 +6,7 @@ end test (`cargo nextest run -p fleet-orchestrator --test e2e_m2`) covers the sa
 fakes; this list covers what fakes cannot: a real Rex, a real host, a real battery.
 
 - [x] Add a `[[hosts]]` entry for the VM to the global config (see `docs/hosts.md`).
-  `fleet-next vm doctor` prints `ok` on every line.
+  `fleet vm doctor` prints `ok` on every line.
 - [x] In a project with `exec = "remote:<host>"`, spawn a ticket. In the tab the worker runs
   `vm sync` and `vm run -- cargo nextest run`; exit code and output match a local run. `cargo
   test` typed directly is blocked with the vm hint.
@@ -20,10 +20,10 @@ fakes; this list covers what fakes cannot: a real Rex, a real host, a real batte
 - [x] Kill a worker process: it relaunches on its own. The fourth kill within an hour gives
   `relaunch_cap`.
 - [x] Unplug power with `requires.on_ac = true`: new spawns wait with `waiting: on battery`.
-  `fleet-next capacity` shows the battery warning below 20 %.
+  `fleet capacity` shows the battery warning below 20 %.
 - [x] Stop Rex on the host (or disconnect it): queued remote runs show `waiting: host <h>
   unreachable`, and nothing starts locally.
-- [x] `fleet-next janitor --dry-run --force` lists sizes (without `--force` it does nothing while
+- [x] `fleet janitor --dry-run --force` lists sizes (without `--force` it does nothing while
   free disk is above the threshold). A real run frees space and logs to
   `~/Library/Logs/fleet-janitor.log`.
 

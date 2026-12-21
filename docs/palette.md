@@ -1,14 +1,14 @@
 # Palette
 
-One action list (`palette::ACTIONS`) drives `fleet-next palette <id>`, the dash palette and the
+One action list (`palette::ACTIONS`) drives `fleet palette <id>`, the dash palette and the
 Rex palette. This page covers the Rex side.
 
 ## Install
 
-    fleet-next setup rex            # writes <rex config dir>/fleet.lua and a block in init.lua
-    fleet-next setup rex --remove   # removes both, leaves every other line of init.lua
+    fleet setup rex            # writes <rex config dir>/fleet.lua and a block in init.lua
+    fleet setup rex --remove   # removes both, leaves every other line of init.lua
     rex config reload
-    fleet-next doctor               # ok/FAIL for fleetd and the Rex actions, exit 1 on FAIL
+    fleet doctor               # ok/warn/MISS for fleetd, Rex, tools, opencode and the seed; exit 1 on MISS
 
 The Rex config dir is `FLEET_REX_CONFIG_DIR`, default `~/.config/rex`. `init.lua` gets exactly
 one block, replaced in place on every install (appended when there is none; a start marker
@@ -47,19 +47,41 @@ was not needed and is not added.
 
 | Palette title | Behaviour |
 | --- | --- |
-| fleet: focus | pick an open run (`ls --json`), `fleet-next palette focus <t> --project <p> --json`, jump |
-| fleet: peek | pick a run, show `palette peek <t> --project <p>` in a split until Enter |
-| fleet: say | pick a run, ask for text, `palette say <t> --project <p> --text <t>` |
+| fleet: focus | pick an open run (`ls --json`), `fleet palette focus <t> --project <p> --kind <work|review> --json`, jump |
+| fleet: peek | pick a run, show `palette peek <t> --project <p> --kind <work|review>` in a split until Enter |
+| fleet: say | pick a run, ask for text, `palette say <t> --project <p> --kind <work|review> --text <t>` |
 | fleet: needs you | pick a row of `palette needs-you --json` ("jump to <ticket>" for runs; review rows run `palette review-open #n`) |
 | fleet: open dashboard | `palette dashboard --json` argv in a split |
 | fleet: review queue | `palette review-queue` in a split until Enter |
 
-Rex runs from an arbitrary directory, so every run action passes `--project <row.project>`.
+Rex runs from an arbitrary directory, so every run action passes `--project <row.project>` and
+`--kind <row kind>`.
+
+## Work and review runs
+
+A ticket can have two runs at once: its work run and its review run. Every run action
+(`focus`, `peek`, `say`, `relaunch`, `close`) takes `--kind work|review` (default `work`) to say
+which one it means. The Rex actions pass the kind of the picked row. Needs-you rows carry the run
+kind as `run_kind`; their own `kind` is the row type.
+
+| Flag | Meaning |
+| --- | --- |
+| `--project <p>` | Project of the ticket (default: the project of the current directory) |
+| `--kind work` | The work run of the ticket (default) |
+| `--kind review` | The review run of the ticket |
+| `--text <t>` | Text for `say`, note for `review-changes` |
+| `--verdict <v>` | `pass`, `fail`, `abandoned` or `unverified`, for `close` |
+
+Example: send a line to the review run of `DEMO-12` in project `demo`:
+
+    fleet palette say DEMO-12 --project demo --kind review --text "check the migration first"
+
+Without `--kind review` the same line goes to the work run.
 
 ## Errors
 
 An action that fails calls `error(msg, 0)`, so Rex shows the message without a Lua traceback.
-`fleet-next palette <id>` exits non-zero with the reason on stderr; the Lua side passes it on.
+`fleet palette <id>` exits non-zero with the reason on stderr; the Lua side passes it on.
 
 ## Dash keys
 

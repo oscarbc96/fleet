@@ -1,8 +1,134 @@
+mod opencode_db;
+
 use std::fs;
 
+use fleet_orchestrator::opencode::{opencode_tokens, tokens_since};
 use fleet_orchestrator::store::Tokens;
 use fleet_orchestrator::tokens;
 use tempfile::TempDir;
+
+fn assistant(i: u64, o: u64, cr: u64, cw: u64) -> String {
+    format!(r#"{{"tokens":{{"input":{i},"output":{o},"cache":{{"read":{cr},"write":{cw}}}}}}}"#)
+}
+
+async fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("opencode.db");
+    let c = opencode_db::create(&db).await;
+    let rows = [
+        ("m1", "s1", "assistant", assistant(10, 5, 3, 1)),
+        ("m2", "s1", "assistant", assistant(20, 7, 0, 2)),
+        ("m3", "s1", "user", r#"{"text":"hi"}"#.to_string()),
+        ("m4", "s2", "assistant", assistant(1000, 1000, 0, 0)),
+    ];
+    for (id, s, t, d) in rows {
+        opencode_db::exec(
+            &c,
+            &format!("INSERT INTO session_message (id, session_id, type, data) VALUES ('{id}', '{s}', '{t}', '{d}')"),
+        )
+        .await;
+    }
+    c.finish().await;
+    (dir, db)
+}
+
+#[tokio::test]
+async fn tokens_read_session_v2_totals_first() {
+    let (_d, db) = fixture().await;
+    let c = opencode_db::open(&db).await;
+    opencode_db::exec(
+        &c,
+        "INSERT INTO session_v2 VALUES ('s1', 500, 60, 7, 30, 4)",
+    )
+    .await;
+    c.finish().await;
+    // the session total wins over the (lower) message sums
+    let t = opencode_tokens(&db, "s1").await.unwrap().unwrap();
+    assert_eq!(
+        t,
+        Tokens {
+            input: 500,
+            output: 60,
+            cache_read: 30,
+            cache_write: 4
+        }
+    );
+    // a session without a v2 row still sums its messages
+    assert_eq!(
+        opencode_tokens(&db, "s2").await.unwrap().unwrap().input,
+        1000
+    );
+}
+
+#[tokio::test]
+async fn tokens_sum_assistant_rows() {
+    let (_d, db) = fixture().await;
+    let t = opencode_tokens(&db, "s1").await.unwrap().unwrap();
+    assert_eq!(
+        t,
+        Tokens {
+            input: 30,
+            output: 12,
+            cache_read: 3,
+            cache_write: 3
+        }
+    );
+    assert_eq!(opencode_tokens(&db, "nope").await.unwrap(), None);
+    assert_eq!(
+        opencode_tokens(&db.with_extension("x"), "s1")
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn tokens_minus_baseline() {
+    let (_d, db) = fixture().await;
+    let t = tokens_since(&db, "s1", 15).await.unwrap().unwrap();
+    assert_eq!((t.input, t.output), (15, 12));
+    let t = tokens_since(&db, "s1", 35).await.unwrap().unwrap();
+    assert_eq!((t.input, t.output), (0, 7));
+    let t = tokens_since(&db, "s1", 0).await.unwrap().unwrap();
+    assert_eq!((t.input, t.output), (30, 12));
+}
+
+#[tokio::test]
+async fn tokens_legacy_message_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("opencode.db");
+    let c = opencode_db::create(&db).await;
+    let rows = [
+        (
+            "a",
+            r#"{"role":"assistant","tokens":{"input":4,"output":2,"cache":{"read":1,"write":0}}}"#,
+        ),
+        ("b", r#"{"role":"user"}"#),
+        (
+            "c",
+            r#"{"role":"assistant","tokens":{"input":6,"output":3,"cache":{"read":0,"write":9}}}"#,
+        ),
+    ];
+    for (id, d) in rows {
+        opencode_db::exec(
+            &c,
+            &format!("INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ('{id}', 's1', 0, 0, '{d}')"),
+        )
+        .await;
+    }
+    let t = opencode_tokens(&db, "s1").await.unwrap().unwrap();
+    assert_eq!(
+        t,
+        Tokens {
+            input: 10,
+            output: 5,
+            cache_read: 1,
+            cache_write: 9
+        }
+    );
+}
+
+// Claude transcripts
 
 const SID: &str = "11111111-2222-4333-8444-555555555555";
 

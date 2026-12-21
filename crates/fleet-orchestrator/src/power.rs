@@ -58,47 +58,130 @@ pub fn read_power(pmset: &Path) -> (Option<bool>, Option<f64>) {
 }
 
 /// How long a `pmset` reading stays good: power state changes rarely, ticks run every few seconds.
+/// Overridden by `power.cache_ttl` through [`set_power_ttl`].
 pub const POWER_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 type PowerReading = (Option<bool>, Option<f64>);
 
-/// A time-limited cache of one power reading.
+/// A time-limited cache of one power reading. The lock is never held while a read runs: one
+/// caller reads, the others get the cached (stale) value at once, so a hung `pmset` cannot stall
+/// anything but the caller that started the read.
 pub struct PowerCache {
-    ttl: std::time::Duration,
-    last: Mutex<Option<(std::time::Instant, PowerReading)>>,
+    ttl_ms: std::sync::atomic::AtomicU64,
+    state: Mutex<CacheState>,
+}
+
+struct CacheState {
+    last: Option<(std::time::Instant, PowerReading)>,
+    in_flight: bool,
+}
+
+/// Clears `in_flight` when the read ends, also on a panic.
+struct FlightGuard<'a>(&'a Mutex<CacheState>);
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.0.lock() {
+            g.in_flight = false;
+        }
+    }
 }
 
 impl PowerCache {
     pub const fn new(ttl: std::time::Duration) -> Self {
         Self {
-            ttl,
-            last: Mutex::new(None),
+            ttl_ms: std::sync::atomic::AtomicU64::new(ttl.as_millis() as u64),
+            state: Mutex::new(CacheState {
+                last: None,
+                in_flight: false,
+            }),
         }
     }
 
-    /// The cached reading, or `read()` when there is none or it is older than the ttl.
+    /// Change how long a reading stays good.
+    pub fn set_ttl(&self, ttl: std::time::Duration) {
+        self.ttl_ms.store(
+            u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// The last reading, however old (`(None, None)` before the first).
+    pub fn peek(&self) -> PowerReading {
+        self.state
+            .lock()
+            .expect("power cache lock")
+            .last
+            .map_or((None, None), |(_, v)| v)
+    }
+
+    /// The cached reading, or `read()` when there is none or it is older than the ttl. While
+    /// another caller's read is in flight the last reading is returned without waiting.
     pub fn get_at(
         &self,
         now: std::time::Instant,
         read: impl FnOnce() -> (Option<bool>, Option<f64>),
     ) -> (Option<bool>, Option<f64>) {
-        let mut g = self.last.lock().expect("power cache lock");
-        if let Some((at, v)) = *g
-            && now.saturating_duration_since(at) < self.ttl
         {
-            return v;
+            let mut g = self.state.lock().expect("power cache lock");
+            if let Some((at, v)) = g.last
+                && now.saturating_duration_since(at)
+                    < std::time::Duration::from_millis(
+                        self.ttl_ms.load(std::sync::atomic::Ordering::Relaxed),
+                    )
+            {
+                return v;
+            }
+            if g.in_flight {
+                return g.last.map_or((None, None), |(_, v)| v);
+            }
+            g.in_flight = true;
         }
+        let guard = FlightGuard(&self.state);
         let v = read();
-        *g = Some((now, v));
+        self.state.lock().expect("power cache lock").last = Some((now, v));
+        drop(guard);
         v
     }
 }
 
 static POWER: PowerCache = PowerCache::new(POWER_TTL);
 
-/// `read_power` through a process-wide cache of [`POWER_TTL`].
+/// Set the process-wide cache lifetime (`power.cache_ttl`).
+pub fn set_power_ttl(ttl: std::time::Duration) {
+    POWER.set_ttl(ttl);
+}
+
+/// `read_power` through a process-wide cache (default [`POWER_TTL`]).
 pub fn read_power_cached(pmset: &Path) -> (Option<bool>, Option<f64>) {
     POWER.get_at(std::time::Instant::now(), || read_power(pmset))
+}
+
+/// Longest a tick waits for one `pmset` reading before it keeps the last known state.
+pub const POWER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `read_power_cached` off the runtime: the blocking read runs on the blocking pool and the
+/// caller waits at most `timeout`. On a timeout the last known reading is returned (the hung read
+/// keeps the cache's in-flight mark, so nothing else waits on it either).
+pub async fn read_power_bounded(
+    pmset: PathBuf,
+    timeout: std::time::Duration,
+) -> (Option<bool>, Option<f64>) {
+    let job = tokio::task::spawn_blocking(move || read_power_cached(&pmset));
+    match tokio::time::timeout(timeout, job).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "pmset read failed, keeping the last power state");
+            POWER.peek()
+        }
+        Err(_) => {
+            tracing::warn!(
+                ?timeout,
+                "pmset read timed out, keeping the last power state"
+            );
+            POWER.peek()
+        }
+    }
 }
 
 /// `route -n get default` exit 0 means a default route exists. `None` when `route` cannot run.

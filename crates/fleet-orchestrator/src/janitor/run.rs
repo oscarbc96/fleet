@@ -20,7 +20,7 @@ use crate::{Error, Result};
 
 const LAST_RUN: &str = "janitor.last_run";
 const MISE_PRUNE_AT: &str = "janitor.mise_prune_at";
-const DISK_LOW: &str = "disk_low";
+const DISK_LOW: &str = crate::reviewq::Reason::DiskLow.as_str();
 const LOW_DISK_ALERTED: &str = "janitor.low_disk_alerted";
 const WEEK_SECS: i64 = 7 * 86_400;
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -274,6 +274,8 @@ pub(crate) fn reserved_run() -> RunRow {
         stalled_at: None,
         limited_until: None,
         fail_kind: None,
+        rounds: None,
+        oc_session: None,
     }
 }
 

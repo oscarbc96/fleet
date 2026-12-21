@@ -208,6 +208,7 @@ fn attention_text(v: &RunView) -> Option<String> {
     match v.fail_kind.as_deref() {
         Some("relaunch_cap") => Some("relaunch cap reached".into()),
         Some("failover_end") => Some("failover chain exhausted".into()),
+        Some("worker_failed") => Some("worker gave up".into()),
         _ if v.stalled => Some("stalled".into()),
         _ => None,
     }

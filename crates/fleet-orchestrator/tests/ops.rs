@@ -48,9 +48,16 @@ impl Fx {
         fs::create_dir_all(&rexdir).unwrap();
         let state_s = state.display().to_string();
         let paths = Paths::from_lookup(|k| match k {
+            "FLEET_OPENCODE_BIN" => Some(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/host-fakes/opencode"
+                )
+                .to_string(),
+            ),
             "HOME" => Some(t.join("home").display().to_string()),
             "FLEET_STATE_DIR" => Some(state_s.clone()),
-            "FLEET_BIN" => Some(t.join("bin/fleet-next").display().to_string()),
+            "FLEET_BIN" => Some(t.join("bin/fleet").display().to_string()),
             "FLEET_CLAUDE_HOME" => Some(t.join("claude").display().to_string()),
             _ => None,
         });
@@ -73,6 +80,7 @@ impl Fx {
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
             trust_poll: std::time::Duration::from_millis(1),
             tracker_opener: Default::default(),
+            run_locks: Default::default(),
         };
         Fx {
             dir,
@@ -113,6 +121,7 @@ impl Fx {
             cwd: None,
             rex_session: Some("S-test".into()),
             force: false,
+            rounds: None,
         }
     }
 
@@ -880,8 +889,8 @@ fn cli_close_say_state_round_trip() {
         .stdout("closed\n");
     fleet(&["close", "T-1"])
         .assert()
-        .code(1)
-        .stderr(predicates::str::contains("T-1 is closed"));
+        .success()
+        .stdout(predicates::str::contains("already closed"));
     fleet(&["say", "T-1", "hello", "there"])
         .assert()
         .code(1)
@@ -1011,6 +1020,8 @@ async fn corrupt_review_run(fx: &Fx) {
             rex_session: None,
             priority: 0,
             review_sha: None,
+            rounds: None,
+            oc_session: None,
         })
         .await
         .unwrap();
@@ -1186,4 +1197,45 @@ async fn closing_a_requeued_run_keeps_the_cancelled_status() {
         "closed\ncancelled\n"
     );
     assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn manual_relaunch_refused_while_no_spawn_unless_forced() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fail_run(&fx, &run).await;
+    fx.store
+        .meta_set(
+            fleet_orchestrator::queue::NO_SPAWN_KEY,
+            "battery 19% (no spawn)",
+        )
+        .await
+        .unwrap();
+    let e = ops::relaunch_manual(
+        &fx.ctx,
+        &fx.r("T-1"),
+        false,
+        false,
+        &Default::default(),
+        false,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("battery 19% (no spawn)"), "{e}");
+    assert_eq!(fx.state(&run).await, RunState::Failed);
+    if let Some(t) = ops::relaunch_manual(
+        &fx.ctx,
+        &fx.r("T-1"),
+        false,
+        false,
+        &Default::default(),
+        true,
+    )
+    .await
+    .unwrap()
+    {
+        t.await.unwrap();
+    }
+    assert_eq!(fx.state(&run).await, RunState::Running);
 }

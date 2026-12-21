@@ -1,8 +1,18 @@
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+mod power_fx;
+use power_fx::*;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fleet_orchestrator::capacity::{no_spawn_next, no_spawn_reason};
+use fleet_orchestrator::config::ExecLevel;
+use fleet_orchestrator::events::Hub;
 use fleet_orchestrator::power::{Caffeinate, network_up, parse_pmset};
+use fleet_orchestrator::queue::{self, sync_no_spawn};
+use fleet_orchestrator::state::RunState;
+
+mod fake_store;
+mod support;
+use support::mem_store::MemStore;
 
 #[test]
 fn parse_pmset_ac() {
@@ -19,43 +29,6 @@ fn parse_pmset_battery_15() {
         parse_pmset("Now drawing from 'AC Power'\n"),
         (Some(true), None)
     );
-}
-
-fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
-    let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    p
-}
-
-/// The checked-in caffeinate stand-in, linked into `dir`: it writes `dir/args` and `dir/pid`.
-fn recorder(dir: &Path) -> std::path::PathBuf {
-    let p = dir.join("caffeinate");
-    std::os::unix::fs::symlink(
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/caffeinate-recorder"
-        ),
-        &p,
-    )
-    .unwrap();
-    p
-}
-
-fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only probes.
-    unsafe { libc::kill(pid, 0) == 0 }
-}
-
-fn wait_for(f: impl Fn() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < end {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    f()
 }
 
 #[test]
@@ -130,4 +103,162 @@ fn caffeinate_stops_when_the_last_live_run_ends() {
     assert!(alive(pid));
     c.sync(caffeinate_wanted(true, Some(true), 0));
     assert!(wait_for(|| !alive(pid)), "no live runs: the holder stops");
+}
+
+#[test]
+fn ac_clears_immediately() {
+    let p = power();
+    assert!(!no_spawn_next(true, Some(true), Some(10.0), &p));
+    assert!(!no_spawn_next(false, Some(true), Some(10.0), &p));
+}
+
+#[test]
+fn unknown_power_keeps_state() {
+    let p = power();
+    assert!(no_spawn_next(true, None, None, &p));
+    assert!(!no_spawn_next(false, None, None, &p));
+    assert!(no_spawn_next(true, Some(false), None, &p));
+}
+
+#[test]
+fn disabled_never_blocks() {
+    let mut p = power();
+    p.battery_no_spawn = false;
+    assert!(!no_spawn_next(true, Some(false), Some(5.0), &p));
+    assert!(!no_spawn_next(false, Some(false), Some(5.0), &p));
+}
+
+#[test]
+fn reason_shows_configured_resume() {
+    let mut p = power();
+    p.battery_resume_pct = 40.0;
+    assert_eq!(
+        no_spawn_reason(Some(19.0), &p),
+        "battery 19% (no spawn until AC or 40%)"
+    );
+}
+
+#[tokio::test]
+async fn spawn_queues_while_no_spawn() {
+    let store = MemStore::new().await;
+    let id = store
+        .add("p", "T-1", RunState::Queued, ExecLevel::Local, 0, 1)
+        .await;
+    let sp = Sp::default();
+    tick(&store, false, 19.0).await;
+    let rep = pass(&store, battery(19.0), &sp).await;
+    assert!(sp.0.lock().unwrap().is_empty());
+    assert!(rep.failed.is_empty());
+    assert_eq!(
+        rep.waiting,
+        vec![(id, "battery 19% (no spawn until AC or 25%)".to_string())]
+    );
+    assert_eq!(store.get(id).await.state, RunState::Queued);
+    // still blocked at 22 %, starts once AC returns
+    tick(&store, false, 22.0).await;
+    pass(&store, battery(22.0), &sp).await;
+    assert!(sp.0.lock().unwrap().is_empty());
+    tick(&store, true, 22.0).await;
+    let mut ac = battery(22.0);
+    ac.on_ac = Some(true);
+    pass(&store, ac, &sp).await;
+    assert_eq!(*sp.0.lock().unwrap(), vec![id]);
+    assert_eq!(kinds(&store).await, vec!["NO_SPAWN", "NO_SPAWN_CLEARED"]);
+}
+
+#[tokio::test]
+async fn entry_notifies_once() {
+    let store = MemStore::new().await;
+    assert_eq!(
+        tick(&store, false, 19.0).await.as_deref(),
+        Some("Battery 19%: fleet spawn paused")
+    );
+    assert_eq!(tick(&store, false, 18.0).await, None);
+    assert_eq!(kinds(&store).await, vec!["NO_SPAWN"]);
+}
+
+#[tokio::test]
+async fn idle_tick_emits_entry_and_exit() {
+    // nothing queued, no auto start: the tick alone drives the state
+    let store = MemStore::new().await;
+    assert!(tick(&store, false, 21.0).await.is_none());
+    assert!(tick(&store, false, 19.0).await.is_some());
+    assert!(tick(&store, true, 19.0).await.is_none());
+    assert_eq!(kinds(&store).await, vec!["NO_SPAWN", "NO_SPAWN_CLEARED"]);
+}
+
+#[tokio::test]
+async fn ac_return_then_unplug_at_22_is_not_blocked() {
+    let store = MemStore::new().await;
+    tick(&store, false, 19.0).await;
+    tick(&store, true, 60.0).await;
+    tick(&store, false, 22.0).await;
+    assert_eq!(queue::no_spawn_reason_now(&store.s).await.unwrap(), None);
+    let id = store
+        .add("p", "T-1", RunState::Queued, ExecLevel::Local, 0, 1)
+        .await;
+    let sp = Sp::default();
+    pass(&store, battery(22.0), &sp).await;
+    assert_eq!(*sp.0.lock().unwrap(), vec![id]);
+}
+
+#[tokio::test]
+async fn no_spawn_wakes_followers_as_a_judgment_event() {
+    use fleet_orchestrator::protocol::SubscribeParams;
+    let dir = tempfile::TempDir::new().unwrap();
+    let clock = Arc::new(fleet_orchestrator::clock::FakeClock::new(
+        "2026-12-21T10:00:00Z".parse().unwrap(),
+    ));
+    let store = fake_store::open(dir.path(), clock.clone()).await;
+    let hub = Hub::new(store.clone(), clock);
+    let (mut rx, _ack) = hub.subscribe(SubscribeParams {
+        consumer: None,
+        project: None,
+        judgment_only: true,
+        tail: None,
+    });
+    // a live subscription starts at the newest event: a sentinel tells us it is positioned
+    loop {
+        hub.emit(fleet_orchestrator::events::EventKind::NeedsOwner.new_event(
+            Some("demo"),
+            None,
+            None,
+            "sentinel",
+        ))
+        .await
+        .unwrap();
+        if let Ok(Some(v)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && v.to_string().contains("sentinel")
+        {
+            break;
+        }
+    }
+    sync_no_spawn(&*store, &hub, Some(false), Some(10.0), &power())
+        .await
+        .unwrap();
+    loop {
+        let v = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a judgment follower sees NO_SPAWN without waiting for a poll")
+            .unwrap();
+        if v.to_string().contains("NO_SPAWN") {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn bounded_power_read_times_out_and_keeps_the_last_state() {
+    let t = tempfile::tempdir().unwrap();
+    let hung = script(t.path(), "pmset", "sleep 3");
+    let t0 = Instant::now();
+    let v = fleet_orchestrator::power::read_power_bounded(hung, Duration::from_millis(200)).await;
+    assert_eq!(v, (None, None));
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    // the hung read is still running: a second call returns at once instead of piling up
+    let t1 = Instant::now();
+    let again = script(t.path(), "pmset2", "echo \"Now drawing from 'AC Power'\"");
+    let v = fleet_orchestrator::power::read_power_bounded(again, Duration::from_millis(200)).await;
+    assert_eq!(v, (None, None));
+    assert!(t1.elapsed() < Duration::from_millis(500));
 }

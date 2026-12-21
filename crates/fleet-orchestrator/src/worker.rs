@@ -41,12 +41,13 @@ pub fn report_gate(run_dir: &Path, launch_started: Timestamp) -> Result<(), Gate
 }
 
 /// The word the status file's first line carries.
-fn worker_word(s: WorkerState) -> &'static str {
+pub fn worker_word(s: WorkerState) -> &'static str {
     match s {
         WorkerState::Working => "working",
         WorkerState::Blocked => "blocked",
         WorkerState::Review => "review",
         WorkerState::Done => "done",
+        WorkerState::Failed => "failed",
     }
 }
 
@@ -151,11 +152,17 @@ fn try_live(paths: &Paths, op: &SpoolOp) -> Live {
     if matches!(op, SpoolOp::Status(_)) && c.hello.protocol < (1, 1) {
         return Live::Unavailable;
     }
+    // `opencode.event` arrived with protocol 1.3: an older daemon would answer unknown method
+    // and later drop the spooled line as a bad one. Spool it for a newer fleetd to replay.
+    if matches!(op, SpoolOp::OpencodeEvent(_)) && c.hello.protocol < (1, 3) {
+        return Live::Unavailable;
+    }
     let r: Result<Value, ClientError> = match op {
         SpoolOp::Set(p) => c.call("set", p),
         SpoolOp::Ask(p) => c.call("ask", p),
         SpoolOp::Report(p) => c.call("report", p),
         SpoolOp::Status(p) => c.call("hook_status", p),
+        SpoolOp::OpencodeEvent(p) => c.call("opencode.event", p),
     };
     match r {
         Ok(_) => Live::Accepted,
@@ -362,6 +369,18 @@ pub async fn handle_rpc_waiting(
     hook: Option<&dyn spool::SetHook>,
     spawn_wait: Duration,
 ) -> Result<Value, RpcError> {
+    handle_rpc_gated(store, method, params, hook, spawn_wait, None).await
+}
+
+/// [`handle_rpc_waiting`] with the store apply of a `set` or `ask` held under `gate`.
+pub async fn handle_rpc_gated(
+    store: &dyn Store,
+    method: &str,
+    params: Value,
+    hook: Option<&dyn spool::SetHook>,
+    spawn_wait: Duration,
+    gate: Option<&dyn spool::ApplyGate>,
+) -> Result<Value, RpcError> {
     let bad = |e: serde_json::Error| RpcError::new(ERR_BAD_PARAMS, e.to_string());
     let (uuid, op) = match method {
         "set" => {
@@ -380,6 +399,11 @@ pub async fn handle_rpc_waiting(
             let p: HookStatusParams = serde_json::from_value(params).map_err(bad)?;
             (p.entry.clone(), SpoolOp::Status(p))
         }
+        "opencode.event" => {
+            let p: crate::protocol::OpencodeEventParams =
+                serde_json::from_value(params).map_err(bad)?;
+            (p.entry.clone(), SpoolOp::OpencodeEvent(p))
+        }
         _ => {
             return Err(RpcError::new(
                 ERR_UNKNOWN_METHOD,
@@ -390,7 +414,7 @@ pub async fn handle_rpc_waiting(
     if let SpoolOp::Set(SetParams { run_dir, .. }) | SpoolOp::Ask(AskParams { run_dir, .. }) = &op {
         wait_out_spawning(store, run_dir, spawn_wait).await;
     }
-    match spool::apply_op(store, &uuid.to_string(), op, hook).await {
+    match spool::apply_op_gated(store, &uuid.to_string(), op, None, hook, gate).await {
         Ok(ApplyResult::Applied | ApplyResult::AlreadyApplied) => {
             Ok(serde_json::json!({"ok": true}))
         }

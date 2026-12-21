@@ -18,6 +18,9 @@ pub enum Error {
     Constraint(String),
     #[error("database error: {0}")]
     Db(String),
+    /// The database is busy or locked by another writer: passes on its own.
+    #[error("database busy: {0}")]
+    Busy(String),
     /// The terminal (Rex) failed or could not be reached.
     #[error("{0}")]
     Terminal(String),
@@ -34,3 +37,54 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// A failure that may pass on its own: Rex unreachable, a busy or locked database, an
+    /// I/O hiccup. Decided by the error's type, never by its message: paths, branch names and
+    /// worktree errors that merely contain a word like "lock" are permanent, and so are
+    /// schema, decode and other database errors.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Error::Terminal(_) | Error::Busy(_) => true,
+            Error::Io { source, .. } => !matches!(
+                source.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_is_typed_not_substring() {
+        assert!(Error::Terminal("rex unreachable".into()).is_transient());
+        assert!(Error::Busy("database is locked".into()).is_transient());
+        assert!(!Error::Other("branch fix-blocker already exists".into()).is_transient());
+        assert!(!Error::Other("worktree path /tmp/lock-dir is busy".into()).is_transient());
+        assert!(!Error::Other("no capacity".into()).is_transient());
+        assert!(!Error::Db("unknown state `x` in database".into()).is_transient());
+        assert!(!Error::Db("database is locked".into()).is_transient());
+        assert!(!Error::NotFound("run".into()).is_transient());
+        assert!(!Error::Constraint("x".into()).is_transient());
+        let nf = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(
+            !Error::Io {
+                path: "a".into(),
+                source: nf
+            }
+            .is_transient()
+        );
+        let other = std::io::Error::other("hiccup");
+        assert!(
+            Error::Io {
+                path: "a".into(),
+                source: other
+            }
+            .is_transient()
+        );
+    }
+}

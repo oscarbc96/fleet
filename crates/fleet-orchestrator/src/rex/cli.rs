@@ -443,7 +443,9 @@ impl RexCli {
             cmd.args(["--autostart=false", "events", "--all", "--json"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null());
+                .stderr(Stdio::null())
+                // the stream child must not outlive this loop (tx closed, task dropped)
+                .kill_on_drop(true);
             let mut got_line = false;
             if let Ok(mut child) = cmd.spawn()
                 && let Some(out) = child.stdout.take()

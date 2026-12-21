@@ -4,26 +4,34 @@ pub mod autostart;
 pub mod backup;
 pub mod buildlock;
 pub mod capacity;
+pub mod cfgcache;
 pub mod checks;
+pub mod classify;
 pub mod clock;
 pub mod config;
 pub mod dash;
+pub mod doctor;
 pub mod error;
 pub mod events;
 pub mod failover;
 pub mod forge;
 pub mod guard;
+pub mod health;
 pub mod hooks;
+pub mod import;
 pub mod init;
 pub mod janitor;
 pub mod liveness;
+pub mod manage;
 pub mod notify;
 pub mod ntfy;
+pub mod opencode;
 pub mod ops;
 pub mod paths;
 pub mod power;
 pub mod probe;
 pub mod project;
+pub mod prune;
 pub mod queue;
 pub mod reconcile;
 pub mod redact;
@@ -34,10 +42,13 @@ pub mod secrets;
 pub mod spawn;
 pub mod spool;
 pub mod state;
+pub mod stats;
 pub mod store;
+pub mod supervise;
 pub mod ticket_cli;
 pub mod ticket_rpc;
 pub mod tokens;
+pub mod top;
 pub mod tracker;
 pub mod vm;
 pub mod worker;
@@ -45,8 +56,11 @@ pub mod worktree;
 
 pub use error::{Error, Result};
 
-/// Name of the CLI binary during the overlap with the shell version.
-pub const BIN_NAME: &str = "fleet-next";
+/// Name of the CLI binary.
+pub const BIN_NAME: &str = "fleet";
+/// Former names the CLI still answers to (a symlink next to `fleet`): hooks written into runs
+/// by v0.3.0 call `fleet-next`. Dropped one release after the rename.
+pub const ALIAS_NAMES: [&str; 1] = ["fleet-next"];
 pub mod daemon;
 pub mod hints;
 pub mod palette;

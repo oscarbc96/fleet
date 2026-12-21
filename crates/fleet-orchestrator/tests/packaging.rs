@@ -17,7 +17,7 @@ fn dist_plan() -> serde_json::Value {
 /// Needs `dist` on PATH: run with `--run-ignored all` (e.g. `mise x github:axodotdev/cargo-dist@latest -- cargo nextest run --run-ignored all`).
 #[test]
 #[ignore = "needs dist installed"]
-fn dist_plan_lists_both_bins() {
+fn dist_plan_lists_fleet_and_fleetd() {
     let plan = dist_plan();
     let text = plan.to_string();
     assert!(text.contains("aarch64-apple-darwin"));
@@ -37,7 +37,7 @@ fn dist_plan_lists_both_bins() {
             .filter(|x| x["kind"] == "executable")
             .map(|x| x["name"].as_str().unwrap().to_string())
             .collect();
-        assert!(names.contains(&"fleet-next".to_string()), "{names:?}");
+        assert!(names.contains(&"fleet".to_string()), "{names:?}");
         assert!(names.contains(&"fleetd".to_string()), "{names:?}");
     }
 }
@@ -59,7 +59,9 @@ fn install_doc_snippet_parses() {
     assert_eq!(tool["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(
         tool["postinstall"].as_str(),
-        Some("fleet-next daemon restart || true")
+        Some(
+            "ln -sf fleet \"$MISE_TOOL_INSTALL_PATH/fleet-next\"; mise reshim; fleet daemon restart || true"
+        )
     );
     let svc = &value["bootstrap"]["services"]["fleetd"];
     assert_eq!(svc["scope"].as_str(), Some("user"));
@@ -68,4 +70,36 @@ fn install_doc_snippet_parses() {
     let path = svc["environment"]["PATH"].as_str().expect("PATH");
     assert!(!path.contains('~'));
     assert!(path.contains("/.local/share/mise/shims"));
+    let fleet_bin = svc["environment"]["FLEET_BIN"].as_str().expect("FLEET_BIN");
+    assert!(fleet_bin.ends_with("/shims/fleet"), "{fleet_bin}");
+}
+
+#[test]
+fn argv0_fleet_next_runs_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("fleet-next");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fleet"), &alias).unwrap();
+    let out = Command::new(&alias).arg("--version").output().unwrap();
+    assert!(out.status.success());
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let direct = Command::new(env!("CARGO_BIN_EXE_fleet"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, direct.stdout);
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("fleet "));
+}
+
+#[test]
+fn plugin_embedded_matches_source() {
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../plugins/fleet-opencode/index.ts"
+    ))
+    .unwrap();
+    assert_eq!(fleet_orchestrator::opencode::driver::PLUGIN, src);
 }
