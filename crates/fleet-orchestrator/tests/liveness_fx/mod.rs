@@ -76,6 +76,9 @@ impl Fx {
         let rexdir = t.join("rex");
         fs::create_dir_all(&rexdir).unwrap();
         let state_s = state.display().to_string();
+        // an inherited FLEET_BIN is only kept when it exists
+        std::fs::create_dir_all(t.join("bin")).unwrap();
+        std::fs::write(t.join("bin/fleet"), "").unwrap();
         let paths = Paths::from_lookup(|k| match k {
             "FLEET_OPENCODE_BIN" => Some(
                 concat!(
@@ -154,6 +157,7 @@ impl Fx {
 
     pub async fn spawn_on(&self, ticket: &str, runtime: Option<&str>) -> RunRow {
         let params = SpawnParams {
+            account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),
             ticket: ticket.into(),

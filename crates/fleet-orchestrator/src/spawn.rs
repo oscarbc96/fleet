@@ -2,6 +2,7 @@
 //! (`launch`, run by the daemon after the reply; the queue's `Spawner::start` is `launch` with
 //! `Cause::Scheduler`, relaunch uses the other causes).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,14 +10,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::accounts::{self, Bound, Pick};
 use crate::clock::Clock;
 use crate::config::{Config, ExecLevel, ExecSpec, Templates, host_allowed};
-use crate::events::{Hub, raise_needs_owner};
+use crate::events::{EventKind, Hub, raise_needs_owner};
 use crate::guard::{GuardSpec, write_run_files};
 use crate::notify::Notifier;
 use crate::paths::{Paths, RunKind};
 use crate::project::{Project, validate_ticket};
-use crate::protocol::{SpawnParams, WorktreeReq};
+use crate::protocol::{SpawnOverrides, SpawnParams, WorktreeReq};
 use crate::queue::Spawner;
 use crate::rex::{OpenWindow, ProcState, Terminal};
 use crate::state::{Cause, RunState};
@@ -25,6 +27,9 @@ use crate::store::{
 };
 use crate::tracker::{LocalTracker, Tracker};
 use crate::{Error, Result};
+
+/// Claude accepts our `--session-id` on a forked resume (docs/spikes/claude-accounts.md).
+pub const FORK_WITH_SESSION_ID: bool = true;
 
 const GOAL_TEMPLATE: &str = include_str!("../templates/goal.txt");
 /// Where the goal condition ends and the standard sentences begin.
@@ -326,12 +331,23 @@ pub async fn prepare_run_warned(
         .clone()
         .or_else(|| applied.persona.clone())
         .unwrap_or_else(|| cfg.defaults.persona.clone());
-    // No model asked for: book what is launched, the persona's failover chain start for this
-    // runtime, so the first failover moves to the entry after it.
+    // Model and effort: CLI, ticket, the persona's own (per runtime first), then the defaults.
+    // A model nobody set is booked as the persona's failover chain start for this runtime, so
+    // the first failover moves to the entry after it.
+    let own = cfg.persona.get(&persona);
     let model = p
         .model
         .clone()
         .or_else(|| applied.model.clone())
+        .or_else(|| {
+            let own = own?;
+            let per_runtime = match runtime.as_str() {
+                "claude" => own.claude.model.clone(),
+                "opencode" => own.opencode.model.clone(),
+                _ => None,
+            };
+            per_runtime.or_else(|| own.model.clone())
+        })
         .or_else(|| cfg.defaults.model.clone())
         .or_else(|| {
             cfg.failover_chain.get(&persona)?.iter().find_map(|e| {
@@ -344,6 +360,7 @@ pub async fn prepare_run_warned(
         .effort
         .clone()
         .or_else(|| applied.effort.clone())
+        .or_else(|| own.and_then(|o| o.effort.clone()))
         .or_else(|| cfg.defaults.effort.clone());
 
     let title = tracked
@@ -403,7 +420,12 @@ pub async fn prepare_run_warned(
         project_root: project.root.display().to_string(),
         worktree: p.worktree.clone(),
     };
-    let run = enqueue_run(ctx, new, &brief, &spec, &sf).await?;
+    let mut run = enqueue_run(ctx, new, &brief, &spec, &sf).await?;
+    // the requested account is the run's own from the start: a held run keeps asking for it
+    if let Some(account) = &p.account {
+        ctx.store.set_run_account(run.id, Some(account)).await?;
+        run.account = Some(account.clone());
+    }
     crate::tracker::outbox::enqueue_logged(
         &*ctx.store,
         &*ctx.clock,
@@ -535,7 +557,36 @@ fn build_argv(cfg: &Config, run: &RunRow, launch_id: &str, goal: &str) -> Result
     Ok(argv)
 }
 
+/// Argv of a launch that carries on `old_session`: with `fork_with_id` Claude forks it into the
+/// launch's own `--session-id`, else the old session is resumed as it is.
+pub fn resume_argv(mut argv: Vec<String>, old_session: &str, fork_with_id: bool) -> Vec<String> {
+    let id = argv.iter().position(|a| a == "--session-id");
+    // custom runtime args without a session id: right after the command
+    let at = id.unwrap_or(1).min(argv.len());
+    let resume = ["--resume".to_owned(), old_session.to_owned()];
+    if fork_with_id {
+        argv.splice(
+            at..at,
+            resume.into_iter().chain(["--fork-session".to_owned()]),
+        );
+    } else {
+        let end = id.map_or(at, |i| (i + 2).min(argv.len()));
+        argv.splice(at..end, resume);
+    }
+    argv
+}
+
 /// Move undelivered `inbox.md` to `inbox.now.md` and `inbox.delivered.md`, empty it.
+fn redeliver_inbox(run_dir: &Path) -> Result<()> {
+    let (inbox, now) = (run_dir.join("inbox.md"), run_dir.join("inbox.now.md"));
+    let Ok(mut text) = std::fs::read_to_string(&now) else {
+        return Ok(());
+    };
+    text.push_str(&std::fs::read_to_string(&inbox).unwrap_or_default());
+    write(&inbox, &text)?;
+    std::fs::remove_file(&now).map_err(|e| io(&now, e))
+}
+
 fn deliver_inbox(run_dir: &Path) -> Result<()> {
     use std::io::Write;
     let (inbox, now, delivered) = (
@@ -606,6 +657,8 @@ pub type TrustTask = tokio::task::JoinHandle<()>;
 struct Progress {
     launch_id: Option<String>,
     window: Option<(String, String)>,
+    /// The inbox was handed to the launch.
+    delivered: bool,
     trust: Option<TrustTask>,
 }
 
@@ -695,7 +748,7 @@ async fn adopt_live(ctx: &SpawnCtx, run: RunRow, live: LaunchRow) -> Result<Opti
 pub async fn launch(ctx: &SpawnCtx, id: RunId, cause: Cause) -> Result<Option<TrustTask>> {
     let lock = ctx.run_locks.lock_for(id);
     let _guard = lock.lock().await;
-    launch_locked(ctx, id, cause, false).await
+    launch_locked(ctx, id, cause, false, &SpawnOverrides::default()).await
 }
 
 /// [`launch`] with the run's lock already held by the caller (`ops::relaunch`). With `defer`, a
@@ -706,6 +759,7 @@ pub(crate) async fn launch_locked(
     id: RunId,
     cause: Cause,
     defer: bool,
+    o: &SpawnOverrides,
 ) -> Result<Option<TrustTask>> {
     let run = ctx.store.get_run(id).await?;
     let prior = run.state;
@@ -764,8 +818,12 @@ pub(crate) async fn launch_locked(
         Vec::new()
     };
     let mut progress = Progress::default();
-    match launch_inner(ctx, &run, cause, &unbooked, &mut progress).await {
-        Ok(()) => {
+    match launch_inner(ctx, &run, cause, o, &unbooked, &mut progress).await {
+        Ok(Some(reason)) => {
+            hold_launch(ctx, &run, reason).await?;
+            Ok(None)
+        }
+        Ok(None) => {
             // any launch that starts ends a deferred-relaunch streak
             ctx.store
                 .meta_delete(&crate::ops::relaunch_retry_key(id))
@@ -775,6 +833,27 @@ pub(crate) async fn launch_locked(
         Err(e) if defer && cause != Cause::Scheduler && e.is_transient() => {
             tracing::warn!(ticket = %run.ticket, error = %e, "relaunch deferred");
             undo_launch(ctx, &progress).await;
+            // the worker never started: its messages wait for the launch that does
+            // A failure here must not stop the way back: the run would stay `spawning` for good.
+            if progress.delivered
+                && let Err(e) = redeliver_inbox(Path::new(&run.run_dir))
+            {
+                let note = format!("messages not put back in the inbox: {e}");
+                tracing::warn!(ticket = %run.ticket, "{note}");
+                if let Err(e) = ctx
+                    .store
+                    .append_event(EventKind::Failover.new_event(
+                        Some(&run.project),
+                        Some(id),
+                        Some(&run.ticket),
+                        &note,
+                    ))
+                    .await
+                {
+                    tracing::warn!(error = %e, "event failed");
+                }
+                ctx.hub.wake_followers();
+            }
             // back where it was: a failed run stays failed and a blocked one stays blocked (it
             // waits on the owner: showing it running would hide the question); any other
             // relaunchable run was running
@@ -802,6 +881,22 @@ pub(crate) async fn launch_locked(
             }
         }
     }
+}
+
+/// No account can take the launch: the run goes back to the queue with the reason, and the
+/// queue asks again every pass.
+async fn hold_launch(ctx: &SpawnCtx, run: &RunRow, reason: String) -> Result<()> {
+    if ctx.store.get_run(run.id).await?.state != RunState::Spawning {
+        return Ok(());
+    }
+    ctx.store
+        .transition(run.id, RunState::Queued, Cause::SpawnAborted, None)
+        .await?;
+    write(&Path::new(&run.run_dir).join("status"), "queued\n")?;
+    ctx.store.set_waiting_reason(run.id, Some(reason)).await?;
+    ctx.store
+        .meta_delete(&crate::ops::relaunch_retry_key(run.id))
+        .await
 }
 
 /// Close what a failed launch had opened: its tab, and its launch row (abandoned).
@@ -900,10 +995,13 @@ pub(crate) async fn launch_tokens(
         return Some(t);
     }
     match prev.runtime.as_deref().or(run.runtime.as_deref()) {
-        Some("claude") => crate::tokens::claude(&ctx.paths.claude_home, &prev.id)
-            .inspect_err(|e| tracing::warn!(error = %e, "token read failed"))
-            .ok()
-            .flatten(),
+        Some("claude") => crate::tokens::claude(
+            accounts::launch_home(&ctx.paths.claude_home, prev),
+            accounts::launch_session(prev),
+        )
+        .inspect_err(|e| tracing::warn!(error = %e, "token read failed"))
+        .ok()
+        .flatten(),
         Some("opencode") => crate::opencode::driver::tokens_from_db(run, prev).await,
         _ => None,
     }
@@ -945,6 +1043,7 @@ async fn book_relaunched(ctx: &SpawnCtx, run: &RunRow, prev: &LaunchRow) -> Resu
             note: Some("relaunched without a close".into()),
             tokens,
             source: None,
+            account: prev.account.clone(),
         })
         .await?;
     Ok(())
@@ -1017,9 +1116,10 @@ async fn launch_inner(
     ctx: &SpawnCtx,
     run: &RunRow,
     cause: Cause,
+    o: &SpawnOverrides,
     unbooked: &[String],
     progress: &mut Progress,
-) -> Result<()> {
+) -> Result<Option<String>> {
     crate::ops::close_legacy_guard(Path::new(&run.run_dir), &ctx.paths.fleet_bin)?;
     let id = run.id;
     let cfg = (ctx.cfg_for)(&run.project);
@@ -1035,9 +1135,34 @@ async fn launch_inner(
         resolve_exec(&cfg, &run.project, run.exec, Some(h), None)?;
     }
 
+    let runtime = run
+        .runtime
+        .clone()
+        .unwrap_or_else(|| cfg.defaults.runtime.clone());
+    let sticky = sticky_account(&cfg, &runtime, run.account.as_deref());
+    let requested = o.account.as_deref().or(sticky);
+    let picked = pick_account(ctx, &cfg, &run.project, &runtime, requested).await?;
+    // an account asked for with this launch sticks, also while the run is held
+    if let Some(account) = &o.account
+        && !o.unpinned
+        && picked != Pick::Legacy
+    {
+        ctx.store.set_run_account(id, Some(account)).await?;
+    }
+    // an account of the runtime the run has left would hold it for good
+    if o.account.is_none() && sticky.is_none() && run.account.is_some() {
+        ctx.store.set_run_account(id, None).await?;
+    }
     retire_previous(ctx, run, &session, unbooked).await?;
 
+    let bound: Option<Bound> = match picked {
+        Pick::Legacy => None,
+        Pick::Use(b) => Some(b),
+        Pick::Hold(reason) => return Ok(Some(reason)),
+    };
+
     let run_dir = PathBuf::from(&run.run_dir);
+    crate::guard::refresh_hooks(&run_dir, &ctx.paths.fleet_bin)?;
     let sf_path = run_dir.join("spawn.json");
     let sf: SpawnFile =
         serde_json::from_str(&std::fs::read_to_string(&sf_path).map_err(|e| io(&sf_path, e))?)
@@ -1074,7 +1199,7 @@ async fn launch_inner(
     // closed while the worktree was being built (or while queued): open nothing
     match ctx.store.get_run(id).await?.state {
         RunState::Spawning => {}
-        RunState::Closing | RunState::Closed => return Ok(()),
+        RunState::Closing | RunState::Closed => return Ok(None),
         other => {
             return Err(err(format!(
                 "run left spawning ({}) before its tab opened",
@@ -1089,17 +1214,20 @@ async fn launch_inner(
         .insert_launch(NewLaunch {
             id: launch_id.clone(),
             run_id: id,
-            account: None,
+            account: bound.as_ref().map(|b| b.name.clone()),
+            claude_home: bound
+                .as_ref()
+                .and_then(|b| b.claude_home.as_ref())
+                .map(|h| h.display().to_string()),
             // the effective runtime and model, never `None`: failover reads them back
-            runtime: Some(
-                run.runtime
-                    .clone()
-                    .unwrap_or_else(|| cfg.defaults.runtime.clone()),
-            ),
+            runtime: Some(runtime.clone()),
             model: run.model.clone().or_else(|| cfg.defaults.model.clone()),
         })
         .await?;
     progress.launch_id = Some(launch_id.clone());
+    if run.waiting_reason.is_some() {
+        ctx.store.set_waiting_reason(id, None).await?;
+    }
     // the previous launch's last status (a billing error that moved us here) is not this one's
     if run.prog_state.is_some() || run.prog_kind.is_some() || run.prog_msg.is_some() {
         ctx.store.set_program_status(id, None, None, None).await?;
@@ -1111,7 +1239,49 @@ async fn launch_inner(
     if run.limited_until.is_some() {
         ctx.store.set_limited_until(id, None).await?;
     }
+    let is_oc = runtime == "opencode";
+    // the session is carried over before the inbox is delivered: a failed copy starts fresh,
+    // and its handoff note must reach this launch
+    let mut resume = None;
+    if !is_oc && let Some(old) = &o.resume_session {
+        let home = bound
+            .as_ref()
+            .and_then(|b| b.claude_home.clone())
+            .unwrap_or_else(|| ctx.paths.claude_home.clone());
+        match carry_session(ctx, id, &launch_id, &home, old).await {
+            Ok(()) => resume = Some(old),
+            Err(e) => {
+                let note = format!("resume failed: {e}; started fresh with handoff");
+                tracing::warn!(ticket = %run.ticket, "{note}");
+                let from = ctx
+                    .store
+                    .list_launches(id)
+                    .await?
+                    .into_iter()
+                    .rev()
+                    .find(|l| l.id != launch_id && l.verdict != Some(Verdict::Abandoned))
+                    .and_then(|l| l.account);
+                crate::switch::handoff_note(
+                    ctx,
+                    &cfg,
+                    run,
+                    from.as_deref().unwrap_or("default"),
+                    bound.as_ref().map_or("default", |b| b.name.as_str()),
+                )?;
+                ctx.store
+                    .append_event(EventKind::Failover.new_event(
+                        Some(&run.project),
+                        Some(id),
+                        Some(&run.ticket),
+                        &note,
+                    ))
+                    .await?;
+                ctx.hub.wake_followers();
+            }
+        }
+    }
     deliver_inbox(&run_dir)?;
+    progress.delivered = true;
     let host = (run.exec == ExecLevel::Remote)
         .then_some(run.exec_host.as_deref())
         .flatten();
@@ -1123,12 +1293,30 @@ async fn launch_inner(
         sf.goal.as_deref(),
         host,
     );
-    let is_oc = run.runtime.as_deref().unwrap_or(&cfg.defaults.runtime) == "opencode";
     let mut argv = if is_oc {
         Vec::new()
     } else {
         build_argv(&cfg, run, &launch_id, &goal)?
     };
+    if runtime == "claude" {
+        let home = bound
+            .as_ref()
+            .and_then(|b| b.claude_home.as_ref())
+            .unwrap_or(&ctx.paths.claude_home);
+        crate::persona::ensure(
+            &cfg,
+            &ctx.paths,
+            run.persona.as_deref().unwrap_or(&cfg.defaults.persona),
+            crate::persona::Runtime::Claude,
+            &home.join("agents"),
+        )?;
+    }
+    if let Some(old) = resume {
+        argv = resume_argv(argv, old, FORK_WITH_SESSION_ID);
+        if !FORK_WITH_SESSION_ID {
+            ctx.store.set_launch_session(&launch_id, old).await?;
+        }
+    }
     let started = stamp(ctx.clock.as_ref());
     write(
         &run_dir.join("status"),
@@ -1151,6 +1339,9 @@ async fn launch_inner(
         ("FLEET_EXEC".into(), run.exec.as_str().into()),
         ("FLEET_BIN".into(), fleet_bin.display().to_string()),
     ];
+    if let Some(b) = &bound {
+        env.extend(b.env.iter().cloned());
+    }
     // A daemon on overridden paths: the worker's hooks and CLI must reach it, not the default.
     env.extend(ctx.paths.worker_env());
     if let (ExecLevel::Remote, Some(h)) = (run.exec, &run.exec_host) {
@@ -1209,7 +1400,70 @@ async fn launch_inner(
         )
         .await;
     }));
-    Ok(())
+    Ok(None)
+}
+
+/// The run's own account, unless it belongs to another runtime than the one being launched.
+pub(crate) fn sticky_account<'a>(
+    cfg: &Config,
+    runtime: &str,
+    account: Option<&'a str>,
+) -> Option<&'a str> {
+    account.filter(|a| cfg.accounts.get(*a).is_none_or(|c| c.runtime == runtime))
+}
+
+/// The account of a launch. A runtime without accounts is not looked at any further.
+pub(crate) async fn pick_account(
+    ctx: &SpawnCtx,
+    cfg: &Config,
+    project: &str,
+    runtime: &str,
+    requested: Option<&str>,
+) -> Result<Pick> {
+    if !cfg.accounts.values().any(|a| a.runtime == runtime) {
+        return Ok(Pick::Legacy);
+    }
+    let now = ctx.clock.now().as_second();
+    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, now).await?;
+    Ok(accounts::pick(
+        cfg, &ctx.paths, &view, runtime, project, requested, now,
+    ))
+}
+
+/// Copy the transcript of `session`, from the home of the launch that ran it, into `to_home`.
+async fn carry_session(
+    ctx: &SpawnCtx,
+    run: RunId,
+    new_launch: &str,
+    to_home: &Path,
+    session: &str,
+) -> Result<()> {
+    let from = ctx
+        .store
+        .list_launches(run)
+        .await?
+        .iter()
+        .rev()
+        .find(|l| {
+            l.id != new_launch
+                && l.verdict != Some(Verdict::Abandoned)
+                && accounts::launch_session(l) == session
+        })
+        .map_or_else(
+            || ctx.paths.claude_home.clone(),
+            |l| accounts::launch_home(&ctx.paths.claude_home, l).to_path_buf(),
+        );
+    let (to, session) = (to_home.to_path_buf(), session.to_owned());
+    let fork = new_launch.to_owned();
+    tokio::task::spawn_blocking(move || {
+        accounts::copy_transcript(&from, &to, &session)?;
+        if FORK_WITH_SESSION_ID {
+            crate::tokens::write_fork_base(&to, &fork, &session)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| err(e.to_string()))?
 }
 
 fn trust_dialog(screen: &str) -> bool {
@@ -1297,6 +1551,40 @@ impl Spawner for SpawnCtx {
     async fn start(&self, run: RunId) -> Result<()> {
         // the trust watcher keeps running detached; the queue pass does not wait for it
         start(self, run).await.map(drop)
+    }
+
+    async fn account_holds(&self, runs: &[RunRow]) -> Result<HashMap<RunId, String>> {
+        let now = self.clock.now().as_second();
+        let mut holds = HashMap::new();
+        // accounts are machine wide: one view serves every run of the pass
+        let mut view = None;
+        for run in runs {
+            let cfg = (self.cfg_for)(&run.project);
+            let runtime = run.runtime.as_deref().unwrap_or(&cfg.defaults.runtime);
+            if !cfg.accounts.values().any(|a| a.runtime == runtime) {
+                continue;
+            }
+            let view = match &mut view {
+                Some(v) => v,
+                none => none.insert(accounts::view(&*self.store, &cfg, &self.paths, now).await?),
+            };
+            let picked = accounts::pick(
+                &cfg,
+                &self.paths,
+                view,
+                runtime,
+                &run.project,
+                sticky_account(&cfg, runtime, run.account.as_deref()),
+                now,
+            );
+            // a run with a live launch is adopted, never held
+            if let Pick::Hold(reason) = picked
+                && live_launch(self, run).await?.is_none()
+            {
+                holds.insert(run.id, reason);
+            }
+        }
+        Ok(holds)
     }
 }
 

@@ -15,7 +15,6 @@ fn paths(root: &Path, extra: &[(&str, &str)]) -> Paths {
     let mut m: HashMap<String, String> = [
         ("HOME", root.join("home").display().to_string()),
         ("FLEET_STATE_DIR", root.join("state").display().to_string()),
-        ("FLEET_BIN", "/opt/fleet/bin/fleet".to_string()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -23,11 +22,16 @@ fn paths(root: &Path, extra: &[(&str, &str)]) -> Paths {
     for (k, v) in extra {
         m.insert(k.to_string(), v.to_string());
     }
-    Paths::from_lookup(move |k| m.get(k).cloned())
+    let mut p = Paths::from_lookup(move |k| m.get(k).cloned());
+    // set directly: an inherited FLEET_BIN must exist, and this path need not
+    p.fleet_bin = PathBuf::from("/opt/fleet/bin/fleet");
+    p
 }
 
 fn run(root: &Path, exec: ExecLevel) -> RunRow {
     RunRow {
+        account: None,
+        switch_to: None,
         requires: Vec::new(),
         approvals: 0,
         changes_requested: false,

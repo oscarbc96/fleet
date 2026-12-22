@@ -26,6 +26,24 @@ pub struct StatsGroup {
     pub mean_launches: f64,
     pub mean_messages: f64,
     pub tokens: u64,
+    /// `None` for launches without an account, and always when not grouped by account.
+    #[serde(default)]
+    pub account: Option<String>,
+}
+
+/// What `compute_by` groups on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    /// Runtime, persona and model.
+    Model,
+    /// Runtime, persona, model and account.
+    Account,
+}
+
+impl By {
+    pub fn from_account_flag(by_account: bool) -> By {
+        if by_account { By::Account } else { By::Model }
+    }
 }
 
 fn one_decimal(x: f64) -> f64 {
@@ -43,18 +61,25 @@ fn median(v: &mut [i64]) -> f64 {
 
 /// Group outcomes by `(runtime, persona, model)`, sorted by that key.
 pub fn compute(outcomes: &[Outcome]) -> Vec<StatsGroup> {
-    let mut groups: BTreeMap<(String, String, String), Vec<&Outcome>> = BTreeMap::new();
+    compute_by(outcomes, By::Model)
+}
+
+/// [`compute`], with the account added to the key for [`By::Account`].
+pub fn compute_by(outcomes: &[Outcome], by: By) -> Vec<StatsGroup> {
+    type Key = (String, String, String, Option<String>);
+    let mut groups: BTreeMap<Key, Vec<&Outcome>> = BTreeMap::new();
     for o in outcomes {
         let key = (
             o.runtime.clone().unwrap_or_default(),
             o.persona.clone().unwrap_or_default(),
             o.model.clone().unwrap_or_default(),
+            o.account.clone().filter(|_| by == By::Account),
         );
         groups.entry(key).or_default().push(o);
     }
     groups
         .into_iter()
-        .map(|((runtime, persona, model), os)| {
+        .map(|((runtime, persona, model, account), os)| {
             let count = |v: Verdict| os.iter().filter(|o| o.verdict == Some(v)).count() as u32;
             let (pass, fail, abandoned) = (
                 count(Verdict::Pass),
@@ -88,6 +113,7 @@ pub fn compute(outcomes: &[Outcome]) -> Vec<StatsGroup> {
                     .filter_map(|o| o.tokens)
                     .map(|t| t.input + t.output + t.cache_read + t.cache_write)
                     .sum(),
+                account,
             }
         })
         .collect()
@@ -95,8 +121,18 @@ pub fn compute(outcomes: &[Outcome]) -> Vec<StatsGroup> {
 
 pub const FOOTER: &str = "pass% = pass / (pass + fail + abandoned); unverified, relaunched and stopped launches are not graded";
 
-/// Text form.
+/// Text form. The account column shows when some group has an account.
 pub fn render(groups: &[StatsGroup]) -> String {
+    let by = if groups.iter().any(|g| g.account.is_some()) {
+        By::Account
+    } else {
+        By::Model
+    };
+    render_by(groups, by)
+}
+
+/// [`render`] for groups computed with `by`: [`By::Account`] always has the account column.
+pub fn render_by(groups: &[StatsGroup], by: By) -> String {
     if groups.is_empty() {
         return "no outcomes yet\n".into();
     }
@@ -120,8 +156,16 @@ pub fn render(groups: &[StatsGroup]) -> String {
         .max()
         .unwrap_or(0)
         .max(18);
+    let aw = (by == By::Account).then(|| {
+        groups
+            .iter()
+            .filter_map(|g| g.account.as_ref().map(String::len))
+            .fold(7, usize::max)
+    });
+    let account_cell = |s: &str| aw.map_or_else(String::new, |w| format!("{s:<w$} "));
     let mut out = format!(
-        "{:<9} {:<10} {:<mw$} {:>3} {:>4} {:>4} {:>9} {:>10} {:>10} {:>7} {:>9} {:>10} {:>13} {:>13} {:>9}\n",
+        "{}{:<9} {:<10} {:<mw$} {:>3} {:>4} {:>4} {:>9} {:>10} {:>10} {:>7} {:>9} {:>10} {:>13} {:>13} {:>9}\n",
+        account_cell("ACCOUNT"),
         "RUNTIME",
         "PERSONA",
         "MODEL",
@@ -143,7 +187,8 @@ pub fn render(groups: &[StatsGroup]) -> String {
         let rate = g.pass_rate.map_or("-".to_owned(), |r| format!("{r}%"));
         out.push_str(
             format!(
-                "{:<9} {:<10} {:<mw$} {:>3} {:>4} {:>4} {:>9} {:>10} {:>10} {:>7} {:>9} {:>10.1} {:>13.1} {:>13.1} {:>9}\n",
+                "{}{:<9} {:<10} {:<mw$} {:>3} {:>4} {:>4} {:>9} {:>10} {:>10} {:>7} {:>9} {:>10.1} {:>13.1} {:>13.1} {:>9}\n",
+                account_cell(&dash(g.account.as_deref().unwrap_or_default())),
                 dash(&g.runtime),
                 dash(&g.persona),
                 model,

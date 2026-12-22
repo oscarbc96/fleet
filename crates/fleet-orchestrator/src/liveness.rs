@@ -493,14 +493,14 @@ impl Liveness {
                         ticket: run.ticket.clone(),
                         kind: run.kind,
                     };
+                    let o = ctx
+                        .store
+                        .meta_get(&crate::ops::relaunch_overrides_key(run.id))
+                        .await?
+                        .and_then(|v| serde_json::from_str(&v).ok())
+                        .unwrap_or_default();
                     // the detached trust watcher of a started launch needs nothing here
-                    if let Err(e) = crate::ops::relaunch_or_fail(
-                        ctx,
-                        &r,
-                        &crate::protocol::SpawnOverrides::default(),
-                    )
-                    .await
-                    {
+                    if let Err(e) = crate::ops::relaunch_or_fail(ctx, &r, &o).await {
                         tracing::warn!(error = %e, ticket = %run.ticket, "relaunch retry failed");
                     }
                     continue;

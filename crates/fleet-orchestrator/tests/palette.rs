@@ -152,6 +152,7 @@ fn seed(env: &TestEnv) {
                 .unwrap();
             assert!(s.claim_queued(run.id).await.unwrap());
             s.insert_launch(NewLaunch {
+                claude_home: None,
                 id: format!("L-{ticket}-{}", kind.as_str()),
                 run_id: run.id,
                 account: None,
@@ -332,29 +333,27 @@ fn unknown_action_exit_2() {
 #[test]
 fn dashboard_prints_stable_bin() {
     let env = TestEnv::new();
+    let bin = env.temp.path().join("my tools/fleet");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, "").unwrap();
+    let bin = bin.to_str().unwrap();
     let out = palette(&env, &["dashboard"])
-        .env("FLEET_BIN", "/opt/my tools/fleet")
+        .env("FLEET_BIN", bin)
         .assert()
         .success()
         .get_output()
         .stdout
         .clone();
-    assert_eq!(
-        String::from_utf8(out).unwrap(),
-        "'/opt/my tools/fleet' dash\n"
-    );
+    assert_eq!(String::from_utf8(out).unwrap(), format!("'{bin}' dash\n"));
     let out = palette(&env, &["dashboard", "--json"])
-        .env("FLEET_BIN", "/opt/my tools/fleet")
+        .env("FLEET_BIN", bin)
         .assert()
         .success()
         .get_output()
         .stdout
         .clone();
     let v: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(
-        v,
-        serde_json::json!({"argv": ["/opt/my tools/fleet", "dash"]})
-    );
+    assert_eq!(v, serde_json::json!({"argv": [bin, "dash"]}));
 }
 
 #[test]

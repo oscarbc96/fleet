@@ -61,6 +61,7 @@ pub async fn launches(s: &TursoStore) -> Vec<LaunchRow> {
 /// True when the launch has a booked outcome (a second insert is refused).
 pub async fn has_outcome(s: &TursoStore, launch: &LaunchRow, run: RunId) -> bool {
     let probe = Outcome {
+        account: None,
         launch_id: launch.id.clone(),
         run_id: Some(run),
         ts: 0,

@@ -16,7 +16,7 @@ use crate::paths::RunKind;
 use crate::probe::{self, Sampler};
 use crate::remote::hostcache::{HostProbe, HostState};
 use crate::state::RunState;
-use crate::store::{RunFilter, RunId, Store};
+use crate::store::{RunFilter, RunId, RunRow, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SlotClass {
@@ -36,6 +36,11 @@ pub fn slot_class(exec: ExecLevel) -> SlotClass {
 #[async_trait]
 pub trait Spawner: Send + Sync {
     async fn start(&self, run: RunId) -> Result<()>;
+
+    /// Why the accounts hold some of these queued runs; asked once per pass.
+    async fn account_holds(&self, _runs: &[RunRow]) -> Result<HashMap<RunId, String>> {
+        Ok(HashMap::new())
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -413,6 +418,7 @@ pub async fn pass_with(
             .entry(r.project.clone())
             .or_insert_with(|| cfg_for(&r.project).weight);
     }
+    let holds = spawner.account_holds(&queued).await?;
     let mut remaining = queued;
     while !remaining.is_empty() {
         let share = |r: &crate::store::RunRow| -> f64 {
@@ -463,6 +469,9 @@ pub async fn pass_with(
                 && let Some(r) = host_gate(&run, hosts, host_cfg, machine, &live_hosts, recent, now)
             {
                 break 'decide Some(r);
+            }
+            if let Some(r) = holds.get(&run.id) {
+                break 'decide Some(r.clone());
             }
             if free(class, free_local, free_light) == 0 {
                 break 'decide Some(slot_reason(class, &cap));

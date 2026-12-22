@@ -75,6 +75,7 @@ fn outcome(launch: &str, run: RunId) -> Outcome {
         note: None,
         tokens: None,
         source: None,
+        account: None,
     }
 }
 
@@ -277,6 +278,7 @@ async fn launch_lifecycle() {
     let r = s.insert_run(new_run("T-1")).await.unwrap();
     let l = s
         .insert_launch(NewLaunch {
+            claude_home: None,
             id: "u1".into(),
             run_id: r.id,
             account: None,
@@ -301,6 +303,7 @@ async fn launch_lifecycle() {
     .unwrap();
     let l2 = s
         .insert_launch(NewLaunch {
+            claude_home: None,
             id: "u2".into(),
             run_id: r.id,
             account: None,
@@ -349,6 +352,7 @@ async fn running(
         .await
         .unwrap();
     s.insert_launch(NewLaunch {
+        claude_home: None,
         id: launch.into(),
         run_id: r.id,
         account: None,
@@ -443,6 +447,7 @@ async fn spool_refusals_are_stored_and_replayed() {
     );
     assert_eq!(w, "unknown launch nope");
     s.insert_launch(NewLaunch {
+        claude_home: None,
         id: "l2".into(),
         run_id: r.id,
         account: None,
@@ -541,6 +546,7 @@ async fn spool_report_gate_refuses() {
     write_report(&r, GOOD_REPORT);
     c.advance(Duration::from_secs(60 * 60 * 24 * 365 * 100));
     s.insert_launch(NewLaunch {
+        claude_home: None,
         id: "l2".into(),
         run_id: r.id,
         account: None,
@@ -757,6 +763,7 @@ async fn f9_readers_and_setters() {
     let (d, s, _) = open_at("2020-01-01T00:00:00Z").await;
     let r = running(&d, &s, "T-1", RunKind::Review, "l1").await;
     s.insert_launch(NewLaunch {
+        claude_home: None,
         id: "l2".into(),
         run_id: r.id,
         account: None,
@@ -1091,6 +1098,7 @@ async fn latest_launch_is_highest_n() {
     assert!(s.latest_launch(r.id).await.unwrap().is_none());
     for id in ["u1", "u2"] {
         s.insert_launch(NewLaunch {
+            claude_home: None,
             id: id.into(),
             run_id: r.id,
             account: None,
@@ -1443,7 +1451,7 @@ async fn migrates_v3_to_v4() {
     assert_eq!(user_version(&p).await, 3);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 7);
+    assert_eq!(user_version(&p).await, 8);
     // the pre-migration copy is what a downgrade restores
     let bak = dir.path().join("fleet.db.v3.bak");
     assert!(bak.exists(), "backup of the v3 file");
@@ -1504,6 +1512,7 @@ async fn launch_books_runtime_and_model() {
     let r = s.insert_run(new_run("T-1")).await.unwrap();
     let l = s
         .insert_launch(NewLaunch {
+            claude_home: None,
             id: "u1".into(),
             run_id: r.id,
             account: None,
@@ -1589,6 +1598,7 @@ async fn status_op_from_stale_launch_refused() {
     let (d, s, _) = open_at("2020-01-01T00:00:00Z").await;
     let r = running(&d, &s, "T-1", RunKind::Work, "l1").await;
     s.insert_launch(NewLaunch {
+        claude_home: None,
         id: "l2".into(),
         run_id: r.id,
         account: None,
@@ -1720,6 +1730,7 @@ async fn scheduler_relaunch_count_uses_stable_cause_and_skips_null() {
     let r = s.insert_run(new_run("T-1")).await.unwrap();
     for id in ["u1", "u2", "u3", "u4"] {
         s.insert_launch(NewLaunch {
+            claude_home: None,
             id: id.into(),
             run_id: r.id,
             account: None,
@@ -1814,7 +1825,7 @@ async fn migrates_v4_to_v5_with_review_rows() {
     assert_eq!(user_version(&p).await, 4);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 7);
+    assert_eq!(user_version(&p).await, 8);
     let bak = dir.path().join("fleet.db.v4.bak");
     assert_eq!(user_version(&bak).await, 4, "downgrade copy");
     // reopening a v5 file is a no-op
@@ -2128,8 +2139,8 @@ fn review_enums_round_trip() {
 }
 
 #[test]
-fn protocol_is_1_4() {
-    assert_eq!(fleet_orchestrator::protocol::PROTOCOL_VERSION, (1, 4));
+fn protocol_is_1_5() {
+    assert_eq!(fleet_orchestrator::protocol::PROTOCOL_VERSION, (1, 5));
 }
 
 #[tokio::test]
@@ -2206,7 +2217,7 @@ async fn migrates_v5_to_v6() {
     assert_eq!(user_version(&p).await, 5);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 7);
+    assert_eq!(user_version(&p).await, 8);
     assert_eq!(
         user_version(&dir.path().join("fleet.db.v5.bak")).await,
         5,
@@ -2324,6 +2335,7 @@ async fn launch_nudge_roundtrip() {
     let (_d, s, _) = open().await;
     let r = s.insert_run(new_run("T-1")).await.unwrap();
     s.insert_launch(NewLaunch {
+        claude_home: None,
         id: "l1".into(),
         run_id: r.id,
         account: None,
@@ -2358,6 +2370,7 @@ async fn add_launch_tokens_sums() {
     let (_d, s, _) = open().await;
     let r = s.insert_run(new_run("T-1")).await.unwrap();
     s.insert_launch(NewLaunch {
+        claude_home: None,
         id: "l1".into(),
         run_id: r.id,
         account: None,
@@ -2537,7 +2550,7 @@ async fn migrates_v6_to_v7() {
     assert_eq!(user_version(&p).await, 6);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 7);
+    assert_eq!(user_version(&p).await, 8);
     assert_eq!(
         user_version(&dir.path().join("fleet.db.v6.bak")).await,
         6,
@@ -2670,4 +2683,191 @@ async fn pr_round_bumps() {
         (r.pr_rounds, r.approvals, r.changes_requested),
         (2, 2, true)
     );
+}
+
+// ---- schema v8 ----
+
+/// A populated v7 database (the v6 fixture plus the v7 migration).
+async fn make_v7(p: &std::path::Path) {
+    make_v6(p).await;
+    let db = ::turso::Builder::new_local(&p.to_string_lossy())
+        .build()
+        .await
+        .unwrap();
+    let c = db.connect().unwrap();
+    for stmt in include_str!("../src/store/schema_v7.sql")
+        .split(";\n")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        c.execute(stmt, ()).await.unwrap();
+    }
+    c.execute("PRAGMA user_version = 7", ()).await.unwrap();
+}
+
+#[tokio::test]
+async fn migrates_v7_to_v8() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("fleet.db");
+    make_v7(&p).await;
+    assert_eq!(user_version(&p).await, 7);
+    let s = TursoStore::open(&p, clock()).await.unwrap();
+    drop(s);
+    assert_eq!(user_version(&p).await, 8);
+    assert_eq!(
+        user_version(&dir.path().join("fleet.db.v7.bak")).await,
+        7,
+        "downgrade copy"
+    );
+    let s = TursoStore::open(&p, clock()).await.unwrap();
+    let r = s.get_run(1).await.unwrap();
+    assert_eq!((r.account, r.switch_to), (None, None));
+    let l = s.latest_launch(1).await.unwrap().unwrap();
+    assert_eq!(l.id, "l0");
+    assert_eq!((l.claude_home, l.session_id), (None, None));
+    assert_eq!(
+        s.list_review_items(Default::default()).await.unwrap().len(),
+        2
+    );
+    assert!(s.account_states().await.unwrap().is_empty());
+}
+
+#[test]
+fn schema_v8_has_no_sql_comments() {
+    assert!(!include_str!("../src/store/schema_v8.sql").contains("--"));
+}
+
+#[tokio::test]
+async fn account_state_roundtrip() {
+    let (_d, s, _) = open().await;
+    assert!(s.account_states().await.unwrap().is_empty());
+    s.set_account_limited("b", Some(500), Some("rate_limit"), 10)
+        .await
+        .unwrap();
+    s.set_account_paused("a", true, 11).await.unwrap();
+    s.set_account_paused("b", true, 12).await.unwrap();
+    let want = |name: &str, paused, limited_until, reason: Option<&str>, updated_at| AccountState {
+        name: name.into(),
+        paused,
+        limited_until,
+        reason: reason.map(str::to_owned),
+        updated_at,
+    };
+    assert_eq!(
+        s.account_states().await.unwrap(),
+        [
+            want("a", true, None, None, 11),
+            want("b", true, Some(500), Some("rate_limit"), 12),
+        ]
+    );
+    s.set_account_limited("b", None, None, 13).await.unwrap();
+    s.set_account_paused("a", false, 14).await.unwrap();
+    assert_eq!(
+        s.account_states().await.unwrap(),
+        [
+            want("a", false, None, None, 14),
+            want("b", true, None, None, 13),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn account_pin_set_and_clear() {
+    let (_d, s, _) = open().await;
+    assert_eq!(s.account_pin("*").await.unwrap(), None);
+    s.set_account_pin("*", Some("a"), 1).await.unwrap();
+    s.set_account_pin("project:demo", Some("b"), 2)
+        .await
+        .unwrap();
+    s.set_account_pin("*", Some("c"), 3).await.unwrap();
+    assert_eq!(s.account_pin("*").await.unwrap().as_deref(), Some("c"));
+    s.set_account_pin("*", None, 4).await.unwrap();
+    assert_eq!(s.account_pin("*").await.unwrap(), None);
+    assert_eq!(
+        s.account_pin("project:demo").await.unwrap().as_deref(),
+        Some("b")
+    );
+}
+
+fn account_launch(id: &str, run: RunId, account: &str) -> NewLaunch {
+    NewLaunch {
+        id: id.into(),
+        run_id: run,
+        account: Some(account.into()),
+        claude_home: Some("/x/claude-b".into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn account_tokens_sum_window() {
+    let (_d, s, c) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    let tokens = |n| Tokens {
+        input: n,
+        output: n * 2,
+        cache_read: 1000,
+        cache_write: 1000,
+    };
+    let start = c.now().as_second();
+    for (i, n) in [1, 10, 100].into_iter().enumerate() {
+        let id = format!("l{i}");
+        s.insert_launch(account_launch(&id, r.id, "a"))
+            .await
+            .unwrap();
+        s.add_launch_tokens(&id, tokens(n)).await.unwrap();
+        c.advance(Duration::from_secs(60));
+    }
+    s.insert_launch(account_launch("other", r.id, "b"))
+        .await
+        .unwrap();
+    s.add_launch_tokens("other", tokens(5)).await.unwrap();
+    assert_eq!(s.account_tokens("a", start + 60).await.unwrap(), 330);
+    assert_eq!(s.account_tokens("a", start).await.unwrap(), 333);
+    assert_eq!(s.account_tokens("none", 0).await.unwrap(), 0);
+    s.end_launch("l0", Verdict::Pass, None).await.unwrap();
+    let live = s.live_launches_for_account("a").await.unwrap();
+    assert_eq!(
+        live.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+        ["l1", "l2"]
+    );
+    assert_eq!(live[0].claude_home.as_deref(), Some("/x/claude-b"));
+}
+
+#[tokio::test]
+async fn launch_session_set() {
+    let (_d, s, _) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    let l = s
+        .insert_launch(account_launch("l1", r.id, "a"))
+        .await
+        .unwrap();
+    assert_eq!(l.session_id, None);
+    s.set_launch_session(&"l1".into(), "sess-9").await.unwrap();
+    let l = s.latest_launch(r.id).await.unwrap().unwrap();
+    assert_eq!(l.session_id.as_deref(), Some("sess-9"));
+    assert!(s.set_launch_session(&"nope".into(), "x").await.is_err());
+    let mut o = outcome("l1", r.id);
+    o.account = Some("a".into());
+    assert!(s.insert_outcome(o).await.unwrap());
+    assert_eq!(
+        s.list_outcomes(r.id).await.unwrap()[0].account.as_deref(),
+        Some("a")
+    );
+}
+
+#[tokio::test]
+async fn switch_to_listed() {
+    let (_d, s, _) = open().await;
+    let a = s.insert_run(new_run("T-1")).await.unwrap();
+    let b = s.insert_run(new_run("T-2")).await.unwrap();
+    assert!(s.runs_with_switch().await.unwrap().is_empty());
+    s.set_run_account(a.id, Some("a")).await.unwrap();
+    s.set_switch_to(b.id, Some("b")).await.unwrap();
+    let got = s.runs_with_switch().await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].id, got[0].switch_to.as_deref()), (b.id, Some("b")));
+    assert_eq!(s.get_run(a.id).await.unwrap().account.as_deref(), Some("a"));
+    s.set_switch_to(b.id, None).await.unwrap();
+    assert!(s.runs_with_switch().await.unwrap().is_empty());
 }

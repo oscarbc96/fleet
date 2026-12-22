@@ -74,6 +74,7 @@ pub async fn running(s: &TursoStore, project: &str, ticket: &str, run_dir: &str)
         .unwrap();
     assert!(s.claim_queued(run.id).await.unwrap());
     s.insert_launch(NewLaunch {
+        claude_home: None,
         id: format!("L-{ticket}"),
         run_id: run.id,
         account: None,
@@ -118,6 +119,7 @@ pub fn outcome(
 ) -> Outcome {
     let opt = |s: &str| (!s.is_empty()).then(|| s.to_owned());
     Outcome {
+        account: None,
         launch_id: format!("L-{n}"),
         run_id: None,
         ts,

@@ -7,7 +7,7 @@ use crate::state::{RunState, WorkerState};
 use crate::store::{Uuid, Verdict};
 
 /// (major, minor). A major mismatch is refused by `hello`.
-pub const PROTOCOL_VERSION: (u32, u32) = (1, 4);
+pub const PROTOCOL_VERSION: (u32, u32) = (1, 5);
 
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
@@ -145,6 +145,9 @@ pub struct SpawnParams {
     /// Raw `--requires` text of the CLI.
     #[serde(default)]
     pub requires: Option<String>,
+    /// Account requested with `--account`.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,13 +196,71 @@ pub struct PrView {
     pub comments: Vec<crate::store::PrComment>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SpawnOverrides {
     pub runtime: Option<String>,
     pub persona: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub exec: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+    /// `account` is the daemon's pick for this launch only: the run is not pinned to it.
+    #[serde(default)]
+    pub unpinned: bool,
+    /// Claude session to resume.
+    #[serde(default)]
+    pub resume_session: Option<String>,
+}
+
+/// `switch`: move a run to another account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchParams {
+    pub run: String,
+    pub account: String,
+    pub now: bool,
+    /// Project name; `None` matches any project.
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchView {
+    pub run: String,
+    pub from: Option<String>,
+    pub to: String,
+    pub mode: String,
+    pub pending: bool,
+}
+
+/// `account.use`: pin an account, globally or for one project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountUseParams {
+    pub name: Option<String>,
+    pub project: Option<String>,
+}
+
+/// `account.pause` and `account.resume`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountNameParams {
+    pub name: String,
+}
+
+/// One row of `account.ls`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountView {
+    pub name: String,
+    pub runtime: String,
+    pub priority: i64,
+    pub paused: bool,
+    pub limited_until: Option<i64>,
+    pub reason: Option<String>,
+    pub tokens_5h: u64,
+    pub tokens_7d: u64,
+    pub tokens_today: u64,
+    pub budget_daily: Option<u64>,
+    pub pins: Vec<String>,
+    pub live: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -788,6 +849,9 @@ pub struct StatsParams {
     /// Unix seconds; outcomes closed before it are left out.
     #[serde(default)]
     pub since: Option<i64>,
+    /// Group by account too.
+    #[serde(default)]
+    pub by_account: bool,
 }
 
 /// Params of `manage`: a project root (the CLI's directory) or `all`.

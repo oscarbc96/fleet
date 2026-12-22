@@ -322,6 +322,7 @@ pub fn handle_key(
         h => return keyed(h),
     }
     match code {
+        KeyCode::Enter => enter(model, sel, ui, open),
         KeyCode::Char(':') | CTRL_P => {
             ui.palette = Some(PaletteState {
                 key: model.sel_key(sel),
@@ -346,6 +347,23 @@ pub fn handle_key(
         }
         _ => Keyed::No,
     }
+}
+
+/// `enter`: open a review item's URL, or say why there is nothing to jump to. A run with a
+/// tab falls through to the focus action.
+fn enter(model: &Model, sel: usize, ui: &mut Ui, open: &dyn Fn(&str) -> bool) -> Keyed {
+    let Some(Target::Row(row)) = model.target(sel) else {
+        return Keyed::No;
+    };
+    match &row.review {
+        Some(rv) if !rv.url.is_empty() => {
+            open(&rv.url);
+        }
+        Some(_) => ui.flash = Some("review item: o open, d done, S seen, c changes".into()),
+        None if row.window_id.is_none() => ui.flash = Some("no tab for this run".into()),
+        None => return Keyed::No,
+    }
+    Keyed::Yes
 }
 
 /// The index the palette's row has in `model`; `None` when it is gone.
@@ -426,7 +444,10 @@ fn run_action(
         _ => None,
     };
     match id {
-        "focus" => Keyed::Run(RunCall::Focus),
+        "focus" => match enter(model, sel, ui, open) {
+            Keyed::No => Keyed::Run(RunCall::Focus),
+            k => k,
+        },
         "peek" => Keyed::Run(RunCall::Peek),
         "say" => open_say(model, sel, ui),
         "relaunch" => open_confirm(model, sel, ui),

@@ -151,3 +151,24 @@ when = "always"
 away_after = "15m"
 events = ["NEEDS_OWNER", "BLOCKED", "review"]
 max_per_hour = 20
+
+[personas]
+rules = "rules.md"
+
+[persona.coder]
+description = "Implements well-specified coding tasks with tests."
+
+[persona.investigator]
+description = "Finds the root cause of bugs and incidents, with evidence."
+
+[persona.reviewer]
+description = "Reviews changes independently before they merge."
+
+[persona.writer]
+description = "Writes documentation and other user-facing text."
+
+[persona.clerk]
+description = "Runs mechanical, fully specified errands."
+
+[switch]
+claude = "handoff"

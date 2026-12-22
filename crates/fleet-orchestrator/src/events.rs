@@ -77,6 +77,10 @@ pub enum EventKind {
     PrApproved,
     /// A reviewer requested changes on the PR.
     PrChanges,
+    /// An account reached its usage limit.
+    AccountLimited,
+    /// A run moved to another account.
+    Switched,
 }
 
 impl EventKind {
@@ -123,6 +127,8 @@ impl EventKind {
             EventKind::PrComment => "PR_COMMENT",
             EventKind::PrApproved => "PR_APPROVED",
             EventKind::PrChanges => "PR_CHANGES",
+            EventKind::AccountLimited => "ACCOUNT_LIMITED",
+            EventKind::Switched => "SWITCHED",
         }
     }
 
@@ -613,13 +619,21 @@ impl Hub {
         projects.sort();
         projects.dedup();
         for p in &projects {
-            let detail = format!("fleetd {prev} -> {version}");
+            let detail = reload_detail(&prev, version);
             self.emit(EventKind::Reload.new_event(Some(p), None, None, &detail))
                 .await?;
         }
         self.store.meta_set("last_version", version).await?;
         Ok(projects.len())
     }
+}
+
+/// What RELOAD says: the upgrade and how to bring the Claude plugin up with it.
+fn reload_detail(old: &str, new: &str) -> String {
+    format!(
+        "fleet {old} -> {new}; update the Claude plugin: {}",
+        crate::hints::PLUGIN_UPDATE
+    )
 }
 
 /// NEEDS_OWNER: always an event; one notification per run and reason.

@@ -68,6 +68,7 @@ fn seed(env: &TestEnv) {
                 .unwrap();
             assert!(s.claim_queued(run.id).await.unwrap());
             s.insert_launch(NewLaunch {
+                claude_home: None,
                 id: format!("L-{ticket}"),
                 run_id: run.id,
                 account: None,
@@ -431,6 +432,7 @@ fn seed_remote_stalled(env: &TestEnv) {
             .unwrap();
         assert!(s.claim_queued(run.id).await.unwrap());
         s.insert_launch(NewLaunch {
+            claude_home: None,
             id: "L-T-1".into(),
             run_id: run.id,
             account: None,

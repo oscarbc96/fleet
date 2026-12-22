@@ -210,6 +210,22 @@ enum Cmd {
         session: Option<String>,
         #[arg(long)]
         force: bool,
+        /// Run on this account only.
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Accounts: one login of a runtime each.
+    Account {
+        #[command(subcommand)]
+        cmd: AccountCmd,
+    },
+    /// Move a live run to another account, when it is next idle.
+    Switch {
+        run: String,
+        name: String,
+        /// Do not wait for the worker to be idle.
+        #[arg(long)]
+        now: bool,
     },
     /// Create or reuse the worktree `<clone>-wt-<slug>` for a branch and print its path.
     Worktree {
@@ -250,6 +266,9 @@ enum Cmd {
         /// Only outcomes closed on or after this date (YYYY-MM-DD).
         #[arg(long)]
         since: Option<String>,
+        /// What a row groups on.
+        #[arg(long, value_enum, default_value_t = StatsBy::Model)]
+        by: StatsBy,
         #[arg(long)]
         json: bool,
     },
@@ -369,6 +388,57 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PrCmd,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum StatsBy {
+    Model,
+    Account,
+}
+
+#[derive(Subcommand)]
+enum AccountCmd {
+    /// Add an account to the config and open its login tab; again: only the login.
+    Add {
+        name: String,
+        #[arg(long, value_parser = ["claude", "opencode"])]
+        runtime: String,
+        /// Claude home (default: ~/.claude-accounts/NAME).
+        #[arg(long)]
+        config_dir: Option<String>,
+        /// opencode only.
+        #[arg(long)]
+        integration: Option<String>,
+        /// opencode only.
+        #[arg(long)]
+        credential: Option<String>,
+        /// Lower goes first.
+        #[arg(long)]
+        priority: Option<i64>,
+        /// Only for this project (repeatable).
+        #[arg(long = "project")]
+        projects: Vec<String>,
+        #[arg(long)]
+        no_login: bool,
+    },
+    /// State, limits and token use (read-only database view when fleetd is down).
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pin an account, or clear the pin.
+    Use {
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        name: Option<String>,
+        #[arg(long)]
+        clear: bool,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Take no new launches on an account.
+    Pause { name: String },
+    /// Clear paused and limited.
+    Resume { name: String },
 }
 
 #[derive(Subcommand)]
@@ -542,6 +612,18 @@ enum SetupCmd {
         /// Remove them again.
         #[arg(long)]
         remove: bool,
+    },
+    /// Write the personas of the config as Claude and opencode agent files.
+    Personas {
+        /// Take over files fleet did not write: their text moves into the fleet config dir.
+        #[arg(long)]
+        adopt: bool,
+        /// Replace hand-edited and unmanaged files (kept as `<file>.pre-fleet`).
+        #[arg(long)]
+        force: bool,
+        /// Only print what would happen.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -848,6 +930,9 @@ fn main() -> anyhow::Result<()> {
                     replace,
                     if_open,
                     overrides: SpawnOverrides {
+                        account: None,
+                        unpinned: false,
+                        resume_session: None,
                         runtime,
                         persona,
                         model,
@@ -923,8 +1008,11 @@ fn main() -> anyhow::Result<()> {
         Some(Cmd::Stats {
             all_projects,
             since,
+            by,
             json,
-        }) => stats(&paths, all_projects, since, json)?,
+        }) => stats(&paths, all_projects, since, by, json)?,
+        Some(Cmd::Account { cmd }) => account(&paths, cmd)?,
+        Some(Cmd::Switch { run, name, now }) => switch(&paths, run, name, now),
         Some(Cmd::Manage { dir, session, all }) => manage(&paths, dir, session, all)?,
         Some(Cmd::Drain { project }) => drain(&paths, project)?,
         Some(Cmd::Prune { days, dry_run }) => prune(&paths, days, dry_run)?,
@@ -1067,6 +1155,7 @@ fn main() -> anyhow::Result<()> {
             base,
             session,
             force,
+            account,
         }) => {
             use fleet_orchestrator::protocol::{SpawnParams, WorktreeReq};
             if let Some(r) = &requires
@@ -1099,6 +1188,7 @@ fn main() -> anyhow::Result<()> {
             let project = fleet_orchestrator::project::resolve(&here, &[])?;
             let abs = |p: PathBuf| std::path::absolute(p);
             let params = SpawnParams {
+                account,
                 requires,
                 project_root: project.root.display().to_string(),
                 ticket,
@@ -1127,20 +1217,7 @@ fn main() -> anyhow::Result<()> {
             if params.rex_session.is_none() {
                 let (cfg, _) =
                     fleet_orchestrator::config::load(&paths, Some(&project), &toml::Table::new())?;
-                params.rex_session = cfg
-                    .rex_session
-                    .or_else(|| std::env::var("REX_SESSION").ok().filter(|s| !s.is_empty()));
-            }
-            if params.rex_session.is_none() {
-                use fleet_orchestrator::rex::Terminal;
-                let rex = fleet_orchestrator::rex::RexCli::new(paths.rex_bin.clone());
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                params.rex_session = Some(
-                    rt.block_on(rex.whoami())
-                        .map_err(|e| anyhow::anyhow!("rex whoami: {e}"))?,
-                );
+                params.rex_session = Some(rex_session(&paths, cfg.rex_session)?);
             }
             let run: serde_json::Value = client
                 .call("spawn", &params)
@@ -1200,6 +1277,21 @@ fn main() -> anyhow::Result<()> {
         Some(Cmd::Setup {
             cmd: SetupCmd::Rex { remove },
         }) => setup_rex(&paths, remove),
+        Some(Cmd::Setup {
+            cmd:
+                SetupCmd::Personas {
+                    adopt,
+                    force,
+                    dry_run,
+                },
+        }) => setup_personas(
+            &paths,
+            fleet_orchestrator::persona::SetupOpts {
+                adopt,
+                force,
+                dry_run,
+            },
+        )?,
         Some(Cmd::Doctor) => doctor(&paths),
         Some(Cmd::Seed { rebuild }) => seed(&paths, rebuild)?,
         Some(Cmd::Dash) => {
@@ -1210,6 +1302,228 @@ fn main() -> anyhow::Result<()> {
         None => {}
     }
     Ok(())
+}
+
+/// The Rex session to open a tab in: the config's, else this one.
+fn rex_session(paths: &Paths, configured: Option<String>) -> anyhow::Result<String> {
+    use fleet_orchestrator::rex::Terminal;
+    if let Some(s) =
+        configured.or_else(|| std::env::var("REX_SESSION").ok().filter(|s| !s.is_empty()))
+    {
+        return Ok(s);
+    }
+    let rex = fleet_orchestrator::rex::RexCli::new(paths.rex_bin.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(rex.whoami())
+        .map_err(|e| anyhow::anyhow!("rex whoami: {e}"))
+}
+
+fn account(paths: &Paths, cmd: AccountCmd) -> anyhow::Result<()> {
+    use fleet_orchestrator::protocol::{AccountNameParams, AccountUseParams};
+    let named = |method: &str, name: String| {
+        let _: serde_json::Value = call_or_exit(
+            &mut connect_or_exit(paths),
+            method,
+            &AccountNameParams { name },
+        );
+    };
+    match cmd {
+        AccountCmd::Add {
+            name,
+            runtime,
+            config_dir,
+            integration,
+            credential,
+            priority,
+            projects,
+            no_login,
+        } => {
+            let config_dir = config_dir.or_else(|| {
+                (runtime == "claude").then(|| {
+                    let dir = paths.home.join(".claude-accounts").join(&name);
+                    dir.display().to_string()
+                })
+            });
+            let new = fleet_orchestrator::accounts::NewAccount {
+                runtime,
+                config_dir,
+                integration,
+                credential,
+                priority,
+                projects,
+            };
+            account_add(paths, &name, &new, no_login)?;
+        }
+        AccountCmd::Ls { json } => account_ls(paths, json)?,
+        AccountCmd::Use {
+            name,
+            clear: _,
+            project,
+        } => {
+            let _: serde_json::Value = call_or_exit(
+                &mut connect_or_exit(paths),
+                "account.use",
+                &AccountUseParams { name, project },
+            );
+        }
+        AccountCmd::Pause { name } => named("account.pause", name),
+        AccountCmd::Resume { name } => named("account.resume", name),
+    }
+    Ok(())
+}
+
+fn account_add(
+    paths: &Paths,
+    name: &str,
+    new: &fleet_orchestrator::accounts::NewAccount,
+    no_login: bool,
+) -> anyhow::Result<()> {
+    let (account, written) = fleet_orchestrator::accounts::add_to_config(paths, name, new)?;
+    let file = paths.config_dir.join("config.toml");
+    if written {
+        println!("added account {name} to {}", file.display());
+    } else {
+        println!("account {name} exists: {} left as it is", file.display());
+    }
+    if account.runtime == "opencode" {
+        println!(
+            "the credential must be in the opencode seed: run `opencode auth login`, then \
+             `fleet seed --rebuild`"
+        );
+        return Ok(());
+    }
+    if written {
+        note_default_login(paths)?;
+    }
+    let own = account.claude_home(paths);
+    if let Some(dir) = &own {
+        std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
+    }
+    if !no_login {
+        open_login(paths, name, own.as_deref())?;
+    }
+    let home = own.as_deref().unwrap_or(&paths.claude_home);
+    let env = fleet_orchestrator::doctor::claude_env_prefix(home, paths);
+    println!("install the fleet plugin for this account:");
+    for cmd in fleet_orchestrator::hints::PLUGIN_INSTALL {
+        println!("  {env}{cmd}");
+    }
+    println!(
+        "start claude once in this home and accept the bypass permissions prompt, so unattended \
+         workers do not stop there:"
+    );
+    println!("  {env}claude --permission-mode bypassPermissions");
+    Ok(())
+}
+
+/// Once a Claude account is configured, launches leave the default login unless one uses it.
+fn note_default_login(paths: &Paths) -> anyhow::Result<()> {
+    let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
+    let kept = cfg
+        .accounts
+        .values()
+        .any(|a| a.runtime == "claude" && a.claude_home(paths).is_none());
+    if !kept {
+        let dir = if paths.claude_home == paths.home.join(".claude") {
+            "~/.claude".to_owned()
+        } else {
+            paths.claude_home.display().to_string()
+        };
+        println!(
+            "note: claude launches now pick among configured accounts; to keep the default login \
+             in rotation: fleet account add <name> --runtime claude --config-dir {dir} --no-login"
+        );
+    }
+    Ok(())
+}
+
+/// A tab running `claude /login` for the account's home (`None`: the default one).
+fn open_login(paths: &Paths, name: &str, home: Option<&std::path::Path>) -> anyhow::Result<()> {
+    use fleet_orchestrator::rex::{OpenWindow, Terminal};
+    let project = project::resolve(&std::env::current_dir()?, &[]).ok();
+    let (cfg, _) = config::load(paths, project.as_ref(), &toml::Table::new())?;
+    let mut argv = Vec::new();
+    if let Some(home) = home {
+        argv.push("env".to_owned());
+        argv.push(format!("CLAUDE_CONFIG_DIR={}", home.display()));
+    }
+    argv.extend(["claude", "/login"].map(str::to_owned));
+    let window = OpenWindow {
+        session: rex_session(paths, cfg.rex_session)?,
+        label: format!("login {name}"),
+        cwd: paths.home.display().to_string(),
+        env: Vec::new(),
+        keep_open: true,
+        argv,
+    };
+    let rex = fleet_orchestrator::rex::RexCli::new(paths.rex_bin.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(rex.open_window(window))
+        .map_err(|e| anyhow::anyhow!("login tab: {e} (run `account add` again)"))?;
+    println!("opened the tab `login {name}`: log in there");
+    Ok(())
+}
+
+fn account_ls(paths: &Paths, json: bool) -> anyhow::Result<()> {
+    use fleet_orchestrator::protocol::AccountView;
+    let rows: Vec<AccountView> = match connect_upgrading(paths) {
+        Ok(mut c) => call_or_exit(&mut c, "account.ls", &serde_json::json!({})),
+        Err(ConnectError::Down | ConnectError::Other(_)) => {
+            eprintln!("{DOWN_NOTICE}");
+            let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
+            let read = |store: Option<&dyn Store>, rt: &tokio::runtime::Runtime| {
+                rt.block_on(fleet_orchestrator::accounts::ls_rows(
+                    store,
+                    &cfg,
+                    paths,
+                    now_s(),
+                ))
+            };
+            match open_ro(paths) {
+                Some((rt, s)) => {
+                    read(Some(&s), &rt).unwrap_or_else(|_| fail("fleetd is starting, retry"))
+                }
+                None => read(
+                    None,
+                    &tokio::runtime::Builder::new_current_thread().build()?,
+                )?,
+            }
+        }
+        Err(e @ ConnectError::VersionMismatch { .. }) => fail(&e.to_string()),
+    };
+    if json {
+        println!("{}", serde_json::to_string(&rows)?);
+    } else {
+        print!(
+            "{}",
+            fleet_orchestrator::accounts::render_ls(&rows, now_s())
+        );
+    }
+    Ok(())
+}
+
+fn switch(paths: &Paths, run: String, account: String, now: bool) {
+    use fleet_orchestrator::protocol::{SwitchParams, SwitchView};
+    // `--now` relaunches, which opens a tab
+    let v: SwitchView = call_or_exit(
+        &mut connect_long(paths),
+        "switch",
+        &SwitchParams {
+            run,
+            account,
+            now,
+            project: cwd_project(),
+        },
+    );
+    if v.pending {
+        println!("switch pending: {} -> {} (waits for idle)", v.run, v.to);
+    } else {
+        println!("switched: {} -> {} ({})", v.run, v.to, v.mode);
+    }
 }
 
 fn setup_rex(paths: &Paths, remove: bool) {
@@ -1237,6 +1551,35 @@ fn setup_rex(paths: &Paths, remove: bool) {
         ),
         Err(e) => fail(&format!("cannot write {}: {e}", dir.display())),
     }
+}
+
+/// Exit 1 when any file is refused.
+fn setup_personas(
+    paths: &Paths,
+    opts: fleet_orchestrator::persona::SetupOpts,
+) -> anyhow::Result<()> {
+    let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
+    let mut refused = false;
+    for l in fleet_orchestrator::persona::setup(&cfg, paths, opts)? {
+        println!(
+            "{} {}: {} {}",
+            l.runtime.as_str(),
+            l.name,
+            l.action.as_str(),
+            l.path.display()
+        );
+        if let Some(toml) = &l.config {
+            println!(
+                "add to {}:\n{toml}",
+                paths.config_dir.join("config.toml").display()
+            );
+        }
+        refused |= l.action.is_refused();
+    }
+    if refused {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 /// Exit 1 when any check fails.
@@ -1668,9 +2011,12 @@ fn stats(
     paths: &Paths,
     all_projects: bool,
     since: Option<String>,
+    by: StatsBy,
     json: bool,
 ) -> anyhow::Result<()> {
-    use fleet_orchestrator::stats::{StatsGroup, compute, render};
+    use fleet_orchestrator::stats::{By, StatsGroup, compute_by, render_by};
+    let by_account = by == StatsBy::Account;
+    let by = By::from_account_flag(by_account);
     let project = if all_projects {
         None
     } else {
@@ -1691,7 +2037,11 @@ fn stats(
             .map(|z| z.timestamp().as_second())
             .unwrap_or_else(|| fail("--since takes a date like 2026-01-31"))
     });
-    let params = fleet_orchestrator::protocol::StatsParams { project, since };
+    let params = fleet_orchestrator::protocol::StatsParams {
+        project,
+        since,
+        by_account,
+    };
     let groups: Vec<StatsGroup> = match connect_upgrading(paths) {
         Ok(mut c) => call_or_exit(&mut c, "stats", &params),
         Err(ConnectError::Down | ConnectError::Other(_)) => {
@@ -1701,7 +2051,7 @@ fn stats(
                     let outs = rt
                         .block_on(s.list_outcomes_since(params.project.as_deref(), params.since))
                         .unwrap_or_else(|_| fail("fleetd is starting, retry"));
-                    compute(&outs)
+                    compute_by(&outs, by)
                 }
                 None => Vec::new(),
             }
@@ -1711,7 +2061,7 @@ fn stats(
     if json {
         println!("{}", serde_json::to_string(&groups)?);
     } else {
-        print!("{}", render(&groups));
+        print!("{}", render_by(&groups, by));
     }
     Ok(())
 }

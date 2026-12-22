@@ -21,6 +21,9 @@ pub enum Error {
     /// The database is busy or locked by another writer: passes on its own.
     #[error("database busy: {0}")]
     Busy(String),
+    /// No account can take the replacement of a live worker right now.
+    #[error("{0}")]
+    Held(String),
     /// The terminal (Rex) failed or could not be reached.
     #[error("{0}")]
     Terminal(String),

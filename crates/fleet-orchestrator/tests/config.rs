@@ -788,3 +788,195 @@ fn requires_serialize_roundtrip() {
     .unwrap();
     assert!(n.contains("\"max_workers\":4"), "{n}");
 }
+
+// ---- M5b: personas, accounts, switch ----
+
+fn load_m5b(toml_text: &str) -> Result<(config::Config, Vec<String>), String> {
+    let env = TestEnv::new();
+    let p = paths(&env);
+    write(&p.config_dir.join("config.toml"), toml_text);
+    config::load(&p, None, &none()).map_err(|e| e.to_string())
+}
+
+#[test]
+fn defaults_m5b() {
+    let env = TestEnv::new();
+    let (c, _) = config::load(&paths(&env), None, &none()).unwrap();
+    assert_eq!(
+        c.persona.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["clerk", "coder", "investigator", "reviewer", "writer"]
+    );
+    for p in c.persona.values() {
+        assert!(!p.description.is_empty());
+        assert!(p.model.is_none());
+    }
+    assert_eq!(c.personas.rules, "rules.md");
+    assert_eq!(c.switch.claude, config::ClaudeSwitch::Handoff);
+    assert!(c.accounts.is_empty());
+}
+
+#[test]
+fn persona_bad_name_rejected() {
+    let e = load_m5b("[persona.Bad_name]\ndescription = \"x\"\n").unwrap_err();
+    assert!(e.contains("persona.Bad_name"), "{e}");
+}
+
+#[test]
+fn persona_needs_description() {
+    let e = load_m5b("[persona.extra]\nmodel = \"m\"\n").unwrap_err();
+    assert!(
+        e.contains("persona.extra") && e.contains("description"),
+        "{e}"
+    );
+}
+
+#[test]
+fn defaults_persona_must_exist() {
+    let e = load_m5b("[defaults]\npersona = \"ghost\"\n").unwrap_err();
+    assert!(e.contains("defaults.persona") && e.contains("ghost"), "{e}");
+    let e = load_m5b("[review]\npersona = \"ghost\"\n").unwrap_err();
+    assert!(e.contains("review.persona") && e.contains("ghost"), "{e}");
+}
+
+#[test]
+fn account_bad_name_rejected() {
+    let e = load_m5b("[accounts.Bad]\nruntime = \"claude\"\n").unwrap_err();
+    assert!(e.contains("accounts.Bad"), "{e}");
+}
+
+#[test]
+fn account_claude_rejects_credential() {
+    for extra in ["credential = \"work\"", "integration = \"anthropic\""] {
+        let e = load_m5b(&format!("[accounts.a]\nruntime = \"claude\"\n{extra}\n")).unwrap_err();
+        assert!(e.contains("accounts.a"), "{e}");
+    }
+}
+
+#[test]
+fn account_opencode_needs_integration_and_credential() {
+    let base = "[accounts.oc-a]\nruntime = \"opencode\"\n";
+    for extra in [
+        "",
+        "integration = \"anthropic\"\n",
+        "credential = \"work\"\n",
+        "integration = \"anthropic\"\ncredential = \"work\"\nconfig_dir = \"/x\"\n",
+    ] {
+        let e = load_m5b(&format!("{base}{extra}")).unwrap_err();
+        assert!(e.contains("accounts.oc-a"), "{e}");
+    }
+    let (c, _) = load_m5b(&format!(
+        "{base}integration = \"anthropic\"\ncredential = \"work\"\n"
+    ))
+    .unwrap();
+    assert_eq!(c.accounts["oc-a"].priority, 100);
+}
+
+#[test]
+fn accounts_share_config_dir_rejected() {
+    let two = |a: &str, b: &str| {
+        format!(
+            "[accounts.a]\nruntime = \"claude\"\n{a}\n[accounts.b]\nruntime = \"claude\"\n{b}\n"
+        )
+    };
+    for text in [
+        two("", ""),
+        two("config_dir = \"/x/one\"", "config_dir = \"/x/./one\""),
+    ] {
+        let e = load_m5b(&text).unwrap_err();
+        assert!(e.contains("same config_dir"), "{e}");
+    }
+    load_m5b(&two("", "config_dir = \"/x/two\"")).unwrap();
+}
+
+#[test]
+fn accounts_global_only() {
+    let env = TestEnv::new();
+    let p = paths(&env);
+    let root = env.temp.path().join("demo");
+    write(
+        &root.join(".fleet.toml"),
+        "[accounts.a]\nruntime = \"claude\"\n[persona.x]\ndescription = \"x\"\n[personas]\nrules = \"r.md\"\n[switch]\nclaude = \"resume\"\n",
+    );
+    let proj = Project {
+        name: "demo".into(),
+        root,
+    };
+    let (c, w) = config::load(&p, Some(&proj), &none()).unwrap();
+    assert!(c.accounts.is_empty());
+    assert!(!c.persona.contains_key("x"));
+    assert_eq!(c.personas.rules, "rules.md");
+    assert_eq!(c.switch.claude, config::ClaudeSwitch::Handoff);
+    for shown in ["[accounts]", "[persona]", "[personas]", "[switch]"] {
+        let want = format!("{shown} is global only; ignored");
+        assert!(w.iter().any(|m| m.contains(&want)), "{w:?}");
+    }
+}
+
+#[test]
+fn default_home_account_has_no_dir() {
+    let env = TestEnv::new();
+    let p = paths(&env);
+    let account = |dir: Option<&std::path::Path>| config::AccountCfg {
+        runtime: "claude".into(),
+        config_dir: dir.map(|d| d.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    assert_eq!(account(None).claude_home(&p), None);
+    assert_eq!(account(Some(&p.claude_home)).claude_home(&p), None);
+    let other = env.temp.path().join("claude-b");
+    assert_eq!(account(Some(&other)).claude_home(&p), Some(other.clone()));
+}
+
+#[test]
+fn account_tilde_config_dir_expands_to_home() {
+    let env = TestEnv::new();
+    let p = paths(&env);
+    let account = |dir: &str| config::AccountCfg {
+        runtime: "claude".into(),
+        config_dir: Some(dir.into()),
+        ..Default::default()
+    };
+    assert_eq!(account("~/x").claude_home(&p), Some(p.home.join("x")));
+    assert_eq!(account("~").claude_home(&p), Some(p.home.clone()));
+    let mut p = p;
+    p.claude_home = p.home.join(".claude");
+    assert_eq!(account("~/.claude").claude_home(&p), None);
+}
+
+#[test]
+fn account_relative_config_dir_rejected() {
+    for dir in ["claude-b", "./claude-b", "~other/claude", ""] {
+        let e = load_m5b(&format!(
+            "[accounts.a]\nruntime = \"claude\"\nconfig_dir = \"{dir}\"\n"
+        ))
+        .unwrap_err();
+        assert!(e.contains("accounts.a") && e.contains("absolute"), "{e}");
+    }
+}
+
+#[test]
+fn accounts_tilde_duplicate_rejected() {
+    let env = TestEnv::new();
+    let p = paths(&env);
+    let other = p.home.join("claude-b");
+    write(
+        &p.config_dir.join("config.toml"),
+        &format!(
+            "[accounts.a]\nruntime = \"claude\"\nconfig_dir = \"~/claude-b\"\n[accounts.b]\nruntime = \"claude\"\nconfig_dir = \"{}\"\n",
+            other.display()
+        ),
+    );
+    let e = config::load(&p, None, &none()).unwrap_err().to_string();
+    assert!(e.contains("same config_dir"), "{e}");
+}
+
+#[test]
+fn account_runtime_must_be_known() {
+    for body in ["runtime = \"cluade\"\n", "priority = 1\n"] {
+        let e = load_m5b(&format!("[accounts.a]\n{body}")).unwrap_err();
+        assert!(
+            e.contains("accounts.a: runtime must be \"claude\" or \"opencode\""),
+            "{e}"
+        );
+    }
+}

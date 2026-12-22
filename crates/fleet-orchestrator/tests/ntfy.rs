@@ -573,6 +573,8 @@ fn events_run() -> fleet_orchestrator::store::RunRow {
     use fleet_orchestrator::paths::RunKind;
     use fleet_orchestrator::state::RunState;
     fleet_orchestrator::store::RunRow {
+        account: None,
+        switch_to: None,
         requires: Vec::new(),
         approvals: 0,
         changes_requested: false,

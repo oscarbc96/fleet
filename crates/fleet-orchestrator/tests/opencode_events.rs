@@ -322,6 +322,7 @@ fn seed_running(env: &TestEnv, run_dir: &str) {
             .unwrap();
         assert!(s.claim_queued(run.id).await.unwrap());
         s.insert_launch(NewLaunch {
+            claude_home: None,
             id: "L-1".into(),
             run_id: run.id,
             account: None,

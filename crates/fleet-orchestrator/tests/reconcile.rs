@@ -165,6 +165,7 @@ async fn add_run(
         .unwrap();
     assert!(s.claim_queued(run.id).await.unwrap());
     s.insert_launch(NewLaunch {
+        claude_home: None,
         id: launch.into(),
         run_id: run.id,
         account: None,
@@ -798,6 +799,7 @@ async fn add_unlinked_spawning(s: &TursoStore, ticket: &str) -> RunId {
         .unwrap();
     assert!(s.claim_queued(run.id).await.unwrap());
     s.insert_launch(NewLaunch {
+        claude_home: None,
         id: format!("L-{ticket}"),
         run_id: run.id,
         account: None,

@@ -888,7 +888,11 @@ fn not_found(m: String) -> Error {
 }
 
 /// The open work run of `ticket` (in `project` when given).
-async fn work_run(ctx: &SpawnCtx, project: Option<&str>, ticket: &str) -> Result<RunRow> {
+pub(crate) async fn work_run(
+    ctx: &SpawnCtx,
+    project: Option<&str>,
+    ticket: &str,
+) -> Result<RunRow> {
     let runs = ctx
         .store
         .list_runs(RunFilter {

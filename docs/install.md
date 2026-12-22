@@ -6,7 +6,7 @@ Add this to the global mise config, `~/.config/mise/config.toml`. It must be the
 
 ```toml
 [tools]
-"github:oscarbc96/fleet" = { version = "0.5.0", postinstall = "ln -sf fleet \"$MISE_TOOL_INSTALL_PATH/fleet-next\"; mise reshim; fleet daemon restart || true" }
+"github:oscarbc96/fleet" = { version = "0.5.1", postinstall = "ln -sf fleet \"$MISE_TOOL_INSTALL_PATH/fleet-next\"; mise reshim; fleet daemon restart || true" }
 
 [bootstrap.services.fleetd]
 scope = "user"
@@ -35,6 +35,17 @@ If the hook did not run (for example the tool was installed some other way), the
 fleet daemon restart
 ```
 
+## Claude plugin
+
+In each Claude Code home, install the plugin that carries the fleet skills:
+
+```text
+/plugin marketplace add oscarbc96/fleet
+/plugin install fleet@fleet
+```
+
+Its version follows fleet's; after upgrading fleet run `claude plugin update fleet@fleet`. See [plugin.md](plugin.md).
+
 ## Why a user service and not a LaunchDaemon
 
 `fleetd` needs your login session: it talks to Rex, uses your git and `gh` credentials and reads secrets through `op`. A LaunchDaemon runs outside that session, so it could not reach any of them. A mise user service runs inside it.
@@ -44,8 +55,15 @@ fleet daemon restart
 The state database upgrades itself the first time a newer build opens it. Before applying a
 migration to an existing database, fleet copies it to `<state dir>/fleet.db.v<old>.bak`
 (for example `fleet.db.v3.bak`); only the latest copy is kept. An older build refuses a
-newer database, so to downgrade: stop `fleetd`, restore that file over `fleet.db`, then
-install the older version. Changes made after the upgrade are lost.
+newer database, so to downgrade:
+
+1. Stop `fleetd`: `launchctl bootout gui/$(id -u)/dev.mise.fleetd`.
+2. Delete `<state dir>/fleet.db-wal` and `<state dir>/fleet.db-shm`. A clean stop can leave them, and they would overlay the restored file.
+3. Copy `<state dir>/fleet.db.v<old>.bak` over `<state dir>/fleet.db`.
+4. Install the older version.
+5. Run `mise bootstrap services apply` to load `fleetd` again.
+
+`<state dir>` is `~/Library/Application Support/fleet`. Changes made after the upgrade are lost.
 
 ## Upgrading from 0.3.0
 

@@ -202,7 +202,8 @@ fn internal(e: impl std::fmt::Display) -> RpcError {
 }
 
 /// Wire view of a run. `question` is the blocked run's pending question; any other
-/// waiting reason (queue wait, NEEDS_OWNER text) goes to `waiting_reason`.
+/// waiting reason (queue wait, NEEDS_OWNER text) goes to `waiting_reason`. A queue gate note
+/// (`waiting: ...`) says nothing about a run that left the queue, so only a queued run shows it.
 pub fn run_view(r: RunRow, launch: Option<crate::store::LaunchRow>) -> RunView {
     let blocked = r.state == RunState::Blocked;
     RunView {
@@ -224,7 +225,9 @@ pub fn run_view(r: RunRow, launch: Option<crate::store::LaunchRow>) -> RunView {
         } else {
             None
         },
-        waiting_reason: if blocked { None } else { r.waiting_reason },
+        waiting_reason: r
+            .waiting_reason
+            .filter(|w| !blocked && (r.state == RunState::Queued || !w.starts_with("waiting: "))),
         verdict: r.verdict.as_deref().and_then(crate::store::Verdict::parse),
         tokens: launch.and_then(|l| l.tokens),
         rex_session: r.rex_session,
@@ -309,6 +312,37 @@ impl Handler for DaemonHandler {
                 let code = if p.restart { EXIT_RESTART } else { 0 };
                 *self.pending.lock().expect("pending lock") = Some(code);
                 Ok(json!({ "pid": std::process::id() }))
+            }
+            "account.ls" => {
+                let rows = crate::accounts::rpc_ls(&self.spawn).await.map_err(op_err)?;
+                serde_json::to_value(rows).map_err(internal)
+            }
+            "account.use" => {
+                let p: crate::protocol::AccountUseParams =
+                    serde_json::from_value(params).map_err(bad)?;
+                crate::accounts::rpc_use(&self.spawn, p)
+                    .await
+                    .map_err(op_err)?;
+                Ok(json!({}))
+            }
+            "account.pause" | "account.resume" => {
+                let p: crate::protocol::AccountNameParams =
+                    serde_json::from_value(params).map_err(bad)?;
+                if method == "account.pause" {
+                    crate::accounts::rpc_pause(&self.spawn, p).await
+                } else {
+                    crate::accounts::rpc_resume(&self.spawn, p).await
+                }
+                .map_err(op_err)?;
+                Ok(json!({}))
+            }
+            "switch" => {
+                let p: crate::protocol::SwitchParams =
+                    serde_json::from_value(params).map_err(bad)?;
+                let view = crate::switch::request(&self.spawn, p)
+                    .await
+                    .map_err(op_err)?;
+                serde_json::to_value(view).map_err(internal)
             }
             "ls" => {
                 let p: ListParams = serde_json::from_value(params).map_err(bad)?;
@@ -587,7 +621,8 @@ impl Handler for DaemonHandler {
                     .list_outcomes_since(p.project.as_deref(), p.since)
                     .await
                     .map_err(internal)?;
-                serde_json::to_value(crate::stats::compute(&outs)).map_err(internal)
+                let by = crate::stats::By::from_account_flag(p.by_account);
+                serde_json::to_value(crate::stats::compute_by(&outs, by)).map_err(internal)
             }
             "manage" => {
                 let p: crate::protocol::ManageParams =
@@ -840,6 +875,10 @@ impl Spawner for StartSpawner {
     async fn start(&self, run: RunId) -> crate::Result<()> {
         // the trust watcher runs detached
         spawn::start(&self.0, run).await.map(|_| ())
+    }
+
+    async fn account_holds(&self, runs: &[RunRow]) -> crate::Result<HashMap<RunId, String>> {
+        self.0.account_holds(runs).await
     }
 }
 
@@ -1287,6 +1326,10 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                         g.values().map(|h| (h.pid, h.run_dir.clone())),
                     )
                 };
+                // pending account switches; a deferred relaunch is retried by liveness
+                if let Err(e) = crate::switch::tick(&ctx).await {
+                    tracing::warn!(error = %e, "switch pass failed");
+                }
                 if let Err(e) = liveness.pass(&ctx, &held).await {
                     tracing::warn!(error = %e, "liveness pass failed");
                 }

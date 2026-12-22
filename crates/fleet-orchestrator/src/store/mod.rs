@@ -18,6 +18,39 @@ pub mod turso;
 
 pub use crate::events::EventKind;
 
+/// Journal mode of the database. This build keeps WAL (docs/spikes/mvcc.md), so `Mvcc` is
+/// named only to be rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreMode {
+    Wal,
+    Mvcc,
+}
+
+impl StoreMode {
+    pub(crate) fn supported(self) -> Result<StoreMode> {
+        match self {
+            StoreMode::Wal => Ok(self),
+            StoreMode::Mvcc => Err(crate::Error::Other(
+                "MVCC is off in this build (docs/spikes/mvcc.md: DECISION wal)".into(),
+            )),
+        }
+    }
+}
+
+/// `FLEET_STORE_MODE`: unset means WAL.
+pub fn store_mode_from_env() -> Result<StoreMode> {
+    let Some(v) = std::env::var_os("FLEET_STORE_MODE") else {
+        return Ok(StoreMode::Wal);
+    };
+    match v.to_str() {
+        Some("wal") => Ok(StoreMode::Wal),
+        Some("mvcc") => StoreMode::Mvcc.supported(),
+        _ => Err(crate::Error::Other(format!(
+            "FLEET_STORE_MODE must be `wal`, got {v:?}"
+        ))),
+    }
+}
+
 pub type RunId = i64;
 pub type EventId = i64;
 /// Launch ids are UUID strings (also the Claude `--session-id`).
@@ -173,6 +206,10 @@ pub struct RunRow {
     pub changes_requested: bool,
     /// PR fix rounds started for review comments.
     pub pr_rounds: u32,
+    /// Requested account (sticky).
+    pub account: Option<String>,
+    /// Account the run is waiting to move to.
+    pub switch_to: Option<String>,
 }
 
 macro_rules! str_enum {
@@ -343,13 +380,15 @@ pub struct ProjectRow {
     pub adopted_at: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NewLaunch {
     pub id: LaunchId,
     pub run_id: RunId,
     pub account: Option<String>,
     pub runtime: Option<String>,
     pub model: Option<String>,
+    /// Claude home of the account; `None` is the default home.
+    pub claude_home: Option<String>,
 }
 
 /// The launch of a run imported from the bash fleet (`fleet import`).
@@ -391,6 +430,10 @@ pub struct LaunchRow {
     pub plugin_seen_at: Option<i64>,
     /// opencode prompt round the driver is on.
     pub round: u32,
+    /// Claude home the launch ran with; `None` is the default home.
+    pub claude_home: Option<String>,
+    /// Claude session id; `None` is the launch id.
+    pub session_id: Option<String>,
 }
 
 /// One janitor log row (`janitor_actions`).
@@ -461,6 +504,18 @@ pub struct Outcome {
     pub tokens: Option<Tokens>,
     /// `None` = booked by fleetd, `bash` = imported from the bash fleet.
     pub source: Option<String>,
+    /// Account the launch used.
+    pub account: Option<String>,
+}
+
+/// One `account_state` row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountState {
+    pub name: String,
+    pub paused: bool,
+    pub limited_until: Option<i64>,
+    pub reason: Option<String>,
+    pub updated_at: i64,
 }
 
 /// One spooled operation. The store owns this type (and the params above); the spool and
@@ -744,6 +799,32 @@ pub trait Store: Send + Sync {
     ) -> Result<u32>;
     /// Open rows, optionally of one project.
     async fn outbox_depth(&self, project: Option<&str>) -> Result<u32>;
+    /// Ordered by name.
+    async fn account_states(&self) -> Result<Vec<AccountState>>;
+    async fn set_account_paused(&self, name: &str, paused: bool, at: i64) -> Result<()>;
+    /// `until` `None` clears the limit.
+    async fn set_account_limited(
+        &self,
+        name: &str,
+        until: Option<i64>,
+        reason: Option<&str>,
+        at: i64,
+    ) -> Result<()>;
+    /// `scope` is `*` or `project:<p>`.
+    async fn account_pin(&self, scope: &str) -> Result<Option<String>>;
+    /// `None` deletes the pin.
+    async fn set_account_pin(&self, scope: &str, account: Option<&str>, at: i64) -> Result<()>;
+    /// `tokens_in + tokens_out` of the account's launches started at or after `since`.
+    async fn account_tokens(&self, account: &str, since: i64) -> Result<u64>;
+    /// Launches of the account that have not ended, oldest first.
+    async fn live_launches_for_account(&self, account: &str) -> Result<Vec<LaunchRow>>;
+    async fn set_run_account(&self, run: RunId, account: Option<&str>) -> Result<()>;
+    async fn set_switch_to(&self, run: RunId, account: Option<&str>) -> Result<()>;
+    /// Runs with a pending switch, by id.
+    async fn runs_with_switch(&self) -> Result<Vec<RunRow>>;
+    async fn set_launch_session(&self, launch: &LaunchId, session_id: &str) -> Result<()>;
     /// Consistent copy via `VACUUM INTO`. Fails if `dest` already exists.
     async fn backup(&self, dest: &Path) -> Result<()>;
+    /// `PRAGMA journal_mode` of the database.
+    async fn journal_mode(&self) -> Result<String>;
 }

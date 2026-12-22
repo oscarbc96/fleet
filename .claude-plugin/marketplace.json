@@ -1,0 +1,12 @@
+{
+  "name": "fleet",
+  "owner": { "name": "fleet" },
+  "plugins": [
+    {
+      "name": "fleet",
+      "source": "./plugin",
+      "description": "Skills and commands to run fleet: a manager session, workers in their own tabs and tickets.",
+      "version": "0.5.1"
+    }
+  ]
+}

@@ -1,0 +1,287 @@
+//! Moving a run to another account: `fleet switch`, and what the account step of failover
+//! shares with it.
+
+use std::path::Path;
+
+use crate::accounts::{self, Pick};
+use crate::config::{ClaudeSwitch, Config};
+use crate::events::EventKind;
+use crate::ops;
+use crate::protocol::{RunRef, SpawnOverrides, SwitchParams, SwitchView};
+use crate::spawn::SpawnCtx;
+use crate::state::RunState;
+use crate::store::{LaunchRow, RunRow, Verdict};
+use crate::{Error, Result};
+
+const HANDOFF: &str = include_str!("../templates/handoff.md");
+
+/// One switch at a time: an immediate request and a tick never both relaunch a run.
+static SWITCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn runtime_of<'a>(cfg: &'a Config, run: &'a RunRow) -> &'a str {
+    run.runtime.as_deref().unwrap_or(&cfg.defaults.runtime)
+}
+
+/// How a run of `runtime` moves: opencode keeps its session and only switches auth.
+fn mode(cfg: &Config, runtime: &str) -> &'static str {
+    match (runtime, cfg.switch.claude) {
+        ("opencode", _) => "auth",
+        (_, ClaudeSwitch::Resume) => "resume",
+        (_, ClaudeSwitch::Handoff) => "handoff",
+    }
+}
+
+/// Leave the handoff note in the run's inbox, read by the next launch.
+pub(crate) fn handoff_note(
+    ctx: &SpawnCtx,
+    cfg: &Config,
+    run: &RunRow,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    let text = cfg
+        .templates
+        .0
+        .get("handoff")
+        .map_or(HANDOFF, String::as_str)
+        .trim_end()
+        .replace("{run}", &run.id.to_string())
+        .replace("{ticket}", &run.ticket)
+        .replace("{old}", from)
+        .replace("{new}", to)
+        .replace("{run_dir}", &run.run_dir);
+    ops::inbox_note(ctx, Path::new(&run.run_dir), &text)
+}
+
+/// The last launch that ran: an abandoned one never opened, so it has no session and its
+/// account never took over.
+pub(crate) fn source(launches: &[LaunchRow]) -> Option<&LaunchRow> {
+    launches
+        .iter()
+        .rev()
+        .find(|l| l.verdict != Some(Verdict::Abandoned))
+}
+
+/// The account the run is on: its last launch's, else the one it asks for.
+fn current_account<'a>(run: &'a RunRow, latest: Option<&'a LaunchRow>) -> Option<&'a str> {
+    latest
+        .and_then(|l| l.account.as_deref())
+        .or(run.account.as_deref())
+}
+
+/// The relaunch overrides that move `run` to account `to`. In handoff mode the note goes to the
+/// inbox here.
+pub(crate) fn overrides(
+    ctx: &SpawnCtx,
+    cfg: &Config,
+    run: &RunRow,
+    latest: Option<&LaunchRow>,
+    to: &str,
+) -> Result<SpawnOverrides> {
+    let mut o = SpawnOverrides {
+        account: Some(to.to_owned()),
+        ..Default::default()
+    };
+    match (mode(cfg, runtime_of(cfg, run)), latest) {
+        ("auth", _) => {}
+        ("resume", Some(l)) => o.resume_session = Some(accounts::launch_session(l).to_owned()),
+        _ => {
+            let from = current_account(run, latest).unwrap_or("default");
+            handoff_note(ctx, cfg, run, from, to)?;
+        }
+    }
+    Ok(o)
+}
+
+/// Refuse a target account that does not exist, is of another runtime or cannot take a launch.
+async fn check(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, name: &str) -> Result<()> {
+    let refuse = |m: String| Err(Error::Other(m));
+    let Some(account) = cfg.accounts.get(name) else {
+        return refuse(format!("no account {name}"));
+    };
+    let runtime = runtime_of(cfg, run);
+    if account.runtime != runtime {
+        return refuse(format!(
+            "account {name} is {}, run {} is {runtime}",
+            account.runtime, run.ticket
+        ));
+    }
+    let now = ctx.clock.now().as_second();
+    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, now).await?;
+    if let Some(state) = view.states.get(name) {
+        if let Some(until) = state.limited_until.filter(|u| *u > now) {
+            return refuse(format!(
+                "account {name} is limited until {}",
+                accounts::clock_time(until)
+            ));
+        }
+        if state.paused {
+            return refuse(format!("account {name} is paused"));
+        }
+    }
+    // budget and projects: a relaunch that would only be held must not cost the live worker
+    match accounts::pick(
+        cfg,
+        &ctx.paths,
+        &view,
+        runtime,
+        &run.project,
+        Some(name),
+        now,
+    ) {
+        Pick::Hold(reason) => refuse(reason),
+        _ => Ok(()),
+    }
+}
+
+async fn finish(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    from: Option<&str>,
+    to: &str,
+    mode: &str,
+) -> Result<()> {
+    ctx.store.set_run_account(run.id, Some(to)).await?;
+    ctx.store.set_switch_to(run.id, None).await?;
+    let text = format!("{} -> {to} ({mode})", from.unwrap_or("default"));
+    ctx.hub
+        .emit(EventKind::Switched.new_event(
+            Some(&run.project),
+            Some(run.id),
+            Some(&run.ticket),
+            &text,
+        ))
+        .await?;
+    Ok(())
+}
+
+/// Relaunch `run` on `to`. `false`: the relaunch was deferred, the switch is still pending.
+async fn act(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, to: &str) -> Result<bool> {
+    let launches = ctx.store.list_launches(run.id).await?;
+    let latest = launches.last();
+    let ran = source(&launches);
+    let from = current_account(run, ran).map(str::to_owned);
+    let o = overrides(ctx, cfg, run, ran, to)?;
+    let r = RunRef {
+        project: run.project.clone(),
+        ticket: run.ticket.clone(),
+        kind: run.kind,
+    };
+    // the trust watcher runs detached
+    if let Err(e) = ops::relaunch_or_fail(ctx, &r, &o).await {
+        ctx.store.set_switch_to(run.id, None).await?;
+        return Err(e);
+    }
+    let after = ctx.store.latest_launch(run.id).await?;
+    let launched = after.is_some_and(|l| {
+        latest.is_none_or(|b| b.id != l.id)
+            && l.ended_at.is_none()
+            && l.account.as_deref() == Some(to)
+    });
+    // a held relaunch is queued and keeps the account: the queue launches it there
+    let queued = ctx.store.get_run(run.id).await?.state == RunState::Queued;
+    if launched || queued {
+        finish(
+            ctx,
+            run,
+            from.as_deref(),
+            to,
+            mode(cfg, runtime_of(cfg, run)),
+        )
+        .await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// `switch`: validate, then act at once (`now`) or when the worker is next idle.
+pub async fn request(ctx: &SpawnCtx, p: SwitchParams) -> Result<SwitchView> {
+    let _one = SWITCHING.lock().await;
+    let run = crate::prloop::work_run(ctx, p.project.as_deref(), &p.run).await?;
+    if !matches!(run.state, RunState::Running | RunState::Blocked) {
+        return Err(Error::Other(format!(
+            "{} is {}: only a live run can switch",
+            run.ticket,
+            run.state.as_str()
+        )));
+    }
+    let cfg = (ctx.cfg_for)(&run.project);
+    check(ctx, &cfg, &run, &p.account).await?;
+    let launches = ctx.store.list_launches(run.id).await?;
+    let mut view = SwitchView {
+        run: run.ticket.clone(),
+        from: current_account(&run, source(&launches)).map(str::to_owned),
+        to: p.account.clone(),
+        mode: mode(&cfg, runtime_of(&cfg, &run)).to_owned(),
+        pending: true,
+    };
+    // a blocked worker waits on the owner: a relaunch would drop its question
+    if p.now && run.state == RunState::Running && act(ctx, &cfg, &run, &p.account).await? {
+        view.pending = false;
+    } else {
+        ctx.store.set_switch_to(run.id, Some(&p.account)).await?;
+    }
+    Ok(view)
+}
+
+/// Act on the pending switches whose worker is idle.
+pub async fn tick(ctx: &SpawnCtx) -> Result<()> {
+    let _one = SWITCHING.lock().await;
+    for run in ctx.store.runs_with_switch().await? {
+        if let Err(e) = step(ctx, &run).await {
+            tracing::warn!(ticket = %run.ticket, error = %e, "account switch failed");
+        }
+    }
+    Ok(())
+}
+
+async fn step(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+    let Some(to) = run.switch_to.as_deref() else {
+        return Ok(());
+    };
+    match run.state {
+        RunState::Running | RunState::Blocked => {}
+        // nothing left to move
+        RunState::Failed | RunState::Closing | RunState::Closed => {
+            return ctx.store.set_switch_to(run.id, None).await;
+        }
+        _ => return Ok(()),
+    }
+    let cfg = (ctx.cfg_for)(&run.project);
+    let launches = ctx.store.list_launches(run.id).await?;
+    // a deferred relaunch or a failover already got there
+    if let Some((l, before)) = launches.split_last()
+        && l.ended_at.is_none()
+        && l.account.as_deref() == Some(to)
+    {
+        let from = source(before).and_then(|l| l.account.as_deref());
+        return finish(ctx, run, from, to, mode(&cfg, runtime_of(&cfg, run))).await;
+    }
+    // the question stays until it is answered; the switch stays pending
+    if run.state == RunState::Blocked || run.prog_state.as_deref() != Some("idle") {
+        return Ok(());
+    }
+    // a deferred relaunch is the liveness retry's: it holds that relaunch's overrides
+    if ctx
+        .store
+        .meta_get(&ops::relaunch_retry_key(run.id))
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    if let Err(e) = check(ctx, &cfg, run, to).await {
+        // an account gone from the config, or of another runtime, never becomes valid
+        if cfg
+            .accounts
+            .get(to)
+            .is_none_or(|a| a.runtime != runtime_of(&cfg, run))
+        {
+            ctx.store.set_switch_to(run.id, None).await?;
+            return Err(e);
+        }
+        tracing::debug!(ticket = %run.ticket, error = %e, "switch waits");
+        return Ok(());
+    }
+    act(ctx, &cfg, run, to).await.map(|_| ())
+}

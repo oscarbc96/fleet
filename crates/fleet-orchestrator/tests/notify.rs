@@ -23,6 +23,8 @@ fn hub(store: &Arc<MemStore>) -> Arc<Hub> {
 
 fn run() -> RunRow {
     RunRow {
+        account: None,
+        switch_to: None,
         requires: Vec::new(),
         approvals: 0,
         changes_requested: false,

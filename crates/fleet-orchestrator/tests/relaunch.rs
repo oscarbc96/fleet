@@ -121,6 +121,9 @@ impl Fx {
         let rexdir = t.join("rex");
         fs::create_dir_all(&rexdir).unwrap();
         let state_s = state.display().to_string();
+        // an inherited FLEET_BIN is only kept when it exists
+        std::fs::create_dir_all(t.join("bin")).unwrap();
+        std::fs::write(t.join("bin/fleet"), "").unwrap();
         let paths = Paths::from_lookup(|k| match k {
             "FLEET_OPENCODE_BIN" => Some(
                 concat!(
@@ -171,6 +174,7 @@ impl Fx {
             root,
         };
         let params = SpawnParams {
+            account: None,
             requires: None,
             project_root: project.root.display().to_string(),
             ticket: "T-1".into(),
@@ -445,4 +449,34 @@ async fn legacy_run_plain_relaunch_closes_guard() {
         ops::relaunch_secrets_warning(&dir.display().to_string()),
         None
     );
+}
+
+// #45: hooks written by an older release name a binary that is gone
+#[tokio::test]
+async fn plain_relaunch_rewrites_stale_hooks() {
+    let fx = Fx::new().await;
+    let dir = fx.run_dir().await;
+    let path = dir.join("settings.json");
+    let read = || -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
+    };
+    let stale = dir.join("shims/fleet-next");
+    let mut v = read();
+    v["hooks"] = fleet_orchestrator::hooks::settings_hooks(&stale, &dir);
+    v["custom"] = serde_json::json!("kept");
+    let (env, permissions) = (v["env"].clone(), v["permissions"].clone());
+    fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+
+    ops::relaunch(&fx.ctx, &fx.r, true, false, &SpawnOverrides::default())
+        .await
+        .unwrap();
+
+    let v = read();
+    assert_eq!(
+        v["hooks"],
+        fleet_orchestrator::hooks::settings_hooks(&fx.ctx.paths.fleet_bin, &dir)
+    );
+    assert_eq!(v["env"], env);
+    assert_eq!(v["permissions"], permissions);
+    assert_eq!(v["custom"], "kept");
 }

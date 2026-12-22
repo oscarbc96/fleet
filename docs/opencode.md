@@ -49,6 +49,12 @@ The worker starts through `env -i`, so nothing of the owner's shell leaks in. It
 `--standalone`, `--auto`, the persona as `--agent`, and a session id that the run keeps across
 launches (`ses_fleet<ticket><epoch>`).
 
+### Persona and accounts
+
+The isolated config dir never sees the owner's own agents, so fleet renders the run's persona into `<run dir>/config/opencode/agent` before the launch (see [personas.md](personas.md)).
+
+With an opencode [account](accounts.md) that has `integration` and `credential`, fleet runs `opencode auth switch --standalone <integration> <credential>` in the run's data dir before the launch; a failure fails the launch.
+
 ### Rounds
 
 The first prompt holds the worker protocol, the brief and anything the manager said before the

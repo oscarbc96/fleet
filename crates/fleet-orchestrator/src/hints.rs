@@ -4,6 +4,15 @@
 pub const NOT_RUNNING: &str =
     "fleetd is not running: run `mise bootstrap services apply` (or start fleetd)";
 
+/// Updates the installed Claude plugin.
+pub const PLUGIN_UPDATE: &str = "claude plugin update fleet@fleet";
+
+/// Install the Claude plugin into a home, from a shell.
+pub const PLUGIN_INSTALL: [&str; 2] = [
+    "claude plugin marketplace add oscarbc96/fleet",
+    "claude plugin install fleet@fleet",
+];
+
 /// Printed when the daemon's protocol does not match the client's.
 pub fn restart_fleetd() -> String {
     format!("restart fleetd: run `{} daemon restart`", crate::BIN_NAME)

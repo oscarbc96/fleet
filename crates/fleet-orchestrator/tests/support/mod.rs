@@ -81,6 +81,7 @@ impl TestEnv {
         .map(|(k, n)| (k.to_string(), fake(n)))
         .collect();
         v.push(("FLEET_OPENCODE_HOME".into(), p("opencode-home")));
+        v.push(("FLEET_OPENCODE_CONFIG_DIR".into(), p("opencode-config")));
         v.push(("TMPDIR".into(), p("tmp")));
         v.push(("FAKE_OP_DIR".into(), p("op")));
         // hooks must never write badge sequences to the developer's real terminal

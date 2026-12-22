@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::accounts::Pick;
 use crate::daemon::run_view;
 use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
 use crate::paths::RunKind;
@@ -315,7 +316,7 @@ async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result
         return match cause {
             Some(c) => {
                 // the trust watcher runs detached
-                spawn::launch_locked(ctx, run.id, c, false).await?;
+                spawn::launch_locked(ctx, run.id, c, false, &SpawnOverrides::default()).await?;
                 Ok(res(
                     SayOutcome::InboxedRelaunched,
                     format!(
@@ -404,6 +405,7 @@ async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result
             }
         }
         ctx.term.paste(&session, &block, text).await.map_err(rex)?;
+        end_idle(ctx, run.id).await?;
         ctx.term.key(&session, &block, "enter").await.map_err(rex)?;
         append(&dir.join("inbox.delivered.md"), &entry(ctx, text))?;
         ctx.store.bump_launch_messages(&launch.id, 1).await?;
@@ -429,6 +431,17 @@ async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result
         clear_needs_owner(ctx.notifier.as_ref(), &run, reason);
     }
     Ok(res(SayOutcome::Typed, format!("sent to {}", run.ticket)))
+}
+
+/// A message about to be submitted ends the worker's idle turn: until it reports idle again it
+/// has not read it, and nothing that waits for an idle worker (an account switch) may act.
+pub(crate) async fn end_idle(ctx: &SpawnCtx, run: i64) -> Result<()> {
+    if ctx.store.get_run(run).await?.prog_state.as_deref() == Some("idle") {
+        ctx.store
+            .set_program_status(run, Some("working"), None, None)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Last `lines` lines of the tab, secrets masked.
@@ -516,6 +529,7 @@ async fn book_launch(
             note: note.map(str::to_owned),
             tokens,
             source: None,
+            account: launch.account.clone(),
         })
         .await?;
     if fresh {
@@ -610,6 +624,11 @@ pub fn relaunch_retry_key(run: i64) -> String {
     format!("relaunch_retry:{run}")
 }
 
+/// Meta key of the overrides of a run's pending relaunch retry, as JSON.
+pub fn relaunch_overrides_key(run: i64) -> String {
+    format!("relaunch_overrides:{run}")
+}
+
 /// Parse a [`relaunch_retry_key`] value.
 pub fn parse_relaunch_retry(v: &str) -> Option<(u32, i64)> {
     let (a, t) = v.split_once(':')?;
@@ -655,6 +674,14 @@ pub async fn relaunch_or_fail(
         ctx.store
             .meta_set(&key, &format!("{attempt}:{next_at}"))
             .await?;
+        // the retry relaunches the same way; a new streak forgets an old one's overrides
+        let saved = relaunch_overrides_key(run.id);
+        if *o != SpawnOverrides::default() {
+            let json = serde_json::to_string(o).map_err(|e| Error::Other(e.to_string()))?;
+            ctx.store.meta_set(&saved, &json).await?;
+        } else if attempt == 1 {
+            ctx.store.meta_delete(&saved).await?;
+        }
         if attempt == 1 {
             let text = format!("relaunch failed, retrying with backoff: {e}");
             if let Err(err) = crate::reviewq::daemon_item(
@@ -788,13 +815,15 @@ async fn relaunch_inner(
     let now_latest = ctx.store.latest_launch(run.id).await?.map(|l| l.id);
     if seen != now_latest {
         // another relaunch started a launch while this one waited: it satisfies a plain
-        // relaunch, but never swallows overrides (model, runtime, persona, effort, exec): those
-        // are applied by relaunching under the lock again
+        // relaunch, but never swallows overrides (model, runtime, persona, effort, exec,
+        // account, session): those are applied by relaunching under the lock again
         let plain = o.runtime.is_none()
             && o.persona.is_none()
             && o.model.is_none()
             && o.effort.is_none()
-            && o.exec.is_none();
+            && o.exec.is_none()
+            && o.account.is_none()
+            && o.resume_session.is_none();
         if plain {
             return Ok(None);
         }
@@ -819,6 +848,29 @@ async fn relaunch_inner(
     if will_launch && o.exec.is_none() {
         // the run keeps its level, but the project may have excluded its host since spawn
         spawn::resolve_exec(&cfg, &run.project, run.exec, run.exec_host.as_deref(), None)?;
+    }
+    // the operator replacing a live worker: ask for the account first, a hold must not cost it
+    // its tab. The daemon's own relaunches (`defer`) are queued by the hold instead: nothing
+    // else would come back for them.
+    if !defer
+        && replace
+        && matches!(
+            run.state,
+            RunState::Running | RunState::Blocked | RunState::Review
+        )
+        && spawn::live_launch(ctx, &run).await?.is_some()
+    {
+        let runtime = o.runtime.as_deref().or(run.runtime.as_deref());
+        let runtime = runtime.unwrap_or(&cfg.defaults.runtime);
+        let requested = o
+            .account
+            .as_deref()
+            .or_else(|| spawn::sticky_account(&cfg, runtime, run.account.as_deref()));
+        if let Pick::Hold(reason) =
+            spawn::pick_account(ctx, &cfg, &run.project, runtime, requested).await?
+        {
+            return Err(Error::Held(reason));
+        }
     }
     let cause = match run.state {
         RunState::Queued => Cause::Scheduler,
@@ -928,7 +980,7 @@ async fn relaunch_inner(
     // A manual relaunch retires a stale failure kind (`relaunch_cap`, `process_exited`).
     ctx.store.set_fail_kind(run.id, None).await?;
     ctx.store.set_limited_until(run.id, None).await?;
-    spawn::launch_locked(ctx, run.id, cause, defer).await
+    spawn::launch_locked(ctx, run.id, cause, defer, o).await
 }
 
 /// Close a run: the worker's `done` (closing) or any open state goes to closed through

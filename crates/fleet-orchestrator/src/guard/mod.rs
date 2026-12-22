@@ -767,6 +767,28 @@ pub fn write_run_files(run_dir: &Path, spec: &GuardSpec, fleet_bin: &Path) -> Fl
     write("settings.json", &settings)
 }
 
+/// Point the hooks of an existing `<run_dir>/settings.json` at `fleet_bin`, keeping every other
+/// key: the file may name the binary of an older release. A run dir without one is left alone.
+pub fn refresh_hooks(run_dir: &Path, fleet_bin: &Path) -> FleetResult<()> {
+    let path = run_dir.join("settings.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_err(&path, e)),
+    };
+    let bad = |e: &dyn std::fmt::Display| Error::Other(format!("{}: {e}", path.display()));
+    let mut v: serde_json::Value = serde_json::from_str(&text).map_err(|e| bad(&e))?;
+    let Some(settings) = v.as_object_mut() else {
+        return Err(bad(&"not a JSON object"));
+    };
+    settings.insert(
+        "hooks".into(),
+        crate::hooks::settings_hooks(fleet_bin, run_dir),
+    );
+    let text = serde_json::to_string_pretty(&v).map_err(|e| bad(&e))?;
+    std::fs::write(&path, text + "\n").map_err(|e| io_err(&path, e))
+}
+
 thread_local! {
     static FALLBACK_WARNING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }

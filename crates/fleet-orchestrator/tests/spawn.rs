@@ -46,6 +46,9 @@ impl Fx {
         .unwrap();
         let rexdir = t.join("rex");
         fs::create_dir_all(&rexdir).unwrap();
+        // an inherited FLEET_BIN is only kept when it exists
+        fs::create_dir_all(t.join("bin")).unwrap();
+        fs::write(t.join("bin/fleet"), "").unwrap();
         let state_s = state.display().to_string();
         let paths = Paths::from_lookup(|k| match k {
             "FLEET_OPENCODE_BIN" => Some(
@@ -103,6 +106,7 @@ impl Fx {
 
     fn params(&self, ticket: &str) -> SpawnParams {
         SpawnParams {
+            account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),
             ticket: ticket.into(),
@@ -1221,6 +1225,7 @@ async fn worker_env_carries_the_daemons_path_overrides() {
     p.state_dir = base.state_dir.clone();
     p.runs_dir = base.runs_dir.clone();
     p.fleet_bin = base.fleet_bin.clone();
+    p.claude_home = base.claude_home.clone();
     fx.ctx.paths = p;
     fx.spawn("T-1").await;
     let calls = fx.calls();
@@ -1246,6 +1251,7 @@ async fn worker_env_has_no_path_overrides_when_the_daemon_has_none() {
     p.state_dir = base.state_dir.clone();
     p.runs_dir = base.runs_dir.clone();
     p.fleet_bin = base.fleet_bin.clone();
+    p.claude_home = base.claude_home.clone();
     assert!(p.overrides.is_empty());
     fx.ctx.paths = p;
     fx.spawn("T-1").await;
@@ -1263,6 +1269,7 @@ async fn buildlock_dir_override_reaches_a_claude_worker() {
     p.state_dir = base.state_dir.clone();
     p.runs_dir = base.runs_dir.clone();
     p.fleet_bin = base.fleet_bin.clone();
+    p.claude_home = base.claude_home.clone();
     fx.ctx.paths = p;
     fx.spawn("T-1").await;
     let calls = fx.calls();
@@ -1396,4 +1403,101 @@ async fn tracker_error_refuses_spawn() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn persona_model_used_when_no_flag() {
+    let fx = Fx::with(|c| {
+        c.defaults.model = Some("default-model".into());
+        c.persona.get_mut("coder").unwrap().model = Some("persona-model".into());
+        c.persona.get_mut("reviewer").unwrap().model = Some("persona-model".into());
+        c.persona.get_mut("reviewer").unwrap().claude.model = Some("claude-model".into());
+    })
+    .await;
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    assert_eq!(run.model.as_deref(), Some("persona-model"));
+    fx.store
+        .transition(run.id, RunState::Closed, Cause::Cancel, None)
+        .await
+        .unwrap();
+    let mut p = fx.params("T-1");
+    p.persona = Some("reviewer".into());
+    let run = fx.prepare(&p).await.unwrap();
+    assert_eq!(run.model.as_deref(), Some("claude-model"));
+}
+
+#[tokio::test]
+async fn default_model_beats_failover_chain() {
+    let chain = |c: &mut Config| {
+        c.failover_chain
+            .insert("coder".into(), vec!["claude:chain-model".into()]);
+    };
+    let fx = Fx::with(|c| {
+        chain(c);
+        c.defaults.model = Some("default-model".into());
+    })
+    .await;
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    assert_eq!(run.model.as_deref(), Some("default-model"));
+    let fx = Fx::with(chain).await;
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    assert_eq!(run.model.as_deref(), Some("chain-model"));
+}
+
+#[tokio::test]
+async fn cli_model_beats_persona() {
+    let fx = Fx::with(|c| {
+        c.persona.get_mut("coder").unwrap().claude.model = Some("persona-model".into());
+        c.persona.get_mut("coder").unwrap().effort = Some("low".into());
+    })
+    .await;
+    let mut p = fx.params("T-1");
+    p.model = Some("cli-model".into());
+    p.effort = Some("high".into());
+    let run = fx.prepare(&p).await.unwrap();
+    assert_eq!(run.model.as_deref(), Some("cli-model"));
+    assert_eq!(run.effort.as_deref(), Some("high"));
+}
+
+#[tokio::test]
+async fn persona_effort_fills_run() {
+    let fx = Fx::with(|c| {
+        c.defaults.effort = Some("low".into());
+        c.persona.get_mut("coder").unwrap().effort = Some("medium".into());
+    })
+    .await;
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    assert_eq!(run.effort.as_deref(), Some("medium"));
+}
+
+#[tokio::test]
+async fn ticket_model_beats_persona() {
+    let fx = Fx::with(|c| {
+        c.persona.get_mut("coder").unwrap().claude.model = Some("persona-model".into());
+        c.persona.get_mut("coder").unwrap().effort = Some("low".into());
+    })
+    .await;
+    fs::write(
+        fx.project.root.join(".fleet/tickets/T-1.md"),
+        "---\nid: T-1\ntitle: Fix the thing\nstate: ready\nlabels: [\"fleet:model=ticket-model\", \"fleet:effort=high\"]\n---\n\nDo it.\n",
+    )
+    .unwrap();
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    assert_eq!(run.model.as_deref(), Some("ticket-model"));
+    assert_eq!(run.effort.as_deref(), Some("high"));
+}
+
+#[tokio::test]
+async fn opencode_persona_model_used_for_opencode_runs() {
+    let fx = Fx::with(|c| {
+        let p = c.persona.get_mut("coder").unwrap();
+        p.model = Some("base/model".into());
+        p.claude.model = Some("claude-model".into());
+        p.opencode.model = Some("prov/opencode-model".into());
+    })
+    .await;
+    let mut p = fx.params("T-1");
+    p.runtime = Some("opencode".into());
+    let run = fx.prepare(&p).await.unwrap();
+    assert_eq!(run.model.as_deref(), Some("prov/opencode-model"));
 }

@@ -8,22 +8,79 @@ use serde_json::Value;
 use crate::Result;
 use crate::store::Tokens;
 
-/// `message.usage` summed over the launch's transcript and its subagent transcripts
-/// (`projects/*/<sid>.jsonl`, `projects/*/<sid>/subagents/*.jsonl`). A message that appears
-/// several times (streamed updates) counts once, with its last usage. `None` when there is no
-/// transcript or no line carries a usage.
-pub fn claude(claude_home: &Path, session_id: &str) -> Result<Option<Tokens>> {
-    // the id comes from a launch uuid; never let it walk out of the projects dir
-    if session_id.is_empty()
-        || !session_id
+/// A session id comes from a launch uuid; never let it walk out of the projects dir.
+pub(crate) fn safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
+}
+
+/// Where a forked session's inherited message ids are listed, one per line.
+fn fork_base(claude_home: &Path, session_id: &str) -> PathBuf {
+    claude_home.join("fleet-fork-base").join(session_id)
+}
+
+/// `session_id` is a fork of `parent`: whatever `parent` already used is not its own. Its
+/// transcript repeats those messages, so their ids are noted before the fork starts.
+pub fn write_fork_base(claude_home: &Path, session_id: &str, parent: &str) -> Result<()> {
+    if !safe_session_id(session_id) {
+        return Ok(());
+    }
+    let mut ids = String::new();
+    for id in usage_by_message(claude_home, parent).into_keys() {
+        ids.push_str(&id);
+        ids.push('\n');
+    }
+    let path = fork_base(claude_home, session_id);
+    let io = |source| crate::Error::Io {
+        path: path.clone(),
+        source,
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(io)?;
+    }
+    std::fs::write(&path, ids).map_err(io)
+}
+
+/// `message.usage` summed over the launch's transcript and its subagent transcripts
+/// (`projects/*/<sid>.jsonl`, `projects/*/<sid>/subagents/*.jsonl`). A message that appears
+/// several times (streamed updates) counts once, with its last usage; one a fork inherited does
+/// not count. `None` when there is no transcript or no line carries a usage of its own.
+pub fn claude(claude_home: &Path, session_id: &str) -> Result<Option<Tokens>> {
+    if !safe_session_id(session_id) {
         return Ok(None);
+    }
+    let mut last = usage_by_message(claude_home, session_id);
+    if let Ok(inherited) = std::fs::read_to_string(fork_base(claude_home, session_id)) {
+        for id in inherited.lines() {
+            last.remove(id);
+        }
+    }
+    if last.is_empty() {
+        return Ok(None);
+    }
+    let sum = |k: &str| {
+        last.values()
+            .map(|u| u.get(k).and_then(Value::as_u64).unwrap_or(0))
+            .sum::<u64>()
+    };
+    Ok(Some(Tokens {
+        input: sum("input_tokens"),
+        output: sum("output_tokens"),
+        cache_read: sum("cache_read_input_tokens"),
+        cache_write: sum("cache_creation_input_tokens"),
+    }))
+}
+
+/// The last usage of every message in the transcripts of `session_id`, by message id.
+fn usage_by_message(claude_home: &Path, session_id: &str) -> HashMap<String, Value> {
+    if !safe_session_id(session_id) {
+        return HashMap::new();
     }
     let projects = claude_home.join("projects");
     let Ok(dirs) = std::fs::read_dir(&projects) else {
-        return Ok(None);
+        return HashMap::new();
     };
     let mut dirs: Vec<PathBuf> = dirs.flatten().map(|e| e.path()).collect();
     dirs.sort();
@@ -42,9 +99,6 @@ pub fn claude(claude_home: &Path, session_id: &str) -> Result<Option<Tokens>> {
             subs.sort();
             files.extend(subs);
         }
-    }
-    if files.is_empty() {
-        return Ok(None);
     }
     let mut last: HashMap<String, Value> = HashMap::new();
     for f in files {
@@ -72,18 +126,5 @@ pub fn claude(claude_home: &Path, session_id: &str) -> Result<Option<Tokens>> {
             last.insert(key, usage.clone());
         }
     }
-    if last.is_empty() {
-        return Ok(None);
-    }
-    let sum = |k: &str| {
-        last.values()
-            .map(|u| u.get(k).and_then(Value::as_u64).unwrap_or(0))
-            .sum::<u64>()
-    };
-    Ok(Some(Tokens {
-        input: sum("input_tokens"),
-        output: sum("output_tokens"),
-        cache_read: sum("cache_read_input_tokens"),
-        cache_write: sum("cache_creation_input_tokens"),
-    }))
+    last
 }

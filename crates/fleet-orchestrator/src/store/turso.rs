@@ -26,15 +26,19 @@ const MIGRATIONS: &[&str] = &[
     // `pr_comments.comment_id` is `review:<id>` | `rc:<id>` | `ic:<id>`; `author_class` is
     // `trusted|other|bot|self`; `state` is `pending|followed|dismissed|ignored|discuss`.
     include_str!("schema_v7.sql"),
+    // v8 (M5b). `runs.account` is the requested account (sticky); `launches.account` the account
+    // used; `launches.claude_home` NULL = default home; `launches.session_id` NULL = the launch
+    // id; `account_pins.scope` is `*` or `project:<p>`.
+    include_str!("schema_v8.sql"),
 ];
 
 const RUN_COLS: &str = "id, project, ticket, kind, attempt, parent_run, state, exec, runtime, persona, model, effort, \
 cwd, run_dir, rex_session, priority, enqueued_at, waiting_reason, review_sha, verdict, created_at, updated_at, \
-prog_state, prog_kind, prog_msg, prog_at, pr, checks, checks_sha, ci_reruns, fix_rounds, merged_at, exec_host, stalled_at, limited_until, fail_kind, rounds, oc_session, requires, approvals, changes_requested, pr_rounds";
+prog_state, prog_kind, prog_msg, prog_at, pr, checks, checks_sha, ci_reruns, fix_rounds, merged_at, exec_host, stalled_at, limited_until, fail_kind, rounds, oc_session, requires, approvals, changes_requested, pr_rounds, account, switch_to";
 
 const LAUNCH_COLS: &str = "id, run_id, n, window_id, block_id, started_at, ended_at, verdict, messages, \
 tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, account, runtime, model, nudges, nudged_at, nudge_sig, \
-oc_base, plugin_seen_at, round";
+oc_base, plugin_seen_at, round, claude_home, session_id";
 
 impl From<::turso::Error> for Error {
     fn from(e: ::turso::Error) -> Self {
@@ -184,6 +188,8 @@ fn run_row(r: &R) -> Result<RunRow> {
         approvals: u32::try_from(r.i(39)?).unwrap_or(0),
         changes_requested: r.i(40)? != 0,
         pr_rounds: u32::try_from(r.i(41)?).unwrap_or(0),
+        account: r.os(42)?,
+        switch_to: r.os(43)?,
     })
 }
 
@@ -251,11 +257,13 @@ fn launch_row(r: &R) -> Result<LaunchRow> {
         oc_base: r.oi(19)?,
         plugin_seen_at: r.oi(20)?,
         round: u32::try_from(r.i(21)?).unwrap_or(0),
+        claude_home: r.os(22)?,
+        session_id: r.os(23)?,
     })
 }
 
 const OUTCOME_SELECT: &str = "SELECT launch_id, run_id, ts, project, ticket, runtime, persona, model, effort, started, closed, \
-     duration_s, final_state, verdict, launches, messages, note, tokens, source FROM outcomes";
+     duration_s, final_state, verdict, launches, messages, note, tokens, source, account FROM outcomes";
 
 fn outcome_from_row(r: &R) -> Result<Outcome> {
     Ok(Outcome {
@@ -284,6 +292,7 @@ fn outcome_from_row(r: &R) -> Result<Outcome> {
             .map(|t| serde_json::from_str(&t).map_err(|e| Error::Db(e.to_string())))
             .transpose()?,
         source: r.os(18)?,
+        account: r.os(19)?,
     })
 }
 
@@ -728,8 +737,19 @@ async fn finish<T>(c: &Connection, r: Result<T>) -> Result<T> {
 }
 
 impl TursoStore {
-    /// Open (creating and migrating when needed) the database at `path`.
+    /// Open (creating and migrating when needed) the database at `path`, in the mode
+    /// `FLEET_STORE_MODE` names.
     pub async fn open(path: &Path, clock: Arc<dyn Clock>) -> Result<TursoStore> {
+        Self::open_in(path, store_mode_from_env()?, clock).await
+    }
+
+    /// [`Self::open`] with an explicit mode and the system clock.
+    pub async fn open_with(path: &Path, mode: StoreMode) -> Result<TursoStore> {
+        Self::open_in(path, mode, Arc::new(crate::clock::SystemClock)).await
+    }
+
+    async fn open_in(path: &Path, mode: StoreMode, clock: Arc<dyn Clock>) -> Result<TursoStore> {
+        mode.supported()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| Error::Io {
                 path: dir.to_path_buf(),
@@ -752,7 +772,12 @@ impl TursoStore {
     }
 
     /// Read-only handle (CLI fallback while the daemon is down, backups). Never migrates.
+    /// Retried briefly: a writer's checkpoint can truncate the WAL under the open.
     pub async fn open_read_only(path: &Path) -> Result<TursoStore> {
+        retry_transient(|| Self::open_read_only_once(path)).await
+    }
+
+    async fn open_read_only_once(path: &Path) -> Result<TursoStore> {
         let db = Builder::new_local(&path.to_string_lossy())
             .experimental_vacuum(true)
             .read_only(true)
@@ -862,6 +887,38 @@ impl TursoStore {
         g.execute("BEGIN IMMEDIATE", ()).await?;
         Ok(g)
     }
+}
+
+const OPEN_ATTEMPTS: u32 = 5;
+
+/// A failure of a read-only open that a concurrent writer causes and that passes on its own.
+fn passes_on_retry(e: &Error) -> bool {
+    match e {
+        Error::Busy(_) => true,
+        Error::Db(m) => ["short read on WAL frame", "is locked"]
+            .iter()
+            .any(|t| m.contains(t)),
+        _ => false,
+    }
+}
+
+/// Run `f` up to [`OPEN_ATTEMPTS`] times while it fails with [`passes_on_retry`], sleeping
+/// 2, 4, 8 and 16 ms in between. Any other error is returned at once. The sleep blocks the
+/// thread: some callers build a runtime without a timer, where `tokio::time::sleep` panics.
+async fn retry_transient<T, F, Fut>(mut f: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut delay = std::time::Duration::from_millis(2);
+    for _ in 1..OPEN_ATTEMPTS {
+        match f().await {
+            Err(e) if passes_on_retry(&e) => std::thread::sleep(delay),
+            r => return r,
+        }
+        delay *= 2;
+    }
+    f().await
 }
 
 async fn migrate(c: &Connection, path: &Path) -> Result<()> {
@@ -1295,7 +1352,8 @@ impl Store for TursoStore {
         let r = async {
             let n = exec(
                 &c,
-                "UPDATE runs SET state='spawning', updated_at=?1 WHERE id=?2 AND state='queued'",
+                "UPDATE runs SET state='spawning', waiting_reason=NULL, updated_at=?1 \
+                 WHERE id=?2 AND state='queued'",
                 vec![Value::Integer(now), Value::Integer(id)],
             )
             .await?;
@@ -1338,7 +1396,7 @@ impl Store for TursoStore {
             };
             exec(
                 &c,
-                "INSERT INTO launches(id, run_id, n, started_at, account, runtime, model) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                "INSERT INTO launches(id, run_id, n, started_at, account, runtime, model, claude_home) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                 vec![
                     Value::Text(l.id.clone()),
                     Value::Integer(l.run_id),
@@ -1347,6 +1405,7 @@ impl Store for TursoStore {
                     text(&l.account),
                     text(&l.runtime),
                     text(&l.model),
+                    text(&l.claude_home),
                 ],
             )
             .await?;
@@ -1537,8 +1596,8 @@ impl Store for TursoStore {
             exec(
                 &c,
                 "INSERT INTO outcomes(launch_id, run_id, ts, project, ticket, runtime, persona, model, effort, started, closed, \
-                 duration_s, final_state, verdict, launches, messages, note, tokens, source) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                 duration_s, final_state, verdict, launches, messages, note, tokens, source, account) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
                 vec![
                     Value::Text(o.launch_id),
                     int(o.run_id),
@@ -1559,6 +1618,7 @@ impl Store for TursoStore {
                     text(&o.note),
                     text(&tokens),
                     text(&o.source),
+                    text(&o.account),
                 ],
             )
             .await?;
@@ -2284,6 +2344,179 @@ impl Store for TursoStore {
         row.map(|r| launch_row(&r)).transpose()
     }
 
+    async fn account_states(&self) -> Result<Vec<AccountState>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            "SELECT name, paused, limited_until, reason, updated_at FROM account_state ORDER BY name",
+            vec![],
+        )
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(AccountState {
+                name: r.s(0)?,
+                paused: r.i(1)? != 0,
+                limited_until: r.oi(2)?,
+                reason: r.os(3)?,
+                updated_at: r.i(4)?,
+            })
+        })
+        .collect()
+    }
+
+    async fn set_account_paused(&self, name: &str, paused: bool, at: i64) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "INSERT INTO account_state(name, paused, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(name) DO UPDATE SET paused=excluded.paused, updated_at=excluded.updated_at",
+            vec![
+                Value::Text(name.into()),
+                Value::Integer(paused.into()),
+                Value::Integer(at),
+            ],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
+    async fn set_account_limited(
+        &self,
+        name: &str,
+        until: Option<i64>,
+        reason: Option<&str>,
+        at: i64,
+    ) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "INSERT INTO account_state(name, limited_until, reason, updated_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(name) DO UPDATE SET limited_until=excluded.limited_until, \
+             reason=excluded.reason, updated_at=excluded.updated_at",
+            vec![
+                Value::Text(name.into()),
+                int(until),
+                reason.map_or(Value::Null, |v| Value::Text(v.into())),
+                Value::Integer(at),
+            ],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
+    async fn account_pin(&self, scope: &str) -> Result<Option<String>> {
+        let c = self.lock().await?;
+        one(
+            &c,
+            "SELECT account FROM account_pins WHERE scope=?1",
+            vec![Value::Text(scope.into())],
+        )
+        .await?
+        .map(|r| r.s(0))
+        .transpose()
+    }
+
+    async fn set_account_pin(&self, scope: &str, account: Option<&str>, at: i64) -> Result<()> {
+        let c = self.begin().await?;
+        let r = match account {
+            Some(a) => {
+                exec(
+                    &c,
+                    "INSERT INTO account_pins(scope, account, updated_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(scope) DO UPDATE SET account=excluded.account, updated_at=excluded.updated_at",
+                    vec![
+                        Value::Text(scope.into()),
+                        Value::Text(a.into()),
+                        Value::Integer(at),
+                    ],
+                )
+                .await
+            }
+            None => {
+                exec(
+                    &c,
+                    "DELETE FROM account_pins WHERE scope=?1",
+                    vec![Value::Text(scope.into())],
+                )
+                .await
+            }
+        }
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
+    async fn account_tokens(&self, account: &str, since: i64) -> Result<u64> {
+        let c = self.lock().await?;
+        let row = one(
+            &c,
+            "SELECT coalesce(sum(coalesce(tokens_in, 0) + coalesce(tokens_out, 0)), 0) FROM launches \
+             WHERE account=?1 AND started_at >= ?2",
+            vec![Value::Text(account.into()), Value::Integer(since)],
+        )
+        .await?;
+        row.map_or(Ok(0), |r| to_u64(r.i(0)?))
+    }
+
+    async fn live_launches_for_account(&self, account: &str) -> Result<Vec<LaunchRow>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            &format!(
+                "SELECT {LAUNCH_COLS} FROM launches WHERE account=?1 AND ended_at IS NULL \
+                 ORDER BY started_at, id"
+            ),
+            vec![Value::Text(account.into())],
+        )
+        .await?
+        .iter()
+        .map(launch_row)
+        .collect()
+    }
+
+    async fn set_run_account(&self, run: RunId, account: Option<&str>) -> Result<()> {
+        let v = account.map_or(Value::Null, |a| Value::Text(a.into()));
+        self.set_run_col(run, "account", v).await
+    }
+
+    async fn set_switch_to(&self, run: RunId, account: Option<&str>) -> Result<()> {
+        let v = account.map_or(Value::Null, |a| Value::Text(a.into()));
+        self.set_run_col(run, "switch_to", v).await
+    }
+
+    async fn runs_with_switch(&self) -> Result<Vec<RunRow>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            &format!("SELECT {RUN_COLS} FROM runs WHERE switch_to IS NOT NULL ORDER BY id"),
+            vec![],
+        )
+        .await?
+        .iter()
+        .map(run_row)
+        .collect()
+    }
+
+    async fn set_launch_session(&self, launch: &LaunchId, session_id: &str) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "UPDATE launches SET session_id=?1 WHERE id=?2",
+            vec![Value::Text(session_id.into()), Value::Text(launch.clone())],
+        )
+        .await
+        .and_then(|n| {
+            if n == 0 {
+                Err(Error::NotFound(format!("launch {launch}")))
+            } else {
+                Ok(())
+            }
+        });
+        finish(&c, r).await
+    }
+
     async fn set_stalled(&self, id: RunId, at: Option<i64>) -> Result<()> {
         self.set_run_col(id, "stalled_at", int(at)).await
     }
@@ -2902,5 +3135,79 @@ impl Store for TursoStore {
         let quoted = dest.to_string_lossy().replace('\'', "''");
         conn.execute(&format!("VACUUM INTO '{quoted}'"), ()).await?;
         Ok(())
+    }
+
+    async fn journal_mode(&self) -> Result<String> {
+        let c = self.lock().await?;
+        one(&c, "PRAGMA journal_mode", vec![])
+            .await?
+            .ok_or_else(|| Error::Db("PRAGMA journal_mode returned no row".into()))?
+            .s(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    const SHORT_READ: &str =
+        "I/O error: short read on WAL frame at offset 3625632: expected 4096 bytes, got 0";
+
+    async fn run(fails: u32, err: fn() -> Error) -> (Result<u32>, u32) {
+        let calls = Cell::new(0);
+        let r = retry_transient(|| {
+            calls.set(calls.get() + 1);
+            let n = calls.get();
+            async move { if n <= fails { Err(err()) } else { Ok(n) } }
+        })
+        .await;
+        (r, calls.get())
+    }
+
+    #[tokio::test]
+    async fn retry_recovers_from_transient_errors() {
+        let errors: [fn() -> Error; 3] = [
+            || Error::Db(SHORT_READ.into()),
+            || Error::Busy("database is busy".into()),
+            || {
+                Error::Db(
+                    "Locking error: Failed locking file 'x'. File is locked by another process"
+                        .into(),
+                )
+            },
+        ];
+        for err in errors {
+            let (r, calls) = run(2, err).await;
+            assert_eq!((r.unwrap(), calls), (3, 3));
+        }
+    }
+
+    /// Some CLI paths build a runtime without `enable_time`; the backoff must not need it.
+    #[test]
+    fn retry_needs_no_runtime_timer() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (r, calls) = rt.block_on(run(2, || Error::Db(SHORT_READ.into())));
+        assert_eq!((r.unwrap(), calls), (3, 3));
+    }
+
+    #[tokio::test]
+    async fn retry_gives_up_after_five_attempts() {
+        let (r, calls) = run(u32::MAX, || Error::Db(SHORT_READ.into())).await;
+        assert!(matches!(r, Err(Error::Db(m)) if m == SHORT_READ));
+        assert_eq!(calls, 5);
+    }
+
+    #[tokio::test]
+    async fn retry_does_not_retry_other_errors() {
+        let (r, calls) = run(u32::MAX, || {
+            Error::Db("database disk image is malformed".into())
+        })
+        .await;
+        assert!(r.is_err());
+        assert_eq!(calls, 1);
     }
 }

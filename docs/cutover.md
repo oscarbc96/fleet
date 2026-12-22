@@ -3,8 +3,8 @@
 A runbook for the day the owner switches from the bash fleet to fleet. Steps 1 to 7 are safe to
 repeat. Do them in one sitting, with the owner present for step 3.
 
-Installing 0.5.0 is itself the name switch. The mise shim directory comes before `~/.local/bin`
-on the owner's `PATH`, so the moment the mise shim `fleet` is 0.5.0, every `fleet ...` call from a
+Installing 0.5.1 is itself the name switch. The mise shim directory comes before `~/.local/bin`
+on the owner's `PATH`, so the moment the mise shim `fleet` is 0.5.1, every `fleet ...` call from a
 bash manager, skill or worker reaches the Rust CLI. For that reason the install is step 4, after
 the watchers are stopped and the bash state is imported-ready, and not before.
 
@@ -53,17 +53,17 @@ Keep the bash script under a second name, so rollback and the old helper scripts
     rm ~/.local/bin/fleet
     ln -s ~/.claude/fleet/bin/fleet-bash ~/.local/bin/fleet-bash
 
-## 4. Install 0.5.0 (the name switch)
+## 4. Install 0.5.1 (the name switch)
 
 Replace the whole `"github:oscarbc96/fleet"` line of `~/.config/mise/config.toml`, and the
-service's `FLEET_BIN`, with the 0.5.0 ones in [install.md](install.md) (not just the version), then:
+service's `FLEET_BIN`, with the 0.5.1 ones in [install.md](install.md) (not just the version), then:
 
     mise install
     mise bootstrap services apply
     hash -r; which -a fleet
     fleet --version
 
-`which -a fleet` must list the mise shim first and `fleet --version` must print `0.5.0`. From now
+`which -a fleet` must list the mise shim first and `fleet --version` must print `0.5.1`. From now
 on every `fleet ...` call, including the ones bash managers and workers make, reaches the Rust CLI.
 Bash helper scripts that call `$BIN/fleet` (the auto start inside bash `watch`) are no longer run
 by anything.
@@ -115,10 +115,10 @@ made to them since the cutover are lost.
    The label is `dev.mise.fleetd` for the mise user service. If yours differs, find it with
    `launchctl list | grep -i fleetd` or the `Label` key of the plist in `~/Library/LaunchAgents`.
 2. Put the previous 0.3.x `"github:oscarbc96/fleet"` line and the service's `FLEET_BIN` back in
-   `~/.config/mise/config.toml` (the whole lines, not just the version), then remove 0.5.0 so the
+   `~/.config/mise/config.toml` (the whole lines, not just the version), then remove 0.5.1 so the
    mise shim `fleet` goes away (0.3.x ships no `fleet` binary):
 
-       mise uninstall github:oscarbc96/fleet@0.5.0
+       mise uninstall github:oscarbc96/fleet@0.5.1
        mise install
        mise reshim
 3. Restore the bash name:

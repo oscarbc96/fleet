@@ -7,8 +7,10 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::paths::Paths;
+use crate::persona::{self, Runtime};
 use crate::rpc::client::Client;
-use crate::store::Store;
+use crate::store::turso::TursoStore;
+use crate::store::{ProjectRow, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -109,31 +111,8 @@ fn cfg_uses_opencode(cfg: &Config) -> bool {
 
 /// The global config or the merged config of any registered project (its `.fleet.toml` and
 /// personal layer) selects the opencode runtime.
-fn uses_opencode(paths: &Paths, global: &Config) -> bool {
-    if cfg_uses_opencode(global) {
-        return true;
-    }
-    if !paths.db_path.is_file() {
-        return false;
-    }
-    let projects = rt()
-        .map(|r| {
-            r.block_on(async {
-                use crate::store::Store;
-                let s = crate::store::turso::TursoStore::open_read_only(&paths.db_path).await?;
-                s.list_projects().await
-            })
-        })
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
-    projects.into_iter().any(|row| {
-        let p = crate::project::Project {
-            name: row.name,
-            root: row.root,
-        };
-        crate::config::load(paths, Some(&p), &toml::Table::new())
-            .is_ok_and(|(c, _)| cfg_uses_opencode(&c))
-    })
+fn uses_opencode(global: &Config, projects: &[(String, Config)]) -> bool {
+    cfg_uses_opencode(global) || projects.iter().any(|(_, c)| cfg_uses_opencode(c))
 }
 
 fn rt() -> Option<tokio::runtime::Runtime> {
@@ -161,23 +140,8 @@ pub fn secrets_allow_checks(projects: &[(String, Config)]) -> Vec<Check> {
         .collect()
 }
 
-/// The registered projects with their merged config (read-only db; none when it is unreadable).
-fn registered_configs(paths: &Paths) -> Vec<(String, Config)> {
-    if !paths.db_path.is_file() {
-        return Vec::new();
-    }
-    let rows = rt()
-        .and_then(|r| {
-            r.block_on(async {
-                crate::store::turso::TursoStore::open_read_only(&paths.db_path)
-                    .await
-                    .ok()?
-                    .list_projects()
-                    .await
-                    .ok()
-            })
-        })
-        .unwrap_or_default();
+/// The registered projects with their merged config.
+fn registered_configs(paths: &Paths, rows: Vec<ProjectRow>) -> Vec<(String, Config)> {
     rows.into_iter()
         .filter_map(|row| {
             let project = crate::project::Project {
@@ -188,6 +152,240 @@ fn registered_configs(paths: &Paths) -> Vec<(String, Config)> {
             Some((row.name, cfg))
         })
         .collect()
+}
+
+fn unreadable(paths: &Paths, e: impl std::fmt::Display) -> Check {
+    mk(
+        Status::Warn,
+        "store",
+        format!("cannot read {}: {e}", paths.db_path.display()),
+    )
+}
+
+/// The database opened read-only with its registered projects. No store when there is no db
+/// yet; the warning when it cannot be opened or read.
+async fn open_store(paths: &Paths) -> (Option<TursoStore>, Vec<ProjectRow>, Option<Check>) {
+    if !paths.db_path.is_file() {
+        return (None, Vec::new(), None);
+    }
+    match TursoStore::open_read_only(&paths.db_path).await {
+        Ok(s) => match s.list_projects().await {
+            Ok(rows) => (Some(s), rows, None),
+            Err(e) => (None, Vec::new(), Some(unreadable(paths, e))),
+        },
+        Err(e) => (None, Vec::new(), Some(unreadable(paths, e))),
+    }
+}
+
+/// One `ok` line when every persona file is current, else one warning per file.
+pub fn persona_checks(cfg: &Config, paths: &Paths) -> Vec<Check> {
+    let warn = |detail: String| mk(Status::Warn, "personas", detail);
+    let mut out = Vec::new();
+    let several_homes = claude_homes(cfg, paths).len() > 1;
+    for (runtime, dir) in persona::targets(cfg, paths) {
+        for (name, p) in &cfg.persona {
+            let disabled = match runtime {
+                Runtime::Claude => p.claude.disable,
+                Runtime::Opencode => p.opencode.disable,
+            };
+            if disabled {
+                continue;
+            }
+            let label = match dir.parent() {
+                Some(home) if several_homes && runtime == Runtime::Claude => {
+                    format!("persona {name} (claude, {})", home.display())
+                }
+                _ => format!("persona {name} ({})", runtime.as_str()),
+            };
+            let expected = match persona::render(cfg, paths, name, runtime) {
+                Ok(t) => t,
+                Err(e) => {
+                    out.push(warn(format!("{label}: {e}")));
+                    continue;
+                }
+            };
+            let what = match persona::status(&dir.join(format!("{name}.md")), &expected) {
+                persona::Status::Current => continue,
+                persona::Status::Edited => {
+                    "hand edited; move the change into the fleet config, then $FLEET_BIN setup personas --force"
+                }
+                persona::Status::Outdated => "outdated: $FLEET_BIN setup personas",
+                persona::Status::Missing => "missing: $FLEET_BIN setup personas",
+                persona::Status::Unmanaged => {
+                    "not managed by fleet: $FLEET_BIN setup personas --adopt"
+                }
+            };
+            out.push(warn(format!("{label}: {what}")));
+        }
+    }
+    if out.is_empty() {
+        out.push(mk(Status::Ok, "personas", "all current"));
+    }
+    out
+}
+
+/// The default Claude home and each Claude account's own.
+fn claude_homes(cfg: &Config, paths: &Paths) -> Vec<PathBuf> {
+    let mut homes = vec![paths.claude_home.clone()];
+    for a in cfg.accounts.values().filter(|a| a.runtime == "claude") {
+        if let Some(home) = a.claude_home(paths)
+            && !homes.contains(&home)
+        {
+            homes.push(home);
+        }
+    }
+    homes
+}
+
+/// A shell command acts on the default Claude home unless told otherwise.
+pub fn claude_env_prefix(home: &Path, paths: &Paths) -> String {
+    if home == paths.claude_home {
+        String::new()
+    } else {
+        format!("CLAUDE_CONFIG_DIR={} ", home.display())
+    }
+}
+
+/// The installs of the fleet plugin in a Claude home as `(user scope, version)`; a missing
+/// scope is the user's.
+fn plugin_installs(home: &Path) -> Vec<(bool, String)> {
+    let Ok(text) = std::fs::read_to_string(home.join("plugins/installed_plugins.json")) else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    json["plugins"]["fleet@fleet"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let user = e["scope"].as_str().is_none_or(|s| s == "user");
+            Some((user, e["version"].as_str()?.to_owned()))
+        })
+        .collect()
+}
+
+/// Per Claude home: the fleet plugin's user-scope version (what every session there loads), and
+/// personal skills that shadow its own.
+pub fn claude_plugin_checks(cfg: &Config, paths: &Paths) -> Vec<Check> {
+    const NAME: &str = "claude-plugin";
+    let version = env!("CARGO_PKG_VERSION");
+    let mut out = Vec::new();
+    for home in claude_homes(cfg, paths) {
+        let at = home.display();
+        let installs = plugin_installs(&home);
+        let user: Vec<&str> = installs
+            .iter()
+            .filter(|(user, _)| *user)
+            .map(|(_, v)| v.as_str())
+            .collect();
+        out.push(if user.contains(&version) {
+            mk(Status::Ok, NAME, format!("fleet@fleet {version} in {at}"))
+        } else if let Some(v) = user.first() {
+            let env = claude_env_prefix(&home, paths);
+            mk(
+                Status::Warn,
+                NAME,
+                format!(
+                    "fleet@fleet {v} in {at}, fleet is {version}: {env}{}",
+                    crate::hints::PLUGIN_UPDATE
+                ),
+            )
+        } else if installs.is_empty() {
+            mk(
+                Status::Warn,
+                NAME,
+                format!(
+                    "not installed in {at}: /plugin marketplace add oscarbc96/fleet, then /plugin install fleet@fleet"
+                ),
+            )
+        } else {
+            mk(
+                Status::Warn,
+                NAME,
+                format!(
+                    "fleet@fleet in {at} is installed for projects only, not for the user: /plugin install fleet@fleet"
+                ),
+            )
+        });
+        for skill in ["fleet-manager", "fleet-worker", "tickets"] {
+            let dir = home.join("skills").join(skill);
+            if dir.exists() {
+                out.push(mk(
+                    Status::Warn,
+                    NAME,
+                    format!("personal skill {} shadows the plugin skill", dir.display()),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Whether the home has a login: only the presence of the `oauthAccount` key is read, and no
+/// value or parse error of the file is ever reported.
+fn logged_in(home: &Path, paths: &Paths) -> bool {
+    let has_key = |file: PathBuf| {
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .is_some_and(|v| v.get("oauthAccount").is_some())
+    };
+    // without CLAUDE_CONFIG_DIR, Claude keeps the file beside `~/.claude`; one inside it is stale
+    let file = if home == paths.home.join(".claude") {
+        paths.home.join(".claude.json")
+    } else {
+        home.join(".claude.json")
+    };
+    home.is_dir() && has_key(file)
+}
+
+/// Warnings per account: a Claude one that is not logged in, and (with a store) a paused or
+/// limited one.
+pub async fn account_checks(cfg: &Config, paths: &Paths, store: Option<&dyn Store>) -> Vec<Check> {
+    let warn = |detail: String| mk(Status::Warn, "accounts", detail);
+    let mut out = Vec::new();
+    let states = match store {
+        Some(s) => s.account_states().await.unwrap_or_else(|e| {
+            out.push(warn(format!("cannot read the account states: {e}")));
+            Vec::new()
+        }),
+        None => Vec::new(),
+    };
+    let now = jiff::Timestamp::now().as_second();
+    for (name, a) in &cfg.accounts {
+        if a.runtime == "claude" {
+            let home = a
+                .claude_home(paths)
+                .unwrap_or_else(|| paths.claude_home.clone());
+            if !logged_in(&home, paths) {
+                out.push(warn(format!(
+                    "account {name}: not logged in: $FLEET_BIN account add {name} --runtime claude"
+                )));
+            }
+        }
+        if let Some(state) = states.iter().find(|s| &s.name == name) {
+            if state.paused {
+                out.push(warn(format!("account {name}: paused")));
+            }
+            if let Some(until) = state.limited_until.filter(|u| *u > now) {
+                out.push(warn(format!(
+                    "account {name}: limited until {}",
+                    crate::accounts::clock_time(until)
+                )));
+            }
+        }
+    }
+    out
+}
+
+/// The journal mode of the database.
+pub async fn store_check(store: &dyn Store) -> Check {
+    match store.journal_mode().await {
+        Ok(mode) => mk(Status::Ok, "store", mode),
+        Err(e) => mk(Status::Warn, "store", format!("journal mode: {e}")),
+    }
 }
 
 /// Load the config once and run every check; a config error becomes `MISS config` and the
@@ -288,8 +486,15 @@ pub fn checks_loaded(
         }
     }
 
+    let runtime = rt();
+    let (store, rows, store_warning) = runtime
+        .as_ref()
+        .map(|r| r.block_on(open_store(paths)))
+        .unwrap_or_default();
+    let projects = registered_configs(paths, rows);
+
     // opencode
-    let oc_used = uses_opencode(paths, cfg);
+    let oc_used = uses_opencode(cfg, &projects);
     match find_bin(&paths.opencode_bin, env) {
         Some(p) => {
             let v = run(&p, &["--version"], env)
@@ -383,7 +588,17 @@ pub fn checks_loaded(
         Err(e) => out.push(mk(Status::Miss, "config", e)),
     }
 
-    out.extend(secrets_allow_checks(&registered_configs(paths)));
+    out.extend(secrets_allow_checks(&projects));
+    out.extend(persona_checks(cfg, paths));
+    out.extend(claude_plugin_checks(cfg, paths));
+    out.extend(store_warning);
+    if let Some(r) = &runtime {
+        let store = store.as_ref().map(|s| s as &dyn Store);
+        out.extend(r.block_on(account_checks(cfg, paths, store)));
+        if let Some(store) = store {
+            out.push(r.block_on(store_check(store)));
+        }
+    }
 
     // The plugin is compiled into the binary and written into each run's own
     // `config/opencode/plugins/` at launch (opencode::driver::prepare). So the source is the
@@ -411,22 +626,20 @@ pub fn checks_loaded(
         });
     }
 
-    // bash state: warn unless an import was recorded (no db, an unreadable db and an empty
-    // imports table all mean nothing was imported)
+    // bash state: warn when no import was recorded (no db or an empty imports table). A db
+    // that cannot be read says nothing about it and only gets the `store` warning.
     if paths.bash_home.exists() {
-        let imported = paths.db_path.is_file()
-            && rt()
-                .map(|r| {
-                    r.block_on(async {
-                        match crate::store::turso::TursoStore::open_read_only(&paths.db_path).await
-                        {
-                            Ok(s) => s.import_count().await.unwrap_or(0) > 0,
-                            Err(_) => false,
-                        }
-                    })
-                })
-                .unwrap_or(false);
-        if !imported {
+        let imported = match (&runtime, &store) {
+            (Some(r), Some(s)) => match r.block_on(s.import_count()) {
+                Ok(n) => Some(n > 0),
+                Err(e) => {
+                    out.push(unreadable(paths, e));
+                    None
+                }
+            },
+            _ => (!paths.db_path.is_file()).then_some(false),
+        };
+        if imported == Some(false) {
             out.push(mk(
                 Status::Warn,
                 "bash-state",

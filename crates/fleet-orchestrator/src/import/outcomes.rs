@@ -80,5 +80,6 @@ fn parse(line: &str) -> Option<Outcome> {
         note: nonempty(&v, "note"),
         tokens,
         source: Some("bash".into()),
+        account: None,
     })
 }

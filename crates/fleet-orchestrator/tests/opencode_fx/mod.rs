@@ -38,6 +38,11 @@ pub fn host_fake(name: &str) -> PathBuf {
 
 impl Fx {
     pub async fn new() -> Fx {
+        Fx::with("opencode-tui", |_| {}).await
+    }
+
+    /// `oc` is the host fake fleetd runs as opencode.
+    pub async fn with(oc: &str, edit: impl FnOnce(&mut Config)) -> Fx {
         let dir = TempDir::new().unwrap();
         let t = dir.path();
         let state = t.join("state");
@@ -51,7 +56,10 @@ impl Fx {
         let rexdir = t.join("rex");
         fs::create_dir_all(&rexdir).unwrap();
         let state_s = state.display().to_string();
-        let bin = host_fake("opencode-tui").display().to_string();
+        let bin = host_fake(oc).display().to_string();
+        // an inherited FLEET_BIN is only kept when it exists
+        std::fs::create_dir_all(t.join("bin")).unwrap();
+        std::fs::write(t.join("bin/fleet"), "").unwrap();
         let paths = Paths::from_lookup(|k| match k {
             "HOME" => Some(t.join("home").display().to_string()),
             "FLEET_STATE_DIR" => Some(state_s.clone()),
@@ -64,6 +72,7 @@ impl Fx {
         let mut cfg = config::embedded_default().unwrap();
         cfg.opencode.default_model = "fake/model-a".into();
         cfg.liveness.max_nudges = 0;
+        edit(&mut cfg);
         let cfg2 = cfg.clone();
         let term =
             RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
@@ -144,8 +153,9 @@ impl Fx {
             .count()
     }
 
-    pub async fn spawn(&self, rounds: Option<u32>) -> RunRow {
-        let params = SpawnParams {
+    pub fn params(&self, rounds: Option<u32>) -> SpawnParams {
+        SpawnParams {
+            account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),
             ticket: "T-1".into(),
@@ -161,7 +171,11 @@ impl Fx {
             rex_session: Some("S-test".into()),
             force: false,
             rounds,
-        };
+        }
+    }
+
+    pub async fn spawn(&self, rounds: Option<u32>) -> RunRow {
+        let params = self.params(rounds);
         let run = spawn::prepare_run(&self.ctx, &self.project, &self.cfg, &params)
             .await
             .unwrap();

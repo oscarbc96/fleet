@@ -376,3 +376,68 @@ async fn note_appended_during_paste_survives_for_next_idle() {
         "first note\n"
     );
 }
+
+#[tokio::test]
+async fn persona_rendered_into_run_config() {
+    let fx = Fx::new().await;
+    fx.spawn(Some(1)).await;
+    let text = fs::read_to_string(fx.run_dir().join("config/opencode/agent/coder.md")).unwrap();
+    assert!(text.contains("mode: primary"), "{text}");
+    assert_eq!(fleet_orchestrator::persona::hash_ok(&text), Some(true));
+}
+
+async fn auth_fx() -> Fx {
+    Fx::with("opencode", |cfg| {
+        cfg.accounts.insert(
+            "oc".into(),
+            fleet_orchestrator::config::AccountCfg {
+                runtime: "opencode".into(),
+                integration: Some("anthropic".into()),
+                credential: Some("work".into()),
+                ..Default::default()
+            },
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn auth_switch_runs_in_isolated_env() {
+    let fx = auth_fx().await;
+    let run = fx.spawn(None).await;
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    // the fake logs two dirs above XDG_DATA_HOME (`<run_dir>/data`)
+    let ticket_dir = fx.run_dir().parent().unwrap().to_path_buf();
+    let log = fs::read_to_string(ticket_dir.join("host.log")).unwrap();
+    assert!(
+        log.contains("opencode auth switch --standalone anthropic work "),
+        "{log}"
+    );
+    let data = format!("XDG_DATA_HOME={}", fx.run_dir().join("data").display());
+    assert!(log.contains(&data), "{log}");
+    let env = fs::read_to_string(ticket_dir.join("auth-env.log")).unwrap();
+    for line in env.lines().filter(|l| l.starts_with("HOME=")) {
+        assert!(line.contains(&*fx.dir.path().to_string_lossy()), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn auth_switch_failure_fails_launch() {
+    let fx = auth_fx().await;
+    let params = fx.params(None);
+    let run = fleet_orchestrator::spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &params)
+        .await
+        .unwrap();
+    // the cleared env has no room for FAKE_OC_AUTH_EXIT: the fake also reads it from a file
+    fs::write(fx.run_dir().join("fake-auth-exit"), "3").unwrap();
+    fleet_orchestrator::spawn::start(&fx.ctx, run.id)
+        .await
+        .unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Failed);
+    let status = fs::read_to_string(fx.run_dir().join("status")).unwrap();
+    assert!(
+        status.contains("opencode auth switch anthropic work failed: fake auth switch failed"),
+        "{status}"
+    );
+    assert_eq!(fx.windows(), 0);
+}

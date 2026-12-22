@@ -61,6 +61,7 @@ impl FakeStore {
         let t = |to, cause| s.transition(run.id, to, cause, None);
         assert!(s.claim_queued(run.id).await.unwrap());
         s.insert_launch(NewLaunch {
+            claude_home: None,
             id: launch.into(),
             run_id: run.id,
             account: None,

@@ -9,6 +9,7 @@ use jiff::Timestamp;
 use tokio::sync::Semaphore;
 
 use crate::Result;
+use crate::accounts::{launch_home, launch_session};
 use crate::liveness::last_activity;
 use crate::ops::age;
 use crate::protocol::{HealthReply, HealthRow};
@@ -33,11 +34,12 @@ fn scan_slots() -> &'static Arc<Semaphore> {
 /// The cheap "last output" signal: the newest of the launch start, progress report, the mtimes of
 /// `beat`, `status` and `report.md` in the run dir, the Claude transcripts and the opencode log
 /// dir. A handful of stats, no worktree scan; safe for liveness `observe` on every pass.
+/// `claude_home` is the default home; a launch with its own account home reads that one.
 pub fn last_output_cheap(run: &RunRow, launch: &LaunchRow, claude_home: &Path) -> Timestamp {
     let run_dir = Path::new(&run.run_dir);
     [
         Some(last_activity(run, launch, run_dir)),
-        transcript_mtime(claude_home, &launch.id),
+        transcript_mtime(launch_home(claude_home, launch), launch_session(launch)),
         opencode_log_mtime(run_dir),
     ]
     .into_iter()
@@ -173,12 +175,7 @@ pub async fn build_with_scan<S: Store + ?Sized>(
 /// Newest mtime of the launch's Claude transcript and its subagent transcripts
 /// (`projects/*/<sid>.jsonl`, `projects/*/<sid>/subagents/*.jsonl`).
 pub fn transcript_mtime(claude_home: &Path, session_id: &str) -> Option<Timestamp> {
-    // the id comes from a launch uuid; never let it walk out of the projects dir
-    if session_id.is_empty()
-        || !session_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
+    if !crate::tokens::safe_session_id(session_id) {
         return None;
     }
     let mut best: Option<Timestamp> = None;

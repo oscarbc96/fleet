@@ -31,7 +31,7 @@ pub fn rt() -> tokio::runtime::Runtime {
 }
 
 impl Rig {
-    /// Fake binaries, the Rex actions, a seed with credentials and a running fleetd.
+    /// Fake binaries, the Rex actions, the personas, the plugin, a seed with credentials and a running fleetd.
     pub fn healthy() -> Rig {
         let env = TestEnv::new();
         let t = env.temp.path().to_path_buf();
@@ -50,6 +50,19 @@ impl Rig {
         let mut setup = env.fleet(&["setup", "rex"]);
         rig_env(&mut setup);
         setup.assert().success();
+        let mut personas = env.fleet(&["setup", "personas"]);
+        rig_env(&mut personas);
+        personas.assert().success();
+        let plugins = t.join("claude/plugins");
+        fs::create_dir_all(&plugins).unwrap();
+        fs::write(
+            plugins.join("installed_plugins.json"),
+            format!(
+                r#"{{"version":2,"plugins":{{"fleet@fleet":[{{"version":"{}"}}]}}}}"#,
+                env!("CARGO_PKG_VERSION")
+            ),
+        )
+        .unwrap();
         // the seed
         let seed = t.join("state/opencode-kit/seed/opencode/opencode.db");
         fs::create_dir_all(seed.parent().unwrap()).unwrap();

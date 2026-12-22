@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use fleet_orchestrator::clock::FakeClock;
 use fleet_orchestrator::config::{self, Config};
+use fleet_orchestrator::dash::Model;
 use fleet_orchestrator::ops::{self, SayOutcome};
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::Project;
@@ -47,6 +48,9 @@ impl Fx {
         let rexdir = t.join("rex");
         fs::create_dir_all(&rexdir).unwrap();
         let state_s = state.display().to_string();
+        // an inherited FLEET_BIN is only kept when it exists
+        std::fs::create_dir_all(t.join("bin")).unwrap();
+        std::fs::write(t.join("bin/fleet"), "").unwrap();
         let paths = Paths::from_lookup(|k| match k {
             "FLEET_OPENCODE_BIN" => Some(
                 concat!(
@@ -108,6 +112,7 @@ impl Fx {
 
     fn params(&self, ticket: &str) -> SpawnParams {
         SpawnParams {
+            account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),
             ticket: ticket.into(),
@@ -188,6 +193,69 @@ async fn ls_shows_waiting_reason() {
     assert!(row.contains("claude/") && row.contains("local"), "{text}");
     assert!(row.contains(" work-1 "), "kind and attempt column: {text}");
     assert!(text.starts_with("demo\n"), "{text}");
+}
+
+#[tokio::test]
+async fn capacity_note_shows_only_on_queued_runs() {
+    let fx = Fx::new().await;
+    let running = fx.spawn("T-1").await;
+    fs::write(
+        fx.project.root.join(".fleet/tickets/T-2.md"),
+        "---\nid: T-2\ntitle: Second\nstate: ready\n---\n\nDo it.\n",
+    )
+    .unwrap();
+    let queued = fx.queue("T-2").await;
+    let note = "waiting: memory 1.0 GB free after reserve, 2.0 GB per worker";
+    for id in [running.id, queued.id] {
+        fx.store
+            .set_waiting_reason(id, Some(note.into()))
+            .await
+            .unwrap();
+    }
+    let params = ListParams {
+        project: None,
+        all: false,
+    };
+    let views = ops::ls(&fx.ctx, &params).await.unwrap();
+    let text = ops::format_ls(&views, 0);
+    let line = |t: &str| text.lines().find(|l| l.contains(t)).unwrap().to_owned();
+    assert!(!line("T-1").contains("waiting:"), "{text}");
+    assert!(line("T-2").contains(note), "{text}");
+
+    let m = Model::from_runs(&views, &Model::default());
+    assert!(m.needs_you.is_empty(), "{:?}", m.needs_you);
+    assert_eq!(m.running[0].ticket, "T-1");
+    assert_eq!(m.running[0].text, "");
+    assert_eq!(m.queue[0].text, note);
+}
+
+#[tokio::test]
+async fn relaunching_a_queued_run_clears_its_gate_note() {
+    let fx = Fx::new().await;
+    let run = fx.queue("T-1").await;
+    // a gate note without the `waiting: ` prefix, which the view filter cannot see
+    fx.store
+        .set_waiting_reason(
+            run.id,
+            Some("battery 19% (no spawn until AC or 25%)".into()),
+        )
+        .await
+        .unwrap();
+    if let Some(t) = ops::relaunch(&fx.ctx, &fx.r("T-1"), false, false, &Default::default())
+        .await
+        .unwrap()
+    {
+        t.await.unwrap();
+    }
+    assert_eq!(fx.store.get_run(run.id).await.unwrap().waiting_reason, None);
+    let params = ListParams {
+        project: None,
+        all: false,
+    };
+    let views = ops::ls(&fx.ctx, &params).await.unwrap();
+    let m = Model::from_runs(&views, &Model::default());
+    assert!(m.needs_you.is_empty(), "{:?}", m.needs_you);
+    assert_eq!(m.running[0].ticket, "T-1");
 }
 
 #[tokio::test]

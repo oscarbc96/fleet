@@ -165,6 +165,20 @@ pub(crate) async fn prepare(
     if let (crate::config::ExecLevel::Remote, Some(h)) = (run.exec, &run.exec_host) {
         env.push(("FLEET_HOST".into(), h.clone()));
     }
+    // the account bound to this launch: switched in the run's own data dir, before the worker
+    if let Some(account) = launch.account.as_ref().and_then(|a| cfg.accounts.get(a))
+        && let (Some(integration), Some(credential)) = (&account.integration, &account.credential)
+    {
+        auth_switch(
+            &oc_bin,
+            integration,
+            credential,
+            &env,
+            &run_dir,
+            cfg.opencode.seed_timeout,
+        )
+        .await?;
+    }
     let model = run
         .model
         .clone()
@@ -183,6 +197,14 @@ pub(crate) async fn prepare(
         .persona
         .clone()
         .unwrap_or_else(|| cfg.defaults.persona.clone());
+    // the isolated config dir never sees the owner's agents: `--agent` needs the file here
+    crate::persona::ensure(
+        cfg,
+        &ctx.paths,
+        &persona,
+        crate::persona::Runtime::Opencode,
+        &run_dir.join("config/opencode/agent"),
+    )?;
 
     // round 1: the protocol, the brief and what the manager said before the start; a relaunch
     // gets the protocol again with the continue text
@@ -222,6 +244,52 @@ pub(crate) async fn prepare(
         .map(String::from),
     );
     Ok(argv)
+}
+
+/// `opencode auth switch --standalone <integration> <credential>` in the run's isolated environment.
+async fn auth_switch(
+    oc_bin: &Path,
+    integration: &str,
+    credential: &str,
+    env: &[(String, String)],
+    run_dir: &Path,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let failed = |why: &str| {
+        crate::Error::Other(format!(
+            "opencode auth switch {integration} {credential} failed: {why}"
+        ))
+    };
+    let mut cmd = tokio::process::Command::new(oc_bin);
+    // standalone: never the owner's shared background service
+    cmd.args(["auth", "switch", "--standalone", integration, credential])
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .current_dir(run_dir)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| failed("timed out"))?
+        .map_err(|e| failed(&e.to_string()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    // opencode 2 reports on stdout and leaves stderr empty
+    let why = last_line(&out.stderr)
+        .or_else(|| last_line(&out.stdout))
+        .unwrap_or_else(|| out.status.to_string());
+    Err(failed(&why))
+}
+
+/// The last line that says something: without opencode's box drawing and its closing `Failed`.
+fn last_line(out: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .rev()
+        .map(|l| l.trim_start_matches(|c: char| !c.is_ascii()).trim())
+        .find(|l| !l.is_empty() && *l != "Failed")
+        .map(str::to_owned)
 }
 
 /// First word of `<run>/status`.
@@ -324,6 +392,10 @@ async fn idle_inner(ctx: &SpawnCtx, p: &HookStatusParams) -> Result<()> {
         let now = std::fs::read_to_string(&inbox_path).unwrap_or_default();
         let rest = now.strip_prefix(inbox.as_str()).unwrap_or(now.as_str());
         std::fs::write(&inbox_path, rest).map_err(|e| io(&inbox_path, e))?;
+    }
+    // a continue that carries messages must be read before anything moves the worker
+    if !inbox.trim().is_empty() {
+        crate::ops::end_idle(ctx, run.id).await?;
     }
     ctx.term
         .key(&session, &block, "enter")

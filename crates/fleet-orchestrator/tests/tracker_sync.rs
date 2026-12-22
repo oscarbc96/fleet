@@ -97,6 +97,9 @@ impl Fx {
         let state = t.join("state");
         let state_s = state.display().to_string();
         let home = t.join("home").display().to_string();
+        // an inherited FLEET_BIN is only kept when it exists
+        std::fs::create_dir_all(t.join("bin")).unwrap();
+        std::fs::write(t.join("bin/fleet"), "").unwrap();
         let bin = t.join("bin/fleet").display().to_string();
         let paths = Paths::from_lookup(|k| match k {
             "FLEET_OPENCODE_BIN" => Some(

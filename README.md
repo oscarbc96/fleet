@@ -25,9 +25,19 @@ fleet config show --ticket T-1 --explain exec
 
 `[pr]` sets who may steer a run from a pull request and how many approvals a merge needs: `approvals`, `trusted`, `others`, `fix_max` and `[pr.bots]`. See [docs/pr-loop.md](docs/pr-loop.md).
 
+Personas are agent definitions written once under `[persona.<name>]` and rendered for Claude and opencode with `fleet setup personas` ([docs/personas.md](docs/personas.md)). Accounts under `[accounts.<name>]` let fleet spread launches over several logins and wait or move on at their limits; `[switch] claude` chooses how a Claude worker moves between them ([docs/accounts.md](docs/accounts.md)). The skills ship as a Claude plugin ([docs/plugin.md](docs/plugin.md)).
+
+### Upgrading to 0.5.1
+
+- The state database moves to schema v8. Before migrating, fleet copies it to `<state dir>/fleet.db.v7.bak`; to downgrade to 0.5.0: stop `fleetd` (`launchctl bootout gui/$(id -u)/dev.mise.fleetd`), delete `<state dir>/fleet.db-wal` and `<state dir>/fleet.db-shm`, copy `<state dir>/fleet.db.v7.bak` over `<state dir>/fleet.db`, then install 0.5.0 and run `mise bootstrap services apply` to load `fleetd` again. `<state dir>` is `~/Library/Application Support/fleet`; without removing the `-wal` and `-shm` files the old build still sees schema v8.
+- `FLEET_STORE_MODE=mvcc` is rejected and the store stays WAL.
+- If `defaults.persona` or `review.persona` names a custom persona, it now needs a `[persona.<name>]` table.
+- Run `fleet setup personas --adopt` once, and add the TOML it prints to the global config.
+- Install the plugin ([docs/plugin.md](docs/plugin.md)).
+
 ### Upgrading to 0.5.0
 
-An empty `secrets_allow` now denies every `op://` reference for new spawns and relaunches. Runs open at upgrade keep the guard they started with until they are relaunched. A relaunch closes an empty list; a run with a non-empty one keeps its old hook even then, unless you relaunch it with `--exec`, or close it and spawn it again. Run `fleet doctor`: it lists each project with an empty list. Give each one its prefixes, or set `secrets_allow = ["op://"]` under `[guards]` to allow all. To downgrade, stop `fleetd` and restore `fleet.db.v6.bak` over `fleet.db`.
+An empty `secrets_allow` now denies every `op://` reference for new spawns and relaunches. Runs open at upgrade keep the guard they started with until they are relaunched. A relaunch closes an empty list; a run with a non-empty one keeps its old hook even then, unless you relaunch it with `--exec`, or close it and spawn it again. Run `fleet doctor`: it lists each project with an empty list. Give each one its prefixes, or set `secrets_allow = ["op://"]` under `[guards]` to allow all. To downgrade, stop `fleetd` (`launchctl bootout gui/$(id -u)/dev.mise.fleetd`), delete `<state dir>/fleet.db-wal` and `<state dir>/fleet.db-shm`, copy `<state dir>/fleet.db.v6.bak` over `<state dir>/fleet.db` and install the older version, then run `mise bootstrap services apply` to load `fleetd` again.
 
 ## Liveness and failover
 

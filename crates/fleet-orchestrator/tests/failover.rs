@@ -1,5 +1,6 @@
 mod failover_fx;
 use failover_fx::*;
+mod accounts_fx;
 mod fake_store;
 mod opencode_db;
 
@@ -7,7 +8,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use fleet_orchestrator::config::{self};
+use accounts_fx::{AccFx, NOW};
+use fleet_orchestrator::config::{self, OnLimit};
 use fleet_orchestrator::failover::{self, Class};
 use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::ops;
@@ -712,5 +714,425 @@ async fn deferred_relaunch_keeps_a_blocked_run_blocked() {
         fx.row(run.id).await.state,
         RunState::Blocked,
         "the question stays visible"
+    );
+}
+
+fn accounts_of(n: &[&str]) -> Vec<String> {
+    n.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn account_step_keeps_model() {
+    let cfg = cfg_of("account,model,runtime", &CHAIN);
+    let used = [("claude".to_owned(), Some("sonnet".to_owned()))];
+    let hop = failover::next_hop(
+        &cfg,
+        "coder",
+        "claude",
+        Some("sonnet"),
+        &used,
+        &accounts_of(&["b", "c"]),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            hop.runtime.as_str(),
+            hop.model.as_deref(),
+            hop.account.as_deref()
+        ),
+        ("claude", Some("sonnet"), Some("b"))
+    );
+    // no chain for the persona: the account step still works
+    let none = cfg_of("account,model,runtime", &[]);
+    let hop = failover::next_hop(&none, "coder", "claude", None, &[], &accounts_of(&["b"]));
+    assert_eq!(hop.unwrap().account.as_deref(), Some("b"));
+}
+
+#[test]
+fn account_step_skipped_without_other_account() {
+    let cfg = cfg_of("account,model,runtime", &CHAIN);
+    let hop = failover::next_hop(&cfg, "coder", "claude", Some("sonnet"), &[], &[]).unwrap();
+    assert_eq!(hop.model.as_deref(), Some("opus"));
+    assert_eq!(hop.account, None);
+}
+
+async fn limit_fx(on_limit: OnLimit) -> AccFx {
+    AccFx::with(|t, cfg| {
+        for (name, prio) in [("a", 1), ("b", 2)] {
+            cfg.accounts.insert(
+                name.into(),
+                accounts_fx::claude_account(Some(t.join(format!("acc-{name}"))), prio),
+            );
+        }
+        cfg.on_limit = on_limit;
+        cfg.failover_chain.remove("coder");
+    })
+    .await
+}
+
+fn hhmm(at: i64) -> String {
+    jiff::Timestamp::from_second(at)
+        .unwrap()
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%H:%M")
+        .to_string()
+}
+
+async fn limit_until(fx: &AccFx, name: &str) -> Option<i64> {
+    fx.store
+        .account_states()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.name == name)
+        .and_then(|s| s.limited_until)
+}
+
+async fn hit_limit(fx: &AccFx, id: i64, msg: &str) {
+    fx.status(id, "error", Some("rate_limit"), Some(msg)).await;
+    let row = fx.run(id).await;
+    failover::on_status(&fx.ctx, &row, "error", Some("rate_limit"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rate_limit_marks_account_and_fails_over() {
+    let fx = limit_fx(OnLimit::Failover).await;
+    let run = fx.spawn(None).await;
+    hit_limit(&fx, run.id, "limit hit, resets at 23:00").await;
+    let until = limit_until(&fx, "a").await.expect("a limited");
+    assert!(until > NOW);
+    assert_eq!(hhmm(until), "23:00");
+    assert_eq!(limit_until(&fx, "b").await, None);
+    let launches = fx.launches(run.id).await;
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[1].account.as_deref(), Some("b"));
+    assert_eq!(launches[1].model, launches[0].model);
+    assert_eq!(launches[1].runtime, launches[0].runtime);
+    // nobody asked for b: the run is not pinned to it
+    assert_eq!(fx.run(run.id).await.account, None);
+    assert_eq!(fx.events("ACCOUNT_LIMITED").await.len(), 1);
+    // handoff is the default mode: the new worker is told what happened
+    let inbox =
+        std::fs::read_to_string(Path::new(&run.run_dir).join("inbox.delivered.md")).unwrap();
+    assert!(inbox.contains("from account a to account b"), "{inbox}");
+}
+
+#[tokio::test]
+async fn rate_limit_wait_marks_account_only() {
+    let fx = limit_fx(OnLimit::Wait).await;
+    let run = fx.spawn(None).await;
+    hit_limit(&fx, run.id, "boom").await;
+    let wait = fx.cfg.liveness.limit_wait.as_secs() as i64;
+    assert_eq!(limit_until(&fx, "a").await, Some(NOW + wait));
+    assert_eq!(fx.run(run.id).await.limited_until, Some(NOW + wait));
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+    assert_eq!(fx.launches(run.id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn all_limited_notifies_once() {
+    let fx = limit_fx(OnLimit::Failover).await;
+    let run = fx.spawn(None).await;
+    fx.limit("b", NOW + 3600).await;
+    hit_limit(&fx, run.id, "boom").await;
+    hit_limit(&fx, run.id, "boom").await;
+    // no account and no chain: the run waits, it does not fail
+    let row = fx.run(run.id).await;
+    assert_eq!(row.state, RunState::Running);
+    assert!(row.limited_until.is_some());
+    assert_eq!(fx.launches(run.id).await.len(), 1);
+    assert_eq!(fx.events("ACCOUNT_LIMITED").await.len(), 1);
+    let notes = fx.notes.0.lock().unwrap().clone();
+    let want = format!("all claude accounts limited until {}", hhmm(NOW + 1800));
+    assert_eq!(
+        notes.iter().filter(|n| n.ends_with(&want)).count(),
+        1,
+        "{notes:?}"
+    );
+}
+
+/// Every claude account limited: no hop to another claude model, the chain's other runtime.
+#[tokio::test]
+async fn all_limited_skips_models_of_that_runtime() {
+    for (chain, hops) in [(&CHAIN[..], true), (&CHAIN[..2], false)] {
+        let fx = Fx::with(|cfg| {
+            for (name, prio) in [("a", 1), ("b", 2)] {
+                cfg.accounts
+                    .insert(name.into(), accounts_fx::claude_account(None, prio));
+            }
+            cfg.on_limit = OnLimit::Failover;
+            cfg.failover_chain.insert(
+                "coder".into(),
+                chain.iter().map(|s| s.to_string()).collect(),
+            );
+        })
+        .await;
+        let run = fx.spawn("T-1").await;
+        fleet_orchestrator::accounts::mark_limited(
+            &*fx.store,
+            "b",
+            fx.now() + 3600,
+            "test",
+            fx.now(),
+        )
+        .await
+        .unwrap();
+        let row = error_status(&fx, &run, "rate_limit").await;
+        failover::on_status(&fx.ctx, &row, "error", Some("rate_limit"))
+            .await
+            .unwrap();
+        let row = fx.row(run.id).await;
+        let launches = fx.store.list_launches(run.id).await.unwrap();
+        assert_eq!(row.state, RunState::Running);
+        if hops {
+            assert_eq!(launches.len(), 2);
+            assert_eq!(launches[1].runtime.as_deref(), Some("opencode"));
+            assert_eq!(launches[1].model.as_deref(), Some("big"));
+        } else {
+            assert_eq!(launches.len(), 1);
+            assert!(row.limited_until.is_some());
+        }
+    }
+}
+
+/// After an automatic hop, a later relaunch picks among all accounts again.
+#[tokio::test]
+async fn automatic_hop_does_not_pin_the_account() {
+    let fx = limit_fx(OnLimit::Failover).await;
+    let run = fx.spawn(None).await;
+    hit_limit(&fx, run.id, "boom").await;
+    fx.store
+        .set_account_limited("a", None, None, NOW)
+        .await
+        .unwrap();
+    fx.limit("b", NOW + 3600).await;
+    fx.relaunch(Default::default()).await;
+    let launches = fx.launches(run.id).await;
+    assert_eq!(launches.len(), 3);
+    assert_eq!(launches[2].account.as_deref(), Some("a"));
+}
+
+#[tokio::test]
+async fn deferred_account_hop_keeps_the_note_and_stays_unpinned() {
+    let fx = limit_fx(OnLimit::Failover).await;
+    let run = fx.spawn(None).await;
+    fx.lose_rex_at_next_window();
+    hit_limit(&fx, run.id, "boom").await;
+    fx.restore_rex();
+    fx.retry_pass().await;
+    let launches = fx.launches(run.id).await;
+    assert_eq!(launches.len(), 3);
+    assert_eq!(launches[2].account.as_deref(), Some("b"));
+    assert_eq!(fx.run(run.id).await.account, None);
+    let note = std::fs::read_to_string(Path::new(&run.run_dir).join("inbox.now.md")).unwrap();
+    assert!(note.contains("from account a to account b"), "{note}");
+}
+
+/// A pin yields to limit failover: the run leaves the limited account and is not pinned anew.
+#[tokio::test]
+async fn limit_hop_clears_a_pin_on_the_limited_account() {
+    let fx = limit_fx(OnLimit::Failover).await;
+    let run = fx.spawn(Some("a")).await;
+    assert_eq!(run.account.as_deref(), Some("a"));
+    hit_limit(&fx, run.id, "boom").await;
+    let launches = fx.launches(run.id).await;
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[1].account.as_deref(), Some("b"));
+    assert_eq!(fx.run(run.id).await.account, None);
+}
+
+/// Without an `account` step a model hop still never closes the worker for a launch that
+/// cannot start: the pin on the limited account yields, or the entry is skipped.
+#[tokio::test]
+async fn model_hop_of_a_pinned_run_can_launch() {
+    for b_free in [true, false] {
+        let fx = AccFx::with(|t, cfg| {
+            for (name, prio) in [("a", 1), ("b", 2)] {
+                cfg.accounts.insert(
+                    name.into(),
+                    accounts_fx::claude_account(Some(t.join(format!("acc-{name}"))), prio),
+                );
+            }
+            cfg.on_limit = OnLimit::Failover;
+            cfg.failover = vec![config::FailoverStep::Model, config::FailoverStep::Runtime];
+            cfg.failover_chain.insert(
+                "coder".into(),
+                vec!["claude:sonnet".into(), "claude:opus".into()],
+            );
+        })
+        .await;
+        let run = fx.spawn(Some("a")).await;
+        if !b_free {
+            fx.limit("b", NOW + 3600).await;
+        }
+        hit_limit(&fx, run.id, "boom").await;
+        let row = fx.run(run.id).await;
+        let launches = fx.launches(run.id).await;
+        assert_eq!(row.state, RunState::Running, "b free: {b_free}");
+        if b_free {
+            assert_eq!(launches.len(), 2);
+            assert_eq!(launches[1].account.as_deref(), Some("b"));
+            assert_eq!(row.account, None);
+        } else {
+            assert_eq!(launches.len(), 1);
+            assert_eq!(row.account.as_deref(), Some("a"));
+        }
+    }
+}
+
+async fn break_login(fx: &AccFx, id: i64, kind: &str) {
+    fx.status(id, "error", Some(kind), Some("boom")).await;
+    let row = fx.run(id).await;
+    failover::on_status(&fx.ctx, &row, "error", Some(kind))
+        .await
+        .unwrap();
+}
+
+/// A broken login or billing on the preferred account blocks it like a limit does: the run ends
+/// on the healthy one with its model, also after the block expired and the account is tried
+/// again.
+#[tokio::test]
+async fn broken_account_is_blocked_and_the_run_stays_on_the_healthy_one() {
+    for (chain, kind, pin) in [
+        (&[][..], "authentication_failed", None),
+        (&CHAIN[..2], "authentication_failed", None),
+        (&CHAIN[..2], "billing_error", Some("a")),
+    ] {
+        let fx = AccFx::with(|t, cfg| {
+            for (name, prio) in [("a", 1), ("b", 2)] {
+                cfg.accounts.insert(
+                    name.into(),
+                    accounts_fx::claude_account(Some(t.join(format!("acc-{name}"))), prio),
+                );
+            }
+            cfg.failover_chain.remove("coder");
+            if !chain.is_empty() {
+                cfg.failover_chain.insert(
+                    "coder".into(),
+                    chain.iter().map(|s| s.to_string()).collect(),
+                );
+            }
+        })
+        .await;
+        let run = fx.spawn(pin).await;
+        break_login(&fx, run.id, kind).await;
+        let wait = fx.cfg.liveness.limit_wait.as_secs() as i64;
+        assert_eq!(limit_until(&fx, "a").await, Some(NOW + wait), "{kind}");
+        let states = fx.store.account_states().await.unwrap();
+        assert!(format!("{states:?}").contains(kind), "{states:?}");
+
+        // red CI, PR feedback, the owner: a plain relaunch stays on b
+        fx.relaunch(Default::default()).await;
+        // the block is over and the login still broken: a is tried once more, then b again
+        fx.clock.advance(Duration::from_secs(wait as u64 + 1));
+        fx.relaunch(Default::default()).await;
+        break_login(&fx, run.id, kind).await;
+
+        let launches = fx.launches(run.id).await;
+        let accounts: Vec<_> = launches.iter().map(|l| l.account.as_deref()).collect();
+        let want = ["a", "b", "b", "a", "b"].map(Some);
+        assert_eq!(accounts, want, "{chain:?} {kind}");
+        assert!(
+            launches.iter().all(|l| l.model == launches[0].model),
+            "{launches:?}"
+        );
+        let row = fx.run(run.id).await;
+        assert_eq!(row.state, RunState::Running);
+        assert_eq!(row.account, None);
+    }
+}
+
+/// Every claude account broken: the chain skips claude's other models and takes the other
+/// runtime, as for a limit.
+#[tokio::test]
+async fn broken_only_account_skips_models_of_that_runtime() {
+    let fx = Fx::with(|cfg| {
+        cfg.accounts
+            .insert("a".into(), accounts_fx::claude_account(None, 1));
+    })
+    .await;
+    let run = fx.spawn("T-1").await;
+    let row = error_status(&fx, &run, "authentication_failed").await;
+    failover::on_status(&fx.ctx, &row, "error", Some("authentication_failed"))
+        .await
+        .unwrap();
+    let launches = fx.store.list_launches(run.id).await.unwrap();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[1].runtime.as_deref(), Some("opencode"));
+}
+
+/// The login alert names the account and its command, once per account and 6 h.
+#[tokio::test]
+async fn login_alert_names_the_account_and_throttles_per_account() {
+    let fx = limit_fx(OnLimit::Wait).await;
+    let want = |name: &str| {
+        format!(
+            "Claude account problem (authentication_failed): account {name} needs a login: run \
+             $FLEET_BIN account add {name} --runtime claude"
+        )
+    };
+    let count = |name: &str| {
+        let want = want(name);
+        let notes = fx.notes.0.lock().unwrap();
+        notes.iter().filter(|n| n.ends_with(&want)).count()
+    };
+    let run = fx.spawn(None).await;
+    break_login(&fx, run.id, "authentication_failed").await;
+    assert_eq!((count("a"), count("b")), (1, 0));
+    // a healthy again by the owner's word, but still broken: no second alert inside 6 h
+    fx.store
+        .set_account_limited("a", None, None, NOW)
+        .await
+        .unwrap();
+    fx.relaunch(Default::default()).await;
+    break_login(&fx, run.id, "authentication_failed").await;
+    assert_eq!((count("a"), count("b")), (1, 0));
+    // the second account has its own window
+    break_login(&fx, run.id, "authentication_failed").await;
+    assert_eq!((count("a"), count("b")), (1, 1));
+}
+
+/// opencode reports an unavailable model as `billing_error`: that is no account problem, so the
+/// account stays usable and the chain's next model runs.
+#[tokio::test]
+async fn opencode_billing_error_moves_to_the_next_model_and_blocks_no_account() {
+    let fx = Fx::with(|cfg| {
+        cfg.accounts.insert(
+            "oc".into(),
+            config::AccountCfg {
+                runtime: "opencode".into(),
+                integration: Some("x".into()),
+                credential: Some("y".into()),
+                ..Default::default()
+            },
+        );
+        cfg.defaults.runtime = "opencode".into();
+        cfg.failover_chain.insert(
+            "coder".into(),
+            vec!["opencode:m1".into(), "opencode:m2".into()],
+        );
+    })
+    .await;
+    let run = fx.spawn("T-1").await;
+    let mut ran = Vec::new();
+    for _ in 0..3 {
+        let last = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+        ran.push(last.model.clone().unwrap_or_default());
+        if ran.last().is_some_and(|m| m == "m2") {
+            break;
+        }
+        let row = error_status(&fx, &run, "billing_error").await;
+        failover::on_status(&fx.ctx, &row, "error", Some("billing_error"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(ran.last().map(String::as_str), Some("m2"), "{ran:?}");
+    assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    let states = fx.store.account_states().await.unwrap();
+    assert!(
+        states.iter().all(|s| s.limited_until.is_none()),
+        "{states:?}"
     );
 }

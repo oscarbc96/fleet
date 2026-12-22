@@ -1,10 +1,10 @@
 mod support;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use fleet_orchestrator::clock::SystemClock;
-use fleet_orchestrator::paths::{Paths, RunKind};
+use fleet_orchestrator::paths::{Paths, RunKind, stable_bin};
 use support::TestEnv;
 
 fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -66,10 +66,45 @@ fn paths_defaults() {
     );
 }
 
+/// `fleet_bin` resolved with `FLEET_BIN=<bin>`, plus the fallback for the same home.
+fn resolve_fleet_bin(home: &Path, bin: &Path) -> (PathBuf, PathBuf) {
+    let p = Paths::from_lookup(lookup(&[
+        ("HOME", home.to_str().unwrap()),
+        ("FLEET_BIN", bin.to_str().unwrap()),
+    ]));
+    let exe = std::env::current_exe().unwrap();
+    (p.fleet_bin, stable_bin(Some(&exe), home))
+}
+
+fn touch(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "").unwrap();
+}
+
 #[test]
-fn fleet_bin_override() {
-    let p = Paths::from_lookup(lookup(&[("HOME", "/h"), ("FLEET_BIN", "/x/fleet")]));
-    assert_eq!(p.fleet_bin, PathBuf::from("/x/fleet"));
+fn fleet_bin_env_alias_ignored() {
+    let t = tempfile::tempdir().unwrap();
+    let alias = t.path().join("shims/fleet-next");
+    touch(&alias);
+    let (got, fallback) = resolve_fleet_bin(t.path(), &alias);
+    assert_eq!(got, fallback);
+    assert_eq!(got.file_name().unwrap(), "fleet");
+}
+
+#[test]
+fn fleet_bin_env_missing_ignored() {
+    let t = tempfile::tempdir().unwrap();
+    let (got, fallback) = resolve_fleet_bin(t.path(), &t.path().join("bin/fleet"));
+    assert_eq!(got, fallback);
+}
+
+#[test]
+fn fleet_bin_env_valid_kept() {
+    let t = tempfile::tempdir().unwrap();
+    let bin = t.path().join("bin/fleet");
+    touch(&bin);
+    let (got, _) = resolve_fleet_bin(t.path(), &bin);
+    assert_eq!(got, bin);
 }
 
 #[test]
@@ -97,7 +132,6 @@ fn cli_prints_version() {
 
 #[test]
 fn fleet_bin_prefers_stable_shim_over_versioned_install() {
-    use fleet_orchestrator::paths::stable_bin;
     let home = std::path::Path::new("/h");
     let versioned =
         std::path::Path::new("/h/.local/share/mise/installs/github-oscarbc96-fleet/0.1.0/fleetd");
@@ -109,5 +143,21 @@ fn fleet_bin_prefers_stable_shim_over_versioned_install() {
     assert_eq!(
         stable_bin(Some(other), home),
         PathBuf::from("/opt/bin/fleet")
+    );
+}
+
+#[test]
+fn opencode_config_dir_env_and_default() {
+    let p = Paths::from_lookup(lookup(&[("HOME", "/h")]));
+    assert_eq!(p.opencode_config_dir, PathBuf::from("/h/.config/opencode"));
+    let p = Paths::from_lookup(lookup(&[
+        ("HOME", "/h"),
+        ("FLEET_OPENCODE_CONFIG_DIR", "/x/oc"),
+    ]));
+    assert_eq!(p.opencode_config_dir, PathBuf::from("/x/oc"));
+    let env = TestEnv::new();
+    assert_eq!(
+        env.paths().opencode_config_dir,
+        env.temp.path().join("opencode-config")
     );
 }

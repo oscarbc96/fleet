@@ -2,12 +2,12 @@
 //! project file < flags. Tables merge deeply, arrays and scalars are replaced.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::paths::Paths;
+use crate::paths::{Paths, absolute_path};
 use crate::project::Project;
 use crate::{Error, Result};
 
@@ -866,6 +866,124 @@ impl PrCfg {
     }
 }
 
+/// Tool lists of a persona.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PersonaTools {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+/// `[persona.NAME.claude]` and `[persona.NAME.opencode]`: per-runtime overrides.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PersonaRuntimeCfg {
+    pub model: Option<String>,
+    pub prompt: Option<String>,
+    /// Extra front matter keys.
+    pub front: toml::Table,
+    pub disable: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PersonaCfg {
+    pub description: String,
+    /// Prompt file name; `None` means `<name>.md`.
+    pub prompt: Option<String>,
+    pub tools: PersonaTools,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub claude: PersonaRuntimeCfg,
+    pub opencode: PersonaRuntimeCfg,
+}
+
+/// `[personas]`: settings shared by every persona.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PersonasCfg {
+    /// Rules file appended to every persona body.
+    pub rules: String,
+}
+
+impl Default for PersonasCfg {
+    fn default() -> Self {
+        PersonasCfg {
+            rules: "rules.md".into(),
+        }
+    }
+}
+
+/// `[accounts.NAME]`: one login of a runtime.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccountCfg {
+    pub runtime: String,
+    /// Claude only; `None` is the default Claude home.
+    pub config_dir: Option<String>,
+    /// opencode only.
+    pub integration: Option<String>,
+    /// opencode only.
+    pub credential: Option<String>,
+    /// Lower goes first.
+    pub priority: i64,
+    /// Empty means every project.
+    pub projects: Vec<String>,
+    /// Tokens per local day; `None` is no cap.
+    pub budget_daily: Option<u64>,
+}
+
+impl Default for AccountCfg {
+    fn default() -> Self {
+        AccountCfg {
+            runtime: String::new(),
+            config_dir: None,
+            integration: None,
+            credential: None,
+            priority: 100,
+            projects: Vec::new(),
+            budget_daily: None,
+        }
+    }
+}
+
+impl AccountCfg {
+    /// The non-default Claude home of this account; `None` when it is the default one.
+    pub fn claude_home(&self, paths: &Paths) -> Option<PathBuf> {
+        let dir = self.config_dir.as_deref().filter(|d| !d.is_empty())?;
+        let abs =
+            |v: &Path| absolute_path(&v.to_string_lossy()).unwrap_or_else(|_| v.to_path_buf());
+        let dir = abs(&expand_home(dir, &paths.home));
+        (dir != abs(&paths.claude_home)).then_some(dir)
+    }
+}
+
+/// `~` and `~/...` against `home`; anything else is returned as it is.
+fn expand_home(dir: &str, home: &Path) -> PathBuf {
+    if dir == "~" {
+        return home.to_path_buf();
+    }
+    match dir.strip_prefix("~/") {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => PathBuf::from(dir),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClaudeSwitch {
+    #[default]
+    Handoff,
+    Resume,
+}
+
+/// `[switch]`: how a run moves to another account.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwitchCfg {
+    pub claude: ClaudeSwitch,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -913,6 +1031,14 @@ pub struct Config {
     #[serde(default)]
     pub failover_chain: BTreeMap<String, Vec<String>>,
     pub weight: f64,
+    #[serde(default)]
+    pub persona: BTreeMap<String, PersonaCfg>,
+    #[serde(default)]
+    pub personas: PersonasCfg,
+    #[serde(default)]
+    pub accounts: BTreeMap<String, AccountCfg>,
+    #[serde(default)]
+    pub switch: SwitchCfg,
 }
 
 impl Config {
@@ -932,13 +1058,18 @@ fn merge_into(base: &mut toml::Table, over: toml::Table) {
     }
 }
 
-/// `[janitor]`, `[[hosts]]`, `[orgs]` and `[power]` belong to the machine, not a project.
+/// `[janitor]`, `[[hosts]]`, `[orgs]`, `[power]`, `[accounts]`, `[persona]`, `[personas]` and
+/// `[switch]` belong to the machine, not a project.
 fn drop_global_only(t: &mut toml::Table, file: &str, warnings: &mut Vec<String>) {
     for (key, shown) in [
         ("janitor", "[janitor]"),
         ("hosts", "[[hosts]]"),
         ("orgs", "[orgs]"),
         ("power", "[power]"),
+        ("accounts", "[accounts]"),
+        ("persona", "[persona]"),
+        ("personas", "[personas]"),
+        ("switch", "[switch]"),
     ] {
         if t.remove(key).is_some() {
             warnings.push(format!("{file}: {shown} is global only; ignored"));
@@ -1043,11 +1174,11 @@ pub fn merged_table(
     for (name, layer) in layers {
         merge_into(&mut table, layer);
         let cfg = typed(&table, &name)?;
-        validate(&cfg).map_err(|e| Error::Other(format!("{name}: {e}")))?;
+        validate(&cfg, paths).map_err(|e| Error::Other(format!("{name}: {e}")))?;
     }
 
     let merged = typed(&table, "merged")?;
-    validate(&merged)?;
+    validate(&merged, paths)?;
     Ok((table, warnings))
 }
 
@@ -1087,7 +1218,7 @@ pub fn layers(
     Ok(out)
 }
 
-fn validate(cfg: &Config) -> Result<()> {
+fn validate(cfg: &Config, paths: &Paths) -> Result<()> {
     let bad = |m: String| Err(Error::Other(format!("config: {m}")));
     if let Some(tok) = &cfg.github.token
         && !tok.starts_with("op://")
@@ -1097,6 +1228,7 @@ fn validate(cfg: &Config) -> Result<()> {
     validate_m3(cfg)?;
     validate_m4(cfg)?;
     validate_m5a(cfg)?;
+    validate_m5b(cfg, paths)?;
     if let Some(w) = &cfg.requires.window
         && parse_window(w).is_none()
     {
@@ -1143,6 +1275,91 @@ fn validate(cfg: &Config) -> Result<()> {
     }
     if cfg.weight.is_nan() || cfg.weight <= 0.0 {
         return bad("weight must be greater than 0".into());
+    }
+    Ok(())
+}
+
+pub fn validate_m5b(cfg: &Config, paths: &Paths) -> Result<()> {
+    let bad = |m: String| Err(Error::Other(format!("config: {m}")));
+    let lower_or_digit = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    for (name, p) in &cfg.persona {
+        // ^[a-z][a-z0-9-]*$
+        if !(name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name.chars().all(|c| lower_or_digit(c) || c == '-'))
+        {
+            return bad(format!(
+                "persona.{name}: a name must match ^[a-z][a-z0-9-]*$"
+            ));
+        }
+        if p.description.trim().is_empty() {
+            return bad(format!("persona.{name}: description is required"));
+        }
+    }
+    if !cfg.persona.is_empty() {
+        for (key, name) in [
+            ("defaults.persona", &cfg.defaults.persona),
+            ("review.persona", &cfg.review.persona),
+        ] {
+            if !cfg.persona.contains_key(name) {
+                return bad(format!("{key} {name:?} has no [persona.{name}]"));
+            }
+        }
+    }
+    let mut homes = BTreeMap::new();
+    for (name, a) in &cfg.accounts {
+        // ^[a-z0-9][a-z0-9_-]*$
+        if !(name.starts_with(lower_or_digit)
+            && name
+                .chars()
+                .all(|c| lower_or_digit(c) || matches!(c, '_' | '-')))
+        {
+            return bad(format!(
+                "accounts.{name}: a name must match ^[a-z0-9][a-z0-9_-]*$"
+            ));
+        }
+        let set = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.is_empty());
+        match a.runtime.as_str() {
+            "claude" => {
+                if a.integration.is_some() || a.credential.is_some() {
+                    return bad(format!(
+                        "accounts.{name}: integration and credential are for opencode accounts"
+                    ));
+                }
+                if let Some(dir) = &a.config_dir
+                    && !expand_home(dir, &paths.home).is_absolute()
+                {
+                    return bad(format!(
+                        "accounts.{name}: config_dir {dir:?} must be absolute or start with ~/"
+                    ));
+                }
+                let home = match a.claude_home(paths) {
+                    Some(h) => h,
+                    None => absolute_path(&paths.claude_home.to_string_lossy())?,
+                };
+                if let Some(other) = homes.insert(home, name) {
+                    return bad(format!(
+                        "accounts.{other} and accounts.{name} use the same config_dir"
+                    ));
+                }
+            }
+            "opencode" => {
+                if !set(&a.integration) || !set(&a.credential) {
+                    return bad(format!(
+                        "accounts.{name}: an opencode account needs integration and credential"
+                    ));
+                }
+                if a.config_dir.is_some() {
+                    return bad(format!(
+                        "accounts.{name}: config_dir is for claude accounts"
+                    ));
+                }
+            }
+            _ => {
+                return bad(format!(
+                    "accounts.{name}: runtime must be \"claude\" or \"opencode\""
+                ));
+            }
+        }
     }
     Ok(())
 }

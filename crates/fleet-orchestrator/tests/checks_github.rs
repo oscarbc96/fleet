@@ -88,6 +88,9 @@ async fn fleetd_watches_pr_and_says_on_red() {
 
     // seed a running work run through the real spawn path, then let fleetd take over
     let vars = env.env_vars();
+    // an inherited FLEET_BIN is only kept when it exists
+    std::fs::create_dir_all(t.join("bin")).unwrap();
+    std::fs::write(t.join("bin/fleet"), "").unwrap();
     let paths = Paths::from_lookup(|k| {
         vars.iter()
             .find(|(n, _)| n == k)
@@ -118,6 +121,7 @@ async fn fleetd_watches_pr_and_says_on_red() {
             root: root.clone(),
         };
         let p = SpawnParams {
+            account: None,
             requires: None,
             project_root: root.display().to_string(),
             ticket: "T-1".into(),
@@ -436,6 +440,9 @@ async fn poll_calls_per_pr_pinned() {
     fs::create_dir_all(&rexdir).unwrap();
     let fake_rex = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex");
     let vars = env.env_vars();
+    // an inherited FLEET_BIN is only kept when it exists
+    std::fs::create_dir_all(t.join("bin")).unwrap();
+    std::fs::write(t.join("bin/fleet"), "").unwrap();
     let paths = Paths::from_lookup(|k| {
         vars.iter()
             .find(|(n, _)| n == k)
@@ -466,6 +473,7 @@ async fn poll_calls_per_pr_pinned() {
         root: root.clone(),
     };
     let p = SpawnParams {
+        account: None,
         requires: None,
         project_root: root.display().to_string(),
         ticket: "T-1".into(),

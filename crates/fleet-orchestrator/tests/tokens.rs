@@ -201,3 +201,49 @@ fn invalid_utf8_is_read_lossily() {
         }
     );
 }
+
+#[tokio::test]
+async fn tokens_read_launch_session() {
+    use fleet_orchestrator::accounts::{launch_home, launch_session};
+    use fleet_orchestrator::store::LaunchRow;
+
+    let home = TempDir::new().unwrap();
+    let proj = home.path().join("projects/-p");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join(format!("{SID}.jsonl")), line("m1", 1, 2, 3, 4)).unwrap();
+    let launch = LaunchRow {
+        id: "L-1".into(),
+        run_id: 1,
+        n: 1,
+        window_id: None,
+        block_id: None,
+        started_at: None,
+        ended_at: None,
+        verdict: None,
+        messages: 0,
+        tokens: None,
+        account: None,
+        runtime: None,
+        model: None,
+        nudges: 0,
+        nudged_at: None,
+        nudge_sig: None,
+        oc_base: None,
+        plugin_seen_at: None,
+        round: 0,
+        claude_home: Some(home.path().display().to_string()),
+        session_id: Some(SID.into()),
+    };
+    let default = std::path::Path::new("/nonexistent");
+    let t = tokens::claude(launch_home(default, &launch), launch_session(&launch))
+        .unwrap()
+        .expect("tokens");
+    assert_eq!((t.input, t.output), (1, 2));
+    let plain = LaunchRow {
+        claude_home: None,
+        session_id: None,
+        ..launch
+    };
+    assert_eq!(launch_home(default, &plain), default);
+    assert_eq!(launch_session(&plain), "L-1");
+}

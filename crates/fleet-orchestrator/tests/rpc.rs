@@ -120,7 +120,7 @@ fn nc_style_line() {
         &d.socket,
         r#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"client_version":"nc","protocol":[1,0]}}"#,
     );
-    assert_eq!(v["result"]["protocol"], json!([1, 4]));
+    assert_eq!(v["result"]["protocol"], json!([1, 5]));
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn wire_shapes_are_pinned() {
     let mut keys: Vec<_> = r.keys().cloned().collect();
     keys.sort();
     assert_eq!(keys, ["daemon_version", "pid", "protocol", "socket"]);
-    assert_eq!(r["protocol"], json!([1, 4]));
+    assert_eq!(r["protocol"], json!([1, 5]));
     assert_eq!(
         serde_json::to_value(ShutdownParams { restart: true }).unwrap(),
         json!({"restart": true})
@@ -460,6 +460,7 @@ fn seed_running(env: &TestEnv) -> String {
             .unwrap();
         assert!(s.claim_queued(run.id).await.unwrap());
         s.insert_launch(NewLaunch {
+            claude_home: None,
             id: "L-1".into(),
             run_id: run.id,
             account: None,
@@ -579,4 +580,53 @@ fn outcomes_rpc_answers_with_an_empty_list() {
         )
         .unwrap();
     assert!(v.is_empty());
+}
+
+#[test]
+fn account_rpc_roundtrip() {
+    let env = TestEnv::new();
+    let config = env.temp.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let dir = |n: &str| env.temp.path().join(n).display().to_string();
+    std::fs::write(
+        config.join("config.toml"),
+        format!(
+            "[accounts.a]\nruntime = \"claude\"\nconfig_dir = \"{}\"\n\
+             [accounts.b]\nruntime = \"claude\"\nconfig_dir = \"{}\"\npriority = 2\n",
+            dir("acc-a"),
+            dir("acc-b")
+        ),
+    )
+    .unwrap();
+    let _d = env.start_fleetd();
+    let mut c = Client::connect(&paths(&env)).unwrap();
+    let ls = |c: &mut Client| -> Vec<AccountView> { c.call("account.ls", &json!({})).unwrap() };
+    let rows = ls(&mut c);
+    assert_eq!(
+        rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    let _: Value = c
+        .call(
+            "account.use",
+            &AccountUseParams {
+                name: Some("b".into()),
+                project: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(ls(&mut c)[1].pins, ["*"]);
+    let a = AccountNameParams { name: "a".into() };
+    let _: Value = c.call("account.pause", &a).unwrap();
+    assert!(ls(&mut c)[0].paused);
+    let _: Value = c.call("account.resume", &a).unwrap();
+    assert!(!ls(&mut c)[0].paused);
+    let p = SwitchParams {
+        run: "T-9".into(),
+        account: "a".into(),
+        now: false,
+        project: None,
+    };
+    let e = c.call::<_, Value>("switch", &p).unwrap_err();
+    assert!(e.to_string().contains("no open run T-9"), "{e}");
 }

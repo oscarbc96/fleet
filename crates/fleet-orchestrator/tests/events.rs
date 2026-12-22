@@ -195,6 +195,32 @@ async fn reload_on_version_change() {
     );
 }
 
+#[tokio::test]
+async fn reload_mentions_plugin_update() {
+    let store = mem().await;
+    store.set_cursor("manager:demo", 0).await.unwrap();
+    let h = hub(&store);
+    h.check_reload("0.1.0").await.unwrap();
+    h.check_reload("0.2.0").await.unwrap();
+    let rows: Vec<EventRow> = store.events_after(0, Default::default(), 10).await.unwrap();
+    assert_eq!(
+        rows[0].payload.as_ref().unwrap()["detail"],
+        "fleet 0.1.0 -> 0.2.0; update the Claude plugin: claude plugin update fleet@fleet"
+    );
+}
+
+#[test]
+fn account_events_not_judgment() {
+    for (kind, wire) in [
+        (EventKind::AccountLimited, "ACCOUNT_LIMITED"),
+        (EventKind::Switched, "SWITCHED"),
+    ] {
+        assert_eq!(kind.wire(), wire);
+        assert!(!kind.judgment());
+        assert!(!kind.new_event(None, None, None, "x").judgment);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_backlog_drains_and_cursor_reaches_end() {
     let (env, paths) = setup();

@@ -1,4 +1,7 @@
+mod accounts_fx;
+mod fake_store;
 mod queue_fx;
+use accounts_fx::{AccFx, NOW};
 use queue_fx::*;
 
 use fleet_orchestrator::config::{ExecLevel, MaxWorkers};
@@ -849,4 +852,65 @@ async fn gate_released_when_sample_drops() {
     assert!(sp.started().is_empty());
     run_pass(&store, sample(7.5, 1.0), &sp).await;
     assert_eq!(sp.started(), vec![id]);
+}
+
+async fn account_pass(fx: &AccFx) -> fleet_orchestrator::queue::PassReport {
+    pass_with(
+        &*fx.ctx.store,
+        &FakeSampler(roomy()),
+        &|_| fx.cfg.clone(),
+        &*fx.ctx.clock,
+        &fx.ctx,
+        &fx.cfg.capacity,
+        &RecentSpawns::default(),
+        &NoHosts,
+        &|_| None,
+    )
+    .await
+    .unwrap()
+}
+
+/// `HH:MM` in the system zone, as the reason shows it.
+fn hhmm(at: i64) -> String {
+    jiff::Timestamp::from_second(at)
+        .unwrap()
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%H:%M")
+        .to_string()
+}
+
+#[tokio::test]
+async fn queue_holds_when_all_limited() {
+    let fx = AccFx::two().await;
+    fx.limit("a", NOW + 7200).await;
+    fx.limit("b", NOW + 3600).await;
+    let run = fx.prepare(None).await;
+    let rep = account_pass(&fx).await;
+    let why = format!(
+        "waiting: all claude accounts limited until {}",
+        hhmm(NOW + 3600)
+    );
+    assert_eq!(rep.waiting, vec![(run.id, why.clone())]);
+    assert!(rep.started.is_empty());
+    let run = fx.run(run.id).await;
+    assert_eq!(run.state, RunState::Queued);
+    assert_eq!(run.waiting_reason.as_deref(), Some(why.as_str()));
+    assert!(fx.windows().is_empty());
+}
+
+#[tokio::test]
+async fn held_run_starts_after_reset() {
+    let fx = AccFx::two().await;
+    fx.limit("a", NOW + 3600).await;
+    fx.limit("b", NOW + 7200).await;
+    let run = fx.prepare(None).await;
+    account_pass(&fx).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Queued);
+    fx.clock.advance(std::time::Duration::from_secs(3601));
+    let rep = account_pass(&fx).await;
+    assert_eq!(rep.started, vec![run.id]);
+    let run = fx.run(run.id).await;
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(run.waiting_reason, None);
+    assert_eq!(fx.launches(run.id).await[0].account.as_deref(), Some("a"));
 }

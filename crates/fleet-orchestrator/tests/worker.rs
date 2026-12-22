@@ -142,6 +142,7 @@ async fn stale_launch_set_is_refused() {
     store
         .s
         .insert_launch(fleet_orchestrator::store::NewLaunch {
+            claude_home: None,
             id: "l2".into(),
             run_id: run.id,
             account: None,

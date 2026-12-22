@@ -1,10 +1,13 @@
 //! Failover: classify a worker's error, move the run to the next model or runtime of its
 //! persona's chain, or wait out a rate limit.
 
+use std::collections::BTreeMap;
+
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::Result;
+use crate::accounts;
 use crate::config::{Config, FailoverStep, OnLimit};
 use crate::events::{EventKind, raise_needs_owner};
 use crate::ops;
@@ -12,6 +15,7 @@ use crate::protocol::{HookStatusParams, RunRef, SpawnOverrides};
 use crate::spawn::SpawnCtx;
 use crate::state::{Cause, RunState};
 use crate::store::{LaunchRow, RunRow};
+use crate::switch;
 
 /// What an error kind asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +54,7 @@ fn entry(e: &str) -> Option<(&str, &str)> {
 }
 
 /// The next `(runtime, model)` of the persona's chain after the current one, by the configured
-/// steps in order (`account` is skipped: no accounts yet). `None` is the end of the chain.
+/// steps in order (`account` is skipped, see [`next_hop`]). `None` is the end of the chain.
 pub fn next(
     cfg: &Config,
     persona: &str,
@@ -88,7 +92,28 @@ pub fn next_excluding(
     model: Option<&str>,
     used: &[(String, Option<String>)],
 ) -> Option<(String, Option<String>)> {
-    let chain = cfg.failover_chain.get(persona)?;
+    next_hop(cfg, persona, runtime, model, used, &[]).map(|h| (h.runtime, h.model))
+}
+
+/// Where a failover goes. An `account` hop keeps the runtime and model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hop {
+    pub runtime: String,
+    pub model: Option<String>,
+    pub account: Option<String>,
+}
+
+/// The next hop by the configured steps in order. `accounts` are the eligible accounts of the
+/// runtime other than the current one, best first.
+pub fn next_hop(
+    cfg: &Config,
+    persona: &str,
+    runtime: &str,
+    model: Option<&str>,
+    used: &[(String, Option<String>)],
+    accounts: &[String],
+) -> Option<Hop> {
+    let chain: &[String] = cfg.failover_chain.get(persona).map_or(&[], Vec::as_slice);
     // The first entry equal to the run's; a run outside the chain starts before entry 0.
     let after = model
         .and_then(|m| {
@@ -111,12 +136,25 @@ pub fn next_excluding(
     };
     for step in &cfg.failover {
         let hit = match step {
-            FailoverStep::Account => None,
+            FailoverStep::Account => {
+                if let Some(first) = accounts.first() {
+                    return Some(Hop {
+                        runtime: runtime.to_owned(),
+                        model: model.map(str::to_owned),
+                        account: Some(first.clone()),
+                    });
+                }
+                None
+            }
             FailoverStep::Model => rest().find(|(rt, _)| *rt == runtime),
             FailoverStep::Runtime => rest().find(|(rt, _)| *rt != runtime),
         };
         if let Some((rt, m)) = hit {
-            return Some((rt.to_owned(), Some(m.to_owned())));
+            return Some(Hop {
+                runtime: rt.to_owned(),
+                model: Some(m.to_owned()),
+                account: None,
+            });
         }
     }
     None
@@ -217,26 +255,194 @@ pub async fn on_status(
             claude_login(ctx, &run, kind).await?;
         }
     }
+    if class == Class::Limit {
+        limit_account(ctx, &cfg, &run, "rate_limit", reset_of(ctx, &run)).await?;
+    }
+    if blocks_account(&current(&cfg, &run).0, class, kind) {
+        // a broken login or billing stays broken: selection skips the account, as for a limit
+        limit_account(ctx, &cfg, &run, kind, None).await?;
+    }
     match (class, cfg.on_limit) {
         (Class::Failover, _) | (Class::Limit, OnLimit::Failover) => {
-            fail_over(ctx, &cfg, &run, kind).await
+            fail_over(ctx, &cfg, &run, class, kind).await
         }
-        _ => {
-            let now = ctx.clock.now();
-            let until = run
-                .prog_msg
-                .as_deref()
-                .and_then(|m| reset_time(m, now, TimeZone::system()))
-                .unwrap_or(now.as_second() + cfg.liveness.limit_wait.as_secs() as i64);
-            ctx.store.set_limited_until(run.id, Some(until)).await
+        _ => wait_out(ctx, &cfg, &run).await,
+    }
+}
+
+/// An error of the account itself, not of the model or the server. Claude only: opencode also
+/// reports an unavailable model as `billing_error`.
+fn blocks_account(runtime: &str, class: Class, kind: &str) -> bool {
+    runtime == "claude"
+        && class == Class::Failover
+        && matches!(kind, "authentication_failed" | "billing_error")
+}
+
+/// When the limit of the run's error message resets, if it says.
+fn reset_of(ctx: &SpawnCtx, run: &RunRow) -> Option<i64> {
+    let msg = run.prog_msg.as_deref()?;
+    reset_time(msg, ctx.clock.now(), TimeZone::system())
+}
+
+fn fallback_reset(ctx: &SpawnCtx, cfg: &Config) -> i64 {
+    ctx.clock.now().as_second() + cfg.liveness.limit_wait.as_secs() as i64
+}
+
+/// The run waits out its rate limit.
+async fn wait_out(ctx: &SpawnCtx, cfg: &Config, run: &RunRow) -> Result<()> {
+    let until = reset_of(ctx, run).unwrap_or_else(|| fallback_reset(ctx, cfg));
+    ctx.store.set_limited_until(run.id, Some(until)).await
+}
+
+/// Mark the account of the run's launch limited until `parsed`, else for `limit_wait`. The event
+/// comes once per account and window, and so does the notification that
+/// every account of the runtime is limited.
+async fn limit_account(
+    ctx: &SpawnCtx,
+    cfg: &Config,
+    run: &RunRow,
+    reason: &str,
+    parsed: Option<i64>,
+) -> Result<()> {
+    let launch = ctx.store.latest_launch(run.id).await?;
+    let Some(name) = launch.and_then(|l| l.account) else {
+        return Ok(());
+    };
+    let now = ctx.clock.now().as_second();
+    let limited: BTreeMap<String, i64> = ctx
+        .store
+        .account_states()
+        .await?
+        .into_iter()
+        .filter_map(|s| Some((s.name, s.limited_until.filter(|u| *u > now)?)))
+        .collect();
+    let known = limited.get(&name).copied();
+    // a guessed reset never moves one already known
+    let until = parsed.or(known).unwrap_or_else(|| fallback_reset(ctx, cfg));
+    accounts::mark_limited(&*ctx.store, &name, until, reason, now).await?;
+    if known.is_none() {
+        let text = format!(
+            "account {name} limited until {}",
+            accounts::clock_time(until)
+        );
+        ctx.hub
+            .emit(EventKind::AccountLimited.new_event(
+                Some(&run.project),
+                Some(run.id),
+                Some(&run.ticket),
+                &text,
+            ))
+            .await?;
+    }
+    let (runtime, _, _) = current(cfg, run);
+    let resets: Option<Vec<i64>> = cfg
+        .accounts
+        .iter()
+        .filter(|(_, a)| a.runtime == runtime)
+        .map(|(n, _)| {
+            if *n == name {
+                Some(until)
+            } else {
+                limited.get(n).copied()
+            }
+        })
+        .collect();
+    let Some(first) = resets.and_then(|r| r.into_iter().min()) else {
+        return Ok(());
+    };
+    // run 0: once per window on this machine, however many runs hit it
+    if ctx
+        .store
+        .notify_once(0, &format!("accounts-limited:{runtime}:{first}"))
+        .await?
+    {
+        let text = format!(
+            "all {runtime} accounts limited until {}",
+            accounts::clock_time(first)
+        );
+        if let Err(e) = ctx.notifier.notify("fleet", &text) {
+            tracing::warn!(error = %e, "accounts limited notification failed");
         }
     }
+    Ok(())
+}
+
+/// The accounts an `account` hop may take: eligible, not the current one and, after an error
+/// that blocks no account, not one this runtime and model already ran on.
+async fn hop_accounts(
+    ctx: &SpawnCtx,
+    cfg: &Config,
+    run: &RunRow,
+    blocked: bool,
+    launches: &[LaunchRow],
+) -> Result<Vec<String>> {
+    let Some(current_name) = switch::source(launches).and_then(|l| l.account.as_deref()) else {
+        return Ok(Vec::new());
+    };
+    let (rt, model, _) = current(cfg, run);
+    let now = ctx.clock.now().as_second();
+    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, now).await?;
+    let mut out = accounts::eligible(cfg, &view, &rt, &run.project, now);
+    out.retain(|n| n != current_name);
+    if !blocked {
+        // else two failing accounts would hand the run back and forth for ever
+        let used = used_entries(cfg, launches);
+        out.retain(|n| {
+            !launches
+                .iter()
+                .zip(&used)
+                .any(|(l, (r, m))| l.account.as_ref() == Some(n) && *r == rt && *m == model)
+        });
+    }
+    Ok(out)
+}
+
+/// The chain entries that cannot launch now: their runtime has accounts and none is eligible.
+async fn limited_entries(
+    ctx: &SpawnCtx,
+    cfg: &Config,
+    run: &RunRow,
+    persona: &str,
+) -> Result<Vec<(String, Option<String>)>> {
+    let now = ctx.clock.now().as_second();
+    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, now).await?;
+    Ok(cfg
+        .failover_chain
+        .get(persona)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| entry(e))
+        .filter(|(rt, _)| {
+            cfg.accounts.values().any(|a| a.runtime == *rt)
+                && accounts::eligible(cfg, &view, rt, &run.project, now).is_empty()
+        })
+        .map(|(rt, m)| (rt.to_owned(), Some(m.to_owned())))
+        .collect())
+}
+
+/// An owner's pin yields to limit failover: a run leaving a limited pinned account is no longer
+/// pinned (`fleet switch` pins it again). Without this the launch would still ask for it.
+async fn yield_pin(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+    let Some(pin) = run.account.as_deref() else {
+        return Ok(());
+    };
+    let now = ctx.clock.now().as_second();
+    let limited = ctx
+        .store
+        .account_states()
+        .await?
+        .iter()
+        .any(|s| s.name == pin && s.limited_until.is_some_and(|u| u > now));
+    if limited {
+        ctx.store.set_run_account(run.id, None).await?;
+    }
+    Ok(())
 }
 
 /// Waiting reason of a run paused on a refusal.
 pub const REFUSAL_PAUSE: &str = "paused: refusal";
 
-/// Hours between two Claude login notifications, machine-wide.
+/// Seconds between two Claude login notifications of one account.
 const CLAUDE_LOGIN_EVERY_S: i64 = 6 * 3600;
 
 /// The model refused: the run is paused (no failover, no limit wait). The event, the
@@ -286,22 +492,36 @@ async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
     Ok(())
 }
 
-/// A Claude authentication error: tell the owner to log in, at most once per 6 h on this
-/// machine, besides the failover.
+/// A Claude authentication error: tell the owner to log in, at most once per 6 h and account
+/// on this machine, besides the failover.
 async fn claude_login(ctx: &SpawnCtx, run: &RunRow, why: &str) -> Result<()> {
     let now = ctx.clock.now().as_second();
+    let account = ctx
+        .store
+        .latest_launch(run.id)
+        .await?
+        .and_then(|l| l.account);
+    let key = match &account {
+        Some(name) => format!("claude_login.last:{name}"),
+        None => "claude_login.last".to_owned(),
+    };
     let last = ctx
         .store
-        .meta_get("claude_login.last")
+        .meta_get(&key)
         .await?
         .and_then(|v| v.parse::<i64>().ok());
     if last.is_some_and(|l| now - l < CLAUDE_LOGIN_EVERY_S) {
         return Ok(());
     }
-    ctx.store
-        .meta_set("claude_login.last", &now.to_string())
-        .await?;
-    let text = format!("Claude account problem ({why}): run /login in a Claude tab");
+    ctx.store.meta_set(&key, &now.to_string()).await?;
+    // `/login` in a plain tab signs in the default home only; `account add` opens the account's
+    let fix = match &account {
+        Some(name) => format!(
+            "account {name} needs a login: run $FLEET_BIN account add {name} --runtime claude"
+        ),
+        None => "run /login in a Claude tab".to_owned(),
+    };
+    let text = format!("Claude account problem ({why}): {fix}");
     if let Err(e) = ctx.notifier.notify("fleet", &text) {
         tracing::warn!(error = %e, "claude login notification failed");
     }
@@ -321,23 +541,54 @@ async fn claude_login(ctx: &SpawnCtx, run: &RunRow, why: &str) -> Result<()> {
     Ok(())
 }
 
-async fn fail_over(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, kind: &str) -> Result<()> {
+async fn fail_over(
+    ctx: &SpawnCtx,
+    cfg: &Config,
+    run: &RunRow,
+    class: Class,
+    kind: &str,
+) -> Result<()> {
     let (rt, model, persona) = current(cfg, run);
-    let from = label(&rt, model.as_deref());
-    let used = used_entries(cfg, &ctx.store.list_launches(run.id).await?);
-    match next_excluding(cfg, &persona, &rt, model.as_deref(), &used) {
-        Some((to_rt, to_model)) => {
-            let to = label(&to_rt, to_model.as_deref());
+    let mut from = label(&rt, model.as_deref());
+    let launches = ctx.store.list_launches(run.id).await?;
+    let used = used_entries(cfg, &launches);
+    // a limit or a broken login: the account is out, not the model
+    let blocked = class == Class::Limit || blocks_account(&rt, class, kind);
+    let accounts = hop_accounts(ctx, cfg, run, blocked, &launches).await?;
+    let ran = switch::source(&launches);
+    let mut skip = used;
+    if blocked && ran.is_some_and(|l| l.account.is_some()) {
+        skip.extend(limited_entries(ctx, cfg, run, &persona).await?);
+    }
+    match next_hop(cfg, &persona, &rt, model.as_deref(), &skip, &accounts) {
+        Some(hop) => {
+            let mut to = label(&hop.runtime, hop.model.as_deref());
             let r = RunRef {
                 project: run.project.clone(),
                 ticket: run.ticket.clone(),
                 kind: run.kind,
             };
-            let o = SpawnOverrides {
-                runtime: Some(to_rt),
-                model: to_model,
-                ..Default::default()
+            let o = match &hop.account {
+                // same runtime and model: only the account changes
+                Some(account) => {
+                    if let Some(old) = ran.and_then(|l| l.account.as_deref()) {
+                        from = format!("{from}@{old}");
+                    }
+                    to = format!("{to}@{account}");
+                    SpawnOverrides {
+                        unpinned: true,
+                        ..switch::overrides(ctx, cfg, run, ran, account)?
+                    }
+                }
+                None => SpawnOverrides {
+                    runtime: Some(hop.runtime),
+                    model: hop.model,
+                    ..Default::default()
+                },
             };
+            if blocked {
+                yield_pin(ctx, run).await?;
+            }
             // the trust watcher runs detached
             ops::relaunch_or_fail(ctx, &r, &o).await?;
             ctx.hub
@@ -348,6 +599,10 @@ async fn fail_over(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, kind: &str) -> Re
                     &format!("{from} -> {to} ({kind})"),
                 ))
                 .await?;
+        }
+        // a limit on an account passes: wait for it instead of failing the run
+        None if class == Class::Limit && ran.is_some_and(|l| l.account.is_some()) => {
+            wait_out(ctx, cfg, run).await?;
         }
         None => {
             ctx.store

@@ -129,6 +129,9 @@ impl Fx {
         let bash_s = bash.display().to_string();
         let cfg_s = config_dir.display().to_string();
         let home_s = t.join("home").display().to_string();
+        // an inherited FLEET_BIN is only kept when it exists
+        std::fs::create_dir_all(t.join("bin")).unwrap();
+        std::fs::write(t.join("bin/fleet"), "").unwrap();
         let paths = Paths::from_lookup(|k| match k {
             "FLEET_OPENCODE_BIN" => Some(
                 concat!(

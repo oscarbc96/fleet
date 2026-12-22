@@ -735,10 +735,15 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
         idx += 1;
     }
     lines.push(Line::from(""));
-    for hint in [
-        "up/down select  enter jump  p peek  s say  r relaunch  x close  q quit",
-        "/ filter  : palette  tab outcomes  d done  c changes  o open  S seen",
-    ] {
+    let hints: &[&str] = if model.selected(sel).is_some_and(|r| r.review.is_some()) {
+        &["o open  d done  S seen  c changes"]
+    } else {
+        &[
+            "up/down select  enter jump  p peek  s say  r relaunch  x close  q quit",
+            "/ filter  : palette  tab outcomes  d done  c changes  o open  S seen",
+        ]
+    };
+    for &hint in hints {
         lines.push(Line::from(Span::styled(
             hint,
             Style::default().fg(Color::DarkGray),

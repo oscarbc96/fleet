@@ -366,6 +366,7 @@ async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Optio
         note,
         tokens: l.tokens,
         source: None,
+        account: l.account.clone(),
     };
     if let Err(e) = ctx.store.insert_outcome(outcome).await {
         tracing::warn!(error = %e, run = run.id, "could not record the review outcome");

@@ -47,6 +47,7 @@ async fn running(
         .unwrap();
     assert!(s.claim_queued(run.id).await.unwrap());
     s.insert_launch(NewLaunch {
+        claude_home: None,
         id: format!("L-{project}-{ticket}"),
         run_id: run.id,
         account: None,
@@ -340,6 +341,34 @@ async fn cheap_signal_ignores_the_worktree() {
     assert_eq!(health::last_output(&run, &launch, &home, n), scan);
 }
 
+#[tokio::test]
+async fn health_reads_launch_home() {
+    let t = tempfile::tempdir().unwrap();
+    let s = store(t.path()).await;
+    running(&s, t.path(), "demo", "T-1", None).await;
+    let run = s.list_runs(Default::default()).await.unwrap().remove(0);
+    let mut launch = s.latest_launch(run.id).await.unwrap().unwrap();
+    let account = t.path().join("claude-b");
+    let projects = account.join("projects/-p");
+    std::fs::create_dir_all(&projects).unwrap();
+    let f = projects.join("sess-1.jsonl");
+    std::fs::write(&f, "x").unwrap();
+    let stamp = now() + 3600;
+    std::fs::File::options()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(stamp as u64))
+        .unwrap();
+    launch.claude_home = Some(account.display().to_string());
+    launch.session_id = Some("sess-1".into());
+    let default_home = t.path().join("claude");
+    assert_eq!(
+        health::last_output_cheap(&run, &launch, &default_home).as_second(),
+        stamp
+    );
+}
+
 #[test]
 fn stats_model_column_grows_for_long_model_names() {
     let g = |m: &str| StatsGroup {
@@ -358,6 +387,7 @@ fn stats_model_column_grows_for_long_model_names() {
         mean_launches: 1.0,
         mean_messages: 1.0,
         tokens: 5,
+        account: None,
     };
     let text = render(&[g("fake/a-model-name-longer-than-18"), g("fake/model-a")]);
     let ends: Vec<usize> = text

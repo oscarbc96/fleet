@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use fleet_orchestrator::capacity::Capacity;
 use fleet_orchestrator::dash::{
-    Alerts, Handled, Model, OscRecord, ReviewCall, ReviewInput, Row, SelKey, focus_selected,
-    handle_line, handle_review_key, osc7501, record_for_row, render,
+    Alerts, Handled, Model, OscRecord, ReviewCall, ReviewInput, ReviewRow, Row, SelKey,
+    focus_selected, handle_line, handle_review_key, osc7501, record_for_row, render,
 };
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::protocol::ReviewItemView;
@@ -1466,4 +1466,99 @@ fn outcomes_params_limit_defaults() {
     let p: fleet_orchestrator::protocol::OutcomesParams =
         serde_json::from_value(json!({"project": "demo"})).unwrap();
     assert_eq!(p.limit, 50);
+}
+
+fn review_row(url: &str) -> Row {
+    let mut r = Row::new("demo", "T-9");
+    r.state = "pending".into();
+    r.review = Some(ReviewRow {
+        id: 4,
+        url: url.into(),
+        kind: "decision".into(),
+        state: "pending".into(),
+    });
+    r
+}
+
+/// Enter on `row`: the handler result, the footer flash and the opened URLs.
+fn press_enter(row: Row) -> (Keyed, Option<String>, Vec<String>) {
+    let m = Model {
+        needs_you: vec![row],
+        ..Model::default()
+    };
+    let opened = RefCell::new(Vec::new());
+    let mut ui = Ui::default();
+    let k = handle_key(
+        &m,
+        0,
+        KeyCode::Enter,
+        &mut ui,
+        &mut ReviewInput::default(),
+        &|u| {
+            opened.borrow_mut().push(u.to_string());
+            true
+        },
+    );
+    (k, ui.flash, opened.into_inner())
+}
+
+#[test]
+fn enter_opens_review_item_url() {
+    let (k, flash, opened) = press_enter(review_row("https://example.com/pr/1"));
+    assert_eq!(k, Keyed::Yes);
+    assert_eq!(flash, None);
+    assert_eq!(opened, ["https://example.com/pr/1"]);
+}
+
+#[test]
+fn enter_with_nothing_to_focus_flashes_a_hint() {
+    let (k, flash, opened) = press_enter(review_row(""));
+    assert_eq!(k, Keyed::Yes);
+    assert_eq!(
+        flash.as_deref(),
+        Some("review item: o open, d done, S seen, c changes")
+    );
+    assert!(opened.is_empty());
+
+    let (k, flash, _) = press_enter(row("T-1", "running", 1, ""));
+    assert_eq!(k, Keyed::Yes);
+    assert_eq!(flash.as_deref(), Some("no tab for this run"));
+
+    // a run with a tab still falls through to the focus action
+    let mut r = row("T-1", "running", 1, "");
+    r.window_id = Some("w1".into());
+    let (k, flash, _) = press_enter(r);
+    assert_eq!(k, Keyed::No);
+    assert_eq!(flash, None);
+}
+
+#[test]
+fn footer_follows_the_selected_row() {
+    let mut m = sample();
+    m.needs_you = vec![review_row("")];
+    let s = draw(&m, 0);
+    assert!(s.contains("o open  d done  S seen  c changes"), "{s}");
+    assert!(!s.contains("enter jump"), "{s}");
+    let s = draw(&m, 1);
+    assert!(s.contains("enter jump"), "{s}");
+    assert!(!s.contains("o open  d done  S seen  c changes"), "{s}");
+}
+
+#[test]
+fn palette_focus_flashes_the_same_hint_as_enter() {
+    let mut run = row("T-1", "running", 1, "");
+    run.run_id = 1;
+    let m = Model {
+        running: vec![run],
+        ..Model::default()
+    };
+    let mut ui = Ui::default();
+    let mut review = ReviewInput::default();
+    let mut press = |code| handle_key(&m, 0, code, &mut ui, &mut review, &|_| true);
+    press(KeyCode::Char(':'));
+    for c in "focus".chars() {
+        press(KeyCode::Char(c));
+    }
+    assert_eq!(press(KeyCode::Enter), Keyed::Yes);
+    assert_eq!(ui.flash.as_deref(), Some("no tab for this run"));
 }

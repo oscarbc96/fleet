@@ -1,0 +1,6 @@
+{
+  "name": "fleet",
+  "version": "0.5.1",
+  "description": "Skills and commands to run fleet: a manager session, workers in their own tabs and tickets.",
+  "license": "MIT"
+}

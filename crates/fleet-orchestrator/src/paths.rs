@@ -38,6 +38,8 @@ pub struct Paths {
     /// Rex's config directory (`FLEET_REX_CONFIG_DIR`, default `~/.config/rex`).
     pub rex_config_dir: PathBuf,
     pub rex_bin: PathBuf,
+    /// opencode's config directory (`FLEET_OPENCODE_CONFIG_DIR`, default `~/.config/opencode`).
+    pub opencode_config_dir: PathBuf,
     /// `FLEET_STATE_DIR`, `FLEET_CONFIG_DIR`, `FLEET_LOG_DIR` and `FLEET_BUILDLOCK_DIR` as set
     /// (non-empty) when these paths were resolved, made absolute; a worker gets the same values
     /// (see [`Paths::worker_env`]) so it reaches this daemon.
@@ -82,9 +84,10 @@ impl Paths {
         let config_dir = abs("FLEET_CONFIG_DIR", home.join(".config/fleet"))?;
         let buildlock_dir = abs("FLEET_BUILDLOCK_DIR", home.join(".cache"))?;
         let log_dir = abs("FLEET_LOG_DIR", home.join("Library/Logs"))?;
-        let fleet_bin = path(
-            "FLEET_BIN",
-            stable_bin(std::env::current_exe().ok().as_deref(), &home),
+        let fleet_bin = effective_fleet_bin(
+            get("FLEET_BIN").map(PathBuf::from).as_deref(),
+            std::env::current_exe().ok().as_deref(),
+            &home,
         );
         let mut overrides = Vec::new();
         for (k, dir) in [
@@ -116,6 +119,7 @@ impl Paths {
             fleet_bin,
             rex_config_dir: path("FLEET_REX_CONFIG_DIR", home.join(".config/rex")),
             rex_bin: path("FLEET_REX_BIN", PathBuf::from("rex")),
+            opencode_config_dir: path("FLEET_OPENCODE_CONFIG_DIR", home.join(".config/opencode")),
             state_dir,
         })
     }
@@ -152,6 +156,22 @@ pub fn absolute_path(v: &str) -> crate::Result<PathBuf> {
         path: PathBuf::from(v),
         source: e,
     })
+}
+
+/// The inherited `FLEET_BIN`, unless it is stale (a retired alias name, or gone): a shell started
+/// under an older release must not bake a dead path into new runs.
+fn effective_fleet_bin(env: Option<&Path>, exe: Option<&Path>, home: &Path) -> PathBuf {
+    if let Some(bin) = env {
+        let alias = bin
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| crate::ALIAS_NAMES.contains(&n));
+        if !alias && bin.exists() {
+            return bin.to_path_buf();
+        }
+        tracing::warn!(path = %bin.display(), "ignoring stale FLEET_BIN");
+    }
+    stable_bin(exe, home)
 }
 
 /// The binary workers call back through `$FLEET_BIN`. Next to the running executable, except
