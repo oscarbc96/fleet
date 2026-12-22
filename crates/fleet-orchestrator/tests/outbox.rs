@@ -159,6 +159,7 @@ impl Fx {
             trust_poll: Duration::from_millis(1),
             tracker_opener: Default::default(),
             run_locks: Default::default(),
+            cswap: Default::default(),
         };
         let tracker = Arc::new(FakeTracker::with(vec![ticket("T-1")]));
         let opener = FixedOpener(tracker.clone());

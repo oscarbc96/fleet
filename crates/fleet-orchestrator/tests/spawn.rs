@@ -85,6 +85,7 @@ impl Fx {
             trust_poll: std::time::Duration::from_millis(1),
             tracker_opener: Default::default(),
             run_locks: Default::default(),
+            cswap: Default::default(),
         };
         Fx {
             dir,
@@ -830,6 +831,7 @@ fn echo_ctx_probe(fx: &Fx) -> (SpawnCtx, Arc<std::sync::Mutex<Vec<RunState>>>) {
         trust_poll: fx.ctx.trust_poll,
         tracker_opener: Default::default(),
         run_locks: Default::default(),
+        cswap: Default::default(),
     };
     (ctx, states)
 }

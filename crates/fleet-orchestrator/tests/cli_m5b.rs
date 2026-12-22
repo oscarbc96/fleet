@@ -185,6 +185,27 @@ fn account_add_opens_login_tab() {
 }
 
 #[test]
+fn account_add_cswap_writes_the_selector_and_skips_login() {
+    let rig = Rig::new("");
+    let args = ["account", "add", "b", "--runtime", "claude", "--cswap", "2"];
+    let out = rig.ok(&rig.repo, &args);
+    assert!(rig.windows().is_empty(), "{:?}", rig.windows());
+    let file = rig.env.temp.path().join("config/config.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("cswap = \"2\""), "{text}");
+    assert!(!text.contains("config_dir"), "{text}");
+    assert_eq!(load(&rig.env).accounts["b"].cswap.as_deref(), Some("2"));
+    assert!(!rig.env.temp.path().join("home/.claude-accounts").exists());
+    // a cswap account does not keep the default login in rotation
+    assert!(out.contains(NOTE), "{out}");
+
+    // again: still no login
+    rig.ok(&rig.repo, &args);
+    assert!(rig.windows().is_empty(), "{:?}", rig.windows());
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
+}
+
+#[test]
 fn account_add_default_home_no_env() {
     let rig = Rig::new("");
     let home = rig.env.temp.path().join("claude");

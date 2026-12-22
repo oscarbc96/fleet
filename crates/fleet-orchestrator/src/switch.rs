@@ -107,7 +107,7 @@ async fn check(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, name: &str) -> Result
         ));
     }
     let now = ctx.clock.now().as_second();
-    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, now).await?;
+    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, Some(ctx.cswap_source()), now).await?;
     if let Some(state) = view.states.get(name) {
         if let Some(until) = state.limited_until.filter(|u| *u > now) {
             return refuse(format!(

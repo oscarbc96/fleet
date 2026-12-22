@@ -1094,6 +1094,34 @@ async fn login_alert_names_the_account_and_throttles_per_account() {
     assert_eq!((count("a"), count("b")), (1, 1));
 }
 
+/// cswap owns the login of its accounts: the alert names its command.
+#[tokio::test]
+async fn login_alert_for_a_cswap_account_names_cswap_login() {
+    let fx = AccFx::with(|_, cfg| {
+        let mut a = accounts_fx::claude_account(None, 1);
+        a.cswap = Some("2".into());
+        cfg.accounts.insert("b".into(), a);
+    })
+    .await;
+    fx.cswap_ok(&[fleet_orchestrator::cswap::CswapAccount {
+        number: 2,
+        email: "user2@example.com".into(),
+        alias: None,
+        pct: 10.0,
+        resets_at: None,
+        will_last: true,
+        disabled: false,
+        unknown_usage: None,
+        api_key: false,
+        active: false,
+    }]);
+    let run = fx.spawn(None).await;
+    break_login(&fx, run.id, "authentication_failed").await;
+    let want = "account b needs a login: run cswap login 2";
+    let notes = fx.notes.0.lock().unwrap();
+    assert!(notes.iter().any(|n| n.ends_with(want)), "{notes:?}");
+}
+
 /// opencode reports an unavailable model as `billing_error`: that is no account problem, so the
 /// account stays usable and the chain's next model runs.
 #[tokio::test]

@@ -282,6 +282,53 @@ fn default_home_has_no_env() {
     assert_eq!(b.claude_home, Some(home));
 }
 
+fn cswap_acct(priority: i64, selector: &str) -> AccountCfg {
+    AccountCfg {
+        cswap: Some(selector.into()),
+        ..acct(priority)
+    }
+}
+
+fn bound_of(p: Pick) -> accounts::Bound {
+    match p {
+        Pick::Use(b) => b,
+        other => panic!("expected a pick, got {other:?}"),
+    }
+}
+
+#[test]
+fn bind_cswap_account() {
+    let c = cfg(&[("b", cswap_acct(1, "2"))]);
+    let b = bound_of(go(&c, &AccountsView::default(), None));
+    assert_eq!(b.name, "b");
+    assert_eq!(b.claude_home, None);
+    assert!(b.env.is_empty());
+    assert_eq!(b.argv_prefix, ["cswap", "run", "2", "--"]);
+}
+
+#[test]
+fn mixed_rotation_binds_each_kind() {
+    let own = AccountCfg {
+        config_dir: Some("/x/acc-a".into()),
+        ..acct(1)
+    };
+    let mut c = cfg(&[("a", own), ("b", cswap_acct(2, "me@example.com"))]);
+    c.cswap.bin = "/opt/cswap".into();
+    let v = AccountsView::default();
+
+    let a = bound_of(go(&c, &v, Some("a")));
+    assert_eq!(
+        a.env,
+        vec![("CLAUDE_CONFIG_DIR".to_string(), "/x/acc-a".to_string())]
+    );
+    assert!(a.argv_prefix.is_empty());
+
+    let b = bound_of(go(&c, &v, Some("b")));
+    assert!(b.env.is_empty());
+    assert_eq!(b.claude_home, None);
+    assert_eq!(b.argv_prefix, ["/opt/cswap", "run", "me@example.com", "--"]);
+}
+
 async fn run(s: &TursoStore, dir: &Path, ticket: &str) -> i64 {
     s.insert_run(NewRun {
         requires: Vec::new(),
@@ -373,7 +420,7 @@ async fn windows_5h_7d_today() {
             .unwrap();
     }
     let c = cfg(&[("a", acct(1))]);
-    let v = accounts::view(&*s, &c, &paths(t.path()), now)
+    let v = accounts::view(&*s, &c, &paths(t.path()), None, now)
         .await
         .unwrap();
     assert_eq!(
@@ -419,7 +466,7 @@ async fn view_reads_live_launches_states_and_pins() {
         .unwrap();
 
     let c = cfg(&[("a", acct(1)), ("b", acct(2))]);
-    let v = accounts::view(&*s, &c, &paths(t.path()), now)
+    let v = accounts::view(&*s, &c, &paths(t.path()), None, now)
         .await
         .unwrap();
     assert_eq!(v.usage["b"].tokens_5h, 7);
@@ -462,6 +509,7 @@ async fn rpc_bodies_pin_pause_and_resume() {
         trust_poll: Duration::from_millis(1),
         tracker_opener: Default::default(),
         run_locks: Default::default(),
+        cswap: Default::default(),
     };
     let named = |n: &str| AccountNameParams { name: n.into() };
     let pin = |n: Option<&str>, p: Option<&str>| AccountUseParams {
@@ -577,7 +625,7 @@ async fn open_opencode_launch_counts_once() {
         ..AccountCfg::default()
     };
     let c = cfg(&[("old", oc.clone()), ("new", oc)]);
-    let v = accounts::view(&*s, &c, &paths(t.path()), now)
+    let v = accounts::view(&*s, &c, &paths(t.path()), None, now)
         .await
         .unwrap();
     let once = Usage {

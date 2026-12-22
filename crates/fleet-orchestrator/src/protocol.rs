@@ -261,6 +261,9 @@ pub struct AccountView {
     pub budget_daily: Option<u64>,
     pub pins: Vec<String>,
     pub live: u32,
+    /// What cswap says of the account, as `account ls` shows it; `None` without `cswap`.
+    #[serde(default)]
+    pub cswap: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

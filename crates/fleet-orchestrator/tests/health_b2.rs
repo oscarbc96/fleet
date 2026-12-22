@@ -388,6 +388,7 @@ fn stats_model_column_grows_for_long_model_names() {
         mean_messages: 1.0,
         tokens: 5,
         account: None,
+        cswap_pct: None,
     };
     let text = render(&[g("fake/a-model-name-longer-than-18"), g("fake/model-a")]);
     let ends: Vec<usize> = text

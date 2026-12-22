@@ -622,7 +622,13 @@ impl Handler for DaemonHandler {
                     .await
                     .map_err(internal)?;
                 let by = crate::stats::By::from_account_flag(p.by_account);
-                serde_json::to_value(crate::stats::compute_by(&outs, by)).map_err(internal)
+                let mut groups = crate::stats::compute_by(&outs, by);
+                if p.by_account {
+                    let cfg = crate::accounts::global_cfg(&self.spawn);
+                    let pcts = crate::accounts::cswap_pcts(&cfg, self.spawn.cswap_source());
+                    crate::stats::add_cswap_pct(&mut groups, &pcts);
+                }
+                serde_json::to_value(groups).map_err(internal)
             }
             "manage" => {
                 let p: crate::protocol::ManageParams =
@@ -1151,7 +1157,10 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         trust_poll: Duration::from_secs(1),
         tracker_opener: Default::default(),
         run_locks: Default::default(),
+        cswap: Default::default(),
     });
+    let cswap = Arc::new(crate::cswap::CommandSource::new(clock.clone()));
+    let _ = spawn_ctx.cswap.set(cswap.clone());
     crate::power::set_power_ttl(global.power.cache_ttl);
     let sched = Arc::new(Sched {
         store: store.clone(),
@@ -1262,6 +1271,24 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     let mut server_task = {
         let paths = paths.clone();
         tokio::spawn(async move { server::serve_bound(&paths, bound, handler).await })
+    };
+    // idle until the global config has a cswap account; added accounts are seen without a restart
+    let cswap_task = {
+        let (paths, global, mut stop) = (paths.clone(), global.clone(), stop_rx.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = tick.tick() => {
+                        let cfg = config::load(&paths, None, &toml::Table::new())
+                            .map_or_else(|_| global.clone(), |(c, _)| c);
+                        cswap.poll(&cfg).await;
+                    }
+                }
+            }
+        })
     };
     let replay_task = {
         let (ctx, replayer, mut stop) = (spawn_ctx.clone(), replayer.clone(), stop_rx.clone());
@@ -1441,6 +1468,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         _ = term.recv() => 0,
     };
     rex_task.abort();
+    cswap_task.abort();
     hosts_task.abort();
     if let Some(t) = &ntfy_task {
         t.abort();

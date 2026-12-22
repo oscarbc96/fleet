@@ -1053,6 +1053,7 @@ mod daemon_side {
                 trust_poll: Duration::from_millis(1),
                 tracker_opener: Default::default(),
                 run_locks: Default::default(),
+                cswap: Default::default(),
             };
             Rx {
                 _t: t,
@@ -1338,6 +1339,7 @@ mod daemon_side {
             trust_poll: rx.ctx.trust_poll,
             tracker_opener: Default::default(),
             run_locks: Default::default(),
+            cswap: Default::default(),
         });
         let running = Arc::new(AtomicBool::new(false));
         let free: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(|| 10.0);

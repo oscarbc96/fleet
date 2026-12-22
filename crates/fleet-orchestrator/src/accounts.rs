@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use crate::config::{AccountCfg, Config};
+use crate::config::{AccountCfg, Config, CswapCfg};
+use crate::cswap::{CswapAccount, CswapSource, CswapState};
 use crate::paths::Paths;
 use crate::protocol::{AccountNameParams, AccountUseParams, AccountView};
 use crate::spawn::SpawnCtx;
@@ -135,15 +136,109 @@ pub struct AccountsView {
     pub usage: BTreeMap<String, Usage>,
     /// Scope (`*` or `project:<p>`) to account name.
     pub pins: BTreeMap<String, String>,
+    /// Account name to what cswap says of it; accounts with `cswap` set only.
+    pub cswap: BTreeMap<String, CswapStatus>,
+}
+
+/// What cswap says of one account.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CswapStatus {
+    Usage {
+        pct: f64,
+        resets_at: Option<i64>,
+        will_last: bool,
+    },
+    /// cswap lists no account for the selector.
+    Unknown(String),
+    /// The `usageStatus` of an account without usage numbers: eligible, ranked last.
+    NoUsage(String),
+    /// `cswap run` refuses these.
+    ApiKey,
+    /// The login is dead: `cswap login` this selector.
+    NeedsLogin(String),
+    Unavailable(String),
+}
+
+pub(crate) fn cswap_statuses(
+    cfg: &Config,
+    source: &dyn CswapSource,
+) -> BTreeMap<String, CswapStatus> {
+    let state = source.snapshot();
+    cfg.accounts
+        .iter()
+        .filter_map(|(name, a)| {
+            let sel = a.cswap.as_deref()?;
+            let status = match &state {
+                CswapState::Unavailable(why) => CswapStatus::Unavailable(why.clone()),
+                CswapState::Ok(list) | CswapState::Stale(list) => {
+                    match crate::cswap::find(list, sel) {
+                        None => CswapStatus::Unknown(format!("unknown account {sel}")),
+                        Some(c) if c.disabled => {
+                            CswapStatus::Unavailable(format!("account {name} is disabled in cswap"))
+                        }
+                        Some(c) if c.api_key => CswapStatus::ApiKey,
+                        Some(c) => match &c.unknown_usage {
+                            Some(status) if crate::cswap::DEAD_LOGIN.contains(&&**status) => {
+                                CswapStatus::NeedsLogin(sel.to_owned())
+                            }
+                            Some(status) => CswapStatus::NoUsage(status.clone()),
+                            None => CswapStatus::Usage {
+                                pct: c.pct,
+                                resets_at: c.resets_at,
+                                will_last: c.will_last,
+                            },
+                        },
+                    }
+                }
+            };
+            Some((name.clone(), status))
+        })
+        .collect()
+}
+
+/// The share of the seven-day limit used, per cswap account with usage numbers.
+pub fn cswap_pcts(cfg: &Config, source: &dyn CswapSource) -> BTreeMap<String, f64> {
+    cswap_statuses(cfg, source)
+        .into_iter()
+        .filter_map(|(name, status)| match status {
+            CswapStatus::Usage { pct, .. } => Some((name, pct)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `account ls` text of a cswap account.
+fn cswap_text(status: &CswapStatus) -> String {
+    match status {
+        CswapStatus::Usage { pct, resets_at, .. } => {
+            let resets = resets_at
+                .and_then(|at| Timestamp::from_second(at).ok())
+                .map_or_else(String::new, |t| {
+                    let at = t.to_zoned_datetime(TimeZone::system());
+                    format!(" resets {}", at.strftime("%b %d %H:%M"))
+                });
+            format!("cswap {pct:.0}%{resets}")
+        }
+        CswapStatus::Unknown(why) => format!("cswap: {why}"),
+        CswapStatus::NoUsage(status) => format!("cswap usage unknown ({status})"),
+        CswapStatus::ApiKey => "cswap: API key account".into(),
+        CswapStatus::NeedsLogin(sel) => format!("cswap: needs cswap login {sel}"),
+        CswapStatus::Unavailable(_) => "cswap: unavailable".into(),
+    }
 }
 
 pub async fn view(
     store: &dyn Store,
     cfg: &Config,
     paths: &Paths,
+    cswap: Option<&dyn CswapSource>,
     now: i64,
 ) -> Result<AccountsView> {
-    Ok(view_and_live(store, cfg, paths, now).await?.0)
+    let mut view = view_and_live(store, cfg, paths, now).await?.0;
+    if let Some(source) = cswap {
+        view.cswap = cswap_statuses(cfg, source);
+    }
+    Ok(view)
 }
 
 /// Adopted projects and the ones accounts name.
@@ -190,6 +285,7 @@ async fn view_and_live(
         states,
         usage,
         pins,
+        cswap: BTreeMap::new(),
     };
     Ok((view, booked.live))
 }
@@ -211,6 +307,8 @@ pub struct Bound {
     pub env: Vec<(String, String)>,
     /// `None` is the default Claude home.
     pub claude_home: Option<PathBuf>,
+    /// When not empty, what takes the place of the claude binary in the launch's argv.
+    pub argv_prefix: Vec<String>,
     pub integration: Option<String>,
     pub credential: Option<String>,
 }
@@ -220,20 +318,52 @@ enum Block {
     Limited(i64),
     OverBudget,
     Paused,
+    /// The hold reason itself.
+    Cswap(String),
 }
 
-fn block(view: &AccountsView, name: &str, a: &AccountCfg, now: i64) -> Option<Block> {
+fn block(
+    view: &AccountsView,
+    name: &str,
+    a: &AccountCfg,
+    threshold: f64,
+    now: i64,
+) -> Option<Block> {
     let state = view.states.get(name);
     let limited = state.and_then(|s| s.limited_until).filter(|u| *u > now);
     let today = view.usage.get(name).map_or(0, |u| u.tokens_today);
-    if let Some(until) = limited {
+    let cswap = view.cswap.get(name);
+    let spent = match cswap {
+        // a reading whose window is over (an old one standing in) blocks nothing
+        Some(CswapStatus::Usage { pct, resets_at, .. })
+            if *pct >= threshold && resets_at.is_none_or(|at| at > now) =>
+        {
+            Some(resets_at.unwrap_or(now + 3600))
+        }
+        _ => None,
+    };
+    if let Some(until) = limited.max(spent) {
         Some(Block::Limited(until))
     } else if a.budget_daily.is_some_and(|b| today >= b) {
         Some(Block::OverBudget)
     } else if state.is_some_and(|s| s.paused) {
         Some(Block::Paused)
     } else {
-        None
+        match cswap? {
+            CswapStatus::Usage { .. } | CswapStatus::NoUsage(_) => None,
+            CswapStatus::Unknown(_) => Some(Block::Cswap(format!(
+                "waiting: account {name} unknown in cswap"
+            ))),
+            CswapStatus::NeedsLogin(sel) => Some(Block::Cswap(format!(
+                "waiting: account {name} needs cswap login {sel}"
+            ))),
+            CswapStatus::ApiKey => Some(Block::Cswap(format!(
+                "waiting: account {name} is an API key account in cswap; cswap run cannot launch it"
+            ))),
+            CswapStatus::Unavailable(why) => {
+                Some(Block::Cswap(format!("waiting: cswap unavailable: {why}")))
+            }
+        }
     }
 }
 
@@ -252,7 +382,7 @@ pub(crate) fn clock_time(at: i64) -> String {
     )
 }
 
-fn bind(paths: &Paths, name: &str, a: &AccountCfg) -> Pick {
+fn bind(paths: &Paths, cswap: &CswapCfg, name: &str, a: &AccountCfg) -> Pick {
     let claude_home = a.claude_home(paths);
     let env = claude_home
         .iter()
@@ -262,13 +392,17 @@ fn bind(paths: &Paths, name: &str, a: &AccountCfg) -> Pick {
         name: name.to_owned(),
         env,
         claude_home,
+        argv_prefix: a
+            .cswap
+            .as_deref()
+            .map_or_else(Vec::new, |sel| crate::cswap::run_prefix(&cswap.bin, sel)),
         integration: a.integration.clone(),
         credential: a.credential.clone(),
     })
 }
 
 /// The accounts of `runtime` that can take a launch of `project` now, best first: the project
-/// pin, the global pin, then priority, lower 5 h usage and name.
+/// pin, the global pin, then priority, cswap accounts on pace to last and with more headroom, lower 5 h usage and name.
 pub fn eligible(
     cfg: &Config,
     view: &AccountsView,
@@ -283,19 +417,30 @@ pub fn eligible(
             .position(|scope| view.pins.get(scope).is_some_and(|p| p == n))
             .unwrap_or(pins.len())
     };
+    // on pace to last the window, not on pace, usage unknown; then per mille of the cswap
+    // limit used; accounts without cswap count as unused
+    let spent = |n: &str| match view.cswap.get(n) {
+        Some(CswapStatus::Usage { pct, will_last, .. }) => {
+            (u8::from(!will_last), (pct * 10.0).round() as i64)
+        }
+        Some(CswapStatus::NoUsage(_)) => (2, 0),
+        _ => (0, 0),
+    };
     let mut out: Vec<(&String, &AccountCfg)> = cfg
         .accounts
         .iter()
         .filter(|(n, a)| {
-            a.runtime == runtime && allows(a, project) && block(view, n, a, now).is_none()
+            a.runtime == runtime
+                && allows(a, project)
+                && block(view, n, a, cfg.cswap.threshold, now).is_none()
         })
         .collect();
-    out.sort_by_key(|(n, a)| (rank(n), a.priority, used(n), *n));
+    out.sort_by_key(|(n, a)| (rank(n), a.priority, spent(n), used(n), *n));
     out.into_iter().map(|(n, _)| n.clone()).collect()
 }
 
 /// Choose the account of a launch: the requested one or nothing; else the project pin, the
-/// global pin, then priority, lower 5 h usage and name.
+/// global pin, then priority, cswap accounts on pace to last and with more headroom, lower 5 h usage and name.
 pub fn pick(
     cfg: &Config,
     paths: &Paths,
@@ -324,8 +469,8 @@ pub fn pick(
                 "waiting: account {want} does not allow project {project}"
             ));
         }
-        return match block(view, name, a, now) {
-            None => bind(paths, name, a),
+        return match block(view, name, a, cfg.cswap.threshold, now) {
+            None => bind(paths, &cfg.cswap, name, a),
             Some(Block::Limited(until)) => Pick::Hold(format!(
                 "waiting: account {want} limited until {}",
                 clock_time(until)
@@ -334,6 +479,7 @@ pub fn pick(
                 Pick::Hold(format!("waiting: account {want} over budget_daily"))
             }
             Some(Block::Paused) => Pick::Hold(format!("waiting: account {want} paused")),
+            Some(Block::Cswap(reason)) => Pick::Hold(reason),
         };
     }
 
@@ -344,7 +490,7 @@ pub fn pick(
     if let Some(name) = eligible(cfg, view, runtime, project, now).first()
         && let Some((name, a)) = cfg.accounts.get_key_value(name)
     {
-        return bind(paths, name, a);
+        return bind(paths, &cfg.cswap, name, a);
     }
 
     if allowed.is_empty() {
@@ -354,7 +500,7 @@ pub fn pick(
     }
     let blocks: Vec<Block> = allowed
         .iter()
-        .filter_map(|(n, a)| block(view, n, a, now))
+        .filter_map(|(n, a)| block(view, n, a, cfg.cswap.threshold, now))
         .collect();
     let reset = blocks
         .iter()
@@ -370,6 +516,11 @@ pub fn pick(
         )
     } else if blocks.iter().any(|b| matches!(b, Block::OverBudget)) {
         format!("waiting: all {runtime} accounts over budget_daily")
+    } else if let Some(reason) = blocks.iter().find_map(|b| match b {
+        Block::Cswap(reason) => Some(reason),
+        _ => None,
+    }) {
+        reason.clone()
     } else {
         format!("waiting: all {runtime} accounts paused")
     })
@@ -456,7 +607,7 @@ pub async fn mark_limited(
 
 /// The global config as it is on disk now: accounts are not per project, and `cfg_for` without
 /// a project is the one fleetd started with. A broken file falls back to that one.
-fn global_cfg(ctx: &SpawnCtx) -> Config {
+pub(crate) fn global_cfg(ctx: &SpawnCtx) -> Config {
     match crate::config::load(&ctx.paths, None, &toml::Table::new()) {
         Ok((cfg, _)) => cfg,
         Err(e) => {
@@ -479,12 +630,14 @@ pub async fn ls_rows(
     store: Option<&dyn Store>,
     cfg: &Config,
     paths: &Paths,
+    cswap: Option<&dyn CswapSource>,
     now: i64,
 ) -> Result<Vec<AccountView>> {
     let (view, live) = match store {
         Some(store) => view_and_live(store, cfg, paths, now).await?,
         None => Default::default(),
     };
+    let cswap = cswap.map(|s| cswap_statuses(cfg, s)).unwrap_or_default();
     let mut rows = Vec::new();
     for (name, a) in &cfg.accounts {
         let state = view.states.get(name);
@@ -510,6 +663,7 @@ pub async fn ls_rows(
                 .map(|(scope, _)| scope.clone())
                 .collect(),
             live: u32::try_from(live).unwrap_or(u32::MAX),
+            cswap: cswap.get(name).map(cswap_text),
         });
     }
     Ok(rows)
@@ -519,7 +673,14 @@ pub async fn ls_rows(
 pub async fn rpc_ls(ctx: &SpawnCtx) -> Result<Vec<AccountView>> {
     let cfg = global_cfg(ctx);
     let now = ctx.clock.now().as_second();
-    ls_rows(Some(&*ctx.store), &cfg, &ctx.paths, now).await
+    ls_rows(
+        Some(&*ctx.store),
+        &cfg,
+        &ctx.paths,
+        Some(ctx.cswap_source()),
+        now,
+    )
+    .await
 }
 
 /// The `fleet account ls` table.
@@ -538,7 +699,7 @@ pub fn render_ls(rows: &[AccountView], now: i64) -> String {
         "PINS",
         "LIVE",
     ];
-    let mut table = vec![head.map(str::to_owned)];
+    let mut table = vec![head.map(str::to_owned).to_vec()];
     for r in rows {
         // the order selection reports a blocked account in
         let state = if let Some(until) = r.limited_until.filter(|u| *u > now) {
@@ -556,26 +717,37 @@ pub fn render_ls(rows: &[AccountView], now: i64) -> String {
         } else {
             r.pins.join(",")
         };
-        table.push([
-            r.name.clone(),
-            r.runtime.clone(),
-            r.priority.to_string(),
-            state,
-            r.tokens_5h.to_string(),
-            r.tokens_7d.to_string(),
-            format!("{}/{budget}", r.tokens_today),
-            pins,
-            r.live.to_string(),
-        ]);
+        table.push(
+            [
+                r.name.clone(),
+                r.runtime.clone(),
+                r.priority.to_string(),
+                state,
+                r.tokens_5h.to_string(),
+                r.tokens_7d.to_string(),
+                format!("{}/{budget}", r.tokens_today),
+                pins,
+                r.live.to_string(),
+            ]
+            .to_vec(),
+        );
     }
-    let width: [usize; 9] =
-        std::array::from_fn(|i| table.iter().map(|row| row[i].len()).max().unwrap_or(0));
+    if rows.iter().any(|r| r.cswap.is_some()) {
+        let cells =
+            std::iter::once("CSWAP").chain(rows.iter().map(|r| r.cswap.as_deref().unwrap_or("-")));
+        for (row, cell) in table.iter_mut().zip(cells) {
+            row.push(cell.to_owned());
+        }
+    }
+    let width: Vec<usize> = (0..table[0].len())
+        .map(|i| table.iter().map(|row| row[i].len()).max().unwrap_or(0))
+        .collect();
     let mut out = String::new();
     for row in &table {
         let line: String = row
             .iter()
-            .zip(width)
-            .map(|(cell, w)| format!("{cell:<w$}  "))
+            .zip(&width)
+            .map(|(cell, &w)| format!("{cell:<w$}  "))
             .collect();
         out.push_str(line.trim_end());
         out.push('\n');
@@ -588,6 +760,7 @@ pub fn render_ls(rows: &[AccountView], now: i64) -> String {
 pub struct NewAccount {
     pub runtime: String,
     pub config_dir: Option<String>,
+    pub cswap: Option<String>,
     pub integration: Option<String>,
     pub credential: Option<String>,
     pub priority: Option<i64>,
@@ -619,6 +792,7 @@ pub fn add_to_config(paths: &Paths, name: &str, new: &NewAccount) -> Result<(Acc
     table.insert("runtime", toml_edit::value(&new.runtime));
     for (key, v) in [
         ("config_dir", &new.config_dir),
+        ("cswap", &new.cswap),
         ("integration", &new.integration),
         ("credential", &new.credential),
     ] {
@@ -663,6 +837,45 @@ pub fn add_to_config(paths: &Paths, name: &str, new: &NewAccount) -> Result<(Acc
             Err(e)
         }
     }
+}
+
+/// Add `[accounts.NAME]` for every account of `cswap list`, named by its alias or
+/// `cswap-<n>`. One already configured, under any name, is left as it is. Returns each
+/// account's name and whether it was added.
+pub fn import_cswap(paths: &Paths, accts: &[CswapAccount]) -> Result<Vec<(String, bool)>> {
+    let mut out = Vec::new();
+    for c in accts {
+        let (cfg, _) = crate::config::load(paths, None, &toml::Table::new())?;
+        let known = cfg.accounts.iter().find(|(_, a)| {
+            a.cswap
+                .as_deref()
+                .is_some_and(|sel| crate::cswap::find(std::slice::from_ref(c), sel).is_some())
+        });
+        if let Some((name, _)) = known {
+            out.push((name.clone(), false));
+            continue;
+        }
+        let name = c
+            .alias
+            .as_ref()
+            .map(|a| a.to_ascii_lowercase())
+            .filter(|a| crate::config::valid_account_name(a) && !cfg.accounts.contains_key(a))
+            .unwrap_or_else(|| format!("cswap-{}", c.number));
+        if cfg.accounts.contains_key(&name) {
+            return Err(Error::Other(format!(
+                "account {name} exists and is not cswap account {}",
+                c.number
+            )));
+        }
+        let new = NewAccount {
+            runtime: "claude".into(),
+            cswap: Some(c.number.to_string()),
+            ..Default::default()
+        };
+        add_to_config(paths, &name, &new)?;
+        out.push((name, true));
+    }
+    Ok(out)
 }
 
 /// `account.use`: pin an account, or clear the pin when no name is given.

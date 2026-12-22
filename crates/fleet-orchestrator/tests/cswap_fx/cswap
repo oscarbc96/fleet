@@ -1,0 +1,14 @@
+#!/bin/sh
+# Fake cswap, driven by files next to the symlink it is run through.
+dir=$(dirname "$0")
+echo "$*" >>"$dir/calls"
+[ -f "$dir/hang" ] && exec sleep 3
+if [ -f "$dir/slow" ]; then
+  sleep 1
+  echo done >"$dir/marker"
+fi
+if [ -f "$dir/fail" ]; then
+  echo boom >&2
+  exit 1
+fi
+cat "$dir/list.json"

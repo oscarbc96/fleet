@@ -406,6 +406,9 @@ enum AccountCmd {
         /// Claude home (default: ~/.claude-accounts/NAME).
         #[arg(long)]
         config_dir: Option<String>,
+        /// Claude only: run on this cswap account (number or email); no login here.
+        #[arg(long)]
+        cswap: Option<String>,
         /// opencode only.
         #[arg(long)]
         integration: Option<String>,
@@ -420,6 +423,11 @@ enum AccountCmd {
         projects: Vec<String>,
         #[arg(long)]
         no_login: bool,
+    },
+    /// Add an account for every one the multi-account tool lists; disabled ones paused.
+    Import {
+        #[arg(value_parser = ["cswap"])]
+        source: String,
     },
     /// State, limits and token use (read-only database view when fleetd is down).
     Ls {
@@ -1334,6 +1342,7 @@ fn account(paths: &Paths, cmd: AccountCmd) -> anyhow::Result<()> {
             name,
             runtime,
             config_dir,
+            cswap,
             integration,
             credential,
             priority,
@@ -1341,7 +1350,7 @@ fn account(paths: &Paths, cmd: AccountCmd) -> anyhow::Result<()> {
             no_login,
         } => {
             let config_dir = config_dir.or_else(|| {
-                (runtime == "claude").then(|| {
+                (runtime == "claude" && cswap.is_none()).then(|| {
                     let dir = paths.home.join(".claude-accounts").join(&name);
                     dir.display().to_string()
                 })
@@ -1349,6 +1358,7 @@ fn account(paths: &Paths, cmd: AccountCmd) -> anyhow::Result<()> {
             let new = fleet_orchestrator::accounts::NewAccount {
                 runtime,
                 config_dir,
+                cswap,
                 integration,
                 credential,
                 priority,
@@ -1356,6 +1366,7 @@ fn account(paths: &Paths, cmd: AccountCmd) -> anyhow::Result<()> {
             };
             account_add(paths, &name, &new, no_login)?;
         }
+        AccountCmd::Import { source: _ } => account_import_cswap(paths)?,
         AccountCmd::Ls { json } => account_ls(paths, json)?,
         AccountCmd::Use {
             name,
@@ -1401,6 +1412,11 @@ fn account_add(
     if let Some(dir) = &own {
         std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
     }
+    // cswap owns the login of its accounts, which run in the default home as it is set up
+    if let Some(sel) = &account.cswap {
+        cswap_plugin_hint(&format!("`cswap run {sel}`"));
+        return Ok(());
+    }
     if !no_login {
         open_login(paths, name, own.as_deref())?;
     }
@@ -1418,13 +1434,81 @@ fn account_add(
     Ok(())
 }
 
+/// `run` is the command that starts claude on the account.
+fn cswap_plugin_hint(run: &str) {
+    println!(
+        "install the fleet plugin once per cswap account: {run}, then {}",
+        fleet_orchestrator::hints::CSWAP_PLUGIN_INSTALL
+    );
+}
+
+/// The cswap reading of this process, taken once when an account of `cfg` uses cswap.
+fn read_cswap(cfg: &config::Config) -> anyhow::Result<fleet_orchestrator::cswap::CommandSource> {
+    let source = fleet_orchestrator::cswap::CommandSource::new(std::sync::Arc::new(
+        fleet_orchestrator::clock::SystemClock,
+    ));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(source.poll(cfg));
+    Ok(source)
+}
+
+fn account_import_cswap(paths: &Paths) -> anyhow::Result<()> {
+    use fleet_orchestrator::cswap::{CommandSource, CswapSource, CswapState};
+    use fleet_orchestrator::protocol::AccountNameParams;
+    let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
+    let source = CommandSource::new(std::sync::Arc::new(fleet_orchestrator::clock::SystemClock));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(source.refresh(&cfg.cswap.bin));
+    let accts = match source.snapshot() {
+        CswapState::Ok(list) | CswapState::Stale(list) => list,
+        CswapState::Unavailable(why) => fail(&why),
+    };
+    let (api_keys, accts): (Vec<_>, Vec<_>) = accts.into_iter().partition(|a| a.api_key);
+    // pausing needs fleetd: reach it before anything is written
+    let mut daemon = accts
+        .iter()
+        .any(|a| a.disabled)
+        .then(|| connect_or_exit(paths));
+    let imported = fleet_orchestrator::accounts::import_cswap(paths, &accts)?;
+    for (a, (name, added)) in accts.iter().zip(&imported) {
+        if let Some(daemon) = daemon.as_mut()
+            && a.disabled
+            && *added
+        {
+            let params = AccountNameParams { name: name.clone() };
+            let _: serde_json::Value = call_or_exit(daemon, "account.pause", &params);
+        }
+    }
+    for (label, want) in [("added", true), ("exists", false)] {
+        let names: Vec<&str> = imported
+            .iter()
+            .filter(|(_, added)| *added == want)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !names.is_empty() {
+            println!("{label}: {}", names.join(", "));
+        }
+    }
+    for a in &api_keys {
+        println!("skipped API key account {}", a.number);
+    }
+    if imported.iter().any(|(_, added)| *added) {
+        cswap_plugin_hint("`cswap run <account>`");
+    }
+    Ok(())
+}
+
 /// Once a Claude account is configured, launches leave the default login unless one uses it.
 fn note_default_login(paths: &Paths) -> anyhow::Result<()> {
     let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
     let kept = cfg
         .accounts
         .values()
-        .any(|a| a.runtime == "claude" && a.claude_home(paths).is_none());
+        .any(|a| a.runtime == "claude" && a.cswap.is_none() && a.claude_home(paths).is_none());
     if !kept {
         let dir = if paths.claude_home == paths.home.join(".claude") {
             "~/.claude".to_owned()
@@ -1475,11 +1559,13 @@ fn account_ls(paths: &Paths, json: bool) -> anyhow::Result<()> {
         Err(ConnectError::Down | ConnectError::Other(_)) => {
             eprintln!("{DOWN_NOTICE}");
             let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
+            let cswap = read_cswap(&cfg)?;
             let read = |store: Option<&dyn Store>, rt: &tokio::runtime::Runtime| {
                 rt.block_on(fleet_orchestrator::accounts::ls_rows(
                     store,
                     &cfg,
                     paths,
+                    Some(&cswap),
                     now_s(),
                 ))
             };
@@ -2051,7 +2137,14 @@ fn stats(
                     let outs = rt
                         .block_on(s.list_outcomes_since(params.project.as_deref(), params.since))
                         .unwrap_or_else(|_| fail("fleetd is starting, retry"));
-                    compute_by(&outs, by)
+                    let mut groups = compute_by(&outs, by);
+                    if by_account {
+                        let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
+                        let source = read_cswap(&cfg)?;
+                        let pcts = fleet_orchestrator::accounts::cswap_pcts(&cfg, &source);
+                        fleet_orchestrator::stats::add_cswap_pct(&mut groups, &pcts);
+                    }
+                    groups
                 }
                 None => Vec::new(),
             }

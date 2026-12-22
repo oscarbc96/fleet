@@ -252,7 +252,7 @@ pub async fn on_status(
     if class == Class::Failover && kind == "authentication_failed" {
         let (rt, _, _) = current(&cfg, &run);
         if rt == "claude" {
-            claude_login(ctx, &run, kind).await?;
+            claude_login(ctx, &cfg, &run, kind).await?;
         }
     }
     if class == Class::Limit {
@@ -381,7 +381,7 @@ async fn hop_accounts(
     };
     let (rt, model, _) = current(cfg, run);
     let now = ctx.clock.now().as_second();
-    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, now).await?;
+    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, Some(ctx.cswap_source()), now).await?;
     let mut out = accounts::eligible(cfg, &view, &rt, &run.project, now);
     out.retain(|n| n != current_name);
     if !blocked {
@@ -405,7 +405,7 @@ async fn limited_entries(
     persona: &str,
 ) -> Result<Vec<(String, Option<String>)>> {
     let now = ctx.clock.now().as_second();
-    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, now).await?;
+    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, Some(ctx.cswap_source()), now).await?;
     Ok(cfg
         .failover_chain
         .get(persona)
@@ -494,7 +494,7 @@ async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
 
 /// A Claude authentication error: tell the owner to log in, at most once per 6 h and account
 /// on this machine, besides the failover.
-async fn claude_login(ctx: &SpawnCtx, run: &RunRow, why: &str) -> Result<()> {
+async fn claude_login(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, why: &str) -> Result<()> {
     let now = ctx.clock.now().as_second();
     let account = ctx
         .store
@@ -515,10 +515,14 @@ async fn claude_login(ctx: &SpawnCtx, run: &RunRow, why: &str) -> Result<()> {
     }
     ctx.store.meta_set(&key, &now.to_string()).await?;
     // `/login` in a plain tab signs in the default home only; `account add` opens the account's
+    // cswap owns the login of its accounts
     let fix = match &account {
-        Some(name) => format!(
-            "account {name} needs a login: run $FLEET_BIN account add {name} --runtime claude"
-        ),
+        Some(name) => match cfg.accounts.get(name).and_then(|a| a.cswap.as_deref()) {
+            Some(sel) => format!("account {name} needs a login: run cswap login {sel}"),
+            None => format!(
+                "account {name} needs a login: run $FLEET_BIN account add {name} --runtime claude"
+            ),
+        },
         None => "run /login in a Claude tab".to_owned(),
     };
     let text = format!("Claude account problem ({why}): {fix}");

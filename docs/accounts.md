@@ -89,6 +89,33 @@ The mode depends on the runtime:
 
 [docs/spikes/claude-accounts.md](spikes/claude-accounts.md) records `DECISION: resume-optin` with Claude Code 2.1.354: copying a transcript and resuming it with a fork under a fleet chosen session id works. Part B (two real accounts, server side behaviour with thinking blocks) is pending and run by the owner. Keep `handoff` until it passes.
 
+## cswap accounts
+
+A Claude account can be one the `cswap` multi-account tool (claude-swap) holds, instead of a home of its own:
+
+```toml
+[accounts.cswap-1]
+runtime = "claude"
+cswap = "1"           # a cswap account number or email; excludes config_dir
+
+[cswap]
+bin = "cswap"         # default
+threshold = 90        # percent of the seven-day limit at which an account is skipped
+```
+
+```sh
+fleet account import cswap                                 # one account per cswap account
+fleet account add work --runtime claude --cswap me@example.com   # or one by hand
+```
+
+`import` names each account by its cswap alias, else `cswap-<n>`, pauses the ones disabled in cswap (this needs `fleetd` running) and leaves an account already configured as it is. `add --cswap` opens no login tab: cswap owns the login. API key accounts are skipped by `import` and never picked, since `cswap run` cannot launch them.
+
+**Plugins are per account.** A cswap account runs in a profile of its own that shares settings, skills, agents, `CLAUDE.md` and history with `~/.claude`, but not plugins (the active default account is the exception: it runs in `~/.claude` itself). Install the fleet plugin once per cswap account: `cswap run <account>`, then `/plugin marketplace add oscarbc96/fleet` and `/plugin install fleet@fleet`. `add --cswap` and `import` print this, and `fleet doctor` warns for each profile without it.
+
+fleet only ever runs `cswap run <account> -- <claude args>` and `cswap list --json`; it never switches, logs in or changes settings, so the default login is never moved by fleet. `cswap run` on the currently active default account runs plain claude, so a manual `cswap switch` can move those workers. To keep work and personal use apart, give each account a `projects` allow list. Machines without cswap, and opencode, keep using `config_dir` and opencode accounts as before.
+
+**Picking by usage.** `fleetd` reads `cswap list --json` every minute. After the pins and `priority`, fleet takes the account on pace to last its seven-day window with the most headroom. An account at or over `threshold` is limited until its reset. One that is not on pace (`willLastToReset = false`) is only ranked last within its priority. When cswap has no current usage for an account (`token_expired` while a session is live, a failed fetch), its last good reading counts until that window resets. With no reading at all the account stays eligible but is ranked last, and `ls` shows `cswap usage unknown (<status>)`. A dead login (`relogin_required`, `no_credentials`) is never picked until `cswap login <account>`. All cswap accounts sit out when cswap cannot be read. A slow `cswap list` is never killed (that could log an account out): fleet keeps the last reading and takes the result when it arrives. `fleet account ls` shows each one's usage and reset, `fleet stats --by account` the percentage used, and `fleet doctor` whether `cswap list --json` answers and which profiles lack the fleet plugin. For a broken login, run `cswap login <account>`.
+
 ## opencode accounts
 
 At launch fleet runs `opencode auth switch --standalone <integration> <credential>` in the run's isolated data dir (bounded by `opencode.seed_timeout`). If it fails, the launch fails.

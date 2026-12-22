@@ -29,6 +29,16 @@ pub struct StatsGroup {
     /// `None` for launches without an account, and always when not grouped by account.
     #[serde(default)]
     pub account: Option<String>,
+    /// Share of the account's cswap limit used now; grouped by account only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cswap_pct: Option<f64>,
+}
+
+/// Set each group's [`StatsGroup::cswap_pct`] from the account's reading.
+pub fn add_cswap_pct(groups: &mut [StatsGroup], pcts: &BTreeMap<String, f64>) {
+    for g in groups {
+        g.cswap_pct = g.account.as_ref().and_then(|a| pcts.get(a)).copied();
+    }
 }
 
 /// What `compute_by` groups on.
@@ -114,6 +124,7 @@ pub fn compute_by(outcomes: &[Outcome], by: By) -> Vec<StatsGroup> {
                     .map(|t| t.input + t.output + t.cache_read + t.cache_write)
                     .sum(),
                 account,
+                cswap_pct: None,
             }
         })
         .collect()
@@ -163,9 +174,18 @@ pub fn render_by(groups: &[StatsGroup], by: By) -> String {
             .fold(7, usize::max)
     });
     let account_cell = |s: &str| aw.map_or_else(String::new, |w| format!("{s:<w$} "));
+    let with_cswap = groups.iter().any(|g| g.cswap_pct.is_some());
+    let cswap_cell = |s: &str| {
+        if with_cswap {
+            format!("{s:>5} ")
+        } else {
+            String::new()
+        }
+    };
     let mut out = format!(
-        "{}{:<9} {:<10} {:<mw$} {:>3} {:>4} {:>4} {:>9} {:>10} {:>10} {:>7} {:>9} {:>10} {:>13} {:>13} {:>9}\n",
+        "{}{}{:<9} {:<10} {:<mw$} {:>3} {:>4} {:>4} {:>9} {:>10} {:>10} {:>7} {:>9} {:>10} {:>13} {:>13} {:>9}\n",
         account_cell("ACCOUNT"),
+        cswap_cell("CSWAP"),
         "RUNTIME",
         "PERSONA",
         "MODEL",
@@ -187,8 +207,9 @@ pub fn render_by(groups: &[StatsGroup], by: By) -> String {
         let rate = g.pass_rate.map_or("-".to_owned(), |r| format!("{r}%"));
         out.push_str(
             format!(
-                "{}{:<9} {:<10} {:<mw$} {:>3} {:>4} {:>4} {:>9} {:>10} {:>10} {:>7} {:>9} {:>10.1} {:>13.1} {:>13.1} {:>9}\n",
+                "{}{}{:<9} {:<10} {:<mw$} {:>3} {:>4} {:>4} {:>9} {:>10} {:>10} {:>7} {:>9} {:>10.1} {:>13.1} {:>13.1} {:>9}\n",
                 account_cell(&dash(g.account.as_deref().unwrap_or_default())),
+                cswap_cell(&g.cswap_pct.map_or("-".to_owned(), |p| format!("{p:.0}%"))),
                 dash(&g.runtime),
                 dash(&g.persona),
                 model,

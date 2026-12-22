@@ -481,7 +481,7 @@ fn m5b_end_to_end() {
     assert!(
         doctor.lines().any(|l| l.contains("claude-plugin")
             && l.contains("fleet@fleet 0.0.1")
-            && l.contains("fleet is 0.5.1")),
+            && l.contains("fleet is 0.5.2")),
         "{doctor}"
     );
     let proxied = rig

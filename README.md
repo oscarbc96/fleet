@@ -27,6 +27,10 @@ fleet config show --ticket T-1 --explain exec
 
 Personas are agent definitions written once under `[persona.<name>]` and rendered for Claude and opencode with `fleet setup personas` ([docs/personas.md](docs/personas.md)). Accounts under `[accounts.<name>]` let fleet spread launches over several logins and wait or move on at their limits; `[switch] claude` chooses how a Claude worker moves between them ([docs/accounts.md](docs/accounts.md)). The skills ship as a Claude plugin ([docs/plugin.md](docs/plugin.md)).
 
+### Upgrading to 0.5.2
+
+- Claude accounts can be backed by the cswap multi-account tool: `fleet account import cswap` adds one per cswap account, and they are picked by live usage ([docs/accounts.md](docs/accounts.md#cswap-accounts)). Nothing changes for other accounts, and there is no database migration.
+
 ### Upgrading to 0.5.1
 
 - The state database moves to schema v8. Before migrating, fleet copies it to `<state dir>/fleet.db.v7.bak`; to downgrade to 0.5.0: stop `fleetd` (`launchctl bootout gui/$(id -u)/dev.mise.fleetd`), delete `<state dir>/fleet.db-wal` and `<state dir>/fleet.db-shm`, copy `<state dir>/fleet.db.v7.bak` over `<state dir>/fleet.db`, then install 0.5.0 and run `mise bootstrap services apply` to load `fleetd` again. `<state dir>` is `~/Library/Application Support/fleet`; without removing the `-wal` and `-shm` files the old build still sees schema v8.

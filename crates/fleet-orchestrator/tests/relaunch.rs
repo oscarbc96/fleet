@@ -168,6 +168,7 @@ impl Fx {
             trust_poll: Duration::from_millis(1),
             tracker_opener: Default::default(),
             run_locks: Default::default(),
+            cswap: Default::default(),
         });
         let project = Project {
             name: "demo".into(),

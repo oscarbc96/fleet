@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::accounts::{self, Bound, Pick};
 use crate::clock::Clock;
 use crate::config::{Config, ExecLevel, ExecSpec, Templates, host_allowed};
+use crate::cswap::CswapSource;
 use crate::events::{EventKind, Hub, raise_needs_owner};
 use crate::guard::{GuardSpec, write_run_files};
 use crate::notify::Notifier;
@@ -63,6 +64,17 @@ pub struct SpawnCtx {
     pub tracker_opener: std::sync::OnceLock<Arc<dyn crate::tracker::TrackerOpener>>,
     /// One lock per run: relaunch, launch and (later) the worker apply serialize on it.
     pub run_locks: RunLocks,
+    /// The cached cswap reading. Set once by the daemon when it has one.
+    pub cswap: std::sync::OnceLock<Arc<dyn CswapSource>>,
+}
+
+impl SpawnCtx {
+    pub(crate) fn cswap_source(&self) -> &dyn CswapSource {
+        match self.cswap.get() {
+            Some(source) => &**source,
+            None => &crate::cswap::NotRead,
+        }
+    }
 }
 
 /// Per-run async locks. `lock_for(run)` returns the run's mutex; hold its guard for the whole
@@ -1317,6 +1329,10 @@ async fn launch_inner(
             ctx.store.set_launch_session(&launch_id, old).await?;
         }
     }
+    // last, so that `resume_argv` still sees the claude binary in front
+    if let Some(b) = bound.as_ref().filter(|b| !b.argv_prefix.is_empty()) {
+        argv.splice(..1, b.argv_prefix.iter().cloned());
+    }
     let started = stamp(ctx.clock.as_ref());
     write(
         &run_dir.join("status"),
@@ -1424,7 +1440,7 @@ pub(crate) async fn pick_account(
         return Ok(Pick::Legacy);
     }
     let now = ctx.clock.now().as_second();
-    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, now).await?;
+    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, Some(ctx.cswap_source()), now).await?;
     Ok(accounts::pick(
         cfg, &ctx.paths, &view, runtime, project, requested, now,
     ))
@@ -1566,7 +1582,16 @@ impl Spawner for SpawnCtx {
             }
             let view = match &mut view {
                 Some(v) => v,
-                none => none.insert(accounts::view(&*self.store, &cfg, &self.paths, now).await?),
+                none => none.insert(
+                    accounts::view(
+                        &*self.store,
+                        &cfg,
+                        &self.paths,
+                        Some(self.cswap_source()),
+                        now,
+                    )
+                    .await?,
+                ),
             };
             let picked = accounts::pick(
                 &cfg,

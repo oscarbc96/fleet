@@ -355,7 +355,8 @@ pub async fn account_checks(cfg: &Config, paths: &Paths, store: Option<&dyn Stor
     };
     let now = jiff::Timestamp::now().as_second();
     for (name, a) in &cfg.accounts {
-        if a.runtime == "claude" {
+        // cswap owns the login of its accounts
+        if a.runtime == "claude" && a.cswap.is_none() {
             let home = a
                 .claude_home(paths)
                 .unwrap_or_else(|| paths.claude_home.clone());
@@ -378,6 +379,117 @@ pub async fn account_checks(cfg: &Config, paths: &Paths, store: Option<&dyn Stor
         }
     }
     out
+}
+
+/// With a cswap account configured, whether `[cswap] bin list --json` answers, and which of
+/// the accounts' profiles lack the fleet plugin.
+pub fn cswap_checks(
+    cfg: &Config,
+    paths: &Paths,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<Check> {
+    cswap_checks_within(cfg, paths, env, Duration::from_secs(8))
+}
+
+/// [`cswap_checks`] waiting at most `timeout` for the list.
+pub fn cswap_checks_within(
+    cfg: &Config,
+    paths: &Paths,
+    env: &dyn Fn(&str) -> Option<String>,
+    timeout: Duration,
+) -> Vec<Check> {
+    const NAME: &str = "cswap";
+    if !cfg.accounts.values().any(|a| a.cswap.is_some()) {
+        return Vec::new();
+    }
+    let bin = &cfg.cswap.bin;
+    let answer = find_bin(Path::new(bin), env)
+        .ok_or_else(|| format!("{bin} not found"))
+        .and_then(|path| cswap_list(&path, env, timeout));
+    let list = match answer {
+        Ok(list) => list,
+        Err(why) => return vec![mk(Status::Warn, NAME, why)],
+    };
+    let mut out = vec![mk(Status::Ok, NAME, format!("{} accounts", list.len()))];
+    let root = cswap_root(paths, env);
+    for sel in cfg.accounts.values().filter_map(|a| a.cswap.as_deref()) {
+        // the active account runs in the default home, which has its own check
+        let Some(a) = crate::cswap::find(&list, sel).filter(|a| !a.active && !a.api_key) else {
+            continue;
+        };
+        let profile = root.join(format!("sessions/{}-{}", a.number, slug(&a.email)));
+        if !plugin_installs(&profile).iter().any(|(user, _)| *user) {
+            out.push(mk(
+                Status::Warn,
+                "claude-plugin",
+                format!(
+                    "fleet@fleet not installed in the cswap profile {}: cswap run {sel}, then {}",
+                    profile.display(),
+                    crate::hints::CSWAP_PLUGIN_INSTALL
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// `cswap list --json`. Never killed, for the reason in [`crate::cswap::CommandSource::refresh`]:
+/// past `timeout` it is left running.
+fn cswap_list(
+    bin: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    timeout: Duration,
+) -> Result<Vec<crate::cswap::CswapAccount>, String> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new(bin);
+    cmd.args(["list", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    if let Some(p) = env("PATH") {
+        cmd.env("PATH", p);
+    }
+    let failed = || format!("{} list --json failed", bin.display());
+    let child = cmd.spawn().map_err(|_| failed())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output()));
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(out)) if out.status.success() => {
+            crate::cswap::parse_list(&String::from_utf8_lossy(&out.stdout))
+                .map_err(|e| e.to_string())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err("cswap list is slow (still running)".into())
+        }
+        _ => Err(failed()),
+    }
+}
+
+/// Where cswap keeps its session profiles.
+fn cswap_root(paths: &Paths, env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        return paths.home.join(".claude-swap-backup");
+    }
+    env("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| paths.home.join(".local/share"))
+        .join("claude-swap")
+}
+
+/// The email as cswap writes it in a profile dir name.
+fn slug(email: &str) -> String {
+    email
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// The journal mode of the database.
@@ -591,6 +703,7 @@ pub fn checks_loaded(
     out.extend(secrets_allow_checks(&projects));
     out.extend(persona_checks(cfg, paths));
     out.extend(claude_plugin_checks(cfg, paths));
+    out.extend(cswap_checks(cfg, paths, env));
     out.extend(store_warning);
     if let Some(r) = &runtime {
         let store = store.as_ref().map(|s| s as &dyn Store);

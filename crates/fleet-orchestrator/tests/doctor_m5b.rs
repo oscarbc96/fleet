@@ -372,3 +372,130 @@ fn doctor_never_prints_json_values() {
     assert!(!out.contains("account a:"), "{out}");
     assert!(!out.contains(SECRET), "{out}");
 }
+
+/// A fake cswap answering `list --json` with `body`.
+fn fake_cswap(env: &TestEnv, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = env.temp.path().join("fake-cswap");
+    put(
+        &bin,
+        &format!("#!/bin/sh\n[ \"$*\" = \"list --json\" ] || exit 2\necho '{body}'\n"),
+    );
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    bin.display().to_string()
+}
+
+#[tokio::test]
+async fn doctor_checks_cswap_instead_of_the_default_login() {
+    let (env, paths, mut cfg) = rig();
+    assert!(doctor::cswap_checks(&cfg, &paths, &|_| None).is_empty());
+    cfg.accounts.insert(
+        "b".into(),
+        AccountCfg {
+            runtime: "claude".into(),
+            cswap: Some("2".into()),
+            ..Default::default()
+        },
+    );
+    // the default home has no login, and that is cswap's business
+    assert_eq!(doctor::account_checks(&cfg, &paths, None).await, []);
+
+    cfg.cswap.bin = fake_cswap(&env, r#"{"schemaVersion":1,"accounts":[]}"#);
+    let got = doctor::cswap_checks(&cfg, &paths, &|_| None);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!((got[0].status, got[0].name.as_str()), (Status::Ok, "cswap"));
+
+    for bin in [
+        fake_cswap(&env, r#"{"schemaVersion":2,"accounts":[]}"#),
+        "/nonexistent/cswap".to_owned(),
+    ] {
+        cfg.cswap.bin = bin;
+        let got = doctor::cswap_checks(&cfg, &paths, &|_| None);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].status, Status::Warn, "{got:?}");
+    }
+}
+
+#[test]
+fn doctor_warns_per_cswap_profile_without_the_fleet_plugin() {
+    let (env, paths, mut cfg) = rig();
+    for (name, sel) in [
+        ("has", "1"),
+        ("lacks", "user2@example.com"),
+        ("active", "3"),
+    ] {
+        cfg.accounts.insert(
+            name.into(),
+            AccountCfg {
+                runtime: "claude".into(),
+                cswap: Some(sel.into()),
+                ..Default::default()
+            },
+        );
+    }
+    cfg.cswap.bin = fake_cswap(
+        &env,
+        r#"{"schemaVersion":1,"accounts":[{"number":1,"email":"user1@example.com"},{"number":2,"email":"user2@example.com"},{"number":3,"email":"user3@example.com","active":true}]}"#,
+    );
+    let root = if cfg!(target_os = "macos") {
+        paths.home.join(".claude-swap-backup")
+    } else {
+        paths.home.join(".local/share/claude-swap")
+    };
+    let has = root.join("sessions/1-user1_example.com");
+    put_plugin(&has, VERSION);
+    let lacks = root.join("sessions/2-user2_example.com");
+    let got = doctor::cswap_checks(&cfg, &paths, &|_| None);
+    let want = format!(
+        "fleet@fleet not installed in the cswap profile {}: cswap run user2@example.com, then /plugin marketplace add oscarbc96/fleet and /plugin install fleet@fleet",
+        lacks.display()
+    );
+    assert_eq!(
+        details(&got),
+        [
+            (Status::Ok, "cswap", "3 accounts"),
+            (Status::Warn, "claude-plugin", want.as_str())
+        ]
+    );
+}
+
+#[test]
+fn doctor_leaves_a_slow_cswap_list_running() {
+    use std::os::unix::fs::PermissionsExt;
+    let (env, paths, mut cfg) = rig();
+    cfg.accounts.insert(
+        "b".into(),
+        AccountCfg {
+            runtime: "claude".into(),
+            cswap: Some("2".into()),
+            ..Default::default()
+        },
+    );
+    let bin = env.temp.path().join("slow-cswap");
+    let marker = env.temp.path().join("marker");
+    put(
+        &bin,
+        &format!("#!/bin/sh\nsleep 1\necho done >'{}'\n", marker.display()),
+    );
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.cswap.bin = bin.display().to_string();
+    let env_path = |k: &str| (k == "PATH").then(|| "/usr/bin:/bin".to_owned());
+    let got = doctor::cswap_checks_within(
+        &cfg,
+        &paths,
+        &env_path,
+        std::time::Duration::from_millis(100),
+    );
+    assert_eq!(
+        details(&got),
+        [(Status::Warn, "cswap", "cswap list is slow (still running)")]
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the slow list was killed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}

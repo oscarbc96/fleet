@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use fleet_orchestrator::clock::FakeClock;
 use fleet_orchestrator::config::{self, AccountCfg, Config};
+use fleet_orchestrator::cswap::{CswapAccount, CswapSource, CswapState};
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::{RunRef, SpawnOverrides, SpawnParams};
@@ -28,6 +29,15 @@ pub struct AccFx {
     pub project: Project,
     pub cfg: Config,
     pub notes: Arc<crate::fake_store::RecordingNotifier>,
+}
+
+/// A cswap reading that never changes.
+pub struct FakeCswap(pub CswapState);
+
+impl CswapSource for FakeCswap {
+    fn snapshot(&self) -> CswapState {
+        self.0.clone()
+    }
 }
 
 /// A claude account with its own dir (`None`: the default home).
@@ -101,6 +111,7 @@ impl AccFx {
             trust_poll: Duration::from_millis(1),
             tracker_opener: Default::default(),
             run_locks: Default::default(),
+            cswap: Default::default(),
         };
         AccFx {
             dir,
@@ -114,6 +125,12 @@ impl AccFx {
             cfg,
             notes,
         }
+    }
+
+    /// Give the daemon side this cswap reading (once).
+    pub fn cswap_ok(&self, accounts: &[CswapAccount]) {
+        let source = Arc::new(FakeCswap(CswapState::Ok(accounts.to_vec())));
+        assert!(self.ctx.cswap.set(source).is_ok());
     }
 
     pub fn path(&self, rel: &str) -> PathBuf {

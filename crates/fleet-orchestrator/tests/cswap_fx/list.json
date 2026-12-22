@@ -1,0 +1,4 @@
+{"schemaVersion":1,"activeAccountNumber":1,"accounts":[
+ {"number":1,"email":"user1@example.com","active":true,"usageStatus":"ok","usage":{"sevenDay":{"pct":41.0,"resetsAt":"2026-12-27T01:00:00+00:00","countdown":"4d 2h","expectedPct":41.1,"aheadOfPace":false,"projectedExhaustionAt":"2026-12-27T01:22:25Z","willLastToReset":true},"scoped":[{"pct":0.0,"resetsAt":"2026-12-27T01:00:00+00:00"}]}},
+ {"number":2,"email":"user2@example.com","active":false,"usageStatus":"ok","usage":{"sevenDay":{"pct":0.0,"resetsAt":"2026-12-29T02:00:00+00:00","willLastToReset":true}}}
+]}

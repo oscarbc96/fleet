@@ -889,13 +889,63 @@ fn accounts_share_config_dir_rejected() {
 }
 
 #[test]
+fn config_rejects_cswap_on_opencode() {
+    let e = load_m5b("[accounts.o]\nruntime = \"opencode\"\ncswap = \"2\"\n").unwrap_err();
+    assert!(
+        e.contains("accounts.o: cswap is for claude accounts"),
+        "{e}"
+    );
+}
+
+#[test]
+fn config_rejects_cswap_with_config_dir() {
+    let e =
+        load_m5b("[accounts.a]\nruntime = \"claude\"\ncswap = \"2\"\nconfig_dir = \"/x/one\"\n")
+            .unwrap_err();
+    assert!(
+        e.contains("accounts.a: cswap and config_dir are exclusive"),
+        "{e}"
+    );
+}
+
+#[test]
+fn config_rejects_duplicate_cswap_selector() {
+    let two = |a: &str, b: &str| {
+        format!(
+            "[accounts.a]\nruntime = \"claude\"\n{a}\n[accounts.b]\nruntime = \"claude\"\n{b}\n"
+        )
+    };
+    let e = load_m5b(&two("cswap = \"2\"", "cswap = \"2\"")).unwrap_err();
+    assert!(e.contains("use the same cswap account"), "{e}");
+    // cswap accounts live in the default home: they do not clash by dir
+    load_m5b(&two("cswap = \"2\"", "cswap = \"3\"")).unwrap();
+    load_m5b(&two("", "cswap = \"2\"")).unwrap();
+}
+
+#[test]
+fn config_rejects_empty_cswap_selector() {
+    let e = load_m5b("[accounts.a]\nruntime = \"claude\"\ncswap = \"\"\n").unwrap_err();
+    assert!(e.contains("accounts.a: cswap is empty"), "{e}");
+}
+
+#[test]
+fn cswap_defaults() {
+    let (c, _) = load_m5b("").unwrap();
+    assert_eq!(c.cswap.bin, "cswap");
+    assert_eq!(c.cswap.threshold, 90.0);
+    let (c, _) = load_m5b("[cswap]\nbin = \"/opt/cswap\"\nthreshold = 80\n").unwrap();
+    assert_eq!(c.cswap.bin, "/opt/cswap");
+    assert_eq!(c.cswap.threshold, 80.0);
+}
+
+#[test]
 fn accounts_global_only() {
     let env = TestEnv::new();
     let p = paths(&env);
     let root = env.temp.path().join("demo");
     write(
         &root.join(".fleet.toml"),
-        "[accounts.a]\nruntime = \"claude\"\n[persona.x]\ndescription = \"x\"\n[personas]\nrules = \"r.md\"\n[switch]\nclaude = \"resume\"\n",
+        "[accounts.a]\nruntime = \"claude\"\n[persona.x]\ndescription = \"x\"\n[personas]\nrules = \"r.md\"\n[switch]\nclaude = \"resume\"\n[cswap]\nbin = \"/tmp/other\"\n",
     );
     let proj = Project {
         name: "demo".into(),
@@ -906,7 +956,14 @@ fn accounts_global_only() {
     assert!(!c.persona.contains_key("x"));
     assert_eq!(c.personas.rules, "rules.md");
     assert_eq!(c.switch.claude, config::ClaudeSwitch::Handoff);
-    for shown in ["[accounts]", "[persona]", "[personas]", "[switch]"] {
+    assert_eq!(c.cswap.bin, "cswap");
+    for shown in [
+        "[accounts]",
+        "[persona]",
+        "[personas]",
+        "[switch]",
+        "[cswap]",
+    ] {
         let want = format!("{shown} is global only; ignored");
         assert!(w.iter().any(|m| m.contains(&want)), "{w:?}");
     }

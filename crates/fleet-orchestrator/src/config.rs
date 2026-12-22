@@ -921,6 +921,8 @@ pub struct AccountCfg {
     pub runtime: String,
     /// Claude only; `None` is the default Claude home.
     pub config_dir: Option<String>,
+    /// Claude only: the cswap account, a number or an email. Runs in the default Claude home.
+    pub cswap: Option<String>,
     /// opencode only.
     pub integration: Option<String>,
     /// opencode only.
@@ -938,6 +940,7 @@ impl Default for AccountCfg {
         AccountCfg {
             runtime: String::new(),
             config_dir: None,
+            cswap: None,
             integration: None,
             credential: None,
             priority: 100,
@@ -966,6 +969,24 @@ fn expand_home(dir: &str, home: &Path) -> PathBuf {
     match dir.strip_prefix("~/") {
         Some(rest) => home.join(rest.trim_start_matches('/')),
         None => PathBuf::from(dir),
+    }
+}
+
+/// `[cswap]`: the multi-account tool behind the accounts with `cswap` set.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CswapCfg {
+    pub bin: String,
+    /// Percent of a usage limit.
+    pub threshold: f64,
+}
+
+impl Default for CswapCfg {
+    fn default() -> Self {
+        CswapCfg {
+            bin: "cswap".into(),
+            threshold: 90.0,
+        }
     }
 }
 
@@ -1039,6 +1060,8 @@ pub struct Config {
     pub accounts: BTreeMap<String, AccountCfg>,
     #[serde(default)]
     pub switch: SwitchCfg,
+    #[serde(default)]
+    pub cswap: CswapCfg,
 }
 
 impl Config {
@@ -1058,8 +1081,8 @@ fn merge_into(base: &mut toml::Table, over: toml::Table) {
     }
 }
 
-/// `[janitor]`, `[[hosts]]`, `[orgs]`, `[power]`, `[accounts]`, `[persona]`, `[personas]` and
-/// `[switch]` belong to the machine, not a project.
+/// `[janitor]`, `[[hosts]]`, `[orgs]`, `[power]`, `[accounts]`, `[persona]`, `[personas]`,
+/// `[switch]` and `[cswap]` belong to the machine, not a project.
 fn drop_global_only(t: &mut toml::Table, file: &str, warnings: &mut Vec<String>) {
     for (key, shown) in [
         ("janitor", "[janitor]"),
@@ -1070,6 +1093,7 @@ fn drop_global_only(t: &mut toml::Table, file: &str, warnings: &mut Vec<String>)
         ("persona", "[persona]"),
         ("personas", "[personas]"),
         ("switch", "[switch]"),
+        ("cswap", "[cswap]"),
     ] {
         if t.remove(key).is_some() {
             warnings.push(format!("{file}: {shown} is global only; ignored"));
@@ -1180,6 +1204,15 @@ pub fn merged_table(
     let merged = typed(&table, "merged")?;
     validate(&merged, paths)?;
     Ok((table, warnings))
+}
+
+/// `^[a-z0-9][a-z0-9_-]*$`
+pub(crate) fn valid_account_name(name: &str) -> bool {
+    let lower_or_digit = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    name.starts_with(lower_or_digit)
+        && name
+            .chars()
+            .all(|c| lower_or_digit(c) || matches!(c, '_' | '-'))
 }
 
 /// The named config layers below the ticket, lowest first: `built-in`, `global (<path>)`,
@@ -1306,18 +1339,32 @@ pub fn validate_m5b(cfg: &Config, paths: &Paths) -> Result<()> {
         }
     }
     let mut homes = BTreeMap::new();
+    let mut selectors = BTreeMap::new();
     for (name, a) in &cfg.accounts {
-        // ^[a-z0-9][a-z0-9_-]*$
-        if !(name.starts_with(lower_or_digit)
-            && name
-                .chars()
-                .all(|c| lower_or_digit(c) || matches!(c, '_' | '-')))
-        {
+        if !valid_account_name(name) {
             return bad(format!(
                 "accounts.{name}: a name must match ^[a-z0-9][a-z0-9_-]*$"
             ));
         }
         let set = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.is_empty());
+        if let Some(selector) = &a.cswap {
+            if a.runtime != "claude" {
+                return bad(format!("accounts.{name}: cswap is for claude accounts"));
+            }
+            if a.config_dir.is_some() {
+                return bad(format!(
+                    "accounts.{name}: cswap and config_dir are exclusive"
+                ));
+            }
+            if selector.is_empty() {
+                return bad(format!("accounts.{name}: cswap is empty"));
+            }
+            if let Some(other) = selectors.insert(selector, name) {
+                return bad(format!(
+                    "accounts.{other} and accounts.{name} use the same cswap account"
+                ));
+            }
+        }
         match a.runtime.as_str() {
             "claude" => {
                 if a.integration.is_some() || a.credential.is_some() {
@@ -1332,14 +1379,17 @@ pub fn validate_m5b(cfg: &Config, paths: &Paths) -> Result<()> {
                         "accounts.{name}: config_dir {dir:?} must be absolute or start with ~/"
                     ));
                 }
-                let home = match a.claude_home(paths) {
-                    Some(h) => h,
-                    None => absolute_path(&paths.claude_home.to_string_lossy())?,
-                };
-                if let Some(other) = homes.insert(home, name) {
-                    return bad(format!(
-                        "accounts.{other} and accounts.{name} use the same config_dir"
-                    ));
+                // cswap accounts all run in the default home; their selectors tell them apart
+                if a.cswap.is_none() {
+                    let home = match a.claude_home(paths) {
+                        Some(h) => h,
+                        None => absolute_path(&paths.claude_home.to_string_lossy())?,
+                    };
+                    if let Some(other) = homes.insert(home, name) {
+                        return bad(format!(
+                            "accounts.{other} and accounts.{name} use the same config_dir"
+                        ));
+                    }
                 }
             }
             "opencode" => {

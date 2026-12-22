@@ -10,6 +10,7 @@ pub mod checks;
 pub mod classify;
 pub mod clock;
 pub mod config;
+pub mod cswap;
 pub mod dash;
 pub mod doctor;
 pub mod error;
