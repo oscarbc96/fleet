@@ -24,6 +24,8 @@ pub mod worker;
 #[async_trait]
 pub trait HostLink: Send + Sync {
     async fn call(&self, host: &str, call: HostCall) -> Result<HostReply>;
+    /// The error `call` would give without sending anything to `host`; no I/O.
+    async fn ready(&self, host: &str) -> Result<()>;
     fn hosts(&self) -> Vec<WorkerHost>;
 }
 

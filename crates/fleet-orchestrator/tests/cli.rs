@@ -74,6 +74,7 @@ fn seed(env: &TestEnv) {
                 account: None,
                 runtime: None,
                 model: None,
+                host: None,
             })
             .await
             .unwrap();
@@ -438,6 +439,7 @@ fn seed_remote_stalled(env: &TestEnv) {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();

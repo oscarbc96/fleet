@@ -111,6 +111,10 @@ fn local_midnight(now: i64) -> Result<i64> {
 
 /// `input + output` of a launch that has not ended. An unreadable source counts as zero.
 async fn live_tokens(store: &dyn Store, paths: &Paths, l: &LaunchRow) -> Result<u64> {
+    // the usage of a worker host's launch arrives as signals
+    if !l.on_hub() {
+        return Ok(0);
+    }
     let run = store.get_run(l.run_id).await?;
     let tokens: Option<Tokens> = match l.runtime.as_deref().or(run.runtime.as_deref()) {
         Some("claude") => {

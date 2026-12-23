@@ -158,6 +158,7 @@ fn seed(env: &TestEnv) {
                 account: None,
                 runtime: None,
                 model: None,
+                host: None,
             })
             .await
             .unwrap();

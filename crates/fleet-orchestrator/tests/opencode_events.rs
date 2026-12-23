@@ -328,6 +328,7 @@ fn seed_running(env: &TestEnv, run_dir: &str) {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();

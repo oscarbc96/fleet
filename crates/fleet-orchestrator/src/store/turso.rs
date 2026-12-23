@@ -41,7 +41,7 @@ prog_state, prog_kind, prog_msg, prog_at, pr, checks, checks_sha, ci_reruns, fix
 
 const LAUNCH_COLS: &str = "id, run_id, n, window_id, block_id, started_at, ended_at, verdict, messages, \
 tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, account, runtime, model, nudges, nudged_at, nudge_sig, \
-oc_base, plugin_seen_at, round, claude_home, session_id";
+oc_base, plugin_seen_at, round, claude_home, session_id, host";
 
 impl From<::turso::Error> for Error {
     fn from(e: ::turso::Error) -> Self {
@@ -302,6 +302,7 @@ fn launch_row(r: &R) -> Result<LaunchRow> {
         round: u32::try_from(r.i(21)?).unwrap_or(0),
         claude_home: r.os(22)?,
         session_id: r.os(23)?,
+        host: r.os(24)?,
     })
 }
 
@@ -1593,7 +1594,7 @@ impl Store for TursoStore {
             };
             exec(
                 &c,
-                "INSERT INTO launches(id, run_id, n, started_at, account, runtime, model, claude_home) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO launches(id, run_id, n, started_at, account, runtime, model, claude_home, host) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 vec![
                     Value::Text(l.id.clone()),
                     Value::Integer(l.run_id),
@@ -1603,6 +1604,7 @@ impl Store for TursoStore {
                     text(&l.runtime),
                     text(&l.model),
                     text(&l.claude_home),
+                    text(&l.host),
                 ],
             )
             .await?;
@@ -1616,6 +1618,33 @@ impl Store for TursoStore {
             launch_row(&row)
         }
         .await;
+        finish(&c, r).await
+    }
+
+    async fn set_launch_ran(
+        &self,
+        id: &str,
+        account: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "UPDATE launches SET account=COALESCE(?1, account), model=COALESCE(?2, model) WHERE id=?3",
+            vec![
+                account.map_or(Value::Null, |a| Value::Text(a.into())),
+                model.map_or(Value::Null, |m| Value::Text(m.into())),
+                Value::Text(id.into()),
+            ],
+        )
+        .await
+        .and_then(|n| {
+            if n == 0 {
+                Err(Error::NotFound(format!("launch {id}")))
+            } else {
+                Ok(())
+            }
+        });
         finish(&c, r).await
     }
 
@@ -1918,7 +1947,7 @@ impl Store for TursoStore {
             }
             exec(
                 &c,
-                "UPDATE runs SET host=?1 WHERE id=?2",
+                "UPDATE runs SET host=?1, cwd=CASE WHEN ?1 IS NULL THEN cwd END WHERE id=?2",
                 vec![
                     host.map_or(Value::Null, |h| Value::Text(h.into())),
                     Value::Integer(id),

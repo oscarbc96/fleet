@@ -391,6 +391,8 @@ pub struct NewLaunch {
     pub model: Option<String>,
     /// Claude home of the account; `None` is the default home.
     pub claude_home: Option<String>,
+    /// Worker host that holds the launch's window, block, pid and transcript; `None` is the hub.
+    pub host: Option<String>,
 }
 
 /// The launch of a run imported from the bash fleet (`fleet import`).
@@ -436,6 +438,15 @@ pub struct LaunchRow {
     pub claude_home: Option<String>,
     /// Claude session id; `None` is the launch id.
     pub session_id: Option<String>,
+    /// Worker host of the launch; `None` is the hub.
+    pub host: Option<String>,
+}
+
+impl LaunchRow {
+    /// The launch's window, block and transcript are on this machine.
+    pub fn on_hub(&self) -> bool {
+        self.host.is_none()
+    }
 }
 
 /// One janitor log row (`janitor_actions`).
@@ -652,6 +663,13 @@ pub trait Store: Send + Sync {
     /// Atomically move `queued` to `spawning`; true for exactly one caller.
     async fn claim_queued(&self, id: RunId) -> Result<bool>;
     async fn insert_launch(&self, launch: NewLaunch) -> Result<LaunchRow>;
+    /// Record what a launch actually ran with; a `None` leaves the column alone.
+    async fn set_launch_ran(
+        &self,
+        id: &str,
+        account: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<()>;
     /// `window_id` `None` leaves the stored window untouched (rex gave none).
     async fn set_launch_rex(&self, id: &str, window_id: Option<&str>, block_id: &str)
     -> Result<()>;
@@ -741,7 +759,8 @@ pub trait Store: Send + Sync {
         ts_ms: Option<i64>,
     ) -> Result<ApplyResult>;
     /// Set `runs.host`. Only while the run is queued or has no live launch; `false`, with
-    /// nothing written, otherwise. A `spawning` run is always refused.
+    /// nothing written, otherwise. A `spawning` run is always refused. Placing on a host also
+    /// clears `cwd`, a path of the hub.
     async fn place_run(&self, id: RunId, host: Option<&str>) -> Result<bool>;
     /// Insert or update a host. `drain` of a known host and `strand_notified_at` are kept,
     /// except that a host that is `up` or `locked` ends its down period and forgets the alert.

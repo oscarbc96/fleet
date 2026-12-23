@@ -284,6 +284,7 @@ async fn launch_lifecycle() {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();
@@ -309,6 +310,7 @@ async fn launch_lifecycle() {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();
@@ -358,6 +360,7 @@ async fn running(
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -453,6 +456,7 @@ async fn spool_refusals_are_stored_and_replayed() {
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -552,6 +556,7 @@ async fn spool_report_gate_refuses() {
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -769,6 +774,7 @@ async fn f9_readers_and_setters() {
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -1104,6 +1110,7 @@ async fn latest_launch_is_highest_n() {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();
@@ -1518,6 +1525,7 @@ async fn launch_books_runtime_and_model() {
             account: None,
             runtime: Some("claude".into()),
             model: Some("opus".into()),
+            host: None,
         })
         .await
         .unwrap();
@@ -1604,6 +1612,7 @@ async fn status_op_from_stale_launch_refused() {
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -1736,6 +1745,7 @@ async fn scheduler_relaunch_count_uses_stable_cause_and_skips_null() {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();
@@ -2341,6 +2351,7 @@ async fn launch_nudge_roundtrip() {
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -2376,6 +2387,7 @@ async fn add_launch_tokens_sums() {
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();

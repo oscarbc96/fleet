@@ -47,7 +47,9 @@ fn io(path: &Path, e: std::io::Error) -> Error {
     }
 }
 
-/// Everything spawning needs from the daemon.
+/// Everything spawning needs from the daemon. A clone shares the run locks, so a background
+/// task can take one.
+#[derive(Clone)]
 pub struct SpawnCtx {
     pub store: Arc<dyn Store>,
     pub hub: Arc<Hub>,
@@ -83,9 +85,9 @@ impl SpawnCtx {
 /// retire-and-launch (or any other read-modify-write of the run's launches). Daemon code
 /// takes the same lock for the same run, so two operations on one run never interleave. Locks
 /// of different runs are independent. Never take the lock of a run while holding another's.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RunLocks {
-    map: std::sync::Mutex<std::collections::HashMap<RunId, Arc<tokio::sync::Mutex<()>>>>,
+    map: Arc<std::sync::Mutex<std::collections::HashMap<RunId, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl RunLocks {
@@ -697,7 +699,9 @@ pub(crate) async fn live_launch(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<L
     let Some(prev) = ctx.store.latest_launch(run.id).await? else {
         return Ok(None);
     };
-    let alive = prev.ended_at.is_none()
+    // a launch of a worker host names a window of another machine
+    let alive = prev.on_hub()
+        && prev.ended_at.is_none()
         && prev.window_id.is_some()
         && match &prev.block_id {
             Some(b) => matches!(
@@ -1075,6 +1079,9 @@ pub(crate) async fn launch_tokens(
     if let Some(t) = prev.tokens {
         return Some(t);
     }
+    if !prev.on_hub() {
+        return None;
+    }
     match prev.runtime.as_deref().or(run.runtime.as_deref()) {
         Some("claude") => crate::tokens::claude(
             accounts::launch_home(&ctx.paths.claude_home, prev),
@@ -1169,6 +1176,7 @@ async fn retire_previous(
         // A dead worker's tab goes before its replacement opens (placement of a requeued
         // run included); a live one was adopted above and never reaches here.
         if (was_open || prev.verdict == Some(Verdict::Relaunched))
+            && prev.on_hub()
             && let Some(w) = &prev.window_id
         {
             match ctx.term.close_window(session, w).await {
@@ -1306,6 +1314,7 @@ async fn launch_inner(
             // the effective runtime and model, never `None`: failover reads them back
             runtime: Some(runtime.clone()),
             model: run.model.clone().or_else(|| cfg.defaults.model.clone()),
+            host: None,
         })
         .await?;
     progress.launch_id = Some(launch_id.clone());

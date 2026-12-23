@@ -199,8 +199,14 @@ pub(crate) async fn target(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(Strin
         .store
         .latest_launch(run.id)
         .await?
-        .filter(|l| l.block_id.is_some())
+        .filter(|l| l.on_hub() && l.block_id.is_some())
         .map(|l| (session, l)))
+}
+
+/// The worker host that calls for `run` go to; `None` is the hub.
+#[allow(dead_code)] // the routing of ops and queue uses it (M6a Task 10b)
+pub(crate) fn routed(run: &RunRow) -> Option<&str> {
+    run.host.as_deref()
 }
 
 /// Is the launch's process running? A missing block or an exited process is dead; an

@@ -36,6 +36,15 @@ pub enum Error {
     /// GitHub asked for a pause (403/429 with a rate limit): nothing is sent until `until`.
     #[error("GitHub rate limit, retry after {}", rfc3339(*until))]
     RateLimited { until: i64 },
+    /// A worker host was not reached: nothing was sent.
+    #[error("{0}")]
+    HostAway(String),
+    /// The worker host answered with an error.
+    #[error("{0}")]
+    HostRefused(String),
+    /// Sent to a worker host, outcome unknown.
+    #[error("{0}")]
+    HostUnclear(String),
     #[error(transparent)]
     Tracker(#[from] crate::tracker::TrackerError),
     #[error("{0}")]
@@ -57,7 +66,7 @@ impl Error {
     /// schema, decode and other database errors.
     pub fn is_transient(&self) -> bool {
         match self {
-            Error::Terminal(_) | Error::Busy(_) => true,
+            Error::Terminal(_) | Error::Busy(_) | Error::HostAway(_) => true,
             Error::Io { source, .. } => !matches!(
                 source.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
@@ -70,6 +79,17 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_host_that_got_nothing_is_transient() {
+        assert!(Error::HostAway("host vm down".into()).is_transient());
+        assert!(!Error::HostRefused("host vm: closed".into()).is_transient());
+        assert!(!Error::HostUnclear("spawn: timed out".into()).is_transient());
+        assert_eq!(
+            Error::HostAway("host vm down".into()).to_string(),
+            "host vm down"
+        );
+    }
 
     #[test]
     fn transient_is_typed_not_substring() {

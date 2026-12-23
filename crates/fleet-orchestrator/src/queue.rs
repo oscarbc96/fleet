@@ -326,6 +326,39 @@ fn host_gate(
     }
 }
 
+/// The machine of the run's newest launch that opened (`hub` for one of this machine).
+async fn opened_on(store: &dyn Store, run: RunId, hub: &str) -> Result<Option<String>> {
+    Ok(store
+        .list_launches(run)
+        .await?
+        .into_iter()
+        .rfind(|l| l.window_id.is_some() || l.block_id.is_some())
+        .map(|l| l.host.unwrap_or_else(|| hub.to_owned())))
+}
+
+/// The machine to prefer for `run`: where it last opened, else (a review) where its work run
+/// opened or is bound, else its own `host`. `run.host` alone never means it ran there.
+async fn preferred_host(
+    store: &dyn Store,
+    run: &crate::store::RunRow,
+    hub: &str,
+) -> Result<Option<String>> {
+    if let Some(host) = opened_on(store, run.id, hub).await? {
+        return Ok(Some(host));
+    }
+    if run.kind == RunKind::Review
+        && let Some(parent) = run.parent_run
+    {
+        if let Some(host) = opened_on(store, parent, hub).await? {
+            return Ok(Some(host));
+        }
+        if let Some(host) = store.get_run(parent).await?.host {
+            return Ok(Some(host));
+        }
+    }
+    Ok(run.host.clone())
+}
+
 /// Why a run placed on `host` must still wait: the project's and the run's `requires`,
 /// judged on the host's own sample. The project cap counts runs on every machine.
 fn placed_gate(
@@ -562,8 +595,8 @@ pub async fn pass_placed(
             let mut layers = vec![&cfg.requires];
             layers.extend(run.requires.iter().map(|g| &g.requires));
             let runtime = run.runtime.as_deref().unwrap_or(&cfg.defaults.runtime);
-            // a launched run with no `host` last ran here, where its worktree is
-            let ran_here = run.host.is_none() && store.latest_launch(run.id).await?.is_some();
+            let hub = cfg.machine.name.as_deref().unwrap_or("local");
+            let prefer = preferred_host(store, &run, hub).await?;
             let ask = Ask {
                 project: &run.project,
                 layers,
@@ -571,10 +604,7 @@ pub async fn pass_placed(
                 account: crate::spawn::sticky_account(&cfg, runtime, run.account.as_deref()),
                 needs_op: run.kind == RunKind::Work || !cfg.guards.secrets_allow.is_empty(),
                 light: run.kind == RunKind::Review || class == SlotClass::Light,
-                prefer: run
-                    .host
-                    .as_deref()
-                    .or_else(|| ran_here.then(|| cfg.machine.name.as_deref().unwrap_or("local"))),
+                prefer: prefer.as_deref(),
             };
             let room = LocalRoom {
                 name: cfg.machine.name.as_deref(),

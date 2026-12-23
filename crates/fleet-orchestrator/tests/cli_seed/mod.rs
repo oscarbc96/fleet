@@ -80,6 +80,7 @@ pub async fn running(s: &TursoStore, project: &str, ticket: &str, run_dir: &str)
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
