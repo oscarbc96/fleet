@@ -637,6 +637,15 @@ pub async fn on_event(
             })
             .await?
             {
+                // an empty status means none
+                if run.prog_state.is_some()
+                    && let Some(link) = worker::linked_launch(&**hub.store(), run.id).await?
+                {
+                    let body = SignalBody::Program {
+                        status: String::new(),
+                    };
+                    worker::push_signal(&**hub.store(), &link, body).await?;
+                }
                 hub.store()
                     .set_program_status(run.id, None, None, None)
                     .await?;

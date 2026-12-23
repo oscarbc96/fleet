@@ -97,6 +97,10 @@ impl Unseen {
             {
                 continue;
             }
+            // the hub's own pass covers a linked run; no manager ever attaches on its host
+            if ctx.store.link_launch_of_run(run.id).await?.is_some() {
+                continue;
+            }
             if report(ctx, &run).await? {
                 reported += 1;
             }
@@ -135,13 +139,6 @@ async fn report(ctx: &SpawnCtx, run: &RunRow) -> Result<bool> {
                 &text,
             ))
             .await?;
-        let reason = format!("unseen-{state}");
-        if crate::link::worker::hub_notice(&*ctx.store, run.id, &key, &reason, &text)
-            .await?
-            .is_some()
-        {
-            return Ok(true);
-        }
         if let Err(e) = ctx.notifier.notify("fleet", &text) {
             tracing::warn!(error = %e, "unseen notification failed");
         }

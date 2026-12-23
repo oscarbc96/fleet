@@ -460,7 +460,7 @@ async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
         .unwrap_or_default();
     let text = format!("{}: request refused by model safeguards", run.ticket);
     let key = format!("refusal/{launch}");
-    let linked = worker::hub_notice(&*ctx.store, run.id, &key, "refusal", &text).await?;
+    let linked = worker::hub_notice(&*ctx.store, run.id, &key, &key, &text).await?;
     let fresh = match linked {
         Some(queued) => queued,
         None => {
@@ -528,13 +528,14 @@ async fn claude_login(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, why: &str) -> 
     }
     if linked {
         // the account goes by name: its selector can be an address
+        let host = cfg.machine_name();
         let fix = match &account {
-            Some(name) => format!("account {name} needs a login on this host"),
-            None => "run /login in a Claude tab on this host".to_owned(),
+            Some(name) => format!("account {name} needs a login on host {host}"),
+            None => format!("run /login in a Claude tab on host {host}"),
         };
         let text = format!("Claude account problem ({why}): {fix}");
         let once = format!("claude-login/{launch}");
-        worker::hub_notice(&*ctx.store, run.id, &once, "claude-login", &text).await?;
+        worker::hub_notice(&*ctx.store, run.id, &once, &once, &text).await?;
         ctx.store.meta_set(&key, &now.to_string()).await?;
         return Ok(());
     }

@@ -48,9 +48,11 @@ pub fn has_backtick_command(text: &str) -> bool {
 /// quote at least one command. The error text is the CLI's.
 pub fn report_gate(run_dir: &Path, launch_started: Timestamp) -> Result<(), String> {
     let rp = run_dir.join("report.md");
-    let meta = std::fs::symlink_metadata(&rp)
-        .ok()
-        .filter(|m| m.is_file() && m.len() > 0);
+    let meta = std::fs::symlink_metadata(&rp).ok();
+    if meta.as_ref().is_some_and(|m| m.is_symlink()) {
+        return Err(format!("{} is a link, write a regular file", rp.display()));
+    }
+    let meta = meta.filter(|m| m.is_file() && m.len() > 0);
     let Some(meta) = meta else {
         return Err(format!(
             "{} is missing or empty. Write it first (Result, Branch/PR, Acceptance checks with `command` -> result each, Files changed, Open issues)",

@@ -215,7 +215,8 @@ async fn open(
         "FLEET_OPENCODE_BIN" => Some(t.join("no-opencode").display().to_string()),
         _ => None,
     });
-    let cfg = config::embedded_default().unwrap();
+    let mut cfg = config::embedded_default().unwrap();
+    cfg.machine.name = Some("vm".into());
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::new("2026-01-05T10:00:00Z".parse().unwrap()));
     let store = fake_store::open(&state, clock.clone()).await;
     let term = RexCli::new(manifest.join("tests/fixtures/fake-rex"))
@@ -744,9 +745,18 @@ async fn tab_exit_and_program_status_are_forwarded_once() {
         }
     };
     ev(support_program_status("b1")).await;
+    ev(RexEvent::ProgramStatusRemoved {
+        session: None,
+        block_id: "b1".into(),
+        id: None,
+    })
+    .await;
     ev(support_exit("b1")).await;
     ev(support_exit("b1")).await;
-    assert_eq!(signal_kinds(&fx.outbox().await), ["program", "exited"]);
+    let sent = fx.outbox().await;
+    assert_eq!(signal_kinds(&sent), ["program", "program", "exited"]);
+    let removed: SignalEnvelope = serde_json::from_str(&sent[1].body).unwrap();
+    assert_eq!(removed.body["data"]["status"], "");
 }
 
 fn support_program_status(block: &str) -> RexEvent {
@@ -952,34 +962,102 @@ async fn a_failed_push_leaves_no_sent_mark() {
     assert_eq!(signal_kinds(&fx.outbox().await), ["needs_owner", "exited"]);
 }
 
+async fn notices(fx: &Fx) -> Vec<(String, String)> {
+    fx.outbox()
+        .await
+        .iter()
+        .map(|e| serde_json::from_str::<SignalEnvelope>(&e.body).unwrap())
+        .filter(|s| s.body["kind"] == "needs_owner")
+        .map(|s| {
+            let data = &s.body["data"];
+            (
+                data["reason"].as_str().unwrap().to_owned(),
+                data["text"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Feed a failed turn; the hop after a login failure may fail, the notice comes first.
+async fn fail_turn(fx: &Fx, kind: &str) {
+    let run = fx.store.get_run(fx.run).await.unwrap();
+    let _ = fleet_orchestrator::failover::on_status(&fx.ctx, &run, "error", Some(kind)).await;
+}
+
+async fn nothing_shown(fx: &Fx) {
+    let shown = fx.notifier.0.lock().unwrap().clone();
+    assert!(shown.is_empty(), "{shown:?}");
+    let items = fx
+        .store
+        .list_review_items(Default::default())
+        .await
+        .unwrap();
+    assert!(items.is_empty(), "{items:?}");
+}
+
 #[tokio::test]
-async fn refusal_and_login_notices_of_a_linked_run_go_to_the_hub() {
-    for (kind, reason) in [
-        ("model_refusal", "refusal"),
-        ("authentication_failed", "claude-login"),
-    ] {
-        let fx = Fx::new().await;
-        let run = fx.store.get_run(fx.run).await.unwrap();
-        // the hop after a login failure may fail here; the notice comes first
-        let _ = fleet_orchestrator::failover::on_status(&fx.ctx, &run, "error", Some(kind)).await;
-        let reasons: Vec<String> = fx
-            .outbox()
-            .await
-            .iter()
-            .map(|e| serde_json::from_str::<SignalEnvelope>(&e.body).unwrap())
-            .filter(|s| s.body["kind"] == "needs_owner")
-            .map(|s| s.body["data"]["reason"].as_str().unwrap().to_owned())
-            .collect();
-        assert!(reasons.iter().any(|r| r == reason), "{kind}: {reasons:?}");
-        let shown = fx.notifier.0.lock().unwrap().clone();
-        assert!(shown.is_empty(), "{kind}: {shown:?}");
-        let items = fx
-            .store
-            .list_review_items(Default::default())
-            .await
-            .unwrap();
-        assert!(items.is_empty(), "{kind}: {items:?}");
+async fn every_refused_launch_of_a_linked_run_tells_the_hub() {
+    let fx = Fx::new().await;
+    fail_turn(&fx, "model_refusal").await;
+    let second = uuid(900);
+    fx.store
+        .insert_launch(NewLaunch {
+            id: second.clone(),
+            run_id: fx.run,
+            account: None,
+            runtime: None,
+            model: None,
+            claude_home: None,
+        })
+        .await
+        .unwrap();
+    fx.store
+        .insert_link_launch(&LinkLaunch {
+            launch_id: second.clone(),
+            local_run: fx.run,
+            hub_run: 7,
+            hub_n: 2,
+            spawned: None,
+            stopped_at: None,
+        })
+        .await
+        .unwrap();
+    fx.store.set_waiting_reason(fx.run, None).await.unwrap();
+    fail_turn(&fx, "model_refusal").await;
+    let reasons: Vec<String> = notices(&fx).await.into_iter().map(|n| n.0).collect();
+    assert_eq!(
+        reasons,
+        [format!("refusal/{LAUNCH}"), format!("refusal/{second}")]
+    );
+    nothing_shown(&fx).await;
+}
+
+#[tokio::test]
+async fn a_login_notice_of_a_linked_run_names_the_host() {
+    let fx = Fx::new().await;
+    fail_turn(&fx, "authentication_failed").await;
+    let sent = notices(&fx).await;
+    assert!(
+        sent.contains(&(
+            format!("claude-login/{LAUNCH}"),
+            "Claude account problem (authentication_failed): run /login in a Claude tab on host vm"
+                .to_owned()
+        )),
+        "{sent:?}"
+    );
+    nothing_shown(&fx).await;
+}
+
+#[tokio::test]
+async fn unseen_leaves_linked_runs_to_the_hub() {
+    let fx = Fx::new().await;
+    assert_eq!(fx.set(WorkerState::Blocked, 1).await, ApplyResult::Applied);
+    let unseen = fleet_orchestrator::supervise::unseen::Unseen::new();
+    for _ in 0..3 {
+        assert_eq!(unseen.pass(&fx.ctx).await.unwrap(), 0);
     }
+    assert!(notices(&fx).await.is_empty());
+    nothing_shown(&fx).await;
 }
 
 struct Broken;
