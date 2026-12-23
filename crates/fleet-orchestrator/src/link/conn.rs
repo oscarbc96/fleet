@@ -25,7 +25,7 @@ use crate::config::link_host_name;
 use crate::link::auth::{LinkKey, Role, nonce, proof, verify};
 use crate::link::tailnet::{Tailnet, bind_addr, in_tailscale_range, same_node};
 use crate::link::wire::{HOST_TO_HUB, HUB_TO_HOST};
-use crate::protocol::{ERR_UNKNOWN_METHOD, Request, Response, RpcError};
+use crate::protocol::{ERR_HOST_NOT_DONE, ERR_UNKNOWN_METHOD, Request, Response, RpcError};
 use crate::rpc::server::MAX_LINE;
 use crate::{Error, Result};
 
@@ -392,6 +392,8 @@ type Reply = std::result::Result<Value, Option<RpcError>>;
 
 struct Shared {
     host: String,
+    /// This end is the hub.
+    hub: bool,
     out: mpsc::Sender<String>,
     /// `None` once the connection is closed.
     pending: Mutex<Option<HashMap<u64, oneshot::Sender<Reply>>>>,
@@ -451,7 +453,12 @@ impl Peer {
         let line = serde_json::to_string(&Request::new(id, method, params))
             .map_err(|_| away("cannot encode"))?;
         if line.len() > MAX_LINE {
-            return Err(away("request too large"));
+            // not transient: the same request would be refused again
+            return Err(Error::Other(format!(
+                "host {}: the request is {} bytes, the limit is {MAX_LINE}",
+                self.shared.host,
+                line.len()
+            )));
         }
         let (tx, rx) = oneshot::channel();
         self.shared
@@ -474,6 +481,10 @@ impl Peer {
         match reply {
             Ok(reply) => match reply? {
                 Ok(v) => Ok(v),
+                Err(Some(e)) if e.code == ERR_HOST_NOT_DONE && self.shared.hub => {
+                    // the peer's text already says which call, when it knows
+                    Err(Error::HostAway(printable(&e.message, 500)))
+                }
                 // the message is the peer's text
                 Err(Some(e)) => Err(Error::HostRefused(printable(&e.message, 500))),
                 Err(None) => Err(unclear("reply without result or error")),
@@ -521,6 +532,7 @@ pub fn run_conn(
     let (out, queued) = mpsc::channel(caps.frame_burst as usize + caps.inflight + 1);
     let shared = Arc::new(Shared {
         host,
+        hub: matches!(side, Role::Coordinator),
         out,
         pending: Mutex::new(Some(HashMap::new())),
         next_id: AtomicU64::new(1),
@@ -655,7 +667,7 @@ impl Reader {
             return self.reply_now(frame.id, e);
         }
         let Ok(permit) = self.serving.clone().try_acquire_owned() else {
-            let e = RpcError::new(ERR_FAILED, "too many requests in flight");
+            let e = RpcError::new(ERR_HOST_NOT_DONE, "too many requests in flight");
             return self.reply_now(frame.id, e);
         };
         let (shared, inbound) = (self.shared.clone(), self.inbound.clone());
@@ -665,7 +677,13 @@ impl Reader {
             let answer = inbound
                 .on(&shared.host, &method, params)
                 .await
-                .map_err(|e| RpcError::new(ERR_FAILED, e.to_string()));
+                .map_err(|e| {
+                    let code = match e {
+                        Error::HostAway(_) => ERR_HOST_NOT_DONE,
+                        _ => ERR_FAILED,
+                    };
+                    RpcError::new(code, e.to_string())
+                });
             if let Some(id) = id {
                 let _ = shared.out.send(encode(id, answer)).await;
             }
