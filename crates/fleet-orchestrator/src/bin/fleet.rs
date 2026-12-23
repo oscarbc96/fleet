@@ -9,8 +9,8 @@ use fleet_orchestrator::ops::SayResult;
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::{self, Project};
 use fleet_orchestrator::protocol::{
-    AdoptParams, CloseParams, HelloResult, ListParams, NotifyTestParams, PeekParams,
-    RelaunchParams, RunRef, RunView, SayParams, ShutdownParams, SpawnOverrides,
+    AdoptParams, CloseParams, FocusParams, FocusReply, HelloResult, ListParams, NotifyTestParams,
+    PeekParams, RelaunchParams, RunRef, RunView, SayParams, ShutdownParams, SpawnOverrides,
 };
 use fleet_orchestrator::rpc::client::{Client, ClientError, ConnectError, connect_upgrading};
 use fleet_orchestrator::state::WorkerState;
@@ -85,6 +85,8 @@ enum Cmd {
         #[arg(default_value_t = 40)]
         lines: u32,
     },
+    /// Select a run's tab; for a run on a worker host, print where it is.
+    Focus { ticket: String },
     /// Interrupt a worker (one ctrl+c), book it stopped and close the run; the tab stays.
     Stop { ticket: String },
     /// Open a failed run again (or, with --replace, a running one).
@@ -952,6 +954,7 @@ fn main() -> anyhow::Result<()> {
             let text = v["text"].as_str().unwrap_or("");
             println!("{}", text.trim_end());
         }
+        Some(Cmd::Focus { ticket }) => palette_focus(&paths, run_ref(&ticket), false),
         Some(Cmd::Stop { ticket }) => {
             let mut c = connect_long(&paths);
             let _: serde_json::Value = call_or_exit(&mut c, "stop", &run_ref(&ticket));
@@ -3595,7 +3598,20 @@ fn palette(
 
 fn palette_focus(paths: &Paths, r: RunRef, json: bool) {
     use fleet_orchestrator::rex::{RexCli, Terminal};
-    let v = get_run_by_ref(paths, r);
+    let v = get_run_by_ref(paths, r.clone());
+    if v.placed_on.is_some() {
+        let reply: FocusReply =
+            call_or_exit(&mut connect_long(paths), "focus", &FocusParams { run: r });
+        let line = reply
+            .line()
+            .unwrap_or_else(|| fail(&format!("{} is no longer placed", v.ticket)));
+        // there is no local tab for the Rex palette to jump to: it shows the line as its warning
+        if json {
+            fail(&line);
+        }
+        println!("{line}");
+        return;
+    }
     let Some(window) = v.window_id.clone() else {
         fail(&format!("{} has no open tab", v.ticket));
     };
