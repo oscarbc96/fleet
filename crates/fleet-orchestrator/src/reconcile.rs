@@ -10,6 +10,7 @@ use crate::link::wire::SignalBody;
 use crate::link::worker;
 use crate::notify::Notifier;
 use crate::rex::{BlockInfo, ProcState, ProgStatus, ResumeRecord, RexError, RexEvent, Terminal};
+use crate::spawn;
 use crate::state::{Cause, RunState};
 use crate::store::{LaunchRow, NewEvent, RunFilter, RunId, RunRow};
 use crate::{Error, Result};
@@ -477,11 +478,11 @@ async fn link_exited(hub: &Hub, run: &RunRow) -> Result<()> {
         return Ok(());
     };
     let once = format!("link_exited/{}", launch.id);
-    if link.stopped_at.is_none() && store.notify_once_on(run.id, &once, "link").await? {
+    if link.stopped_at.is_none() {
         let body = SignalBody::Exited {
-            tokens: launch.tokens,
+            tokens: spawn::launch_tokens_in(hub.claude_home(), run, &launch).await,
         };
-        worker::push_signal(store, &link, body).await?;
+        worker::push_signal_once(store, &link, &once, body).await?;
     }
     Ok(())
 }

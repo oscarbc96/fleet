@@ -1173,6 +1173,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     let tick = global.timers.tick;
     let hub = Hub::new(store.clone(), clock.clone());
     hub.set_state_dir(paths.state_dir.clone());
+    hub.set_claude_home(paths.claude_home.clone());
     let notifier: Arc<dyn Notifier> = match global.notifications.backend {
         config::NotifyBackend::Rex => Arc::new(Rex::new(
             hub.dashes.clone(),

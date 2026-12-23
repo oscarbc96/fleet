@@ -103,7 +103,7 @@ impl Fx {
                 parent_run: None,
                 exec: ExecLevel::Local,
                 exec_host: None,
-                runtime: None,
+                runtime: Some("claude".into()),
                 persona: None,
                 model: None,
                 effort: None,
@@ -235,6 +235,7 @@ async fn open(
         cswap: Default::default(),
         link: Default::default(),
     });
+    ctx.hub.set_claude_home(ctx.paths.claude_home.clone());
     (ctx, store, notifier)
 }
 
@@ -268,6 +269,14 @@ fn start_service(ctx: Arc<SpawnCtx>, addr: SocketAddr) -> watch::Sender<bool> {
 }
 
 fn start_beating(ctx: Arc<SpawnCtx>, addr: SocketAddr, every: Duration) -> watch::Sender<bool> {
+    start_with(ctx, addr, |svc| svc.timers.beat = every)
+}
+
+fn start_with(
+    ctx: Arc<SpawnCtx>,
+    addr: SocketAddr,
+    change: impl FnOnce(&mut Service),
+) -> watch::Sender<bool> {
     // SAFETY: nextest runs each test in its own process.
     unsafe { std::env::set_var("FLEET_TEST_LINK_LOOPBACK", "1") };
     let mut cfg: Config = config::embedded_default().unwrap();
@@ -279,12 +288,14 @@ fn start_beating(ctx: Arc<SpawnCtx>, addr: SocketAddr, every: Duration) -> watch
     svc.probe = Arc::new(Unlocked);
     svc.sampler = Arc::new(Fixed);
     svc.timers = Timers {
-        beat: every,
+        beat: Duration::from_millis(100),
         reply: Duration::from_millis(500),
         poll: Duration::from_millis(20),
         retry: Duration::from_millis(50),
         op_probe: Duration::from_secs(300),
+        beat_refused: Duration::from_secs(120),
     };
+    change(&mut svc);
     let (tx, rx) = watch::channel(false);
     tokio::spawn(svc.run(rx));
     tx
@@ -301,6 +312,8 @@ struct FakeHub {
     stop: Vec<String>,
     /// The first signal batch is answered with an error.
     fail_first: bool,
+    /// Every beat is answered with an error.
+    refuse_beats: bool,
 }
 
 impl FakeHub {
@@ -351,6 +364,9 @@ impl Inbound for FakeHub {
             .push((method.into(), params.clone()));
         Ok(match method {
             "host.hello" => json!({"skewed": self.skewed, "stop": []}),
+            "host.beat" if self.refuse_beats => {
+                return Err(fleet_orchestrator::Error::Other("bad beat".into()));
+            }
             "host.signal" => {
                 if first && self.fail_first {
                     return Err(fleet_orchestrator::Error::Other("still spawning".into()));
@@ -642,11 +658,24 @@ async fn hello_waits_while_rex_does_not_answer() {
         .await
         .unwrap();
     fx.set(WorkerState::Working, 1).await;
+    let calls = fx.t().join("rex-calls");
+    let rex = fx.t().join("broken-rex");
+    let body = format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", calls.display());
+    fs::write(&rex, body).unwrap();
+    fs::set_permissions(&rex, fs::Permissions::from_mode(0o755)).unwrap();
     let mut ctx = Arc::into_inner(fx.ctx).unwrap();
-    ctx.term = Arc::new(RexCli::new(PathBuf::from("/nonexistent/rex")));
+    ctx.term = Arc::new(RexCli::new(rex));
     let (addr, h) = hub(FakeHub::default()).await;
     let _stop = start_service(Arc::new(ctx), addr);
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // several retries of the listing have passed, and nothing was said
+    let tries = || fs::read_to_string(&calls).map_or(0, |t| t.lines().count());
+    for _ in 0..500 {
+        if tries() >= 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(tries() >= 4);
     assert!(h.methods().is_empty(), "{:?}", h.methods());
 }
 
@@ -808,4 +837,227 @@ async fn op_probe_states() {
     let slow = script("slow", "exec sleep 30");
     let probe = OpCliProbe::new(slow, Duration::from_millis(100));
     assert_eq!(probe.state().await, OpState::Locked);
+}
+
+/// Counts the reads; the first `wrong` of them give a key the hub does not have.
+#[derive(Default)]
+struct CountedSecret {
+    reads: Arc<Mutex<u32>>,
+    wrong: u32,
+}
+
+impl SecretSource for CountedSecret {
+    fn read(&self, _reference: &str) -> Result<String, SecretError> {
+        let mut reads = self.reads.lock().unwrap();
+        *reads += 1;
+        Ok(if *reads <= self.wrong {
+            KEY.replace('0', "f")
+        } else {
+            KEY.into()
+        })
+    }
+}
+
+async fn dead_addr() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    l.local_addr().unwrap()
+}
+
+#[tokio::test]
+async fn a_refused_connection_keeps_the_key_and_a_refused_handshake_drops_it() {
+    for (wrong, expected) in [(0, 1), (1, 2)] {
+        let fx = Fx::new().await;
+        fx.set(WorkerState::Working, 1).await;
+        let addr = dead_addr().await;
+        let reads = Arc::new(Mutex::new(0));
+        let secret = CountedSecret {
+            reads: reads.clone(),
+            wrong,
+        };
+        let _stop = start_with(fx.ctx.clone(), addr, |s| s.secrets = Arc::new(secret));
+        // the first dial finds nobody listening
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let h = Arc::new(FakeHub::default());
+        serve(TcpListener::bind(addr).await.unwrap(), h.clone());
+        fx.drained().await;
+        assert_eq!(*reads.lock().unwrap(), expected, "wrong keys: {wrong}");
+    }
+}
+
+#[tokio::test]
+async fn exited_carries_the_tokens_of_the_transcript() {
+    let fx = Fx::new().await;
+    fx.store
+        .set_launch_rex(LAUNCH, Some("w1"), "b1")
+        .await
+        .unwrap();
+    let project = fx.t().join("claude/projects/p");
+    fs::create_dir_all(&project).unwrap();
+    let line = json!({"type": "assistant", "message": {"id": "m1", "usage": {
+        "input_tokens": 11, "output_tokens": 7,
+        "cache_read_input_tokens": 5, "cache_creation_input_tokens": 3}}});
+    fs::write(project.join(format!("{LAUNCH}.jsonl")), format!("{line}\n")).unwrap();
+    exit(&fx).await;
+    let queued = fx.outbox().await;
+    let sent: SignalEnvelope = serde_json::from_str(&queued[0].body).unwrap();
+    assert_eq!(sent.body["kind"], "exited");
+    assert_eq!(
+        sent.body["data"]["tokens"],
+        json!({"input": 11, "output": 7, "cache_read": 5, "cache_write": 3})
+    );
+}
+
+async fn exit(fx: &Fx) -> bool {
+    fleet_orchestrator::reconcile::on_event(
+        &fx.ctx.hub,
+        &*fx.ctx.notifier,
+        &*fx.ctx.term,
+        support_exit("b1"),
+    )
+    .await
+    .is_ok()
+}
+
+async fn sql(fx: &Fx, statement: &str) {
+    let c = fx.store.raw_connection().unwrap();
+    c.execute(statement, ()).await.unwrap();
+}
+
+async fn needs_owner(fx: &Fx, reason: &str) -> bool {
+    let run = fx.store.get_run(fx.run).await.unwrap();
+    fleet_orchestrator::events::raise_needs_owner(
+        &fx.ctx.hub,
+        &*fx.ctx.notifier,
+        &run,
+        reason,
+        "quiet",
+    )
+    .await
+    .is_ok()
+}
+
+#[tokio::test]
+async fn a_failed_push_leaves_no_sent_mark() {
+    let fx = Fx::new().await;
+    fx.store
+        .set_launch_rex(LAUNCH, Some("w1"), "b1")
+        .await
+        .unwrap();
+    sql(&fx, "ALTER TABLE link_outbox RENAME TO link_outbox_away").await;
+    assert!(!needs_owner(&fx, "stalled").await);
+    assert!(!exit(&fx).await);
+    sql(&fx, "ALTER TABLE link_outbox_away RENAME TO link_outbox").await;
+    assert!(needs_owner(&fx, "stalled").await);
+    assert!(exit(&fx).await);
+    assert_eq!(signal_kinds(&fx.outbox().await), ["needs_owner", "exited"]);
+}
+
+#[tokio::test]
+async fn refusal_and_login_notices_of_a_linked_run_go_to_the_hub() {
+    for (kind, reason) in [
+        ("model_refusal", "refusal"),
+        ("authentication_failed", "claude-login"),
+    ] {
+        let fx = Fx::new().await;
+        let run = fx.store.get_run(fx.run).await.unwrap();
+        // the hop after a login failure may fail here; the notice comes first
+        let _ = fleet_orchestrator::failover::on_status(&fx.ctx, &run, "error", Some(kind)).await;
+        let reasons: Vec<String> = fx
+            .outbox()
+            .await
+            .iter()
+            .map(|e| serde_json::from_str::<SignalEnvelope>(&e.body).unwrap())
+            .filter(|s| s.body["kind"] == "needs_owner")
+            .map(|s| s.body["data"]["reason"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(reasons.iter().any(|r| r == reason), "{kind}: {reasons:?}");
+        let shown = fx.notifier.0.lock().unwrap().clone();
+        assert!(shown.is_empty(), "{kind}: {shown:?}");
+        let items = fx
+            .store
+            .list_review_items(Default::default())
+            .await
+            .unwrap();
+        assert!(items.is_empty(), "{kind}: {items:?}");
+    }
+}
+
+struct Broken;
+
+impl Sampler for Broken {
+    fn sample(&self, _disk: &Path) -> fleet_orchestrator::Result<SystemSample> {
+        Err(fleet_orchestrator::Error::Other("no sample".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_failed_sample_keeps_the_link() {
+    let fx = Fx::new().await;
+    let (addr, h) = hub(FakeHub::default()).await;
+    let _stop = start_with(fx.ctx.clone(), addr, |s| s.sampler = Arc::new(Broken));
+    h.wait("hello", |h| !h.calls("host.hello").is_empty()).await;
+    for n in 1..=2 {
+        fx.set(WorkerState::Working, n).await;
+        fx.drained().await;
+    }
+    assert_eq!(h.calls("host.hello").len(), 1);
+}
+
+#[tokio::test]
+async fn refused_beats_keep_the_link_until_they_last() {
+    let fx = Fx::new().await;
+    let (addr, h) = hub(FakeHub {
+        refuse_beats: true,
+        ..Default::default()
+    })
+    .await;
+    let _stop = start_with(fx.ctx.clone(), addr, |s| {
+        s.timers.beat_refused = Duration::from_millis(1500);
+    });
+    h.wait("refused beats", |h| h.calls("host.beat").len() >= 3)
+        .await;
+    assert_eq!(h.calls("host.hello").len(), 1);
+    h.wait("a redial", |h| h.calls("host.hello").len() >= 2)
+        .await;
+}
+
+#[test]
+fn beat_stays_within_the_hub_limits() {
+    let mut cfg = config::embedded_default().unwrap();
+    let account: AccountCfg = serde_json::from_value(json!({"runtime": "claude"})).unwrap();
+    for n in 0..70 {
+        cfg.accounts.insert(format!("a{n:02}"), account.clone());
+    }
+    cfg.accounts.insert("a".repeat(65), account);
+    let runtimes = (0..20).map(|n| format!("r{n}")).collect();
+    let beat = worker::beat(
+        &cfg,
+        SystemSample::default(),
+        Vec::new(),
+        0,
+        OpState::Unlocked,
+        runtimes,
+    );
+    assert_eq!((beat.accounts.len(), beat.runtimes.len()), (64, 16));
+    assert!(beat.accounts.iter().all(|a| a.name.len() <= 64));
+}
+
+#[tokio::test]
+async fn a_report_that_is_no_regular_file_is_not_read() {
+    let fx = Fx::new().await;
+    let secret = fx.t().join("elsewhere");
+    fs::write(&secret, "`ls` ok\n").unwrap();
+    let report = fx.t().join("run/report.md");
+    std::os::unix::fs::symlink(&secret, &report).unwrap();
+    assert!(matches!(
+        fx.set(WorkerState::Review, 1).await,
+        ApplyResult::Refused(_)
+    ));
+    fs::remove_file(&report).unwrap();
+    let made = Command::new("mkfifo").arg(&report).status().unwrap();
+    assert!(made.success());
+    assert!(matches!(
+        fx.set(WorkerState::Review, 2).await,
+        ApplyResult::Refused(_)
+    ));
 }

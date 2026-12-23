@@ -34,6 +34,7 @@ use crate::rpc::server::MAX_LINE;
 use crate::secrets::{OpCli, SecretSource};
 use crate::spawn::SpawnCtx;
 use crate::state::WorkerState;
+use crate::store::gate::read_report;
 use crate::store::{LinkLaunch, OutboxEntry, RunId, SpoolOp, Store};
 use crate::{Error, Result};
 
@@ -43,6 +44,16 @@ const REPORT_HEAD: usize = 192 * 1024;
 const REPORT_TAIL: usize = 48 * 1024;
 /// Most bytes of a note, question or message carried by a signal.
 const TEXT_MAX: usize = 16 * 1024;
+/// Most bytes of a status word.
+const WORD_MAX: usize = 64;
+/// What the hub takes in a beat.
+const BEAT_RUNTIMES: usize = 16;
+const BEAT_ACCOUNTS: usize = 64;
+const BEAT_NAME: usize = 64;
+/// An outbox whose oldest entry is older than this is worth a warning.
+const STALE_OUTBOX: Duration = Duration::from_secs(3600);
+/// Between two warnings of the same kind.
+const WARN_EVERY: Duration = Duration::from_secs(600);
 const BATCH: usize = 32;
 const BATCH_BYTES: usize = 512 * 1024;
 /// Room for the request around the params, under the line limit.
@@ -64,8 +75,7 @@ pub fn op_lock_seen() {
 
 /// The newest link row of a local run; `None` for a run the hub does not know.
 pub async fn linked_launch(store: &dyn Store, run: RunId) -> Result<Option<LinkLaunch>> {
-    let links = store.link_launches().await?;
-    Ok(links.into_iter().rfind(|l| l.local_run == run))
+    store.link_launch_of_run(run).await
 }
 
 fn launch_ref(link: &LinkLaunch) -> LaunchRef {
@@ -117,23 +127,71 @@ pub async fn push_signal(store: &dyn Store, link: &LinkLaunch, body: SignalBody)
     Ok(())
 }
 
-/// Redacted and cut to what a signal carries.
+/// Queue one signal unless `(run, key)` was queued before; the mark and the row are one write.
+pub async fn push_signal_once(
+    store: &dyn Store,
+    link: &LinkLaunch,
+    key: &str,
+    body: SignalBody,
+) -> Result<bool> {
+    let uuid = Uuid::new_v4().to_string();
+    let entry = signal_row(uuid, link, &body, Timestamp::now().as_millisecond())?;
+    store
+        .link_outbox_push_once(link.local_run, key, &entry)
+        .await
+}
+
+/// An owner notice about a run of the hub goes to the hub, not to this machine's owner. `None`
+/// for a local run; else whether it was queued now (once per `key`).
+pub async fn hub_notice(
+    store: &dyn Store,
+    run: RunId,
+    key: &str,
+    reason: &str,
+    text: &str,
+) -> Result<Option<bool>> {
+    let Some(link) = store.link_launch_of_run(run).await? else {
+        return Ok(None);
+    };
+    let body = SignalBody::NeedsOwner {
+        reason: reason.into(),
+        text: signal_text(text),
+    };
+    push_signal_once(store, &link, key, body).await.map(Some)
+}
+
+/// `text` without control characters; line breaks and tabs stay.
+fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => c,
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+fn cut(text: String, max: usize) -> String {
+    text[..text.floor_char_boundary(max)].to_owned()
+}
+
+/// Redacted, without control characters and cut to what a signal carries.
 pub fn signal_text(text: &str) -> String {
-    let text = redact(text);
-    text[..text.floor_char_boundary(TEXT_MAX)].to_owned()
+    cut(clean(&redact(text)), TEXT_MAX)
+}
+
+/// How long the oldest message for the hub has waited, once that is over an hour.
+pub async fn stale_outbox(store: &dyn Store) -> Option<Duration> {
+    let head = store.link_outbox_head(1, usize::MAX).await.ok()?;
+    let waited = Timestamp::now().as_millisecond() - head.first()?.created_at;
+    let waited = Duration::from_millis(u64::try_from(waited).ok()?);
+    (waited > STALE_OUTBOX).then_some(waited)
 }
 
 /// A report as it travels: redacted, without control characters (their JSON escapes would break
 /// the line limit) and, past [`REPORT_MAX`], its head and tail around a line naming the file.
 pub fn cap_report(text: &str, path_note: &str) -> String {
-    let clean: String = redact(text)
-        .chars()
-        .map(|c| match c {
-            '\n' | '\r' | '\t' => c,
-            c if c.is_ascii_control() => ' ',
-            c => c,
-        })
-        .collect();
+    let clean = clean(&redact(text));
     if clean.len() <= REPORT_MAX {
         return clean;
     }
@@ -195,16 +253,16 @@ fn report_of(op: &SpoolOp) -> Option<(String, PathBuf)> {
             (&p.run_dir, None)
         }
         // live, the new report is still staged under the entry's name
-        SpoolOp::Report(p) => (&p.run_dir, Some(format!("report.md.new.{}", p.entry))),
+        SpoolOp::Report(p) => {
+            let staged = p.entry.parse::<Uuid>().ok();
+            (&p.run_dir, staged.map(|id| format!("report.md.new.{id}")))
+        }
         _ => return None,
     };
     let path = Path::new(run_dir).join("report.md");
-    let mut bytes = None;
-    if let Some(name) = staged {
-        bytes = std::fs::read(path.with_file_name(name)).ok();
-    }
+    let mut bytes = staged.and_then(|name| read_report(&path.with_file_name(name)));
     if bytes.is_none() {
-        bytes = std::fs::read(&path).ok();
+        bytes = read_report(&path);
     }
     let text = String::from_utf8_lossy(&bytes?).into_owned();
     (!text.trim().is_empty()).then_some((text, path))
@@ -215,7 +273,11 @@ fn forwarded(op: &SpoolOp) -> SpoolOp {
     match &mut op {
         SpoolOp::Set(p) => p.note = p.note.as_deref().map(signal_text),
         SpoolOp::Ask(p) => p.question = signal_text(&p.question),
-        SpoolOp::Status(p) => p.msg = p.msg.as_deref().map(signal_text),
+        SpoolOp::Status(p) => {
+            p.msg = p.msg.as_deref().map(signal_text);
+            p.state = cut(clean(&p.state), WORD_MAX);
+            p.kind = p.kind.as_deref().map(|k| cut(clean(k), WORD_MAX));
+        }
         SpoolOp::Report(_) | SpoolOp::OpencodeEvent(_) => {}
     }
     op
@@ -300,8 +362,12 @@ impl OpProbe for OpCliProbe {
     }
 }
 
-/// What a host says about itself. Accounts go by name and runtime only, and a name outside the
-/// naming rules is left out: the hub refuses the whole beat for one.
+fn beat_name(name: &str) -> bool {
+    name.len() <= BEAT_NAME && valid_account_name(name)
+}
+
+/// What a host says about itself. Accounts go by name and runtime only. The hub refuses a whole
+/// beat for one name outside its rules or one list too long, so those are left out.
 pub fn beat(
     cfg: &Config,
     sample: SystemSample,
@@ -319,7 +385,8 @@ pub fn beat(
         accounts: cfg
             .accounts
             .iter()
-            .filter(|(name, _)| valid_account_name(name))
+            .filter(|(name, _)| beat_name(name))
+            .take(BEAT_ACCOUNTS)
             .map(|(name, a)| AccountSeen {
                 name: name.clone(),
                 runtime: a.runtime.clone(),
@@ -327,7 +394,8 @@ pub fn beat(
             .collect(),
         runtimes: runtimes
             .into_iter()
-            .filter(|r| valid_account_name(r))
+            .filter(|r| beat_name(r))
+            .take(BEAT_RUNTIMES)
             .collect(),
         version: env!("CARGO_PKG_VERSION").into(),
         link: LINK_VERSION,
@@ -346,6 +414,8 @@ pub struct Timers {
     /// Wait between tries while the held launches cannot be read.
     pub retry: Duration,
     pub op_probe: Duration,
+    /// Beats refused for this long drop the link.
+    pub beat_refused: Duration,
 }
 
 impl Default for Timers {
@@ -356,17 +426,35 @@ impl Default for Timers {
             poll: Duration::from_millis(500),
             retry: Duration::from_secs(2),
             op_probe: Duration::from_secs(300),
+            beat_refused: Duration::from_secs(120),
         }
     }
 }
 
-/// Calls of the hub, run by the executor.
-struct ExecInbound(Arc<Executor>);
+/// A warning at most every [`WARN_EVERY`].
+#[derive(Default)]
+struct Sparse(Option<Instant>);
+
+impl Sparse {
+    fn due(&mut self) -> bool {
+        if self.0.is_some_and(|t| t.elapsed() < WARN_EVERY) {
+            return false;
+        }
+        self.0 = Some(Instant::now());
+        true
+    }
+}
+
+/// Calls of the hub, run by the executor; none once the daemon stops.
+struct ExecInbound(Arc<Executor>, watch::Receiver<bool>);
 
 #[async_trait]
 impl Inbound for ExecInbound {
     async fn on(&self, _host: &str, method: &str, params: Value) -> Result<Value> {
         let bad = || Error::Other(format!("{method}: bad call"));
+        if *self.1.borrow() {
+            return Err(Error::Other(format!("{method}: the host is stopping")));
+        }
         let call: HostCall = serde_json::from_value(json!({"method": method, "params": params}))
             .map_err(|_| bad())?;
         serde_json::to_value(self.0.handle(call).await?).map_err(|_| bad())
@@ -421,15 +509,11 @@ impl Service {
                 }
             }
         });
+        tokio::spawn(watch_outbox(self.ctx.store.clone(), stop.clone()));
         let mut backoff = Backoff::default();
         let mut secret = None;
         while !*stop.borrow() {
-            let session = self.session(&mut secret, &op, stop.clone());
-            let up = tokio::select! {
-                up = session => up,
-                _ = stop.wait_for(|s| *s) => return,
-            };
-            match up {
+            match self.session(&mut secret, &op, stop.clone()).await {
                 Ok(up) => backoff.connected(up),
                 Err(why) => tracing::warn!("link to the hub: {why}"),
             }
@@ -473,28 +557,36 @@ impl Service {
         op: &watch::Receiver<OpState>,
         mut stop: watch::Receiver<bool>,
     ) -> Result<Duration> {
-        let launches = self.held().await;
-        let key = self.key(secret).await?;
         let host = self.cfg.machine_name();
-        let framed = conn::dial(&self.addr, &host, &key, &TailscaleCli)
-            .await
-            .inspect_err(|e| {
-                // the key may have been rotated: read it again next time
-                let e = e.to_string();
-                if e.contains("refused") || e.contains("does not have our key") {
-                    *secret = None;
-                }
-            })?;
+        let dial = async {
+            let key = self.key(secret).await?;
+            conn::dial(&self.addr, &host, &key, &TailscaleCli)
+                .await
+                .inspect_err(|e| {
+                    // the handshake turned the key down: read it again next time
+                    let e = e.to_string();
+                    if e.ends_with("refused by the coordinator")
+                        || e.ends_with("does not have our key")
+                    {
+                        *secret = None;
+                    }
+                })
+        };
+        let framed = tokio::select! {
+            framed = dial => framed?,
+            _ = stop.wait_for(|s| *s) => return Ok(Duration::ZERO),
+        };
         let since = Instant::now();
-        let inbound = Arc::new(ExecInbound(self.exec.clone()));
+        let inbound = Arc::new(ExecInbound(self.exec.clone(), stop.clone()));
         let peer = conn::run_conn(framed, host.clone(), Role::Worker, inbound, Caps::default());
         let mut closed = peer.closed();
         let serve = async {
+            // read now: what is named here is what the hub keeps
             let hello = HelloParams {
+                launches: self.held().await,
                 host,
                 version: env!("CARGO_PKG_VERSION").into(),
                 link: LINK_VERSION,
-                launches,
             };
             let reply: HelloReply = self.call(&peer, "host.hello", &hello).await?;
             self.stop_launches(reply.stop);
@@ -504,9 +596,10 @@ impl Service {
             }
         };
         let end: Result<()> = tokio::select! {
+            biased;
+            _ = stop.wait_for(|s| *s) => Ok(()),
             r = serve => r,
             _ = closed.wait_for(|c| *c) => Ok(()),
-            _ = stop.wait_for(|s| *s) => Ok(()),
         };
         peer.close("session over");
         if let Err(e) = end {
@@ -529,6 +622,8 @@ impl Service {
 
     async fn beats(&self, peer: &Peer, op: &watch::Receiver<OpState>) -> Result<()> {
         let mut live = Vec::new();
+        let mut refused_since = None;
+        let (mut failed, mut left_out) = (Sparse::default(), Sparse::default());
         loop {
             // Rex silent: say what was last known rather than "nothing runs"
             if let Ok(held) = self.exec.held().await {
@@ -537,7 +632,18 @@ impl Service {
             let (sampler, disk) = (self.sampler.clone(), self.ctx.paths.state_dir.clone());
             let sample = tokio::task::spawn_blocking(move || sampler.sample(&disk))
                 .await
-                .map_err(|_| Error::Other("the system sample failed".into()))??;
+                .map_err(|_| Error::Other("the system sample panicked".into()))
+                .and_then(|r| r);
+            let sample = match sample {
+                Ok(sample) => sample,
+                Err(e) => {
+                    if failed.due() {
+                        tracing::warn!("no beat, the system sample failed: {e}");
+                    }
+                    sleep(self.timers.beat).await;
+                    continue;
+                }
+            };
             let dir = &self.ctx.paths.buildlock_dir;
             let lock_used = buildlock::SLOTS
                 .iter()
@@ -551,10 +657,28 @@ impl Service {
                 .iter()
                 .filter(|(_, r)| crate::doctor::find_bin(Path::new(&r.command), &env).is_some())
                 .map(|(name, _)| name.clone())
-                .collect();
+                .collect::<Vec<_>>();
             let state = *op.borrow();
+            let found = runtimes.len();
             let beat = beat(&self.cfg, sample, live.clone(), lock_used, state, runtimes);
-            let _: Ack = self.call(peer, "host.beat", &beat).await?;
+            let cut = found - beat.runtimes.len() + self.cfg.accounts.len() - beat.accounts.len();
+            if cut > 0 && left_out.due() {
+                tracing::warn!(cut, "names left out of the beat: the hub would refuse it");
+            }
+            match self.call::<Ack>(peer, "host.beat", &beat).await {
+                Ok(_) => refused_since = None,
+                // the hub did not take it: the link is fine, until that lasts
+                Err(e) if is_error_reply(&e) => {
+                    let since = *refused_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= self.timers.beat_refused {
+                        return Err(e);
+                    }
+                    if failed.due() {
+                        tracing::warn!("the hub refused a beat: {e}");
+                    }
+                }
+                Err(e) => return Err(e),
+            }
             sleep(self.timers.beat).await;
         }
     }
@@ -566,6 +690,7 @@ impl Service {
         }
         let store = &*self.ctx.store;
         let mut refused = Backoff::default();
+        let mut stalled = Backoff::default();
         loop {
             let head = store.link_outbox_head(BATCH, BATCH_BYTES).await?;
             let Some(first) = head.first() else {
@@ -607,12 +732,15 @@ impl Service {
             let Some(reply) = answered(reply, &mut refused).await? else {
                 continue;
             };
+            let sent = ids.len();
             ids.retain(|id| reply.acked.contains(id));
             self.stop_launches(reply.stop);
-            if ids.is_empty() {
-                sleep(self.timers.poll).await;
+            store.link_outbox_ack(&ids).await?;
+            // the hub could not take the rest yet: do not send it straight back
+            if ids.len() < sent {
+                sleep(stalled.next_delay()).await;
             } else {
-                store.link_outbox_ack(&ids).await?;
+                stalled = Backoff::default();
             }
         }
     }
@@ -639,6 +767,28 @@ impl Service {
     }
 }
 
+/// An answer that is an error, as opposed to a lost or silent link.
+fn is_error_reply(e: &Error) -> bool {
+    e.to_string().contains(": rpc error ")
+}
+
+/// Say in the log that messages for the hub are piling up.
+async fn watch_outbox(store: Arc<dyn Store>, mut stop: watch::Receiver<bool>) {
+    let mut said = Sparse::default();
+    loop {
+        if let Some(age) = stale_outbox(&*store).await
+            && said.due()
+        {
+            let min = age.as_secs() / 60;
+            tracing::warn!(min, "messages for the hub are waiting");
+        }
+        tokio::select! {
+            _ = sleep(Duration::from_secs(60)) => {}
+            _ = stop.wait_for(|s| *s) => return,
+        }
+    }
+}
+
 /// `None` after an error reply, as for a run the hub is still spawning: the link is fine and the
 /// entries stay queued, so wait and send them again. A lost or silent link is an error.
 async fn answered<T>(reply: Result<T>, backoff: &mut Backoff) -> Result<Option<T>> {
@@ -647,7 +797,7 @@ async fn answered<T>(reply: Result<T>, backoff: &mut Backoff) -> Result<Option<T
             *backoff = Backoff::default();
             Ok(Some(v))
         }
-        Err(e) if e.to_string().contains(": rpc error ") => {
+        Err(e) if is_error_reply(&e) => {
             tracing::warn!("the hub did not take it yet: {e}");
             sleep(backoff.next_delay()).await;
             Ok(None)
