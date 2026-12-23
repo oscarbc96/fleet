@@ -25,7 +25,7 @@ use fleet_orchestrator::spawn::SpawnCtx;
 use fleet_orchestrator::spool::{ApplyGate, SetHook, SpoolOp};
 use fleet_orchestrator::state::{Cause, RunState, WorkerState};
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{NewLaunch, NewRun, ReviewFilter, RunRow, Store, Tokens, Verdict};
+use fleet_orchestrator::store::{NewLaunch, NewRun, ReviewFilter, RunRow, Store, Tokens};
 use fleet_orchestrator::supervise::unseen::Unseen;
 use tempfile::TempDir;
 
@@ -638,7 +638,7 @@ async fn store_error_stops_batch_unacked() {
         set(fx.at(L1, 1), WorkerState::Blocked, "why?"),
         set(fx.at(L1, 1), WorkerState::Working, "on it"),
     ];
-    fx.store.fail_next_latest_launch();
+    fx.store.fail_next_list_launches();
     assert!(fx.send(batch.clone()).await.acked.is_empty());
     assert_eq!(fx.state().await, RunState::Running);
     assert_eq!(fx.hooked(), 0);
@@ -749,7 +749,7 @@ async fn report_errors_carry_no_local_detail() {
     let e = apply_report(&fx.ctx, "vm", p(&fx)).await.unwrap_err();
     assert_eq!(e.to_string(), "report not stored");
     assert_eq!(fs::read_dir(fx.run_dir()).unwrap().count(), 1);
-    fx.store.fail_next_latest_launch();
+    fx.store.fail_next_list_launches();
     let e = apply_report(&fx.ctx, "vm", p(&fx)).await.unwrap_err();
     assert_eq!(e.to_string(), "report not stored");
 }

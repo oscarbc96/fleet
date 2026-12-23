@@ -609,7 +609,7 @@ pub fn resume_argv(mut argv: Vec<String>, old_session: &str, fork_with_id: bool)
 }
 
 /// Move undelivered `inbox.md` to `inbox.now.md` and `inbox.delivered.md`, empty it.
-fn redeliver_inbox(run_dir: &Path) -> Result<()> {
+pub(crate) fn redeliver_inbox(run_dir: &Path) -> Result<()> {
     let (inbox, now) = (run_dir.join("inbox.md"), run_dir.join("inbox.now.md"));
     let Ok(mut text) = std::fs::read_to_string(&now) else {
         return Ok(());
@@ -1724,8 +1724,6 @@ struct Sent {
     host: String,
     at: LaunchRef,
     repo: String,
-    /// The command took the run out of `review`: a failed launch puts it back.
-    review: bool,
 }
 
 /// Why a run waits while a host has not said whether its last launch opened.
@@ -1800,8 +1798,14 @@ pub(crate) async fn launch_placed(
         Ok(s) => s,
         Err(e) => return refuse(e).await,
     };
-    let review = !queue && just_left_review(ctx, id).await?;
     if !queue {
+        // where the run came from is kept in the store: the reply may come after a restart, and
+        // a run held for a host that is away is launched again from the queue
+        if just_left_review(ctx, id).await? {
+            ctx.store.meta_set(&from_review_key(id), "1").await?;
+        } else {
+            ctx.store.meta_delete(&from_review_key(id)).await?;
+        }
         ctx.store
             .transition(id, RunState::Spawning, cause, None)
             .await?;
@@ -1823,15 +1827,7 @@ pub(crate) async fn launch_placed(
                 return hold_launch(ctx, &run, format!("waiting: {e}")).await;
             }
             let reason = e.to_string();
-            fail_placed(
-                ctx,
-                &run,
-                &host,
-                inserted.as_deref(),
-                reason.clone(),
-                review,
-            )
-            .await?;
+            fail_placed(ctx, &run, &host, inserted.as_deref(), reason.clone()).await?;
             return if queue {
                 Ok(())
             } else {
@@ -1845,7 +1841,6 @@ pub(crate) async fn launch_placed(
         host,
         at,
         repo,
-        review,
     };
     tokio::spawn(async move {
         let reply = sent.link.call(&sent.host, call).await;
@@ -1982,8 +1977,15 @@ async fn stop_elsewhere(ctx: &SpawnCtx, run: &RunRow, here: Option<&str>) -> Res
     Ok(())
 }
 
-/// Whether the command launching this run has just taken it out of `review` (`ops::relaunch`
-/// does that before the launch, under the same lock).
+/// Set while the unsettled launch of a placed run is one that took it out of `review`: a failed
+/// launch puts it back.
+pub(crate) fn from_review_key(run: RunId) -> String {
+    format!("launch_from_review:{run}")
+}
+
+/// Whether the run's last state change took it out of `review`. The command launching it does
+/// that right before the launch, under the same lock (`ops::relaunch`), and every launch that
+/// was claimed since moved the state again.
 async fn just_left_review(ctx: &SpawnCtx, id: RunId) -> Result<bool> {
     let filter = EventFilter {
         run_id: Some(id),
@@ -1991,12 +1993,9 @@ async fn just_left_review(ctx: &SpawnCtx, id: RunId) -> Result<bool> {
         ..Default::default()
     };
     let last = ctx.store.events_after(0, filter, 10_000).await?.pop();
-    let now = ctx.clock.now().as_second();
-    Ok(last.is_some_and(|e| {
-        now - e.ts <= 5
-            && e.payload
-                .is_some_and(|p| p["from"] == "review" && p["cause"] == "changes_asked")
-    }))
+    Ok(last
+        .and_then(|e| e.payload)
+        .is_some_and(|p| p["from"] == "review" && p["cause"] == "changes_asked"))
 }
 
 /// A placed launch failed. A worker of the run still open on the host keeps the run: it goes
@@ -2007,8 +2006,10 @@ async fn fail_placed(
     host: &str,
     sent: Option<&str>,
     reason: String,
-    review: bool,
 ) -> Result<()> {
+    let key = from_review_key(run.id);
+    let review = ctx.store.meta_get(&key).await?.is_some();
+    ctx.store.meta_delete(&key).await?;
     let launches = ctx.store.list_launches(run.id).await?;
     let kept = launches.iter().rev().find(|l| {
         Some(l.id.as_str()) != sent
@@ -2237,15 +2238,7 @@ impl Sent {
 
     async fn failed(&self, run: &RunRow, why: String) -> Result<()> {
         redeliver_inbox(Path::new(&run.run_dir))?;
-        fail_placed(
-            &self.ctx,
-            run,
-            &self.host,
-            Some(&self.at.launch_id),
-            why,
-            self.review,
-        )
-        .await
+        fail_placed(&self.ctx, run, &self.host, Some(&self.at.launch_id), why).await
     }
 
     /// The host opened the worker. The run goes `running` last, so that a daemon killed on the
@@ -2305,6 +2298,7 @@ impl Sent {
         ctx.store
             .meta_delete(&crate::liveness::spawn_recovery_key(id))
             .await?;
+        ctx.store.meta_delete(&from_review_key(id)).await?;
         ctx.store
             .transition(id, RunState::Running, Cause::SpawnOk, None)
             .await?;

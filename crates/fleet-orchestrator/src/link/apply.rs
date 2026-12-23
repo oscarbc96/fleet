@@ -167,10 +167,20 @@ pub async fn apply_batch(
         stop: Vec::new(),
     };
     let mut budget = SPAWN_BUDGET;
+    // runs whose launch has not answered: their later signals wait, in order, for a resend
+    let mut held = std::collections::HashSet::new();
     for envelope in signals {
         let uuid = envelope.uuid.clone();
+        let run = envelope.at.run;
+        if held.contains(&run) {
+            continue;
+        }
         match apply_one(ctx, hook, gate, host, envelope, &mut budget).await {
-            Ok(stop) => {
+            Ok(Applied::Held) => {
+                tracing::warn!(host = ?host, uuid = ?uuid, run, "signal waits for the launch reply");
+                held.insert(run);
+            }
+            Ok(Applied::Done(stop)) => {
                 if let Some(id) = stop
                     && !reply.stop.contains(&id)
                 {
@@ -187,7 +197,15 @@ pub async fn apply_batch(
     Ok(reply)
 }
 
-/// One signal; the launch the host must stop, if any.
+/// What became of one signal.
+enum Applied {
+    /// Acked, with the launch the host must stop, if any.
+    Done(Option<LaunchId>),
+    /// Left unacked: it moves a run whose launch has not answered.
+    Held,
+}
+
+/// One signal.
 async fn apply_one(
     ctx: &SpawnCtx,
     hook: Option<&dyn SetHook>,
@@ -195,20 +213,20 @@ async fn apply_one(
     host: &str,
     envelope: SignalEnvelope,
     budget: &mut Duration,
-) -> Result<Option<LaunchId>> {
+) -> Result<Applied> {
     let (at, ts_ms) = (envelope.at.clone(), envelope.ts_ms);
     if !is_uuid(&envelope.uuid) {
         tracing::warn!(host = ?host, run = at.run, len = envelope.uuid.len(), "signal with a bad uuid");
-        return Ok(None);
+        return Ok(Applied::Done(None));
     }
     let signal = match envelope.decode() {
         Ok(s) => s,
         Err((uuid, why)) => {
             tracing::warn!(host = ?host, uuid = ?uuid, reason = ?why, "undecodable signal");
-            return Ok(match current(ctx, host, &at).await? {
+            return Ok(Applied::Done(match current(ctx, host, &at).await? {
                 Ok(_) => None,
                 Err(why) => refused(host, &at, why),
-            });
+            }));
         }
     };
     let uuid = signal.uuid;
@@ -218,7 +236,9 @@ async fn apply_one(
         ..
     } = &signal.body
     {
-        wait_out_spawning(ctx, host, &at, budget).await?;
+        if !wait_out_spawning(ctx, host, &at, budget).await? {
+            return Ok(Applied::Held);
+        }
     }
     let _one = APPLYING.lock_for(at.run).lock_owned().await;
     // set once the signal's effects are in, so a replay cannot roll the run's host facts back
@@ -228,7 +248,7 @@ async fn apply_one(
         SignalBody::Spool { op, git } => {
             let run = match current(ctx, host, &at).await? {
                 Ok(run) => run,
-                Err(why) => return Ok(refused(host, &at, why)),
+                Err(why) => return Ok(Applied::Done(refused(host, &at, why))),
             };
             // before the op: the review flow it starts reads the head from here
             if let Some(git) = git.filter(|_| !seen) {
@@ -250,7 +270,7 @@ async fn apply_one(
                 }
             }
             ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
-            Ok(None)
+            Ok(Applied::Done(None))
         }
         SignalBody::Launched { replaces, spawned } => {
             let _held = hold(ctx, gate, at.run).await?;
@@ -259,16 +279,16 @@ async fn apply_one(
             if stop.is_none() && !seen {
                 ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
             }
-            Ok(stop)
+            Ok(Applied::Done(stop))
         }
         body => {
             let _held = hold(ctx, gate, at.run).await?;
             let run = match current(ctx, host, &at).await? {
                 Ok(run) => run,
-                Err(why) => return Ok(refused(host, &at, why)),
+                Err(why) => return Ok(Applied::Done(refused(host, &at, why))),
             };
             if seen {
-                return Ok(None);
+                return Ok(Applied::Done(None));
             }
             match body {
                 SignalBody::Exited { tokens: Some(t) } => {
@@ -297,28 +317,28 @@ async fn apply_one(
                 | SignalBody::Launched { .. } => {}
             }
             ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
-            Ok(None)
+            Ok(Applied::Done(None))
         }
     }
 }
 
 /// Wait, without any run lock, for the spawn reply of a current launch to land. The time
-/// waited comes out of the batch's `budget`.
+/// waited comes out of the batch's `budget`; `false` when it ran out.
 async fn wait_out_spawning(
     ctx: &SpawnCtx,
     host: &str,
     at: &LaunchRef,
     budget: &mut Duration,
-) -> Result<()> {
+) -> Result<bool> {
     let step = Duration::from_millis(25);
     while matches!(current(ctx, host, at).await?, Ok(r) if r.state == RunState::Spawning) {
         if budget.is_zero() {
-            return Err(Error::Other("run is still spawning".into()));
+            return Ok(false);
         }
         tokio::time::sleep(step).await;
         *budget = budget.saturating_sub(step);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The host's op with the hub's run dir and launch (nothing a host sends picks a path) and
@@ -433,7 +453,24 @@ async fn adopt(
         tracing::warn!(host = ?host, run = run.id, launch = ?at.launch_id, "launch id of another run");
         return Ok(None);
     }
-    let launches = ctx.store.list_launches(run.id).await?;
+    let mut launches = ctx.store.list_launches(run.id).await?;
+    // the host opened its own launch under the number of the hub's unanswered relaunch: that
+    // one can no longer open there
+    let taken = current_launch(&launches)
+        .filter(|l| {
+            unanswered(l)
+                && l.id != at.launch_id
+                && l.n == at.launch_n
+                && kept_open(&launches, l).is_some_and(|k| k.id == replaces)
+        })
+        .map(|l| l.id.clone());
+    if let Some(taken) = taken {
+        ctx.store
+            .end_launch(&taken, Verdict::Abandoned, None)
+            .await?;
+        crate::spawn::redeliver_inbox(Path::new(&run.run_dir))?;
+        launches = ctx.store.list_launches(run.id).await?;
+    }
     let Some(old) = launches.iter().find(|l| l.id == replaces) else {
         return Ok(refused(host, at, Fence::Stale));
     };
@@ -455,14 +492,6 @@ async fn adopt(
                 host: Some(host.to_string()),
             };
             ctx.store.insert_adopted_launch(launch, at.launch_n).await?;
-        }
-        // the hub's own relaunch may yet fail: unacked, the host sends it again
-        Some(l)
-            if unanswered(l)
-                && l.n == at.launch_n
-                && kept_open(&launches, l).is_some_and(|k| k.id == replaces) =>
-        {
-            return Err(Error::Other("a relaunch of this run is unanswered".into()));
         }
         _ => return Ok(refused(host, at, Fence::Stale)),
     }
@@ -496,6 +525,9 @@ async fn adopt(
         .await?;
     ctx.store
         .meta_delete(&crate::liveness::spawn_recovery_key(run.id))
+        .await?;
+    ctx.store
+        .meta_delete(&crate::spawn::from_review_key(run.id))
         .await?;
     let state = ctx.store.get_run(run.id).await?.state;
     if state == RunState::Failed {

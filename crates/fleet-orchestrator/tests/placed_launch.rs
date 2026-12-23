@@ -658,19 +658,105 @@ async fn a_launch_with_the_unanswered_number_is_not_stopped() {
     let answer = fx.link.hold("relaunch");
     fx.replace(&run).await;
     fx.calls(2).await;
-    let own = launched(run.id, &at, HOSTS_OWN, 2);
-    let reply = fx.send("vm", vec![own.clone()]).await;
+    let reply = fx
+        .send("vm", vec![launched(run.id, &at, HOSTS_OWN, 2)])
+        .await;
+    assert_eq!((reply.acked.len(), reply.stop.len()), (1, 0));
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+    fx.link.answer("stop", stopped());
+    assert!(answer.send(refusal()).is_ok());
+    fx.calls(3).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+    let latest = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!((latest.id.as_str(), latest.ended_at), (HOSTS_OWN, None));
+}
+
+#[tokio::test]
+async fn an_unanswered_relaunch_does_not_hold_other_runs_back() {
+    let fx = Fx::new().await;
+    let (run, at) = fx.running().await;
+    let other = fx.placed("SIDE-2").await;
+    fx.link.answer("spawn", ok());
+    spawn::start(&fx.ctx, other.id).await.unwrap();
+    fx.state(other.id, RunState::Running).await;
+    let other_at = spec(&fx.calls(2).await[1].1).at.clone();
+    let answer = fx.link.hold("relaunch");
+    fx.replace(&run).await;
+    fx.calls(3).await;
+    let ask = asks(&at);
+    let signals = vec![ask.clone(), program(&other_at), asks(&other_at)];
+    let theirs = [signals[1].uuid.clone(), signals[2].uuid.clone()];
+    let reply = fx.send("vm", signals).await;
     assert!(reply.stop.is_empty(), "{:?}", reply.stop);
-    assert!(reply.acked.is_empty(), "kept until the reply decides");
+    assert_eq!(reply.acked, theirs);
+    assert_eq!(fx.run(other.id).await.state, RunState::Blocked);
     fx.link.answer("stop", stopped());
     assert!(answer.send(refusal()).is_ok());
     fx.state(run.id, RunState::Running).await;
-    let reply = fx.send("vm", vec![own]).await;
-    assert_eq!((reply.acked.len(), reply.stop.len()), (1, 0));
-    assert_eq!(
-        fx.store.latest_launch(run.id).await.unwrap().unwrap().id,
-        HOSTS_OWN
-    );
+    let reply = fx.send("vm", vec![ask]).await;
+    assert_eq!(reply.acked.len(), 1);
+    assert_eq!(fx.run(run.id).await.state, RunState::Blocked);
+}
+
+// --- "was in review" is kept in the store
+
+impl Fx {
+    /// The hub restarted: the same store, nothing kept in memory.
+    fn restart(&mut self) {
+        let mut ctx = (*self.ctx).clone();
+        ctx.run_locks = Default::default();
+        ctx.link = Arc::default();
+        assert!(ctx.link.set(self.link.clone() as Arc<dyn HostLink>).is_ok());
+        self.ctx = Arc::new(ctx);
+    }
+
+    async fn reviewed(&self) -> RunRow {
+        let (run, _) = self.running().await;
+        self.store
+            .transition(run.id, RunState::Review, Cause::Worker, None)
+            .await
+            .unwrap();
+        run
+    }
+
+    async fn from_review(&self, id: RunId) -> Option<String> {
+        let key = format!("launch_from_review:{id}");
+        self.store.meta_get(&key).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_late_refusal_returns_the_run_to_review() {
+    let fx = Fx::new().await;
+    let run = fx.reviewed().await;
+    let answer = fx.link.hold("relaunch");
+    ops::relaunch(&fx.ctx, &run_ref(&run), true, false, &Default::default())
+        .await
+        .unwrap();
+    fx.calls(2).await;
+    assert!(fx.from_review(run.id).await.is_some());
+    fx.link.answer("stop", stopped());
+    assert!(answer.send(refusal()).is_ok());
+    fx.state(run.id, RunState::Review).await;
+    fx.calls(3).await;
+    assert_eq!(fx.from_review(run.id).await, None);
+}
+
+#[tokio::test]
+async fn a_reviewed_run_requeued_over_a_restart_returns_to_review() {
+    let mut fx = Fx::new().await;
+    let run = fx.reviewed().await;
+    fx.link
+        .answer("relaunch", Err(Error::HostAway("vm".into())));
+    ops::relaunch(&fx.ctx, &run_ref(&run), true, false, &Default::default())
+        .await
+        .unwrap();
+    fx.state(run.id, RunState::Queued).await;
+    fx.restart();
+    fx.link.answer("relaunch", refusal());
+    fx.link.answer("stop", stopped());
+    fx.pass_on(&["vm"], &[worker("vm")]).await;
+    fx.state(run.id, RunState::Review).await;
 }
 
 // --- I8: an unanswered launch is never claimed

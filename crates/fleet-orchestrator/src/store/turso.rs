@@ -71,6 +71,9 @@ pub struct TursoStore {
     /// Test hook: fail the next `latest_launch`.
     #[cfg(feature = "test-hooks")]
     fail_latest_launch: std::sync::atomic::AtomicBool,
+    /// Test hook: fail the next `list_launches`.
+    #[cfg(feature = "test-hooks")]
+    fail_list_launches: std::sync::atomic::AtomicBool,
     /// Test hook: fail the next clearing of a waiting reason.
     #[cfg(feature = "test-hooks")]
     fail_clear_waiting: std::sync::atomic::AtomicBool,
@@ -943,6 +946,8 @@ impl TursoStore {
             #[cfg(feature = "test-hooks")]
             fail_latest_launch: Default::default(),
             #[cfg(feature = "test-hooks")]
+            fail_list_launches: Default::default(),
+            #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
         })
     }
@@ -973,6 +978,8 @@ impl TursoStore {
             fail_update_params: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_latest_launch: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            fail_list_launches: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
         })
@@ -1032,6 +1039,14 @@ impl TursoStore {
     #[cfg(feature = "test-hooks")]
     pub fn fail_next_latest_launch(&self) {
         self.fail_latest_launch
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next `list_launches` fail, as a store error would.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next_list_launches(&self) {
+        self.fail_list_launches
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -2885,10 +2900,21 @@ impl Store for TursoStore {
     }
 
     async fn list_launches(&self, run: RunId) -> Result<Vec<LaunchRow>> {
+        #[cfg(feature = "test-hooks")]
+        if self
+            .fail_list_launches
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Other("list_launches failed (test hook)".into()));
+        }
         let c = self.lock().await?;
         all(
             &c,
-            &format!("SELECT {LAUNCH_COLS} FROM launches WHERE run_id=?1 ORDER BY n ASC"),
+            // of two launches with one number, the one never opened comes first
+            &format!(
+                "SELECT {LAUNCH_COLS} FROM launches WHERE run_id=?1 ORDER BY n ASC, \
+                 (host IS NOT NULL AND block_id IS NULL AND verdict IS 'abandoned') DESC"
+            ),
             vec![Value::Integer(run)],
         )
         .await?
