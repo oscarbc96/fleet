@@ -950,3 +950,79 @@ async fn refused_late_say_stays_for_the_next_launch() {
     assert_eq!(fx.inbox(&run), "more\n");
     assert_eq!(fx.needs_owner().await.len(), 1);
 }
+
+/// A late say that has no answer yet: `more` is inside the call.
+async fn held_say(
+    fx: &Fx,
+) -> (
+    RunRow,
+    tokio::sync::oneshot::Sender<fleet_orchestrator::Result<HostReply>>,
+) {
+    let run = fx.placed("SIDE-1").await;
+    let answer = fx.link.hold("spawn");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.calls(1).await;
+    fx.say_later(&run, "more\n");
+    let say = fx.link.hold("say");
+    assert!(answer.send(ok()).is_ok());
+    fx.calls(2).await;
+    (run, say)
+}
+
+impl Fx {
+    fn text(&self, run: &RunRow, name: &str) -> String {
+        fs::read_to_string(self.file(run, name)).unwrap_or_default()
+    }
+
+    /// Wait for a file of the run to read `want`.
+    async fn reads(&self, run: &RunRow, name: &str, want: &str) {
+        for _ in 0..500 {
+            if self.text(run, name) == want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(self.text(run, name), want, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_late_say_holds_its_text_until_the_reply() {
+    let replies = [
+        (said(), true),
+        (Err(Error::HostUnclear("vm".into())), true),
+        (refusal(), false),
+        (Err(Error::HostAway("asleep".into())), false),
+    ];
+    for (reply, gone) in replies {
+        let fx = Fx::new().await;
+        let (run, say) = held_say(&fx).await;
+        assert_eq!(fx.text(&run, "inbox.now.md"), "more\n");
+        assert_eq!(fx.inbox(&run), "");
+        assert!(say.send(reply).is_ok());
+        let (left, carried) = if gone { ("", "more\n") } else { ("more\n", "") };
+        fx.reads(&run, "inbox.md", left).await;
+        fx.reads(&run, "inbox.carried.md", carried).await;
+        fx.reads(&run, "inbox.now.md", "").await;
+        assert_eq!(fx.text(&run, "inbox.delivered.md"), carried);
+    }
+}
+
+#[tokio::test]
+async fn a_late_say_reply_moves_only_the_text_it_sent() {
+    for (reply, gone) in [(said(), true), (refusal(), false)] {
+        let fx = Fx::new().await;
+        let (run, say) = held_say(&fx).await;
+        fx.say_later(&run, "newer\n");
+        let launch = fx.link.hold("relaunch");
+        fx.replace(&run).await;
+        fx.calls(3).await;
+        assert_eq!(fx.text(&run, "inbox.now.md"), "more\nnewer\n");
+        assert!(say.send(reply).is_ok());
+        let (left, carried) = if gone { ("", "more\n") } else { ("more\n", "") };
+        fx.reads(&run, "inbox.now.md", "newer\n").await;
+        fx.reads(&run, "inbox.md", left).await;
+        fx.reads(&run, "inbox.carried.md", carried).await;
+        drop(launch);
+    }
+}

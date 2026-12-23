@@ -9,11 +9,14 @@ use std::time::Duration;
 
 use fleet_orchestrator::checks;
 use fleet_orchestrator::forge::{CheckRun, CheckState, PrInfo};
-use fleet_orchestrator::link::wire::{HostCall, HostReply};
+use fleet_orchestrator::link::apply::apply_batch;
+use fleet_orchestrator::link::wire::{
+    HostCall, HostReply, LaunchRef, Signal, SignalBody, SignalEnvelope, Spawned,
+};
 use fleet_orchestrator::ops::{self, SayOutcome, SayResult};
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::prloop;
-use fleet_orchestrator::protocol::PrCommentParams;
+use fleet_orchestrator::protocol::{PrCommentParams, RunRef, SpawnOverrides};
 use fleet_orchestrator::review;
 use fleet_orchestrator::reviewq;
 use fleet_orchestrator::state::{Cause, RunState};
@@ -22,6 +25,7 @@ use fleet_orchestrator::store::{
 };
 use fleet_orchestrator::{Error, events};
 use placed_fx::{Fx, HEAD, git};
+use tokio::sync::oneshot;
 
 const NO_HEAD: &str = "T-1: the head of its branch on vm is not known yet";
 
@@ -643,17 +647,7 @@ async fn an_unclear_round_settles_only_on_a_relaunch() {
     round(&fx, &run, &[]).await;
     assert_eq!(comment_state(&fx, &run).await, "pending");
     // the relaunch takes the inbox
-    let dir = fx.run_dir(&run);
-    fs::rename(dir.join("inbox.md"), dir.join("inbox.now.md")).unwrap();
-    fx.store
-        .insert_launch(NewLaunch {
-            id: "l-again".into(),
-            run_id: run.id,
-            host: Some("vm".into()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    relaunched(&fx, &run).await;
     round(&fx, &run, &[]).await;
     assert_eq!(comment_state(&fx, &run).await, "followed");
     assert_eq!(said(&fx).len(), 1);
@@ -724,19 +718,12 @@ async fn block(fx: &Fx, run: &RunRow) {
         .unwrap();
 }
 
-/// A relaunch takes the inbox of a blocked run.
+/// A relaunch takes the inbox of the run and the host opens it.
 async fn relaunched(fx: &Fx, run: &RunRow) {
-    let dir = fx.run_dir(run);
-    fs::rename(dir.join("inbox.md"), dir.join("inbox.now.md")).unwrap();
-    fx.store
-        .insert_launch(NewLaunch {
-            id: "l-again".into(),
-            run_id: run.id,
-            host: Some("vm".into()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    fx.spawnable(run);
+    fx.link.answer("relaunch", opened());
+    relaunch(fx, run).await;
+    left_spawning(fx, run).await;
 }
 
 fn params(id: &str) -> PrCommentParams {
@@ -881,4 +868,395 @@ async fn a_second_follow_sends_once_the_host_is_back() {
         .filter_map(|f| fs::read_to_string(dir.join(f)).ok())
         .collect::<String>();
     assert!(sent.contains("from outside"), "{sent}");
+}
+
+// --- the inbox of a placed run: waiting, inside a call, gone for good
+
+const ON_ITS_WAY: &str =
+    "a message to the worker is on its way, follow the comment again in a moment";
+
+fn opened() -> Result<HostReply, Error> {
+    Ok(HostReply::Spawned(Spawned {
+        cwd: "/host/wt".into(),
+        branch: Some("fleet/T-1".into()),
+        session: "S-host".into(),
+        window_id: "w7".into(),
+        block_id: Some("b7".into()),
+        label: "T-1".into(),
+        account: None,
+        model: None,
+    }))
+}
+
+async fn relaunch(fx: &Fx, run: &RunRow) {
+    let r = RunRef {
+        project: run.project.clone(),
+        ticket: run.ticket.clone(),
+        kind: run.kind,
+    };
+    ops::relaunch_or_fail(&fx.ctx, &r, &SpawnOverrides::default())
+        .await
+        .unwrap();
+}
+
+/// The reply of a launch is applied by a detached task.
+async fn left_spawning(fx: &Fx, run: &RunRow) -> RunState {
+    for _ in 0..500 {
+        let state = fx.run(run.id).await.state;
+        if state != RunState::Spawning {
+            return state;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the launch reply was not applied");
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// The `inbox` of every launch sent to the host, in order.
+fn launches(fx: &Fx) -> Vec<String> {
+    fx.link
+        .calls()
+        .into_iter()
+        .filter_map(|(_, c)| match c {
+            HostCall::Spawn(spec) => Some(spec.inbox),
+            HostCall::Relaunch { spec, .. } => Some(spec.inbox),
+            _ => None,
+        })
+        .collect()
+}
+
+fn file(fx: &Fx, run: &RunRow, name: &str) -> String {
+    fs::read_to_string(fx.run_dir(run).join(name)).unwrap_or_default()
+}
+
+fn times(text: &str, what: &str) -> usize {
+    text.matches(what).count()
+}
+
+const A: &str = "rename the thing";
+const B: &str = "add the other thing";
+
+/// A run in review whose round (`ic:1`, and `ic:2` when `two`) left with a relaunch the host
+/// has not answered.
+async fn held_round(fx: &Fx, two: bool) -> (RunRow, oneshot::Sender<Result<HostReply, Error>>) {
+    let (run, c) = commented(fx).await;
+    let mut comments = vec![c];
+    if two {
+        comments.push(second_comment(fx, &run).await);
+    }
+    fx.to_review(&run).await;
+    fx.spawnable(&run);
+    let answer = fx.link.hold("relaunch");
+    round(fx, &run, &comments).await;
+    until("the launch", || launches(fx).len() == 1).await;
+    assert_eq!(times(&file(fx, &run, "inbox.now.md"), A), 1);
+    (run, answer)
+}
+
+async fn state_of_all(fx: &Fx, run: &RunRow) -> Vec<String> {
+    let rows = fx.store.pr_comments(run.id, None).await.unwrap();
+    rows.into_iter().map(|c| c.state).collect()
+}
+
+#[tokio::test]
+async fn a_round_that_left_with_an_opened_launch_is_not_said_again() {
+    let fx = Fx::new().await;
+    let (run, answer) = held_round(&fx, false).await;
+    for _ in 0..3 {
+        round(&fx, &run, &[]).await;
+    }
+    assert_eq!(comment_state(&fx, &run).await, "pending");
+    assert!(answer.send(opened()).is_ok());
+    left_spawning(&fx, &run).await;
+    for _ in 0..3 {
+        round(&fx, &run, &[]).await;
+    }
+    assert_eq!(comment_state(&fx, &run).await, "followed");
+    assert_eq!(fx.run(run.id).await.pr_rounds, 1);
+    assert_eq!(fx.link.calls().len(), 1, "{:?}", fx.link.calls());
+    assert_eq!(times(&file(&fx, &run, "inbox.carried.md"), A), 1);
+    assert_eq!(file(&fx, &run, "inbox.now.md"), "");
+    assert_eq!(file(&fx, &run, "inbox.md"), "");
+}
+
+/// A dismissal while the launch is held, then `reply`: what the next launch carries.
+async fn dismissed_during_launch(
+    two: bool,
+    reply: Result<HostReply, Error>,
+) -> (String, Vec<String>) {
+    let fx = Fx::new().await;
+    let (run, answer) = held_round(&fx, two).await;
+    prloop::dismiss(&fx.ctx, &params("ic:1")).await.unwrap();
+    fx.link
+        .answer("stop", Ok(HostReply::Stopped { tokens: None }));
+    assert!(answer.send(reply).is_ok());
+    let state = left_spawning(&fx, &run).await;
+    fx.link.answer("spawn", opened());
+    fx.link.answer("relaunch", opened());
+    if state == RunState::Queued {
+        fleet_orchestrator::spawn::start(&fx.ctx, run.id)
+            .await
+            .unwrap();
+    } else {
+        relaunch(&fx, &run).await;
+    }
+    left_spawning(&fx, &run).await;
+    for _ in 0..3 {
+        round(&fx, &run, &[]).await;
+    }
+    assert!(said(&fx).is_empty());
+    let next = launches(&fx).pop().unwrap();
+    (next, state_of_all(&fx, &run).await)
+}
+
+#[tokio::test]
+async fn a_comment_dismissed_during_a_launch_does_not_come_back_when_the_host_is_away() {
+    let away = || Err(Error::HostAway("asleep".into()));
+    let (next, _) = dismissed_during_launch(false, away()).await;
+    assert_eq!(times(&next, A), 0, "{next}");
+    let (next, states) = dismissed_during_launch(true, away()).await;
+    assert_eq!((times(&next, A), times(&next, B)), (0, 1), "{next}");
+    assert_eq!(states, ["dismissed", "followed"]);
+}
+
+#[tokio::test]
+async fn a_comment_dismissed_during_a_launch_does_not_come_back_when_the_host_refuses() {
+    let refused = || Err(Error::HostRefused("no".into()));
+    let (next, _) = dismissed_during_launch(false, refused()).await;
+    assert_eq!(times(&next, A), 0, "{next}");
+    let (next, states) = dismissed_during_launch(true, refused()).await;
+    assert_eq!((times(&next, A), times(&next, B)), (0, 1), "{next}");
+    assert_eq!(states, ["dismissed", "followed"]);
+}
+
+#[tokio::test]
+async fn a_comment_arriving_during_a_launch_gets_its_own_round() {
+    let fx = Fx::new().await;
+    let (run, answer) = held_round(&fx, false).await;
+    let a = comment(run.id, "ic:1");
+    let b = second_comment(&fx, &run).await;
+    for _ in 0..2 {
+        round(&fx, &run, &[a.clone(), b.clone()]).await;
+    }
+    assert_eq!(
+        flight(&fx, &run).await.unwrap()["ids"],
+        serde_json::json!(["ic:1"])
+    );
+    assert_eq!(times(&file(&fx, &run, "inbox.md"), B), 0);
+    assert!(said(&fx).is_empty());
+    assert!(answer.send(opened()).is_ok());
+    left_spawning(&fx, &run).await;
+    round(&fx, &run, &[]).await;
+    assert_eq!(state_of_all(&fx, &run).await, ["followed", "pending"]);
+    fx.to_review(&run).await;
+    fx.link.answer("relaunch", opened());
+    round(&fx, &run, std::slice::from_ref(&b)).await;
+    left_spawning(&fx, &run).await;
+    round(&fx, &run, &[]).await;
+    assert_eq!(state_of_all(&fx, &run).await, ["followed", "followed"]);
+    let all = launches(&fx);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!((times(&all[1], A), times(&all[1], B)), (0, 1), "{}", all[1]);
+    assert!(said(&fx).is_empty());
+}
+
+#[tokio::test]
+async fn a_comment_arriving_during_a_launch_that_finds_the_host_away_is_sent_once() {
+    let fx = Fx::new().await;
+    let (run, answer) = held_round(&fx, false).await;
+    let a = comment(run.id, "ic:1");
+    let b = second_comment(&fx, &run).await;
+    round(&fx, &run, &[a.clone(), b.clone()]).await;
+    assert!(answer.send(Err(Error::HostAway("asleep".into()))).is_ok());
+    assert_eq!(left_spawning(&fx, &run).await, RunState::Queued);
+    round(&fx, &run, &[a, b]).await;
+    fx.link.answer("spawn", opened());
+    fx.link.answer("relaunch", opened());
+    fleet_orchestrator::spawn::start(&fx.ctx, run.id)
+        .await
+        .unwrap();
+    left_spawning(&fx, &run).await;
+    round(&fx, &run, &[]).await;
+    let next = launches(&fx).pop().unwrap();
+    assert_eq!((times(&next, A), times(&next, B)), (1, 1), "{next}");
+    assert_eq!(state_of_all(&fx, &run).await, ["followed", "followed"]);
+    assert!(said(&fx).is_empty());
+}
+
+#[tokio::test]
+async fn owner_follow_during_a_launch_is_refused_and_records_nothing() {
+    let fx = Fx::new().await;
+    let (run, answer) = held_round(&fx, false).await;
+    let mut c = comment(run.id, "ic:9");
+    c.author_class = "untrusted".into();
+    c.state = "discuss".into();
+    c.body = "from outside".into();
+    fx.store.pr_comment_insert(&c).await.unwrap();
+    let before = flight(&fx, &run).await;
+    let e = prloop::follow(&fx.ctx, &params("ic:9")).await.unwrap_err();
+    assert_eq!(e.to_string(), ON_ITS_WAY);
+    assert_eq!(state_of(&fx, &run, "ic:9").await, "discuss");
+    assert_eq!(flight(&fx, &run).await, before);
+    assert_eq!(times(&file(&fx, &run, "inbox.md"), "from outside"), 0);
+    assert!(answer.send(opened()).is_ok());
+    left_spawning(&fx, &run).await;
+    round(&fx, &run, &[]).await;
+    fx.to_review(&run).await;
+    fx.link.answer("relaunch", opened());
+    prloop::follow(&fx.ctx, &params("ic:9")).await.unwrap();
+    left_spawning(&fx, &run).await;
+    round(&fx, &run, &[]).await;
+    assert_eq!(state_of(&fx, &run, "ic:9").await, "followed");
+    let all = launches(&fx);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(times(&all[1], "from outside"), 1, "{}", all[1]);
+}
+
+/// A round of two comments whose note goes to the host in a late say that has no answer yet.
+async fn held_say(fx: &Fx) -> (RunRow, oneshot::Sender<Result<HostReply, Error>>) {
+    let (run, c) = commented(fx).await;
+    let d = second_comment(fx, &run).await;
+    pending_relaunch(fx, &run).await;
+    round(fx, &run, &[c, d]).await;
+    let note = file(fx, &run, "inbox.md");
+    fs::write(fx.run_dir(&run).join("inbox.md"), "").unwrap();
+    fx.spawnable(&run);
+    let launch = fx.link.hold("relaunch");
+    relaunch(fx, &run).await;
+    until("the launch", || launches(fx).len() == 1).await;
+    // the note reaches the hub's inbox while the launch is open
+    fs::write(fx.run_dir(&run).join("inbox.md"), &note).unwrap();
+    let say = fx.link.hold("say");
+    assert!(launch.send(opened()).is_ok());
+    until("the late say", || said(fx).len() == 1).await;
+    assert_eq!(file(fx, &run, "inbox.now.md"), note);
+    assert_eq!(file(fx, &run, "inbox.md"), "");
+    (run, say)
+}
+
+/// The late say's reply is applied once `inbox.now.md` is gone.
+async fn say_applied(fx: &Fx, run: &RunRow) {
+    let path = fx.run_dir(run).join("inbox.now.md");
+    until("the say reply", || !path.exists()).await;
+}
+
+#[tokio::test]
+async fn a_dismissal_during_a_late_say_that_is_taken_leaves_nothing_behind() {
+    for all in [false, true] {
+        let fx = Fx::new().await;
+        let (run, say) = held_say(&fx).await;
+        prloop::dismiss(&fx.ctx, &params("ic:1")).await.unwrap();
+        if all {
+            prloop::dismiss(&fx.ctx, &params("ic:2")).await.unwrap();
+        }
+        assert!(say.send(Ok(said_as(SayOutcome::Typed))).is_ok());
+        say_applied(&fx, &run).await;
+        round(&fx, &run, &[]).await;
+        assert_eq!(file(&fx, &run, "inbox.md"), "");
+        let gone = file(&fx, &run, "inbox.carried.md");
+        assert_eq!(
+            (times(&gone, A), times(&gone, B)),
+            (0, usize::from(!all)),
+            "{gone}"
+        );
+        let second = if all { "dismissed" } else { "followed" };
+        assert_eq!(state_of_all(&fx, &run).await, ["dismissed", second]);
+        assert_eq!(said(&fx).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_dismissal_during_a_late_say_that_is_refused_keeps_the_rest() {
+    for all in [false, true] {
+        let fx = Fx::new().await;
+        let (run, say) = held_say(&fx).await;
+        prloop::dismiss(&fx.ctx, &params("ic:1")).await.unwrap();
+        if all {
+            prloop::dismiss(&fx.ctx, &params("ic:2")).await.unwrap();
+        }
+        assert!(say.send(Err(Error::HostRefused("no".into()))).is_ok());
+        say_applied(&fx, &run).await;
+        let kept = file(&fx, &run, "inbox.md");
+        assert_eq!(
+            (times(&kept, A), times(&kept, B)),
+            (0, usize::from(!all)),
+            "{kept}"
+        );
+        assert_eq!(times(&file(&fx, &run, "inbox.carried.md"), B), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_round_is_settled_when_the_host_relaunched_with_it() {
+    let fx = Fx::new().await;
+    let (run, answer) = held_round(&fx, false).await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert!(
+        answer
+            .send(Err(Error::HostUnclear("timed out".into())))
+            .is_ok()
+    );
+    let own = SignalEnvelope::try_from(Signal {
+        uuid: uuid::Uuid::new_v4().to_string(),
+        at: LaunchRef {
+            run: run.id,
+            launch_id: "44444444-4444-4444-8444-444444444444".into(),
+            launch_n: l.n + 1,
+        },
+        ts_ms: 1_766_138_400_000,
+        body: SignalBody::Launched {
+            replaces: l.id.clone(),
+            spawned: Spawned {
+                cwd: "/host/wt".into(),
+                branch: None,
+                session: "S-host".into(),
+                window_id: "w8".into(),
+                block_id: Some("b8".into()),
+                label: "T-1".into(),
+                account: None,
+                model: None,
+            },
+        },
+    })
+    .unwrap();
+    apply_batch(&fx.ctx, None, Some(&fx.ctx), "vm", vec![own])
+        .await
+        .unwrap();
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+    assert_eq!(file(&fx, &run, "inbox.now.md"), "");
+    assert_eq!(times(&file(&fx, &run, "inbox.carried.md"), A), 1);
+    round(&fx, &run, &[]).await;
+    assert_eq!(comment_state(&fx, &run).await, "followed");
+    assert!(said(&fx).is_empty());
+}
+
+#[tokio::test]
+async fn a_note_of_a_run_that_moved_to_the_hub_is_still_kept_in_step() {
+    let fx = Fx::new().await;
+    let (run, c) = commented(&fx).await;
+    pending_relaunch(&fx, &run).await;
+    round(&fx, &run, std::slice::from_ref(&c)).await;
+    fx.store
+        .raw_connection()
+        .unwrap()
+        .execute("UPDATE runs SET host = NULL", ())
+        .await
+        .unwrap();
+    block(&fx, &run).await;
+    let d = second_comment(&fx, &run).await;
+    round(&fx, &run, &[c, d]).await;
+    let text = inbox(&fx, &run);
+    assert_eq!((times(&text, A), times(&text, B)), (1, 1), "{text}");
+    prloop::dismiss(&fx.ctx, &params("ic:1")).await.unwrap();
+    let text = inbox(&fx, &run);
+    assert_eq!((times(&text, A), times(&text, B)), (0, 1), "{text}");
 }
