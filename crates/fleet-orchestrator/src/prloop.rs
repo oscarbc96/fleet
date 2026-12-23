@@ -821,25 +821,45 @@ async fn write_feedback(ctx: &SpawnCtx, run: &RunRow, f: &Flight) -> Result<Stri
 async fn drop_note(ctx: &SpawnCtx, run: &RunRow, f: &mut Flight) -> Result<()> {
     let lock = ctx.run_locks.lock_for(run.id);
     let _g = lock.lock().await;
-    remove_note(run, f)
+    edit_note(run, f, None)
 }
 
-/// [`drop_note`] for a caller that holds the run's lock.
-fn remove_note(run: &RunRow, f: &mut Flight) -> Result<()> {
+/// Replace the round's note by `new` (`None` removes it), whether it waits in the inbox or is
+/// inside a call to the host. The caller holds the run's lock.
+fn edit_note(run: &RunRow, f: &mut Flight, new: Option<&str>) -> Result<()> {
     let Some(note) = &f.note else {
         return Ok(());
     };
-    let path = Path::new(&run.run_dir).join("inbox.md");
-    let Ok(t) = std::fs::read_to_string(&path) else {
-        return Ok(());
-    };
-    if !t.contains(note.as_str()) {
-        return Ok(());
+    for name in ["inbox.md", "inbox.now.md"] {
+        let path = Path::new(&run.run_dir).join(name);
+        let Ok(t) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !t.contains(note.as_str()) {
+            continue;
+        }
+        let t = t.replacen(note.as_str(), new.unwrap_or_default(), 1);
+        let done = if t.is_empty() && name == "inbox.now.md" {
+            std::fs::remove_file(&path)
+        } else {
+            std::fs::write(&path, t)
+        };
+        done.map_err(|e| Error::Io { path, source: e })?;
+        f.note = new.map(str::to_owned);
+        break;
     }
-    std::fs::write(&path, t.replacen(note.as_str(), "", 1))
-        .map_err(|e| Error::Io { path, source: e })?;
-    f.note = None;
     Ok(())
+}
+
+/// The round's note is inside a call to the host that has no final answer.
+async fn in_call(ctx: &SpawnCtx, run: &RunRow, f: &Flight) -> bool {
+    let Some(note) = &f.note else {
+        return false;
+    };
+    let lock = ctx.run_locks.lock_for(run.id);
+    let _g = lock.lock().await;
+    std::fs::read_to_string(Path::new(&run.run_dir).join("inbox.now.md"))
+        .is_ok_and(|t| t.contains(note.as_str()))
 }
 
 /// Keep `text` in the hub's inbox, once, so the next relaunch of the placed run carries it.
@@ -855,7 +875,7 @@ async fn note_flight(ctx: &SpawnCtx, run: &RunRow, f: &mut Flight, text: &str) -
     {
         return Ok(());
     }
-    remove_note(run, f)?;
+    edit_note(run, f, None)?;
     let start = inbox().len();
     ops::inbox_note(ctx, dir, text)?;
     f.note = inbox().get(start..).map(str::to_owned);
@@ -914,6 +934,10 @@ pub async fn fix_round(
         return Ok(());
     }
     if let Some(mut f) = flight {
+        // on its way: nothing joins it, and it is not said again
+        if in_call(ctx, run, &f).await {
+            return Ok(());
+        }
         let mut joined = false;
         for c in &comments {
             if !f.ids.contains(&c.comment_id) {
@@ -930,11 +954,16 @@ pub async fn fix_round(
             .meta_get(&ops::relaunch_retry_key(run.id))
             .await?
             .is_some();
-        // a note must hold every comment of its round, also while the run is down
-        let stale = joined && (!live || f.note.is_some());
-        if run.host.is_some() && (stale || live && (f.refused || relaunching)) {
+        // a note must hold every comment of its round, also while the run is down or after it
+        // left its host
+        let stale = joined && (f.note.is_some() || run.host.is_some() && !live);
+        let waits = run.host.is_some() && live && (f.refused || relaunching);
+        if stale || waits {
             note_flight(ctx, run, &mut f, &text).await?;
-            return store_flight(ctx, run.id, &f).await;
+            store_flight(ctx, run.id, &f).await?;
+            if run.host.is_some() {
+                return Ok(());
+            }
         }
         if f.refused || !live || relaunching {
             return Ok(());
@@ -1226,6 +1255,15 @@ async fn follow_one(ctx: &SpawnCtx, run: &RunRow, c: PrComment) -> Result<()> {
             fresh.pr_rounds, cfg.pr.fix_max
         )));
     }
+    // nothing joins a round that is on its way to the worker
+    if !in_flight
+        && let Some(f) = &flight
+        && in_call(ctx, &fresh, f).await
+    {
+        return Err(Error::Other(
+            "a message to the worker is on its way, follow the comment again in a moment".into(),
+        ));
+    }
     // only a pending comment can be in flight: a followed `discuss` one is pending until delivered
     if c.state == "discuss" {
         let now = ctx.clock.now().as_second();
@@ -1251,32 +1289,29 @@ async fn dismiss_one(ctx: &SpawnCtx, run: &RunRow, c: &PrComment) -> Result<()> 
     ctx.store
         .pr_comment_set(run.id, &c.comment_id, "dismissed", now)
         .await?;
-    if run.host.is_some() {
-        unnote(ctx, run, &c.comment_id).await?;
-    }
-    Ok(())
+    unnote(ctx, run, &c.comment_id).await
 }
 
-/// A dismissed comment leaves the round in flight of a placed run, and its note: the text
-/// never reaches the worker.
+/// A dismissed comment leaves the round in flight of a placed run, or of one that has a note,
+/// and that note: the text does not reach the worker, unless a call already on its way has it.
 async fn unnote(ctx: &SpawnCtx, run: &RunRow, id: &str) -> Result<()> {
     // the stored one: `load_flight` hides a round whose comments are all handled
     let Some(mut f) = stored_flight(ctx, run.id).await? else {
         return Ok(());
     };
-    if !f.ids.iter().any(|i| i == id) {
+    if run.host.is_none() && f.note.is_none() || !f.ids.iter().any(|i| i == id) {
         return Ok(());
     }
     f.ids.retain(|i| i != id);
-    let noted = f.note.is_some();
-    drop_note(ctx, run, &mut f).await?;
     if f.ids.is_empty() {
+        drop_note(ctx, run, &mut f).await?;
         return ctx.store.meta_delete(&flight_key(run.id)).await;
     }
     let text = write_feedback(ctx, run, &f).await?;
-    // a note a launch already took stays as it is
-    if noted && f.note.is_none() {
-        note_flight(ctx, run, &mut f, &text).await?;
+    {
+        let lock = ctx.run_locks.lock_for(run.id);
+        let _g = lock.lock().await;
+        edit_note(run, &mut f, Some(&ops::entry(ctx, &text)))?;
     }
     store_flight(ctx, run.id, &f).await
 }

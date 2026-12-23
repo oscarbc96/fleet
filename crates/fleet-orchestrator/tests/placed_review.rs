@@ -20,9 +20,7 @@ use fleet_orchestrator::protocol::{PrCommentParams, RunRef, SpawnOverrides};
 use fleet_orchestrator::review;
 use fleet_orchestrator::reviewq;
 use fleet_orchestrator::state::{Cause, RunState};
-use fleet_orchestrator::store::{
-    NewLaunch, PrComment, ReviewFilter, RunGate, RunRow, Store, Tokens, Verdict,
-};
+use fleet_orchestrator::store::{PrComment, ReviewFilter, RunGate, RunRow, Store, Tokens, Verdict};
 use fleet_orchestrator::{Error, events};
 use placed_fx::{Fx, HEAD, git};
 use tokio::sync::oneshot;
