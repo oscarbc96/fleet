@@ -619,6 +619,20 @@ async fn process_pending(ctx: &SpawnCtx, run: &RunRow, pr: &PrInfo, cfg: &Config
     if let Some(c) = next
         && !has_item(ctx, &fresh).await?
     {
+        let key = format!("{}/{}", Reason::PrComment.as_str(), c.comment_id);
+        let text = quoted(&fresh.ticket, &c.author, pr.number, &c.body);
+        if crate::link::worker::hub_notice(
+            &*ctx.store,
+            fresh.id,
+            &key,
+            Reason::PrComment.as_str(),
+            &text,
+        )
+        .await?
+        .is_some()
+        {
+            return Ok(());
+        }
         let id = reviewq::daemon_item(
             &ctx.hub,
             Some(&fresh),

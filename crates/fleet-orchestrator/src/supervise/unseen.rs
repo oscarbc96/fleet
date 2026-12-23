@@ -97,6 +97,10 @@ impl Unseen {
             {
                 continue;
             }
+            // the hub's own pass covers a linked run; no manager ever attaches on its host
+            if ctx.store.link_launch_of_run(run.id).await?.is_some() {
+                continue;
+            }
             if report(ctx, &run).await? {
                 reported += 1;
             }

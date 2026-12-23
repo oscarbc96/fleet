@@ -56,7 +56,7 @@ fn is_exec(p: &Path) -> bool {
 }
 
 /// `name` as a path (when it has a slash) or found on PATH.
-fn find_bin(name: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+pub(crate) fn find_bin(name: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     if name.components().count() > 1 {
         return is_exec(name).then(|| name.to_path_buf());
     }
@@ -67,7 +67,11 @@ fn find_bin(name: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf
 }
 
 /// Run `bin args` with PATH from `env`, stdin closed; `None` on spawn failure or after 8 s.
-fn run(bin: &Path, args: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Option<(bool, String)> {
+pub(crate) fn run(
+    bin: &Path,
+    args: &[&str],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<(bool, String)> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -160,6 +164,35 @@ fn unreadable(paths: &Paths, e: impl std::fmt::Display) -> Check {
         "store",
         format!("cannot read {}: {e}", paths.db_path.display()),
     )
+}
+
+/// One warning per worker host whose fleet differs from this one.
+async fn version_checks(cfg: &Config, store: &TursoStore) -> Vec<Check> {
+    let mine = env!("CARGO_PKG_VERSION");
+    let rows = store.list_hosts().await.unwrap_or_default();
+    cfg.hosts
+        .iter()
+        .filter(|h| h.role == crate::config::HostRole::Worker)
+        .filter_map(|h| {
+            let theirs = rows.iter().find(|r| r.name == h.name)?.version.as_deref()?;
+            (theirs != mine).then(|| {
+                // the version is the host's own claim
+                let theirs: String = theirs
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(40)
+                    .collect();
+                mk(
+                    Status::Warn,
+                    "host-version",
+                    format!(
+                        "{} runs fleet {theirs}, this is {mine}: fleet hosts upgrade {}",
+                        h.name, h.name
+                    ),
+                )
+            })
+        })
+        .collect()
 }
 
 /// The database opened read-only with its registered projects. No store when there is no db
@@ -500,6 +533,16 @@ pub async fn store_check(store: &dyn Store) -> Check {
     }
 }
 
+/// A warning when a message for the hub has waited over an hour.
+pub async fn outbox_check(store: &dyn Store) -> Option<Check> {
+    let age = crate::link::worker::stale_outbox(store).await?;
+    let detail = format!(
+        "the oldest message for the hub has waited {} min",
+        age.as_secs() / 60
+    );
+    Some(mk(Status::Warn, "link-outbox", detail))
+}
+
 /// Load the config once and run every check; a config error becomes `MISS config` and the
 /// checks still run against the embedded defaults.
 pub fn run_checks(paths: &Paths, env: &dyn Fn(&str) -> Option<String>) -> Vec<Check> {
@@ -704,12 +747,16 @@ pub fn checks_loaded(
     out.extend(persona_checks(cfg, paths));
     out.extend(claude_plugin_checks(cfg, paths));
     out.extend(cswap_checks(cfg, paths, env));
+    if let (Some(r), Some(store)) = (&runtime, &store) {
+        out.extend(r.block_on(version_checks(cfg, store)));
+    }
     out.extend(store_warning);
     if let Some(r) = &runtime {
         let store = store.as_ref().map(|s| s as &dyn Store);
         out.extend(r.block_on(account_checks(cfg, paths, store)));
         if let Some(store) = store {
             out.push(r.block_on(store_check(store)));
+            out.extend(r.block_on(outbox_check(store)));
         }
     }
 

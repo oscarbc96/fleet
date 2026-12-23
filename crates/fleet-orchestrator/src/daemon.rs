@@ -13,6 +13,7 @@ use crate::capacity;
 use crate::clock::{Clock, SystemClock};
 use crate::config::{self, Config};
 use crate::events::{self, Hub, IdleProbe};
+use crate::link::wire::{HostCall, HostReply, LaunchRef};
 use crate::notify::{Notifier, Osascript, Rex};
 use crate::ops;
 use crate::paths::Paths;
@@ -25,7 +26,7 @@ use crate::spawn::{self, SpawnCtx};
 use crate::state::RunState;
 use crate::store::EventKind;
 use crate::store::turso::TursoStore;
-use crate::store::{RunFilter, RunId, RunRow, Store};
+use crate::store::{PlacedRow, RunFilter, RunId, RunRow, Store};
 
 /// Exit code that makes the mise user service restart fleetd.
 pub const EXIT_RESTART: i32 = 75;
@@ -364,12 +365,14 @@ impl Handler for DaemonHandler {
             }
             "ls" => {
                 let p: ListParams = serde_json::from_value(params).map_err(bad)?;
-                let out = ops::ls(&self.spawn, &p).await.map_err(op_err)?;
+                let mut out = ops::ls(&self.spawn, &p).await.map_err(op_err)?;
+                self.fill_host_state(&mut out);
                 serde_json::to_value(out).map_err(internal)
             }
             "get" => {
                 let r: RunRef = serde_json::from_value(params).map_err(bad)?;
-                let v = ops::get(&self.spawn, &r).await.map_err(op_err)?;
+                let mut v = ops::get(&self.spawn, &r).await.map_err(op_err)?;
+                self.fill_host_state(std::slice::from_mut(&mut v));
                 serde_json::to_value(v).map_err(internal)
             }
             "say" => {
@@ -402,6 +405,11 @@ impl Handler for DaemonHandler {
                     .await
                     .map_err(op_err)?;
                 Ok(json!({ "text": text }))
+            }
+            "focus" => {
+                let p: FocusParams = serde_json::from_value(params).map_err(bad)?;
+                let reply = self.focus(&p.run).await?;
+                serde_json::to_value(reply).map_err(internal)
             }
             "stop" => {
                 let r: RunRef = serde_json::from_value(params).map_err(bad)?;
@@ -703,6 +711,48 @@ impl Handler for DaemonHandler {
                     .map_err(internal)?;
                 serde_json::to_value(crate::protocol::LinesReply { lines }).map_err(internal)
             }
+            "hosts.ls" => {
+                let rows = self.store.list_hosts().await.map_err(internal)?;
+                let open = self.store.list_runs(open_runs()).await.map_err(internal)?;
+                let views = crate::hosts::views(
+                    worker_cfgs(&self.sched.global),
+                    &rows,
+                    &open,
+                    self.spawn.clock.now().as_second(),
+                );
+                serde_json::to_value(views).map_err(internal)
+            }
+            "hosts.drain" | "hosts.undrain" => {
+                let p: crate::hosts::HostName = serde_json::from_value(params).map_err(bad)?;
+                let worker = worker_cfgs(&self.sched.global)
+                    .iter()
+                    .any(|h| h.name == p.name && h.role == config::HostRole::Worker);
+                if !worker {
+                    return Err(RpcError::new(
+                        ERR_NOT_FOUND,
+                        format!("{} is not a worker host", p.name),
+                    ));
+                }
+                self.store
+                    .set_host_drain(&p.name, method == "hosts.drain")
+                    .await
+                    .map_err(internal)?;
+                Ok(json!({}))
+            }
+            "hosts.doctor" => {
+                let p: crate::hosts::HostName = serde_json::from_value(params).map_err(bad)?;
+                let link = self.spawn.link.get().ok_or_else(|| {
+                    RpcError::new(ERR_NOT_FOUND, "this machine has no link to worker hosts")
+                })?;
+                match link.call(&p.name, HostCall::Doctor).await {
+                    Ok(HostReply::Checks(checks)) => serde_json::to_value(checks).map_err(internal),
+                    Ok(_) => Err(RpcError::new(
+                        ERR_NOT_FOUND,
+                        "unexpected reply from the host",
+                    )),
+                    Err(e) => Err(internal(e)),
+                }
+            }
             "capacity" => {
                 let mut reply = capacity_now(&self.store, &self.paths)
                     .await
@@ -737,6 +787,61 @@ impl Handler for DaemonHandler {
 }
 
 impl DaemonHandler {
+    fn fill_host_state(&self, views: &mut [RunView]) {
+        if views.iter().any(|v| v.placed_on.is_some()) {
+            let hosts = self.spawn.link.get().map(|l| l.hosts());
+            crate::hosts::fill_host_state(views, &hosts.unwrap_or_default());
+        }
+    }
+
+    /// Select the run's tab: here, or best effort on its worker host. Run state is only read.
+    async fn focus(&self, r: &RunRef) -> Result<FocusReply, RpcError> {
+        let run = ops::find(&self.spawn, r).await.map_err(op_err)?;
+        let launch = self.store.latest_launch(run.id).await.map_err(internal)?;
+        if let Some(host) = &run.host {
+            let placed = self.store.placed(run.id).await.map_err(internal)?;
+            let at = launch.map(|l| LaunchRef {
+                run: run.id,
+                launch_id: l.id,
+                launch_n: l.n,
+            });
+            return Ok(focus_placed(
+                self.spawn.link.get().map(AsRef::as_ref),
+                host,
+                at,
+                placed.as_ref(),
+                crate::hosts::scaled(FOCUS_TIMEOUT),
+            )
+            .await);
+        }
+        let Some(window) = launch.and_then(|l| l.window_id) else {
+            return Err(bad(format!("{} has no open tab", run.ticket)));
+        };
+        let blocks = self.spawn.term.list_blocks(None).await;
+        let block = blocks
+            .iter()
+            .flatten()
+            .find(|b| b.window_id.as_deref() == Some(window.as_str()));
+        let Some(session) = run
+            .rex_session
+            .clone()
+            .or_else(|| block.map(|b| b.session.clone()))
+        else {
+            return Err(bad(format!("no Rex session for {}", run.ticket)));
+        };
+        self.spawn
+            .term
+            .focus(&session, &window)
+            .await
+            .map_err(internal)?;
+        Ok(FocusReply {
+            selected: true,
+            host: None,
+            session,
+            label: block.map_or_else(|| run.ticket.clone(), |b| b.label.clone()),
+        })
+    }
+
     /// Track who holds a build slot and log it as a non-judgment `lock` event. A `release`
     /// that arrives before its `acquire` (the daemon restarted in between) is accepted.
     async fn lock_event(&self, p: LockParams) -> Result<Value, RpcError> {
@@ -792,6 +897,54 @@ impl DaemonHandler {
     }
 }
 
+/// How long `focus` waits for a worker host.
+const FOCUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ask `host` to select the tab of launch `at` (`None`: never launched), waiting at most
+/// `wait`. Whatever happens the reply names the tab to look for: the host's answer, else the
+/// stored one.
+pub async fn focus_placed(
+    link: Option<&dyn crate::link::HostLink>,
+    host: &str,
+    at: Option<LaunchRef>,
+    placed: Option<&PlacedRow>,
+    wait: Duration,
+) -> FocusReply {
+    let answer = match (link, at) {
+        (Some(link), Some(at)) => {
+            tokio::time::timeout(wait, link.call(host, HostCall::Focus { at }))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }
+        _ => None,
+    };
+    let (selected, session, label) = match answer {
+        Some(HostReply::Focused { session, label }) => (true, Some(session), Some(label)),
+        _ => (false, None, None),
+    };
+    // the host's text is data: it reaches a terminal
+    let text = |answered: Option<String>, stored: Option<&String>| {
+        answered
+            .into_iter()
+            .chain(stored.cloned())
+            .map(|s| {
+                s.chars()
+                    .filter(|c| !c.is_control())
+                    .take(200)
+                    .collect::<String>()
+            })
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".into())
+    };
+    FocusReply {
+        selected,
+        host: Some(host.to_owned()),
+        session: text(session, placed.and_then(|p| p.rex_session.as_ref())),
+        label: text(label, placed.and_then(|p| p.label.as_ref())),
+    }
+}
+
 async fn capacity_now(store: &TursoStore, paths: &Paths) -> crate::Result<CapacityReply> {
     let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
     let open = store
@@ -813,6 +966,21 @@ async fn capacity_now(store: &TursoStore, paths: &Paths) -> crate::Result<Capaci
         free_gb: sample.free_gb,
         hosts: Vec::new(),
     })
+}
+
+/// The hosts a coordinator places runs on; none on any other machine.
+fn worker_cfgs(cfg: &Config) -> &[config::HostCfg] {
+    match cfg.link_role() {
+        Some(config::HubRole::Coordinator) => &cfg.hosts,
+        _ => &[],
+    }
+}
+
+fn open_runs() -> RunFilter {
+    RunFilter {
+        open_only: true,
+        ..Default::default()
+    }
 }
 
 /// Remote hosts for the `capacity` reply, from the cached samples only: a host the sampler task
@@ -1045,7 +1213,8 @@ impl Sched {
             Err(e) => tracing::warn!(error = %e, "list projects failed"),
         }
         let cfg_for = |name: &str| per_project.get(name).unwrap_or(&self.global).clone();
-        let outcome = queue::pass_with(
+        let workers = self.worker_hosts().await;
+        let outcome = queue::pass_placed(
             &*self.store,
             &MacSampler,
             &cfg_for,
@@ -1055,6 +1224,7 @@ impl Sched {
             &self.recent,
             &*self.hosts,
             &|name| self.global.host(name).cloned(),
+            &workers,
         )
         .await;
         match &outcome {
@@ -1071,6 +1241,41 @@ impl Sched {
         }
         self.sync_caffeinate().await;
         outcome
+    }
+
+    /// The worker hosts with their load by now; none unless this machine is a coordinator.
+    async fn worker_hosts(&self) -> Vec<crate::placement::WorkerHost> {
+        let mut workers = match self.spawner.0.link.get() {
+            Some(link) => link.hosts(),
+            // the coordinator did not start: what needs a worker host waits
+            None => crate::hosts::unlinked(worker_cfgs(&self.global)),
+        };
+        if workers.is_empty() {
+            return workers;
+        }
+        let read = async {
+            let rows = self.store.list_hosts().await?;
+            let open = self.store.list_runs(open_runs()).await?;
+            let mut started = std::collections::HashMap::new();
+            for run in open.iter().filter(|r| r.host.is_some()) {
+                let launch = self.store.latest_launch(run.id).await?;
+                if let Some(at) = launch.and_then(|l| l.started_at) {
+                    started.insert(run.id, at);
+                }
+            }
+            Ok::<_, crate::Error>((rows, open, started))
+        };
+        match read.await {
+            Ok((rows, open, started)) => crate::hosts::fill(&mut workers, &rows, &open, &started),
+            // a host with an unknown load takes nothing
+            Err(e) => {
+                tracing::warn!(error = %e, "worker hosts not read");
+                for w in &mut workers {
+                    w.draining = true;
+                }
+            }
+        }
+        workers
     }
 
     /// The once-per-tick battery reading: advances the no-spawn state with the global `[power]`
@@ -1173,6 +1378,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     let tick = global.timers.tick;
     let hub = Hub::new(store.clone(), clock.clone());
     hub.set_state_dir(paths.state_dir.clone());
+    hub.set_claude_home(paths.claude_home.clone());
     let notifier: Arc<dyn Notifier> = match global.notifications.backend {
         config::NotifyBackend::Rex => Arc::new(Rex::new(
             hub.dashes.clone(),

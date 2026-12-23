@@ -121,7 +121,7 @@ pub fn needs_you(runs: &[RunView], items: &[ReviewItemView], now: i64) -> Value 
             } else {
                 r.text.clone()
             };
-            json!({
+            let mut row = json!({
                 "kind": "run",
                 "ref": r.ticket,
                 "run_kind": r.kind.as_str(),
@@ -131,7 +131,14 @@ pub fn needs_you(runs: &[RunView], items: &[ReviewItemView], now: i64) -> Value 
                 "session": r.session,
                 "window_id": r.window_id,
                 "age_s": (now - r.since).max(0),
-            })
+            });
+            // its tab is in the Rex of that host: the ids mean nothing here
+            if let Some(host) = &r.placed_on {
+                row["session"] = Value::Null;
+                row["window_id"] = Value::Null;
+                row["placed_on"] = json!(host);
+            }
+            row
         })
         .collect();
     out.extend(items.iter().filter(|i| i.state == "pending").map(|i| {

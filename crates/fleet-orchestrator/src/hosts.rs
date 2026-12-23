@@ -1,1 +1,262 @@
 //! Hub-side state of worker hosts.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{HostCfg, HostRole};
+use crate::link::wire::{AccountSeen, Beat, Compat, LINK_VERSION, OpState, compat};
+use crate::paths::RunKind;
+use crate::placement::{HostState, WorkerHost};
+use crate::protocol::RunView;
+use crate::queue::{SlotClass, holds_slot, slot_class};
+use crate::state::RunState;
+use crate::store::{HostRow, RunId, RunRow};
+
+/// `FLEET_TEST_LINK_TIMERS=<factor>` multiplies the link timers, so tests need not wait for
+/// minutes.
+#[cfg(feature = "test-hooks")]
+const TIMERS_ENV: &str = "FLEET_TEST_LINK_TIMERS";
+/// `FLEET_TEST_LINK_VERSION=<major>.<minor>` makes this machine claim another link version.
+#[cfg(feature = "test-hooks")]
+const VERSION_ENV: &str = "FLEET_TEST_LINK_VERSION";
+
+#[cfg(feature = "test-hooks")]
+fn test_scale() -> f64 {
+    std::env::var(TIMERS_ENV)
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .unwrap_or(1.0)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn test_scale() -> f64 {
+    1.0
+}
+
+/// A link timer (or `hub.strand_after`) as it runs.
+pub fn scaled(d: Duration) -> Duration {
+    d.mul_f64(test_scale())
+}
+
+/// The link timers.
+#[derive(Debug, Clone, Copy)]
+pub struct Timers {
+    /// Between a host's beats.
+    pub beat: Duration,
+    /// A host is `up` while its last beat is younger.
+    pub fresh: Duration,
+    /// Beat age at which the probe starts.
+    pub probe_from: Duration,
+    /// Beat age from which a failed probe means `down`.
+    pub down: Duration,
+    pub probe_every: Duration,
+}
+
+impl Timers {
+    pub fn current() -> Timers {
+        let s = |secs| scaled(Duration::from_secs(secs));
+        Timers {
+            beat: s(15),
+            fresh: s(45),
+            probe_from: s(105),
+            down: s(120),
+            probe_every: s(30),
+        }
+    }
+}
+
+/// The link version this machine claims.
+pub fn link_version() -> (u32, u32) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(v) = std::env::var(VERSION_ENV).ok().and_then(|v| {
+        let (major, minor) = v.split_once('.')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    }) {
+        return v;
+    }
+    LINK_VERSION
+}
+
+fn link_of(h: &HostRow) -> Option<(u32, u32)> {
+    Some((h.link_major?, h.link_minor?))
+}
+
+/// The state of a host, first rule that matches. `probe` is the last answer of its fleetd
+/// since the last beat.
+pub fn next_state(now: i64, h: &HostRow, _connected: bool, probe: Option<bool>) -> HostState {
+    if link_of(h).is_some_and(|l| compat(l) == Compat::Skewed) {
+        return HostState::Skewed;
+    }
+    let Some(last) = h.last_beat else {
+        return HostState::Never;
+    };
+    let age = Duration::from_secs(u64::try_from(now.saturating_sub(last)).unwrap_or(0));
+    let t = Timers::current();
+    if age < t.fresh {
+        match h.op_state.as_deref() {
+            Some("locked") => HostState::Locked,
+            _ => HostState::Up,
+        }
+    } else if age >= t.down && probe == Some(false) {
+        HostState::Down
+    } else {
+        HostState::Stale
+    }
+}
+
+/// The host as the store knows it, with no load counted.
+pub fn worker_host(cfg: &HostCfg, row: Option<&HostRow>) -> WorkerHost {
+    WorkerHost {
+        cfg: cfg.clone(),
+        state: row
+            .and_then(|r| HostState::parse(&r.state))
+            .unwrap_or(HostState::Never),
+        draining: row.is_some_and(|r| r.drain),
+        beat: row
+            .and_then(|r| r.beat.as_deref())
+            .and_then(|b| serde_json::from_str::<Beat>(b).ok()),
+        live: 0,
+        light_live: 0,
+        placed_since_beat: 0,
+    }
+}
+
+/// The configured worker hosts of a coordinator whose link is not running: none of them has
+/// connected, so what needs one waits.
+pub fn unlinked(cfgs: &[HostCfg]) -> Vec<WorkerHost> {
+    cfgs.iter()
+        .filter(|c| c.role == HostRole::Worker)
+        .map(|c| worker_host(c, None))
+        .collect()
+}
+
+/// Fill in what the store knows now: each host's load from the open runs, and its drain mark
+/// from `rows`. A run is placed since the last beat when that beat did not name it as live and
+/// the run is still spawning, or its launch in `started` is not older than the beat or does
+/// not exist yet: it is not in the host's sample, on every pass until the host reports it. Both
+/// times are on the hub's clock.
+pub fn fill(
+    workers: &mut [WorkerHost],
+    rows: &[HostRow],
+    open: &[RunRow],
+    started: &HashMap<RunId, i64>,
+) {
+    for w in workers {
+        let row = rows.iter().find(|r| r.name == w.cfg.name);
+        if let Some(r) = row {
+            w.draining = r.drain;
+        }
+        let last_beat = row.and_then(|r| r.last_beat);
+        (w.live, w.light_live, w.placed_since_beat) = (0, 0, 0);
+        let on_host = |r: &&RunRow| r.host.as_deref() == Some(w.cfg.name.as_str());
+        for run in open.iter().filter(on_host).filter(|r| holds_slot(r)) {
+            if run.kind == RunKind::Review || slot_class(run.exec) == SlotClass::Light {
+                w.light_live += 1;
+            } else {
+                w.live += 1;
+            }
+            let reported = w
+                .beat
+                .as_ref()
+                .is_some_and(|b| b.live.iter().any(|l| l.run == run.id));
+            // a spawn call may outlast many beats, and no beat lists the run until it ends
+            let older = run.state != RunState::Spawning
+                && started
+                    .get(&run.id)
+                    .zip(last_beat)
+                    .is_some_and(|(launch, beat)| *launch < beat);
+            if !reported && !older {
+                w.placed_since_beat += 1;
+            }
+        }
+    }
+}
+
+/// Set `host_state` on the placed runs whose host is not up, `unknown` for a host `hosts`
+/// does not list (gone from the config, or no link). `hosts` is the coordinator's memory: no
+/// I/O.
+pub fn fill_host_state(views: &mut [RunView], hosts: &[WorkerHost]) {
+    for v in views {
+        v.host_state = v.placed_on.as_deref().and_then(|name| {
+            match hosts.iter().find(|h| h.cfg.name == name) {
+                Some(h) if h.state == HostState::Up => None,
+                Some(h) => Some(h.state.as_str().into()),
+                None => Some("unknown".into()),
+            }
+        });
+    }
+}
+
+/// Params of `hosts.drain` and `hosts.undrain`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostName {
+    pub name: String,
+}
+
+/// One worker host in the `hosts.ls` reply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostView {
+    pub name: String,
+    pub role: String,
+    pub state: String,
+    pub draining: bool,
+    pub detail: Option<String>,
+    /// Runs holding a slot there.
+    pub runs: u32,
+    pub max_runs: u32,
+    pub free_gb: Option<f64>,
+    pub disk_free_gb: Option<f64>,
+    pub op: Option<String>,
+    pub accounts: Vec<AccountSeen>,
+    pub runtimes: Vec<String>,
+    pub version: Option<String>,
+    pub link: Option<(u32, u32)>,
+    pub last_beat_age_s: Option<u64>,
+}
+
+/// The `hosts.ls` reply: every configured worker host, in config order.
+pub fn views(cfgs: &[HostCfg], rows: &[HostRow], open: &[RunRow], now: i64) -> Vec<HostView> {
+    cfgs.iter()
+        .filter(|c| c.role == HostRole::Worker)
+        .map(|cfg| {
+            let row = rows.iter().find(|r| r.name == cfg.name);
+            let mut w = [worker_host(cfg, row)];
+            // the view shows no placement count, so it needs no launch times
+            fill(&mut w, rows, open, &HashMap::new());
+            let [w] = w;
+            let beat = w.beat.as_ref();
+            HostView {
+                name: cfg.name.clone(),
+                role: "worker".into(),
+                state: w.state.as_str().into(),
+                draining: w.draining,
+                detail: row.and_then(|r| r.detail.clone()),
+                runs: w.live + w.light_live,
+                max_runs: cfg.max_runs.unwrap_or(cfg.slots),
+                free_gb: beat.map(|b| b.sample.free_gb),
+                disk_free_gb: beat.map(|b| b.sample.disk_free_gb),
+                op: beat.map(|b| op_name(b.op).into()),
+                accounts: beat.map(|b| b.accounts.clone()).unwrap_or_default(),
+                runtimes: beat.map(|b| b.runtimes.clone()).unwrap_or_default(),
+                version: row.and_then(|r| r.version.clone()),
+                link: row.and_then(link_of),
+                last_beat_age_s: row
+                    .and_then(|r| r.last_beat)
+                    .map(|t| u64::try_from(now.saturating_sub(t)).unwrap_or(0)),
+            }
+        })
+        .collect()
+}
+
+/// The name the store keeps in `hosts.op_state`.
+pub fn op_name(op: OpState) -> &'static str {
+    match op {
+        OpState::Unlocked => "unlocked",
+        OpState::Locked => "locked",
+        OpState::Missing => "missing",
+        OpState::Unknown => "unknown",
+    }
+}

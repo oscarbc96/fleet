@@ -757,6 +757,8 @@ pub trait Store: Send + Sync {
     async fn link_launch(&self, id: &str) -> Result<Option<LinkLaunch>>;
     /// Oldest first.
     async fn link_launches(&self) -> Result<Vec<LinkLaunch>>;
+    /// The newest link row of a local run.
+    async fn link_launch_of_run(&self, run: RunId) -> Result<Option<LinkLaunch>>;
     /// Insert by `launch_id` and point `link_runs` at its run pair. For a known launch only
     /// `spawned` and `stopped_at` are written, and `None` keeps what is stored.
     async fn insert_link_launch(&self, l: &LinkLaunch) -> Result<()>;
@@ -779,6 +781,9 @@ pub trait Store: Send + Sync {
     ) -> Result<ApplyResult>;
     /// `false` when the uuid is already queued.
     async fn link_outbox_push(&self, e: &OutboxEntry) -> Result<bool>;
+    /// Queue `e` and record `(run, key)` on the `link` channel in one transaction; false, with
+    /// nothing queued, when that was recorded before.
+    async fn link_outbox_push_once(&self, run: RunId, key: &str, e: &OutboxEntry) -> Result<bool>;
     /// Oldest first, at most `max` entries and `max_bytes` of bodies; the first entry is
     /// returned whatever its size.
     async fn link_outbox_head(&self, max: usize, max_bytes: usize) -> Result<Vec<OutboxEntry>>;
@@ -839,6 +844,10 @@ pub trait Store: Send + Sync {
     async fn touch_plugin(&self, launch: &str, at: i64) -> Result<()>;
     /// Add `t` to the tokens of the launch (a launch without tokens starts from zero).
     async fn add_launch_tokens(&self, launch: &str, t: Tokens) -> Result<()>;
+    /// Raise each of the launch's token counts to at least the one in `total`.
+    async fn raise_launch_tokens(&self, launch: &str, total: Tokens) -> Result<()>;
+    /// The run a launch id belongs to.
+    async fn launch_run(&self, launch: &str) -> Result<Option<RunId>>;
     /// Mark `(source, key)` as imported into `target`; true the first time.
     async fn import_mark(&self, source: &str, key: &str, target: &str, at: i64) -> Result<bool>;
     /// The target recorded by [`Store::import_mark`], `None` when never imported.

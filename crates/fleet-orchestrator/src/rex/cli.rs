@@ -36,6 +36,12 @@ impl RexCli {
         }
     }
 
+    /// The `--timeout` of one call; a wedged child is killed 5 s after it.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
     pub fn with_backoff(mut self, initial: Duration, cap: Duration) -> Self {
         self.backoff_initial = initial;
         self.backoff_cap = cap;

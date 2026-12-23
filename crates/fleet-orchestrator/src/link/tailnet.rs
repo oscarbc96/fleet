@@ -30,7 +30,7 @@ pub trait Tailnet: Send + Sync {
 /// The `tailscale` CLI: `FLEET_TAILSCALE_BIN`, then PATH, then the macOS app.
 pub struct TailscaleCli;
 
-fn binary() -> PathBuf {
+pub(crate) fn binary() -> PathBuf {
     if let Some(bin) = std::env::var_os("FLEET_TAILSCALE_BIN").filter(|b| !b.is_empty()) {
         return bin.into();
     }

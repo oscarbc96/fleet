@@ -86,6 +86,11 @@ fi
 
 if [ -e "$d/hang" ]; then exec sleep 5; fi
 
+hold() { # hold NAME: block while $d/hold.NAME exists
+  [ -e "$d/hold.$1" ] && echo $$ >> "$d/held.$1"
+  while [ -e "$d/hold.$1" ]; do sleep 0.02; done
+}
+
 cmd="${1:-}"
 shift || true
 case "$cmd" in
@@ -124,6 +129,7 @@ case "$cmd" in
     done
     method="$1"
     args="${2:-{\}}"
+    hold "$method"
     case "$method" in
       session.set_window_label)
         w=$(field window_id "$args")
@@ -202,6 +208,7 @@ case "$cmd" in
     echo "send-key $*" >> "$d/sent.log"
     ;;
   capture)
+    hold capture
     b=""
     while [ $# -gt 0 ]; do
       case "$1" in -b) b="$2"; shift 2 ;; *) shift ;; esac

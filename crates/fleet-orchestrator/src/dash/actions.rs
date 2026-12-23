@@ -5,19 +5,21 @@ use std::collections::BTreeMap;
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
 use super::{Handled, Model, ReviewCall, ReviewInput, Row, SelKey, Target};
+use crate::hosts::HostName;
 use crate::ops::SayResult;
 use crate::palette::{self, Action as PaletteAction, Target as PaletteTarget};
 use crate::paths::Paths;
 use crate::protocol::{
-    CloseParams, OutcomeView, OutcomesParams, RelaunchParams, RunRef, SayParams, SpawnOverrides,
+    CloseParams, FocusParams, FocusReply, OutcomeView, OutcomesParams, RelaunchParams, RunRef,
+    SayParams, SpawnOverrides,
 };
-use crate::rpc::client::Client;
+use crate::rpc::client::{Client, ClientError};
 use crate::store::Verdict;
 
 /// The key code a ctrl+p press is delivered as (a control character no text key sends).
@@ -62,7 +64,12 @@ pub enum RunCall {
         run: RunRef,
         verdict: Verdict,
     },
-    /// Handled by the loop with the terminal, not over RPC.
+    /// Drain or undrain a worker host.
+    Drain {
+        name: String,
+        on: bool,
+    },
+    /// Handled by the loop with the terminal or its own RPC.
     Peek,
     Focus,
 }
@@ -76,6 +83,8 @@ impl RunCall {
             RunCall::Close { .. } => "close",
             RunCall::Peek => "peek",
             RunCall::Focus => "focus",
+            RunCall::Drain { on: true, .. } => "drain",
+            RunCall::Drain { on: false, .. } => "undrain",
         }
     }
 }
@@ -107,6 +116,14 @@ pub struct SayPrompt {
     pub text: String,
 }
 
+/// The Hosts view (`H`): the highlighted host and the drain waiting for y or n (host name,
+/// true to drain).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HostsUi {
+    pub sel: usize,
+    pub confirm: Option<(String, bool)>,
+}
+
 /// Modal state of the run keys.
 #[derive(Debug, Clone, Default)]
 pub struct Ui {
@@ -116,6 +133,10 @@ pub struct Ui {
     pub confirm: Option<(RunRef, bool)>,
     /// One-line result of the last run call (or its error), cleared by the next key.
     pub flash: Option<String>,
+    /// The Rex call in flight (`jump` or `peek`), shown in the footer until it answers.
+    pub waiting: Option<&'static str>,
+    /// The worker host that call is about, for a placed run; else it is Rex.
+    pub waiting_on: Option<String>,
     /// `x` waiting for a verdict: the run and the highlighted verdict.
     pub verdict: Option<(RunRef, usize)>,
     /// `/` is being typed.
@@ -124,6 +145,8 @@ pub struct Ui {
     pub filter: String,
     /// `tab` view: outcomes and stats instead of the sections.
     pub outcomes: bool,
+    /// `H` view: the worker hosts instead of the sections.
+    pub hosts: Option<HostsUi>,
 }
 
 impl Ui {
@@ -145,7 +168,7 @@ pub fn run_ref(model: &Model, sel: usize) -> Option<RunRef> {
     }
 }
 
-fn row_ref(r: &Row) -> RunRef {
+pub(super) fn row_ref(r: &Row) -> RunRef {
     RunRef {
         project: r.project.clone(),
         ticket: r.ticket.clone(),
@@ -218,6 +241,31 @@ pub fn handle_key(
             KeyCode::Char('q') => Keyed::No,
             _ => Keyed::Yes,
         };
+    }
+    if let Some(h) = ui.hosts.as_mut() {
+        h.sel = h.sel.min(model.workers.len().saturating_sub(1));
+        if let Some((name, on)) = h.confirm.take() {
+            return match code {
+                KeyCode::Char('y' | 'Y') => Keyed::Run(RunCall::Drain { name, on }),
+                _ => Keyed::Yes,
+            };
+        }
+        match code {
+            KeyCode::Esc | KeyCode::Char('H') => ui.hosts = None,
+            KeyCode::Up | KeyCode::Char('k') => h.sel = h.sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                h.sel = (h.sel + 1).min(model.workers.len().saturating_sub(1));
+            }
+            KeyCode::Char('d') => {
+                h.confirm = model
+                    .workers
+                    .get(h.sel)
+                    .map(|w| (w.name.clone(), !w.draining));
+            }
+            KeyCode::Char('q') => return Keyed::No,
+            _ => {}
+        }
+        return Keyed::Yes;
     }
     if ui.filtering {
         match code {
@@ -349,6 +397,10 @@ pub fn handle_key(
             ui.filter.clear();
             Keyed::Yes
         }
+        KeyCode::Char('H') if !model.workers.is_empty() => {
+            ui.hosts = Some(HostsUi::default());
+            Keyed::Yes
+        }
         KeyCode::Tab => {
             ui.outcomes = true;
             Keyed::Outcomes(true)
@@ -368,7 +420,9 @@ fn enter(model: &Model, sel: usize, ui: &mut Ui, open: &dyn Fn(&str) -> bool) ->
             open(&rv.url);
         }
         Some(_) => ui.flash = Some("review item: o open, d done, S seen, c changes".into()),
-        None if row.window_id.is_none() => ui.flash = Some("no tab for this run".into()),
+        None if row.window_id.is_none() && row.placed_on.is_none() => {
+            ui.flash = Some("no tab for this run".into())
+        }
         None => return Keyed::No,
     }
     Keyed::Yes
@@ -514,12 +568,44 @@ pub fn run_run_call(paths: &Paths, call: &RunCall) -> Result<Option<String>, Str
                 },
             )
             .map(|_| None),
+        RunCall::Drain { name, on } => c
+            .call::<_, serde_json::Value>(
+                if *on { "hosts.drain" } else { "hosts.undrain" },
+                &HostName { name: name.clone() },
+            )
+            .map(|_| Some(name.clone())),
         RunCall::Peek | RunCall::Focus => return Ok(None),
     };
-    r.map_err(|e| match e {
-        crate::rpc::client::ClientError::Rpc(e) => e.message,
+    r.map_err(rpc_message)
+}
+
+fn rpc_message(e: ClientError) -> String {
+    match e {
+        ClientError::Rpc(e) => e.message,
         e => e.to_string(),
-    })
+    }
+}
+
+/// `enter` on a placed run: ask fleetd to select the tab on its host (blocking: call it off
+/// the event loop). Returns the footer line.
+pub(super) fn placed_jump(paths: &Paths, run: RunRef) -> Option<String> {
+    match placed_call::<_, FocusReply>(paths, "focus", &FocusParams { run }) {
+        Ok(r) => r.line(),
+        Err(e) => Some(format!("focus: {e}")),
+    }
+}
+
+/// One RPC about a placed run; fleetd bounds its own wait for the host.
+pub(super) fn placed_call<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+    paths: &Paths,
+    method: &str,
+    params: &P,
+) -> Result<R, String> {
+    Client::connect(paths)
+        .map_err(|e| e.to_string())?
+        .with_timeout(std::time::Duration::from_secs(20))
+        .call(method, params)
+        .map_err(rpc_message)
 }
 
 /// Fetch the newest outcomes (blocking: call it off the event loop).
@@ -632,6 +718,74 @@ pub fn render_outcomes(frame: &mut Frame, list: &[OutcomeView], err: Option<&str
     frame.render_widget(Paragraph::new(lines), frame.area());
 }
 
+/// The `H` screen: one line per worker host.
+pub fn render_hosts(frame: &mut Frame, model: &Model, ui: &HostsUi) {
+    // text a host sent
+    let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+    let dash = || "-".to_owned();
+    let mut rows =
+        vec![["NAME", "STATE", "RUNS", "FREE", "OP", "VERSION", "BEAT"].map(str::to_owned)];
+    for h in &model.workers {
+        let draining = if h.draining { " (draining)" } else { "" };
+        rows.push([
+            h.name.clone(),
+            format!("{}{draining}", h.state),
+            format!("{}/{}", h.runs, h.max_runs),
+            h.free_gb.map_or_else(dash, |g| format!("{g:.1}G")),
+            h.op.clone().unwrap_or_else(dash),
+            h.version.as_deref().map_or_else(dash, clean),
+            h.last_beat_age_s.map_or_else(dash, |s| format!("{s}s")),
+        ]);
+    }
+    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+    let widths: [usize; 7] = std::array::from_fn(width);
+    let sel = ui.sel.min(model.workers.len().saturating_sub(1));
+    let mut lines = vec![Line::from(Span::styled(
+        format!("HOSTS ({})", model.workers.len()),
+        Style::default().add_modifier(Modifier::BOLD),
+    ))];
+    for (i, r) in rows.iter().enumerate() {
+        let text: String = r
+            .iter()
+            .zip(widths)
+            .map(|(c, w)| format!("{c:<w$}  "))
+            .collect();
+        // line 0 is the column header
+        let selected = i == sel + 1;
+        let style = if selected {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        let mark = if selected { ">" } else { " " };
+        lines.push(Line::from(Span::styled(
+            format!("{mark} {}", text.trim_end()),
+            style,
+        )));
+    }
+    let area = frame.area();
+    let [list, help, _footer] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let scroll = (sel + 3).saturating_sub(list.height.into());
+    frame.render_widget(
+        Paragraph::new(lines).scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
+        list,
+    );
+    let hint = model
+        .notice
+        .as_deref()
+        .or_else(|| model.down.then_some("fleetd down (retrying every 2s)"))
+        .unwrap_or("up/down select  d drain/undrain  H back  q quit");
+    frame.render_widget(
+        Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+        help,
+    );
+}
+
 /// Overlays of the modal state: palette list, prompts and the filter line.
 pub fn render_ui(frame: &mut Frame, model: &Model, sel: usize, ui: &Ui) {
     let area = frame.area();
@@ -692,8 +846,16 @@ pub fn render_ui(frame: &mut Frame, model: &Model, sel: usize, ui: &Ui) {
             r.ticket,
             opts.join(" ")
         )
+    } else if let Some((name, on)) = ui.hosts.as_ref().and_then(|h| h.confirm.as_ref()) {
+        let verb = if *on { "drain" } else { "undrain" };
+        format!("{verb} {name}? (y/n)")
     } else if ui.filtering {
         format!("/{}_  (enter keep, esc clear)", ui.filter)
+    } else if let Some(w) = ui.waiting {
+        format!(
+            "{w}: waiting for {}",
+            ui.waiting_on.as_deref().unwrap_or("rex")
+        )
     } else if let Some(f) = &ui.flash {
         f.clone()
     } else if !ui.filter.is_empty() {

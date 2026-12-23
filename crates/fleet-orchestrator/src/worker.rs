@@ -78,7 +78,10 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> crate::Result<()> {
     let mut f = std::fs::File::create(&tmp).map_err(io)?;
     f.write_all(data).map_err(io)?;
     f.sync_all().map_err(io)?;
-    std::fs::rename(&tmp, path).map_err(io)
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io(e)
+    })
 }
 
 /// Launch start time recorded by spawn in `meta.json` (`launch_started`). Absent is `None`;
@@ -271,18 +274,17 @@ pub fn cmd_report(
     content: Option<&[u8]>,
     now: Timestamp,
 ) -> Result<Sent, String> {
+    let uuid = Uuid::new_v4();
     // Stage the file; it only becomes report.md once the daemon accepted or the entry is spooled.
+    // The name carries the entry: a linked run forwards this content while it is still staged.
     let staged = match content {
         Some(c) => {
-            let tmp = env
-                .run_dir
-                .join(format!("report.md.new.{}", std::process::id()));
+            let tmp = env.run_dir.join(format!("report.md.new.{uuid}"));
             atomic_write(&tmp, c).map_err(|e| e.to_string())?;
             Some(tmp)
         }
         None => None,
     };
-    let uuid = Uuid::new_v4();
     let op = SpoolOp::Report(ReportParams {
         run_dir: env.run_dir.to_string_lossy().into_owned(),
         launch_id: env.launch_id.clone(),
