@@ -272,7 +272,7 @@ async fn upgrade_one_by_one() {
         format!("sh {conf}"),
         format!("sh {conf}"),
         format!("sh {conf} {conf}.fleet-new {conf}.fleet-old 1"),
-        "mise install".to_owned(),
+        "mise install github:oscarbc96/fleet".to_owned(),
         "fleet daemon restart".to_owned(),
     ];
     let ran: Vec<String> = fake
@@ -388,17 +388,98 @@ async fn a_pin_that_cannot_be_installed_does_not_lock_the_host_out() {
     assert!(fake.pin("vm").contains("9.9.10"));
 }
 
+const FLEET: &str = ".config/fleet/config.toml";
+
 #[tokio::test]
 async fn a_failed_bootstrap_install_puts_the_mise_file_back() {
     let fake = Fake::new();
+    let fleet = fake.home("vm").join(FLEET);
+    // there was neither file before
     let e = fake.bootstrap("9.9.9", &limits()).await.unwrap_err();
-    assert!(e.to_string().contains("put back"), "{e}");
+    let e = e.to_string();
+    assert!(e.contains("put back"), "{e}");
+    assert!(
+        e.contains(".config/mise/config.toml") && e.contains(FLEET),
+        "{e}"
+    );
     assert!(!fake.mise_config("vm").exists(), "{}", fake.pin("vm"));
-    fake.bootstrap("1.2.0", &limits()).await.unwrap();
-    let before = fake.pin("vm");
+    assert!(!fleet.exists());
+    // both were there
+    let old_fleet = "[capacity]\nmin_disk_gb = 1\n";
+    let old_mise = "[tools]\nnode = \"22\"\n";
+    fake.put_home("vm", FLEET, old_fleet);
+    fake.put_home("vm", ".config/mise/config.toml", old_mise);
     let e = fake.bootstrap("9.9.9", &limits()).await.unwrap_err();
     assert!(e.to_string().contains("put back"), "{e}");
-    assert_eq!(fake.pin("vm"), before);
+    assert_eq!(fake.pin("vm"), old_mise);
+    assert_eq!(fs::read_to_string(&fleet).unwrap(), old_fleet);
+}
+
+#[tokio::test]
+async fn only_fleet_is_installed() {
+    let fake = Fake::new();
+    fake.bootstrap("1.0.0", &limits()).await.unwrap();
+    fake.upgrade("1.1.0", false, "1.0.0").await.unwrap();
+    let log = fake.log("host.log");
+    let installs: Vec<_> = log
+        .lines()
+        .filter(|l| l.starts_with("mise install"))
+        .collect();
+    assert_eq!(
+        installs, ["mise install github:oscarbc96/fleet"; 2],
+        "{log}"
+    );
+}
+
+/// The install fails after the new version is in place: its hook may have started it.
+#[tokio::test]
+async fn no_rollback_when_the_new_version_is_installed() {
+    let fake = Fake::new();
+    fake.put_home("vm", "install-then-fail", "");
+    let e = fake.bootstrap("1.0.0", &limits()).await.unwrap_err();
+    assert!(e.to_string().contains("1.0.0 is installed"), "{e}");
+    assert!(fake.pin("vm").contains("1.0.0"));
+    assert!(fake.home("vm").join(FLEET).exists());
+    let e = fake.upgrade("1.1.0", false, "1.0.0").await.unwrap_err();
+    assert!(e.to_string().contains("not rolled back"), "{e}");
+    assert!(fake.pin("vm").contains("1.1.0"));
+}
+
+#[tokio::test]
+async fn no_rollback_when_the_installed_version_cannot_be_checked() {
+    let fake = Fake::new();
+    fake.put_home("vm", "ls-fails", "");
+    let e = fake.bootstrap("9.9.9", &limits()).await.unwrap_err();
+    let e = e.to_string();
+    assert!(
+        e.contains("not rolled back") && e.contains("mise ls"),
+        "{e}"
+    );
+    assert!(
+        e.contains(".config/mise/config.toml") && e.contains(FLEET),
+        "{e}"
+    );
+    assert!(fake.pin("vm").contains("9.9.9"));
+    assert!(fake.home("vm").join(FLEET).exists());
+}
+
+#[tokio::test]
+async fn rollback_leaves_a_file_that_changed_since_it_was_written() {
+    // with no file before (removal) and with one (restore)
+    for had in [false, true] {
+        let fake = Fake::new();
+        if had {
+            fake.put_home("vm", FLEET, "[capacity]\nmin_disk_gb = 1\n");
+            fake.put_home("vm", ".config/mise/config.toml", "[tools]\n");
+        }
+        fake.put_home("vm", "edit-on-install", "");
+        let e = fake.bootstrap("9.9.9", &limits()).await.unwrap_err();
+        assert!(e.to_string().contains("changed since"), "{e}");
+        for f in [".config/mise/config.toml", FLEET] {
+            let text = fs::read_to_string(fake.home("vm").join(f)).unwrap();
+            assert!(text.ends_with("# mine\n"), "{had} {f}: {text}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -430,7 +511,7 @@ async fn bootstrap_restarts_fleetd_even_with_nothing_to_write() {
         assert_eq!(
             lines,
             [
-                "mise install",
+                "mise install github:oscarbc96/fleet",
                 "mise bootstrap services apply --yes",
                 "fleet daemon restart",
                 "fleet daemon status"
@@ -526,7 +607,10 @@ async fn a_host_already_on_the_version_is_only_installed_and_restarted() {
     fake.upgrade("1.0.0", false, "1.0.0").await.unwrap();
     assert_eq!(fake.pin("vm"), before);
     assert!(!fake.mise_config("vm").with_extension("toml.bak").exists());
-    assert_eq!(fake.log("host.log"), "mise install\nfleet daemon restart\n");
+    assert_eq!(
+        fake.log("host.log"),
+        "mise install github:oscarbc96/fleet\nfleet daemon restart\n"
+    );
 }
 
 #[tokio::test]

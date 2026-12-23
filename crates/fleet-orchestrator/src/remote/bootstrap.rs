@@ -457,6 +457,7 @@ impl FileChange {
 pub struct Plan {
     fleet: FileChange,
     mise: FileChange,
+    version: String,
 }
 
 impl Plan {
@@ -484,6 +485,7 @@ pub async fn plan(
     let new_mise = merge_mise(old_mise.as_deref().unwrap_or_default(), version, &home)?;
     let new_fleet = worker_config(old_fleet.as_deref().unwrap_or_default(), cfg, hub_addr)?;
     Ok(Plan {
+        version: version.to_owned(),
         fleet: FileChange {
             path: fleet,
             old: old_fleet,
@@ -518,33 +520,113 @@ async fn retried(
     }
 }
 
-/// `mise install`. When it fails, the mise file goes back from `new` to `old`.
-async fn install(
+/// `$1` target, `$3` content that was written there.
+const REMOVE: &str = r#"set -eu
+trap 'rm -f "$3" "$1.fleet-new"' EXIT
+if [ -L "$1" ] || ! cmp -s "$1" "$3"; then echo fleet-write=changed; exit 0; fi
+rm "$1"
+echo fleet-write=ok"#;
+
+/// Remove a file that was not there before, unless it is no longer what was `written`.
+async fn remove_remote(
     host: &RemoteHost,
     path: &str,
-    old: Option<&str>,
-    new: &str,
+    written: &str,
+    limits: &Limits,
+) -> Result<()> {
+    let (code, _) = sh(host, PREPARE, &[path]).await?;
+    if code != 0 {
+        return Err(err(format!("{}: cannot remove {path}", host.name)));
+    }
+    let mut local = tempfile::NamedTempFile::new().map_err(io)?;
+    local.write_all(written.as_bytes()).map_err(io)?;
+    let (new_path, old_path) = (format!("{path}.fleet-new"), format!("{path}.fleet-old"));
+    host.within(limits.copy)
+        .put(local.path(), &old_path)
+        .map_err(|e| err(e.to_string()))?;
+    let (code, out) = sh(host, REMOVE, &[path, &new_path, &old_path]).await?;
+    match marker(&out, "write") {
+        Some("ok") if code == 0 => Ok(()),
+        Some("changed") => Err(err(format!(
+            "{}: {path} changed since it was written: left alone",
+            host.name
+        ))),
+        _ => Err(err(format!("{}: cannot remove {path}", host.name))),
+    }
+}
+
+/// Whether the host has `version` of fleet installed.
+async fn installed(host: &RemoteHost, version: &str) -> Result<bool> {
+    let (code, text) = host
+        .control(&["mise", "ls", "--installed", TOOL], QUICK)
+        .await?;
+    if code != 0 {
+        return Err(err(format!("`mise ls` failed with exit {code}")));
+    }
+    Ok(text.lines().any(|l| {
+        let mut words = l.split_whitespace();
+        words.next() == Some(TOOL) && words.next() == Some(version)
+    }))
+}
+
+/// Install fleet, and no other tool: an unrelated failure must not undo an upgrade whose hook
+/// already restarted fleetd on the new version.
+///
+/// When it fails and `version` is not on the host, the `files` this run wrote go back to what
+/// they were. With the new version there, or unknown, they stay: an old fleet must not be
+/// pinned over a database the new one may have migrated.
+async fn install(
+    host: &RemoteHost,
+    version: &str,
+    files: &[&FileChange],
     limits: &Limits,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let Err(e) = step(host, &["mise", "install"], INSTALL, out).await else {
+    let Err(e) = step(host, &["mise", "install", TOOL], INSTALL, out).await else {
         return Ok(());
     };
-    if old == Some(new) {
-        return Err(err(format!("{e}; the mise config was not changed")));
+    let written: Vec<_> = files.iter().filter(|f| f.old() != f.new).collect();
+    if written.is_empty() {
+        return Err(err(format!("{e}; no config file was changed")));
     }
-    let back = match old {
-        Some(old) => write_remote(host, path, Some(new), old, limits).await,
-        // there was none before
-        None => match sh(host, r#"rm -f "$1""#, &[path]).await {
-            Ok((0, _)) => Ok(()),
-            Ok(_) => Err(err("rm failed")),
-            Err(e) => Err(e),
-        },
-    };
-    Err(err(match back {
-        Ok(()) => format!("{e}; the mise config was put back as it was"),
-        Err(b) => format!("{e}; the old mise config could NOT be put back ({b}): see {path}"),
+    let paths = written
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect::<Vec<_>>()
+        .join(" and ");
+    match installed(host, version).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(err(format!(
+                "{e}; fleet {version} is installed, so {paths} were not rolled back: \
+                 run this again"
+            )));
+        }
+        Err(check) => {
+            return Err(err(format!(
+                "{e}; cannot tell whether fleet {version} is installed ({check}), so {paths} \
+                 were not rolled back: run `mise ls {TOOL}` on the host; only if {version} is \
+                 not there, put back the `.bak` copies (a file without one was new)"
+            )));
+        }
+    }
+    let mut failed = Vec::new();
+    for f in &written {
+        let back = match &f.old {
+            Some(old) => write_remote(host, &f.path, Some(&f.new), old, limits).await,
+            None => remove_remote(host, &f.path, &f.new, limits).await,
+        };
+        if let Err(b) = back {
+            failed.push(b.to_string());
+        }
+    }
+    Err(err(if failed.is_empty() {
+        format!("{e}; {paths} were put back as they were")
+    } else {
+        format!(
+            "{e}; could NOT put back all of {paths}: {}",
+            failed.join("; ")
+        )
     }))
 }
 
@@ -556,22 +638,16 @@ pub async fn apply(
     limits: &Limits,
     out: &mut dyn Write,
 ) -> Result<()> {
-    // the fleet config first: the install hook restarts fleetd, which must find it
+    // The fleet config first: the install hook restarts fleetd, which must find it. Until the
+    // install is done an older fleet on the host cannot load it (it refuses unknown tables), so
+    // its config loads fail for that long; accepted, and undone when the install fails.
     for f in [&plan.fleet, &plan.mise] {
         if f.old() != f.new {
             write_remote(host, &f.path, f.old.as_deref(), &f.new, limits).await?;
         }
     }
-    let mise = &plan.mise;
-    install(
-        host,
-        &mise.path,
-        mise.old.as_deref(),
-        &mise.new,
-        limits,
-        out,
-    )
-    .await?;
+    let files = [&plan.mise, &plan.fleet];
+    install(host, &plan.version, &files, limits, out).await?;
     let services = ["mise", "bootstrap", "services", "apply", "--yes"];
     step(host, &services, QUICK * 2, out).await?;
     retried(host, &["fleet", "daemon", "restart"], limits, out).await?;
@@ -623,7 +699,12 @@ pub async fn upgrade(
         if new != old {
             write_remote(host, &path, Some(&old), &new, limits).await?;
         }
-        install(host, &path, Some(&old), &new, limits, out).await?;
+        let file = FileChange {
+            path,
+            old: Some(old),
+            new,
+        };
+        install(host, version, &[&file], limits, out).await?;
         retried(host, &["fleet", "daemon", "restart"], limits, out).await?;
         let restarted = Instant::now();
         loop {

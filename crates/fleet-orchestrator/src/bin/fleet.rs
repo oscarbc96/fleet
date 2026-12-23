@@ -1865,7 +1865,7 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
                     print!("{diff}");
                 }
                 println!(
-                    "{name}: this runs `mise install`, applies the fleetd service and will \
+                    "{name}: this runs `mise install` for fleet, applies the fleetd service and will \
                      restart fleetd"
                 );
                 if !yes && !confirmed(&name)? {

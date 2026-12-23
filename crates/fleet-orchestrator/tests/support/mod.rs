@@ -299,8 +299,19 @@ if [ "$1" = exec ]; then
   exec "$@"
 fi
 echo "mise $*" >> 'LOG'
+if [ "$1" = ls ]; then
+  [ -f "$HOME/ls-fails" ] && { echo 'mise ERROR ls' >&2; exit 1; }
+  for v in $(cat "$HOME/installed" 2>/dev/null); do echo "github:oscarbc96/fleet  $v"; done
+  exit 0
+fi
 if [ "$1" = install ]; then
+  v=$(sed -n 's/.*oscarbc96\/fleet" = [^0-9]*\([0-9][0-9.]*\).*/\1/p' "$conf")
+  if [ -f "$HOME/edit-on-install" ]; then
+    for f in "$conf" "$HOME/.config/fleet/config.toml"; do echo '# mine' >> "$f"; done
+  fi
   bad && { echo 'mise ERROR cannot install' >&2; exit 1; }
+  echo "$v" >> "$HOME/installed"
+  [ -f "$HOME/install-then-fail" ] && { echo 'mise ERROR hook' >&2; exit 1; }
   [ -f "$HOME/down-for" ] && cp "$HOME/down-for" "$HOME/down-left"
 fi
 exit 0
