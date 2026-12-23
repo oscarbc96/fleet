@@ -1,5 +1,5 @@
 //! fleetd main loop. Later tasks register handlers and timers here.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,14 +78,14 @@ struct DaemonHandler {
 struct Replayer {
     store: Arc<TursoStore>,
     paths: Paths,
-    hook: ReviewHook,
+    hook: Arc<ReviewHook>,
     gate: tokio::sync::Mutex<()>,
 }
 
 impl Replayer {
     async fn run(&self) {
         let _one = self.gate.lock().await;
-        match crate::spool::replay_with(&self.paths, &*self.store, Some(&self.hook)).await {
+        match crate::spool::replay_with(&self.paths, &*self.store, Some(&*self.hook)).await {
             Ok(r) if r.applied + r.refused > 0 => {
                 tracing::info!(
                     applied = r.applied,
@@ -1202,6 +1202,10 @@ struct StartSpawner(Arc<SpawnCtx>);
 
 #[async_trait]
 impl Spawner for StartSpawner {
+    async fn live_here(&self, runs: &[RunRow]) -> crate::Result<HashSet<RunId>> {
+        self.0.live_here(runs).await
+    }
+
     async fn start(&self, run: RunId) -> crate::Result<()> {
         // the trust watcher runs detached
         spawn::start(&self.0, run).await.map(|_| ())
@@ -1600,13 +1604,14 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
             .with_github_ref(global.github.token.clone()),
     );
     let _ = spawn_ctx.tracker_opener.set(tracker_opener.clone());
+    let review_hook = Arc::new(ReviewHook {
+        ctx: spawn_ctx.clone(),
+        worker,
+    });
     let replayer = Arc::new(Replayer {
         store: store.clone(),
         paths: paths.clone(),
-        hook: ReviewHook {
-            ctx: spawn_ctx.clone(),
-            worker,
-        },
+        hook: review_hook.clone(),
         gate: tokio::sync::Mutex::new(()),
     });
     // Reconcile with Rex once, then follow its events (which reconcile again on reconnect).
@@ -1678,7 +1683,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     // served from its own task and the periodic work from two more. Each of those loops runs
     // its passes one at a time, and a pass that overruns delays its next tick (never bursts).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    if let Err(e) = crate::link::start(&spawn_ctx, stop_rx.clone()).await {
+    if let Err(e) = crate::link::start(&spawn_ctx, review_hook, stop_rx.clone()).await {
         tracing::warn!(error = %e, "link start failed");
     }
     let mut server_task = {

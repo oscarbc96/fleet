@@ -70,6 +70,34 @@ pub fn fence(run: &RunRow, latest: Option<&LaunchRow>, host: &str, at: &LaunchRe
     }
 }
 
+/// The launch a host's news is judged against: the latest one, but for a launch the host
+/// refused and never opened. Its own next launch may then carry the same number.
+pub(crate) fn current_launch(launches: &[LaunchRow]) -> Option<&LaunchRow> {
+    launches.iter().rev().find(|l| !never_opened(l))
+}
+
+fn never_opened(l: &LaunchRow) -> bool {
+    l.host.is_some() && l.block_id.is_none() && l.verdict == Some(Verdict::Abandoned)
+}
+
+/// A launch sent to a host that has not said whether it opened.
+pub(crate) fn unanswered(l: &LaunchRow) -> bool {
+    l.host.is_some() && l.block_id.is_none() && l.ended_at.is_none()
+}
+
+/// The launch on `other`'s host, other than it, that opened and is still open.
+pub(crate) fn kept_open<'a>(launches: &'a [LaunchRow], other: &LaunchRow) -> Option<&'a LaunchRow> {
+    launches.iter().rev().find(|l| {
+        l.id != other.id && l.host == other.host && l.block_id.is_some() && l.ended_at.is_none()
+    })
+}
+
+/// The worker that still runs while the newest launch of its host is unanswered.
+fn kept_beside(launches: &[LaunchRow]) -> Option<&LaunchRow> {
+    let newest = current_launch(launches).filter(|l| unanswered(l))?;
+    kept_open(launches, newest)
+}
+
 /// The run, or `None` when the hub has no such run.
 async fn find(ctx: &SpawnCtx, run: RunId) -> Result<Option<RunRow>> {
     match ctx.store.get_run(run).await {
@@ -79,7 +107,8 @@ async fn find(ctx: &SpawnCtx, run: RunId) -> Result<Option<RunRow>> {
     }
 }
 
-/// The run when the launch is current; else where it stands.
+/// The run when the launch is current; else where it stands. A launch that was the host's and
+/// has ended, or whose run has left the host, is stale: the host must stop it.
 async fn current(
     ctx: &SpawnCtx,
     host: &str,
@@ -88,10 +117,22 @@ async fn current(
     let Some(run) = find(ctx, at.run).await? else {
         return Ok(Err(Fence::Foreign));
     };
-    let latest = ctx.store.latest_launch(run.id).await?;
-    Ok(match fence(&run, latest.as_ref(), host, at) {
-        Fence::Current => Ok(run),
-        other => Err(other),
+    let launches = ctx.store.list_launches(run.id).await?;
+    let own = launches
+        .iter()
+        .find(|l| l.id == at.launch_id && l.host.as_deref() == Some(host));
+    Ok(match fence(&run, current_launch(&launches), host, at) {
+        Fence::Current if own.is_none_or(|l| l.ended_at.is_none()) => Ok(run),
+        Fence::Stale
+            if run.state != RunState::Closed
+                && bound_to(&run, host, at)
+                && kept_beside(&launches)
+                    .is_some_and(|l| l.id == at.launch_id && l.n == at.launch_n) =>
+        {
+            Ok(run)
+        }
+        Fence::Foreign if own.is_none() => Err(Fence::Foreign),
+        _ => Err(Fence::Stale),
     })
 }
 
@@ -126,10 +167,20 @@ pub async fn apply_batch(
         stop: Vec::new(),
     };
     let mut budget = SPAWN_BUDGET;
+    // runs whose launch has not answered: their later signals wait, in order, for a resend
+    let mut held = std::collections::HashSet::new();
     for envelope in signals {
         let uuid = envelope.uuid.clone();
+        let run = envelope.at.run;
+        if held.contains(&run) {
+            continue;
+        }
         match apply_one(ctx, hook, gate, host, envelope, &mut budget).await {
-            Ok(stop) => {
+            Ok(Applied::Held) => {
+                tracing::warn!(host = ?host, uuid = ?uuid, run, "signal waits for the launch reply");
+                held.insert(run);
+            }
+            Ok(Applied::Done(stop)) => {
                 if let Some(id) = stop
                     && !reply.stop.contains(&id)
                 {
@@ -146,7 +197,15 @@ pub async fn apply_batch(
     Ok(reply)
 }
 
-/// One signal; the launch the host must stop, if any.
+/// What became of one signal.
+enum Applied {
+    /// Acked, with the launch the host must stop, if any.
+    Done(Option<LaunchId>),
+    /// Left unacked: it moves a run whose launch has not answered.
+    Held,
+}
+
+/// One signal.
 async fn apply_one(
     ctx: &SpawnCtx,
     hook: Option<&dyn SetHook>,
@@ -154,20 +213,20 @@ async fn apply_one(
     host: &str,
     envelope: SignalEnvelope,
     budget: &mut Duration,
-) -> Result<Option<LaunchId>> {
+) -> Result<Applied> {
     let (at, ts_ms) = (envelope.at.clone(), envelope.ts_ms);
     if !is_uuid(&envelope.uuid) {
         tracing::warn!(host = ?host, run = at.run, len = envelope.uuid.len(), "signal with a bad uuid");
-        return Ok(None);
+        return Ok(Applied::Done(None));
     }
     let signal = match envelope.decode() {
         Ok(s) => s,
         Err((uuid, why)) => {
             tracing::warn!(host = ?host, uuid = ?uuid, reason = ?why, "undecodable signal");
-            return Ok(match current(ctx, host, &at).await? {
+            return Ok(Applied::Done(match current(ctx, host, &at).await? {
                 Ok(_) => None,
                 Err(why) => refused(host, &at, why),
-            });
+            }));
         }
     };
     let uuid = signal.uuid;
@@ -176,8 +235,9 @@ async fn apply_one(
         op: SpoolOp::Set(_) | SpoolOp::Ask(_),
         ..
     } = &signal.body
+        && !wait_out_spawning(ctx, host, &at, budget).await?
     {
-        wait_out_spawning(ctx, host, &at, budget).await?;
+        return Ok(Applied::Held);
     }
     let _one = APPLYING.lock_for(at.run).lock_owned().await;
     // set once the signal's effects are in, so a replay cannot roll the run's host facts back
@@ -187,7 +247,7 @@ async fn apply_one(
         SignalBody::Spool { op, git } => {
             let run = match current(ctx, host, &at).await? {
                 Ok(run) => run,
-                Err(why) => return Ok(refused(host, &at, why)),
+                Err(why) => return Ok(Applied::Done(refused(host, &at, why))),
             };
             // before the op: the review flow it starts reads the head from here
             if let Some(git) = git.filter(|_| !seen) {
@@ -209,7 +269,7 @@ async fn apply_one(
                 }
             }
             ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
-            Ok(None)
+            Ok(Applied::Done(None))
         }
         SignalBody::Launched { replaces, spawned } => {
             let _held = hold(ctx, gate, at.run).await?;
@@ -218,16 +278,16 @@ async fn apply_one(
             if stop.is_none() && !seen {
                 ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
             }
-            Ok(stop)
+            Ok(Applied::Done(stop))
         }
         body => {
             let _held = hold(ctx, gate, at.run).await?;
             let run = match current(ctx, host, &at).await? {
                 Ok(run) => run,
-                Err(why) => return Ok(refused(host, &at, why)),
+                Err(why) => return Ok(Applied::Done(refused(host, &at, why))),
             };
             if seen {
-                return Ok(None);
+                return Ok(Applied::Done(None));
             }
             match body {
                 SignalBody::Exited { tokens: Some(t) } => {
@@ -257,28 +317,28 @@ async fn apply_one(
                 | SignalBody::Launched { .. } => {}
             }
             ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
-            Ok(None)
+            Ok(Applied::Done(None))
         }
     }
 }
 
 /// Wait, without any run lock, for the spawn reply of a current launch to land. The time
-/// waited comes out of the batch's `budget`.
+/// waited comes out of the batch's `budget`; `false` when it ran out.
 async fn wait_out_spawning(
     ctx: &SpawnCtx,
     host: &str,
     at: &LaunchRef,
     budget: &mut Duration,
-) -> Result<()> {
+) -> Result<bool> {
     let step = Duration::from_millis(25);
     while matches!(current(ctx, host, at).await?, Ok(r) if r.state == RunState::Spawning) {
         if budget.is_zero() {
-            return Err(Error::Other("run is still spawning".into()));
+            return Ok(false);
         }
         tokio::time::sleep(step).await;
         *budget = budget.saturating_sub(step);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The host's op with the hub's run dir and launch (nothing a host sends picks a path) and
@@ -360,9 +420,20 @@ async fn adopt(
     ts_ms: i64,
     seen: bool,
 ) -> Result<Option<LaunchId>> {
-    let Some(run) = find(ctx, at.run).await?.filter(|r| bound_to(r, host, at)) else {
+    let Some(run) = find(ctx, at.run).await? else {
         return Ok(refused(host, at, Fence::Foreign));
     };
+    if !bound_to(&run, host, at) {
+        // the run has left this host: what it relaunched there must not stay
+        let ours = ctx
+            .store
+            .list_launches(run.id)
+            .await?
+            .iter()
+            .any(|l| l.id == replaces && l.host.as_deref() == Some(host));
+        let why = if ours { Fence::Stale } else { Fence::Foreign };
+        return Ok(refused(host, at, why));
+    }
     if matches!(run.state, RunState::Closing | RunState::Closed)
         || uuid::Uuid::parse_str(&at.launch_id).is_err()
     {
@@ -382,7 +453,24 @@ async fn adopt(
         tracing::warn!(host = ?host, run = run.id, launch = ?at.launch_id, "launch id of another run");
         return Ok(None);
     }
-    let launches = ctx.store.list_launches(run.id).await?;
+    let mut launches = ctx.store.list_launches(run.id).await?;
+    // the host opened its own launch under the number of the hub's unanswered relaunch: that
+    // one can no longer open there
+    let taken = current_launch(&launches)
+        .filter(|l| {
+            unanswered(l)
+                && l.id != at.launch_id
+                && l.n == at.launch_n
+                && kept_open(&launches, l).is_some_and(|k| k.id == replaces)
+        })
+        .map(|l| l.id.clone());
+    if let Some(taken) = taken {
+        ctx.store
+            .end_launch(&taken, Verdict::Abandoned, None)
+            .await?;
+        crate::spawn::redeliver_inbox(Path::new(&run.run_dir))?;
+        launches = ctx.store.list_launches(run.id).await?;
+    }
     let Some(old) = launches.iter().find(|l| l.id == replaces) else {
         return Ok(refused(host, at, Fence::Stale));
     };
@@ -390,48 +478,95 @@ async fn adopt(
         tracing::warn!(host = ?host, run = run.id, n = at.launch_n, after = old.n, "wrong launch number");
         return Ok(refused(host, at, Fence::Stale));
     }
-    let latest = ctx.store.latest_launch(run.id).await?;
-    match latest {
+    match current_launch(&launches) {
         // adopted before; finish what a store error may have cut short
         Some(l) if l.id == at.launch_id && l.n == at.launch_n => {}
         Some(l) if l.id == replaces && launches.iter().all(|x| x.id != at.launch_id) => {
-            ctx.store
-                .insert_launch(NewLaunch {
-                    id: at.launch_id.clone(),
-                    run_id: run.id,
-                    account: field(spawned.account.as_deref()),
-                    runtime: old.runtime.clone().or_else(|| run.runtime.clone()),
-                    model: field(spawned.model.as_deref()),
-                    claude_home: None,
-                    host: Some(host.to_string()),
-                })
-                .await?;
+            let launch = NewLaunch {
+                id: at.launch_id.clone(),
+                run_id: run.id,
+                account: checked(&spawned).account,
+                runtime: old.runtime.clone().or_else(|| run.runtime.clone()),
+                model: checked(&spawned).model,
+                claude_home: None,
+                host: Some(host.to_string()),
+            };
+            ctx.store.insert_adopted_launch(launch, at.launch_n).await?;
         }
         _ => return Ok(refused(host, at, Fence::Stale)),
     }
     ctx.store
         .set_launch_cause(&at.launch_id, Cause::Scheduler.as_str())
         .await?;
-    if old.ended_at.is_none() {
-        ctx.store
-            .end_launch(&old.id, Verdict::Relaunched, old.tokens)
-            .await?;
+    let booked = ctx.store.list_outcomes(run.id).await?;
+    if booked.iter().all(|o| o.launch_id != old.id) {
+        crate::spawn::book_relaunched(ctx, &run, old).await?;
     }
-    if let Some(block) = field(spawned.block_id.as_deref()) {
-        let window = field(Some(&spawned.window_id));
+    let facts = checked(&spawned);
+    if let Some(block) = &facts.block_id {
         ctx.store
-            .set_launch_rex(&at.launch_id, window.as_deref(), &block)
+            .set_launch_rex(&at.launch_id, facts.window_id.as_deref(), block)
             .await?;
     }
     update_placed(ctx, &run, host, ts_ms, |p| {
-        p.host_cwd = field(Some(&spawned.cwd));
-        p.branch = field(spawned.branch.as_deref()).or_else(|| p.branch.take());
-        p.rex_session = field(Some(&spawned.session));
-        p.label = field(Some(&spawned.label));
+        p.host_cwd = facts.cwd;
+        p.branch = facts.branch.or_else(|| p.branch.take());
+        p.rex_session = facts.session;
+        p.label = facts.label;
         p.program_status = None;
     })
     .await?;
+    // the host replaced a launch whose reply never came: it took the text with it
+    if old.block_id.is_none() {
+        let _ = std::fs::remove_file(Path::new(&run.run_dir).join("inbox.now.md"));
+    }
+    ctx.store
+        .meta_delete(&crate::ops::relaunch_retry_key(run.id))
+        .await?;
+    ctx.store
+        .meta_delete(&crate::liveness::spawn_recovery_key(run.id))
+        .await?;
+    ctx.store
+        .meta_delete(&crate::spawn::from_review_key(run.id))
+        .await?;
+    let state = ctx.store.get_run(run.id).await?.state;
+    if state == RunState::Failed {
+        ctx.store
+            .transition(run.id, RunState::Spawning, Cause::Relaunch, None)
+            .await?;
+    }
+    if matches!(state, RunState::Failed | RunState::Spawning) {
+        ctx.store
+            .transition(run.id, RunState::Running, Cause::SpawnOk, None)
+            .await?;
+    }
     Ok(None)
+}
+
+/// What a host said about a launch it opened, each kept only if it has the right shape. The
+/// spawn reply and an adoption share it.
+pub(crate) struct Checked {
+    pub cwd: Option<String>,
+    pub branch: Option<String>,
+    pub session: Option<String>,
+    pub window_id: Option<String>,
+    pub block_id: Option<String>,
+    pub label: Option<String>,
+    pub account: Option<String>,
+    pub model: Option<String>,
+}
+
+pub(crate) fn checked(s: &Spawned) -> Checked {
+    Checked {
+        cwd: field(Some(&s.cwd)),
+        branch: field(s.branch.as_deref()).filter(|b| is_branch(b)),
+        session: field(Some(&s.session)),
+        window_id: field(Some(&s.window_id)),
+        block_id: field(s.block_id.as_deref()),
+        label: field(Some(&s.label)),
+        account: field(s.account.as_deref()),
+        model: field(s.model.as_deref()),
+    }
 }
 
 /// Change the run's host facts. `updated_at` is the host's time of the news, for display only.
