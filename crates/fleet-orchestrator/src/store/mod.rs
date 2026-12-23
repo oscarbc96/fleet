@@ -831,6 +831,10 @@ pub trait Store: Send + Sync {
     async fn touch_plugin(&self, launch: &str, at: i64) -> Result<()>;
     /// Add `t` to the tokens of the launch (a launch without tokens starts from zero).
     async fn add_launch_tokens(&self, launch: &str, t: Tokens) -> Result<()>;
+    /// Raise each of the launch's token counts to at least the one in `total`.
+    async fn raise_launch_tokens(&self, launch: &str, total: Tokens) -> Result<()>;
+    /// The run a launch id belongs to.
+    async fn launch_run(&self, launch: &str) -> Result<Option<RunId>>;
     /// Mark `(source, key)` as imported into `target`; true the first time.
     async fn import_mark(&self, source: &str, key: &str, target: &str, at: i64) -> Result<bool>;
     /// The target recorded by [`Store::import_mark`], `None` when never imported.

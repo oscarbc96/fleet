@@ -179,6 +179,29 @@ pub async fn apply_op_at(
 #[async_trait::async_trait]
 pub trait ApplyGate: Send + Sync {
     async fn enter(&self, run_dir: &str) -> Option<tokio::sync::OwnedMutexGuard<()>>;
+    /// [`ApplyGate::enter`] that reports a failed lookup instead of going on ungated.
+    async fn try_enter(&self, run_dir: &str) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+        Ok(self.enter(run_dir).await)
+    }
+}
+
+/// The meta key the hook of this op must leave behind; `None` when no hook run is tracked.
+pub(crate) fn hook_mark(uuid: &str, op: &SpoolOp) -> Option<String> {
+    matches!(op, SpoolOp::Set(p) if hook_tracked(p)).then(|| hook_done_key(uuid))
+}
+
+/// [`apply_op_gated`] for a signal of a worker host: a failed gate lookup is an error, and no
+/// clock staleness check, since the hub
+/// cannot compare another machine's clock with its own. Outbox order and launch fencing keep a
+/// host's ops from rewinding a run.
+pub async fn apply_op_ordered(
+    store: &dyn Store,
+    uuid: &str,
+    op: SpoolOp,
+    hook: Option<&dyn SetHook>,
+    gate: Option<&dyn ApplyGate>,
+) -> Result<ApplyResult> {
+    apply(store, uuid, op, None, hook, gate, true).await
 }
 
 /// [`apply_op_at`] with the store apply of a `set` or `ask` held under `gate`.
@@ -189,6 +212,19 @@ pub async fn apply_op_gated(
     ts: Option<Timestamp>,
     hook: Option<&dyn SetHook>,
     gate: Option<&dyn ApplyGate>,
+) -> Result<ApplyResult> {
+    apply(store, uuid, op, ts, hook, gate, false).await
+}
+
+/// `strict`: fail when the gate cannot be taken, instead of going on without it.
+async fn apply(
+    store: &dyn Store,
+    uuid: &str,
+    op: SpoolOp,
+    ts: Option<Timestamp>,
+    hook: Option<&dyn SetHook>,
+    gate: Option<&dyn ApplyGate>,
+    strict: bool,
 ) -> Result<ApplyResult> {
     let gated_dir = match (&op, gate) {
         (SpoolOp::Set(crate::protocol::SetParams { run_dir, .. }), Some(_))
@@ -214,6 +250,7 @@ pub async fn apply_op_gated(
     };
     let res = {
         let _held = match (&gated_dir, gate) {
+            (Some(d), Some(g)) if strict => g.try_enter(d).await?,
             (Some(d), Some(g)) => g.enter(d).await,
             _ => None,
         };
