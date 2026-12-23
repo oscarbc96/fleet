@@ -205,7 +205,7 @@ pub(crate) async fn target(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(Strin
 
 /// Is the launch's process running? A missing block or an exited process is dead; an
 /// unreachable Rex is an error (never read as dead, so nothing is relaunched on a guess).
-async fn alive(ctx: &SpawnCtx, session: &str, block: &str) -> Result<bool> {
+pub(crate) async fn alive(ctx: &SpawnCtx, session: &str, block: &str) -> Result<bool> {
     match ctx.term.process(session, block).await {
         Ok(ProcState::Running { .. }) => Ok(true),
         Ok(ProcState::Exited { .. }) | Err(RexError::NotFound { .. }) => Ok(false),
@@ -236,7 +236,7 @@ fn prompt_is_empty(screen: &str) -> bool {
 /// The manager asked a `review` run for changes: back to `running`, and the open reviewer of
 /// the ticket is abandoned, so the next `review` gets a fresh one (the worker `set` path does
 /// the same through `review::after_set`).
-async fn resume_from_review(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+pub(crate) async fn resume_from_review(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
     ctx.store
         .transition(run.id, RunState::Running, Cause::ChangesAsked, None)
         .await?;

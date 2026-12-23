@@ -183,3 +183,56 @@ fn dash_branch_rejected() {
     assert!(worktree::ensure(&c, "--detach", None).is_err());
     assert!(worktree::ensure(&c, "-x", None).is_err());
 }
+
+/// A base that turns into a git option once `origin/` is stripped runs nothing.
+#[test]
+fn option_like_base_runs_no_command() {
+    let t = TempDir::new().unwrap();
+    let o = origin(t.path());
+    let c = clone(t.path(), &o, "proj");
+    // no spaces or dot components: `git check-ref-format` accepts the whole ref
+    for base in [
+        "origin/--upload-pack=touch${IFS}pwned;git-upload-pack",
+        "origin/origin/--upload-pack=touch${IFS}pwned;git-upload-pack",
+        "--upload-pack=touch${IFS}pwned;git-upload-pack",
+    ] {
+        let r = worktree::ensure(&c, "feat/evil", Some(base));
+        assert!(!c.join("pwned").exists(), "{base} ran a command");
+        assert!(r.is_err(), "{base}");
+        assert!(!c.with_file_name("proj-wt-evil").exists(), "{base}");
+    }
+}
+
+/// Two review worktrees of a long ticket differ only past the 40 characters of a slug.
+#[test]
+fn long_review_branches_keep_the_sha() {
+    let t = TempDir::new().unwrap();
+    let o = origin(t.path());
+    let c = clone(t.path(), &o, "proj");
+    let ticket = "x".repeat(40);
+    let (a, b) = (
+        format!("review/{ticket}-aaaaaaaa"),
+        format!("review/{ticket}-bbbbbbbb"),
+    );
+    let da = worktree::ensure(&c, &a, None).unwrap();
+    let db = worktree::ensure(&c, &b, None).unwrap();
+    assert_eq!(
+        da,
+        c.with_file_name(format!("proj-wt-{}-aaaaaaaa", "x".repeat(31)))
+    );
+    assert_ne!(da, db);
+    // a worktree made under the old name is still found under it
+    let old = format!("review/{ticket}-cccccccc");
+    let dir = c.with_file_name(format!("proj-wt-{}", "x".repeat(40)));
+    git(
+        &c,
+        &["worktree", "add", "-q", "-b", &old, dir.to_str().unwrap()],
+    );
+    assert_eq!(worktree::sibling(&c, &old), dir);
+    assert_eq!(worktree::ensure(&c, &old, None).unwrap(), dir);
+    // other long branches keep their names
+    assert_eq!(
+        worktree::sibling(&c, &format!("feat/{ticket}-aaaaaaaa")),
+        dir
+    );
+}

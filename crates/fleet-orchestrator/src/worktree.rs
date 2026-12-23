@@ -45,6 +45,10 @@ fn is_bare(clone: &Path) -> bool {
 /// Same as bash `wt-new`: drop the first path segment, squeeze runs of characters outside
 /// `[A-Za-z0-9._-]` to one `-`, at most 40 characters.
 pub fn slug(branch: &str) -> String {
+    full_slug(branch).chars().take(40).collect()
+}
+
+fn full_slug(branch: &str) -> String {
     let rest = match branch.split_once('/') {
         Some((head, rest)) if !head.is_empty() => rest,
         _ => branch,
@@ -60,7 +64,17 @@ pub fn slug(branch: &str) -> String {
             in_run = true;
         }
     }
-    out.chars().take(40).collect()
+    out
+}
+
+/// The slug of a long `review/<ticket>-<sha8>` branch: cut before the sha, not through it.
+fn review_slug(branch: &str) -> Option<String> {
+    let (_, sha) = branch.strip_prefix("review/")?.rsplit_once('-')?;
+    if sha.len() != 8 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let full = full_slug(branch);
+    (full.len() > 40).then(|| format!("{}-{sha}", full.chars().take(31).collect::<String>()))
 }
 
 /// Name of a `vm sync` mirror: the worktree slug plus eight hex digits of a hash of the full
@@ -81,7 +95,17 @@ pub fn sibling(clone: &Path, branch: &str) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    clone.with_file_name(format!("{name}-wt-{}", slug(branch)))
+    let named = |slug: &str| clone.with_file_name(format!("{name}-wt-{slug}"));
+    let plain = named(&slug(branch));
+    match review_slug(branch) {
+        // a worktree made under the plain name keeps it
+        Some(s) if !on_branch(&plain, branch) => named(&s),
+        _ => plain,
+    }
+}
+
+fn on_branch(dir: &Path, branch: &str) -> bool {
+    dir.is_dir() && git_text(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).is_ok_and(|h| h == branch)
 }
 
 fn main_dir(clone: &Path) -> Result<PathBuf> {
@@ -102,7 +126,8 @@ fn ref_exists(dir: &Path, r: &str) -> bool {
 
 fn fetch(dir: &Path, name: &str) -> bool {
     let spec = format!("+refs/heads/{name}:refs/remotes/origin/{name}");
-    git_ok(dir, &["fetch", "-q", "origin", &spec]) || git_ok(dir, &["fetch", "-q", "origin", name])
+    let fetch = |what: &str| git_ok(dir, &["fetch", "-q", "--end-of-options", "origin", what]);
+    fetch(&spec) || fetch(name)
 }
 
 fn default_base(main: &Path) -> String {
@@ -117,8 +142,13 @@ fn default_base(main: &Path) -> String {
 
 /// Create (or reuse) the worktree for `branch` next to `clone` and return its path.
 pub fn ensure(clone: &Path, branch: &str, base: Option<&str>) -> Result<PathBuf> {
-    if branch.is_empty() || branch.starts_with('-') {
+    // a name that starts with a dash would be read by git as an option
+    let bad = |n: &str| n.trim_start_matches("origin/").starts_with('-');
+    if branch.is_empty() || bad(branch) {
         return Err(err(format!("invalid branch name {branch:?}")));
+    }
+    if let Some(b) = base.filter(|b| bad(b)) {
+        return Err(err(format!("invalid base branch name {b:?}")));
     }
     let main = main_dir(clone)?;
     let bare = is_bare(&main);
@@ -138,7 +168,10 @@ pub fn ensure(clone: &Path, branch: &str, base: Option<&str>) -> Result<PathBuf>
     let dir_s = dir.to_string_lossy().into_owned();
     let local = format!("refs/heads/{branch}");
     if ref_exists(&main, &local) {
-        git_text(&main, &["worktree", "add", "-q", &dir_s, branch])?;
+        git_text(
+            &main,
+            &["worktree", "add", "-q", "--end-of-options", &dir_s, branch],
+        )?;
     } else if git_ok(
         &main,
         &[
@@ -146,6 +179,7 @@ pub fn ensure(clone: &Path, branch: &str, base: Option<&str>) -> Result<PathBuf>
             "-q",
             "--exit-code",
             "--heads",
+            "--end-of-options",
             "origin",
             branch,
         ],
@@ -156,12 +190,15 @@ pub fn ensure(clone: &Path, branch: &str, base: Option<&str>) -> Result<PathBuf>
         if !bare {
             a.push("--track");
         }
-        a.extend(["-b", branch, &dir_s, &start]);
+        a.extend(["-b", branch, "--end-of-options", &dir_s, &start]);
         git_text(&main, &a)?;
     } else {
         let base = base
             .map(|b| b.trim_start_matches("origin/").to_string())
             .unwrap_or_else(|| default_base(&main));
+        if bad(&base) {
+            return Err(err(format!("invalid base branch name {base:?}")));
+        }
         fetch(&main, &base);
         let remote = format!("refs/remotes/origin/{base}");
         let start = if ref_exists(&main, &remote) {
@@ -183,6 +220,7 @@ pub fn ensure(clone: &Path, branch: &str, base: Option<&str>) -> Result<PathBuf>
                 "--no-track",
                 "-b",
                 branch,
+                "--end-of-options",
                 &dir_s,
                 &start,
             ],

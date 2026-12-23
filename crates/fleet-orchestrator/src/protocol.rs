@@ -214,6 +214,9 @@ pub struct SpawnOverrides {
     /// Claude session to resume.
     #[serde(default)]
     pub resume_session: Option<String>,
+    /// Launch id to use instead of a new one: a hub launch on a worker host.
+    #[serde(skip)]
+    pub launch_id: Option<crate::store::LaunchId>,
 }
 
 /// `switch`: move a run to another account.

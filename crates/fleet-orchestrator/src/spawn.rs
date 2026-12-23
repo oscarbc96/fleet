@@ -1289,7 +1289,10 @@ async fn launch_inner(
         }
     }
 
-    let launch_id = new_uuid()?;
+    let launch_id = match &o.launch_id {
+        Some(l) => l.clone(),
+        None => new_uuid()?,
+    };
     let launch = ctx
         .store
         .insert_launch(NewLaunch {
