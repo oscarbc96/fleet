@@ -877,6 +877,19 @@ fn tokens(input: u64) -> Tokens {
 }
 
 impl Fx {
+    /// The worker of the run's first launch exited and the run failed.
+    async fn worker_exited(&self, run: &RunRow) {
+        let id = self.launches(run.id).await[0].id.clone();
+        self.store
+            .end_launch(&id, Verdict::Abandoned, None)
+            .await
+            .unwrap();
+        self.store
+            .transition(run.id, RunState::Failed, Cause::Daemon, None)
+            .await
+            .unwrap();
+    }
+
     /// A placed run whose first launch opened on `vm`: one `Spawn` call so far.
     async fn running(&self) -> RunRow {
         let run = self.placed("SIDE-1").await;
@@ -1088,10 +1101,7 @@ async fn changes_asked_reaches_host_as_say() {
 async fn direct_launch_paths_are_routed() {
     let fx = Fx::new().await;
     let run = fx.running().await;
-    fx.store
-        .transition(run.id, RunState::Failed, Cause::Daemon, None)
-        .await
-        .unwrap();
+    fx.worker_exited(&run).await;
     fx.link.answer("relaunch", ok());
     let r = fx.say(&run, "try again").await.unwrap();
     assert_eq!(r.outcome, ops::SayOutcome::InboxedRelaunched);
@@ -1123,10 +1133,7 @@ async fn direct_launch_paths_are_routed() {
 async fn say_on_a_failed_run_with_the_host_down_writes_nothing() {
     let fx = Fx::new().await;
     let run = fx.running().await;
-    fx.store
-        .transition(run.id, RunState::Failed, Cause::Daemon, None)
-        .await
-        .unwrap();
+    fx.worker_exited(&run).await;
     fx.link.away("vm", "host vm skewed");
     let e = fx.say(&run, "try again").await.unwrap_err();
     assert!(matches!(e, Error::HostAway(_)), "{e:?}");
@@ -1378,4 +1385,157 @@ async fn switch_refuses_placed_runs() {
     switch::tick(&fx.ctx).await.unwrap();
     assert_eq!(fx.run(run.id).await.switch_to, None);
     assert_eq!(fx.link.calls().len(), 1);
+}
+
+// --- open launches, whatever the run's state ---
+
+impl Fx {
+    /// A `Failed` run whose first launch is still open: the host refused the relaunch.
+    async fn failed_with_a_worker(&self) -> RunRow {
+        let run = self.running().await;
+        self.link.answer(
+            "relaunch",
+            Err(Error::HostRefused("host vm: refused: no".into())),
+        );
+        self.link.answer("stop", stopped());
+        spawn::launch(&self.ctx, run.id, Cause::RelaunchReplace)
+            .await
+            .unwrap();
+        self.calls(3).await;
+        self.state(run.id, RunState::Failed).await
+    }
+
+    /// A `Queued` run whose first launch is still open: the relaunch never left the hub.
+    async fn queued_with_a_worker(&self) -> RunRow {
+        let run = self.running().await;
+        self.link
+            .answer("relaunch", Err(Error::HostAway("host vm down".into())));
+        spawn::launch(&self.ctx, run.id, Cause::RelaunchReplace)
+            .await
+            .unwrap();
+        self.calls(2).await;
+        self.state(run.id, RunState::Queued).await
+    }
+
+    async fn open_launch(&self, run: &RunRow, id: &str, host: &str) {
+        self.store
+            .insert_launch(NewLaunch {
+                id: id.into(),
+                run_id: run.id,
+                account: None,
+                claude_home: None,
+                runtime: Some("claude".into()),
+                model: None,
+                host: Some(host.into()),
+            })
+            .await
+            .unwrap();
+        self.store
+            .set_launch_rex(id, Some("w9"), "b9")
+            .await
+            .unwrap();
+    }
+
+    fn stops(&self, after: usize) -> Vec<(String, String)> {
+        let mut stops: Vec<_> = self
+            .link
+            .calls()
+            .split_off(after)
+            .into_iter()
+            .map(|(h, c)| match c {
+                HostCall::Stop { at, .. } => (h, at.launch_id),
+                c => panic!("{c:?}"),
+            })
+            .collect();
+        stops.sort();
+        stops
+    }
+}
+
+#[tokio::test]
+async fn failed_run_with_an_open_launch_reaches_its_worker() {
+    let fx = Fx::new().await;
+    let run = fx.failed_with_a_worker().await;
+    let first = fx.launches(run.id).await[0].id.clone();
+    fx.link.answer("say", said(ops::SayOutcome::Typed));
+    let status = fx.file(&run, "status");
+    fx.say(&run, "still there?").await.unwrap();
+    let calls = fx.link.calls();
+    assert!(
+        matches!(&calls[3].1, HostCall::Say { at, .. } if at.launch_id == first),
+        "{calls:?}"
+    );
+    assert_eq!(fx.run(run.id).await.state, RunState::Failed);
+    assert_eq!(fx.file(&run, "status"), status);
+    fx.link.answer("stop", stopped());
+    ops::stop(&fx.ctx, &run_ref(&run)).await.unwrap();
+    assert_eq!(fx.stops(4), [("vm".into(), first)]);
+    assert_eq!(fx.run(run.id).await.state, RunState::Closed);
+    assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 2);
+    assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn close_of_a_failed_run_stops_its_open_launch() {
+    let fx = Fx::new().await;
+    let run = fx.failed_with_a_worker().await;
+    let first = fx.launches(run.id).await[0].id.clone();
+    fx.link.answer("stop", stopped());
+    ops::close(&fx.ctx, &run_ref(&run), Verdict::Abandoned, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.stops(3), [("vm".into(), first)]);
+    assert_eq!(fx.run(run.id).await.state, RunState::Closed);
+}
+
+#[tokio::test]
+async fn queued_run_with_an_open_launch_is_stopped_not_lost() {
+    let fx = Fx::new().await;
+    let run = fx.queued_with_a_worker().await;
+    let first = fx.launches(run.id).await[0].id.clone();
+    ops::relaunch(&fx.ctx, &run_ref(&run), false, false, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(fx.run(run.id).await.state, RunState::Queued);
+    assert_eq!(fx.launches(run.id).await[0].ended_at, None);
+    fx.link.answer("stop", stopped());
+    ops::stop(&fx.ctx, &run_ref(&run)).await.unwrap();
+    assert_eq!(fx.stops(2), [("vm".into(), first)]);
+    assert_eq!(fx.run(run.id).await.state, RunState::Closed);
+}
+
+#[tokio::test]
+async fn close_of_a_queued_run_stops_its_open_launch() {
+    let fx = Fx::new().await;
+    let run = fx.queued_with_a_worker().await;
+    let first = fx.launches(run.id).await[0].id.clone();
+    fx.link.answer("stop", stopped());
+    ops::close(&fx.ctx, &run_ref(&run), Verdict::Abandoned, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.stops(2), [("vm".into(), first)]);
+    assert_eq!(fx.run(run.id).await.state, RunState::Closed);
+}
+
+#[tokio::test]
+async fn close_stops_every_open_launch_on_every_host() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    let first = fx.launches(run.id).await[0].id.clone();
+    fx.open_launch(&run, "l-second", "vm").await;
+    fx.open_launch(&run, "l-other", "vm2").await;
+    for _ in 0..3 {
+        fx.link.answer("stop", stopped());
+    }
+    ops::close(&fx.ctx, &run_ref(&run), Verdict::Abandoned, None)
+        .await
+        .unwrap();
+    let mut want = vec![
+        ("vm".to_owned(), first),
+        ("vm".to_owned(), "l-second".to_owned()),
+        ("vm2".to_owned(), "l-other".to_owned()),
+    ];
+    want.sort();
+    assert_eq!(fx.stops(1), want);
+    assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 3);
 }
