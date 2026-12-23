@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use crate::events::raise_needs_owner;
+pub use crate::link::wire::REPORT_MAX;
 use crate::link::wire::{
     GitFacts, LaunchRef, ReportParams, SignalBody, SignalEnvelope, SignalReply, Spawned,
 };
@@ -23,8 +24,6 @@ use crate::store::{
 };
 use crate::{Error, Result};
 
-/// Largest report.md the hub stores; a host caps its own below this.
-pub const REPORT_MAX: usize = 256 * 1024;
 /// Longest name, path or branch taken from a host.
 const FIELD_MAX: usize = 1024;
 /// Longest program status and NEEDS_OWNER text taken from a host.

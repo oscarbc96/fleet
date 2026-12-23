@@ -22,6 +22,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::codec::{FramedParts, LinesCodec, LinesCodecError};
 
 use crate::config::link_host_name;
+use crate::hosts::scaled;
 use crate::link::auth::{LinkKey, Role, nonce, proof, verify};
 use crate::link::tailnet::{Tailnet, bind_addr, in_tailscale_range, same_node};
 use crate::link::wire::{HOST_TO_HUB, HUB_TO_HOST};
@@ -683,7 +684,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// A link that lasted this long was a good one.
 const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(60);
 
-/// Delays between dials: 1 s doubling to 60 s, each shortened by up to half at random.
+/// Delays between dials: 1 s doubling to 60 s, each shortened by up to half at random. The test
+/// link timers scale all three limits.
 pub struct Backoff {
     next: Duration,
     jitter: bool,
@@ -692,7 +694,7 @@ pub struct Backoff {
 impl Default for Backoff {
     fn default() -> Self {
         Backoff {
-            next: BACKOFF_FIRST,
+            next: scaled(BACKOFF_FIRST),
             jitter: true,
         }
     }
@@ -710,7 +712,7 @@ impl Backoff {
     /// How long to wait before the next dial.
     pub fn next_delay(&mut self) -> Duration {
         let full = self.next;
-        self.next = (full * 2).min(BACKOFF_MAX);
+        self.next = (full * 2).min(scaled(BACKOFF_MAX));
         let mut random = [0; 4];
         if !self.jitter || getrandom::fill(&mut random).is_err() {
             return full;
@@ -721,8 +723,8 @@ impl Backoff {
 
     /// Report how long the last connection lasted.
     pub fn connected(&mut self, up: Duration) {
-        if up >= BACKOFF_RESET_AFTER {
-            self.next = BACKOFF_FIRST;
+        if up >= scaled(BACKOFF_RESET_AFTER) {
+            self.next = scaled(BACKOFF_FIRST);
         }
     }
 }

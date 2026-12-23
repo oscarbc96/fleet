@@ -17,6 +17,7 @@ use crate::ops;
 use crate::paths::RunKind;
 use crate::project::{self, Project};
 use crate::protocol::{RunRef, SpawnOverrides, WorktreeReq};
+use crate::remote::doctor::{LocalBins, local_checks};
 use crate::spawn::{self, RunLocks, SpawnCtx, SpawnFile};
 use crate::state::{Cause, RunState};
 use crate::store::{LaunchRow, LinkLaunch, NewRun, RunId, RunParams, RunRow, Tokens, Verdict};
@@ -92,10 +93,19 @@ impl Executor {
                 })
             }
             HostCall::Focus { at } => self.focus(&at).await,
-            HostCall::Relaunch { .. } | HostCall::Doctor => {
-                Err(err("this host does not support that call yet"))
-            }
+            HostCall::Relaunch { .. } => Err(err("this host does not support that call yet")),
+            HostCall::Doctor => self.doctor().await,
         }
+    }
+
+    /// What this host can reach. The commands block, so they run beside the other calls.
+    async fn doctor(&self) -> Result<HostReply> {
+        // no project: the global config
+        let min_disk_gb = (self.ctx.cfg_for)("").capacity.min_disk_gb;
+        tokio::task::spawn_blocking(move || local_checks(&LocalBins::from_env(), min_disk_gb))
+            .await
+            .map(HostReply::Checks)
+            .map_err(|_| err("the host checks failed"))
     }
 
     /// The hub launches this host still holds: not stopped, and the latest of their local run.
