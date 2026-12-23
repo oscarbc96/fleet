@@ -42,6 +42,8 @@ async fn signals(fx: &Fx) -> Vec<Signal> {
             let s: Signal = serde_json::from_str(&e.body).unwrap();
             assert_eq!((e.kind.as_str(), &e.uuid), ("signal", &s.uuid));
             assert_eq!(e.launch_id, s.at.launch_id);
+            // the outbox age is counted in milliseconds
+            assert!(e.created_at > 1_000_000_000_000, "{}", e.created_at);
             s
         })
         .collect()

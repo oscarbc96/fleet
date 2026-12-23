@@ -1111,7 +1111,7 @@ fn signal(ctx: &SpawnCtx, link: &LinkLaunch, body: SignalBody) -> Result<OutboxE
         kind: "signal".into(),
         launch_id,
         body,
-        created_at: now.as_second(),
+        created_at: now.as_millisecond(),
     })
 }
 
