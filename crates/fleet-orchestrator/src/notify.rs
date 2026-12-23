@@ -17,6 +17,15 @@ pub enum Handoff {
     Undelivered,
 }
 
+/// No local notification.
+pub(crate) struct Quiet;
+
+impl Notifier for Quiet {
+    fn notify(&self, _title: &str, _body: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
 pub trait Notifier: Send + Sync {
     fn notify(&self, title: &str, body: &str) -> Result<()>;
 

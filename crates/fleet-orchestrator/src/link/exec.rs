@@ -5,28 +5,40 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 
+use crate::accounts::Pick;
 use crate::config::{self, HubCfg};
+use crate::events::raise_needs_owner;
 use crate::guard::GuardSpec;
-use crate::link::wire::{HeldLaunch, HostCall, HostReply, LaunchRef, SpawnSpec, Spawned};
+use crate::link::wire::{
+    HeldLaunch, HostCall, HostReply, LaunchRef, SignalBody, SpawnSpec, Spawned,
+};
+use crate::link::worker::{self, known, last_known, links_of, own_key};
+use crate::notify::Quiet;
 use crate::ops;
-use crate::paths::RunKind;
+use crate::paths::{Paths, RunKind};
 use crate::placed::is_repo;
 use crate::project::{self, Project};
 use crate::protocol::{RunRef, SpawnOverrides, WorktreeReq};
 use crate::remote::doctor::{LocalBins, local_checks};
 use crate::spawn::{self, RunLocks, SpawnCtx, SpawnFile};
 use crate::state::{Cause, RunState};
-use crate::store::{LaunchRow, LinkLaunch, NewRun, RunId, RunParams, RunRow, Tokens, Verdict};
+use crate::store::{
+    LaunchRow, LinkLaunch, NewRun, OutboxEntry, RunId, RunParams, RunRow, Tokens, Verdict,
+};
 use crate::{Error, Result};
 
 const STALE: &str = "stale launch";
 const GH_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_TITLE: usize = 200;
+
+/// Keyed by the hub's run id: the executor and the liveness pass of one process never launch
+/// the same hub run at once. Always taken before the run's own lock.
+static HUB_RUNS: LazyLock<RunLocks> = LazyLock::new(RunLocks::default);
 
 fn err(m: impl Into<String>) -> Error {
     Error::Other(m.into())
@@ -39,8 +51,6 @@ pub struct Executor {
     gh_timeout: Duration,
     /// The host of the clone URLs `gh` writes.
     gh_host: String,
-    /// Keyed by the hub's run id.
-    spawn_locks: RunLocks,
     /// Two runs of one project must not clone into the same directory at once.
     clone_lock: tokio::sync::Mutex<()>,
 }
@@ -54,7 +64,6 @@ impl Executor {
             gh,
             gh_timeout: GH_TIMEOUT,
             gh_host: std::env::var("GH_HOST").unwrap_or_else(|_| "github.com".into()),
-            spawn_locks: RunLocks::default(),
             clone_lock: Default::default(),
         }
     }
@@ -72,18 +81,43 @@ impl Executor {
     }
 
     pub async fn handle(&self, call: HostCall) -> Result<HostReply> {
+        self.dispatch(call).await.map_err(|e| self.scrub(e))
+    }
+
+    /// The hub gets the error text as is: this host's paths stay here.
+    fn scrub(&self, e: Error) -> Error {
+        let text = e.to_string();
+        let home = &self.ctx.paths.home;
+        let mut clean = text.clone();
+        for (dir, name) in [
+            (hub_root(&self.hub, home), "<root>"),
+            (self.ctx.paths.state_dir.clone(), "<state>"),
+            (home.clone(), "~"),
+        ] {
+            let real = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            for d in [real, dir] {
+                if d.components().count() > 1 {
+                    clean = clean.replace(&*d.to_string_lossy(), name);
+                }
+            }
+        }
+        if clean == text { e } else { err(clean) }
+    }
+
+    async fn dispatch(&self, call: HostCall) -> Result<HostReply> {
         match call {
             HostCall::Spawn(spec) => Ok(HostReply::Spawned(self.spawn(*spec).await?)),
             HostCall::Stop { at, close, note } => Ok(HostReply::Stopped {
                 tokens: self.stop(&at, close, note.as_deref()).await?,
             }),
             HostCall::Say { at, text } => {
-                let lock = self.spawn_locks.lock_for(at.run);
+                let lock = HUB_RUNS.lock_for(at.run);
                 let _g = lock.lock().await;
                 let (_, run) = self.current(&at).await?;
                 self.latest_attempt(&run).await?;
+                let accepted = || self.accepted(&run.project);
                 Ok(HostReply::Said(
-                    ops::say(&self.ctx, &run_ref(&run), &text).await?,
+                    ops::say_guarded(&self.ctx, &run_ref(&run), &text, &accepted).await?,
                 ))
             }
             HostCall::Peek { at, lines } => {
@@ -94,7 +128,9 @@ impl Executor {
                 })
             }
             HostCall::Focus { at } => self.focus(&at).await,
-            HostCall::Relaunch { .. } => Err(err("this host does not support that call yet")),
+            HostCall::Relaunch { from, spec } => {
+                Ok(HostReply::Spawned(self.relaunch(&from, *spec).await?))
+            }
             HostCall::Doctor => self.doctor().await,
         }
     }
@@ -162,14 +198,24 @@ impl Executor {
         let Some(link) = link.filter(|l| l.hub_run == at.run && l.hub_n == at.launch_n) else {
             return Err(err(STALE));
         };
-        if self.newer_known(at).await? {
-            return Err(err(STALE));
+        // a launch of this host's own the hub never heard of does not make the hub's one stale
+        let mut newer = self.ctx.store.link_launches().await?;
+        newer.retain(|l| l.hub_run == at.run && l.hub_n > at.launch_n);
+        for l in &newer {
+            if known(&*self.ctx.store, l).await? {
+                return Err(err(STALE));
+            }
         }
         let launches = self.ctx.store.list_launches(link.local_run).await?;
         let opened = launches.iter().any(|l| l.id == link.launch_id);
         if opened {
             let latest = self.ctx.store.latest_launch(link.local_run).await?;
-            if latest.is_none_or(|l| l.id != link.launch_id) {
+            let mut own = links_of(&*self.ctx.store, link.local_run)
+                .await?
+                .into_iter()
+                .skip_while(|l| l.launch_id != link.launch_id)
+                .skip(1);
+            if latest.is_none_or(|l| l.id != link.launch_id && !own.any(|o| o.launch_id == l.id)) {
                 return Err(err(STALE));
             }
         } else if link.spawned.is_some() {
@@ -179,14 +225,19 @@ impl Executor {
         Ok((link, run, opened))
     }
 
-    async fn newer_known(&self, at: &LaunchRef) -> Result<bool> {
-        Ok(self
-            .ctx
-            .store
-            .link_launches()
-            .await?
-            .iter()
-            .any(|l| l.hub_run == at.run && l.hub_n > at.launch_n))
+    /// Another launch the hub knows has this one's number, or a newer one: the hub's resend
+    /// of `at` came too late.
+    async fn superseded(&self, at: &LaunchRef) -> Result<bool> {
+        for l in self.ctx.store.link_launches().await? {
+            if l.hub_run == at.run
+                && l.hub_n >= at.launch_n
+                && l.launch_id != at.launch_id
+                && known(&*self.ctx.store, &l).await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `ops` finds a run by ticket, so it must be the ticket's latest attempt.
@@ -203,9 +254,9 @@ impl Executor {
         close: Option<Verdict>,
         note: Option<&str>,
     ) -> Result<Option<Tokens>> {
-        let lock = self.spawn_locks.lock_for(at.run);
+        let lock = HUB_RUNS.lock_for(at.run);
         let _g = lock.lock().await;
-        let (mut link, run, _) = self.linked(at).await?;
+        let (link, run, _) = self.linked(at).await?;
         // superseded by a later attempt on this ticket: nothing left to stop
         if ops::find(&self.ctx, &run_ref(&run)).await?.id == run.id {
             let r = run_ref(&run);
@@ -226,10 +277,19 @@ impl Executor {
                 (None, _) => ops::stop(&self.ctx, &r).await?,
             }
         }
-        if link.stopped_at.is_none() {
-            link.stopped_at = Some(self.ctx.clock.now().as_second());
-            self.ctx.store.insert_link_launch(&link).await?;
+        // and the launches after it the hub never heard of: none of them is to start again
+        let now = self.ctx.clock.now().as_second();
+        let links = links_of(&*self.ctx.store, run.id).await?;
+        for mut l in links
+            .into_iter()
+            .skip_while(|l| l.launch_id != link.launch_id)
+            .filter(|l| l.stopped_at.is_none())
+        {
+            l.stopped_at = Some(now);
+            self.ctx.store.insert_link_launch(&l).await?;
         }
+        // after a stop `ops` skipped too: an error here makes the hub ask again
+        spawn::close_left_tabs(&self.ctx, &self.ctx.store.get_run(run.id).await?).await?;
         let launches = self.ctx.store.list_launches(run.id).await?;
         let Some(launch) = launches.iter().find(|l| l.id == link.launch_id) else {
             return Ok(None);
@@ -263,50 +323,18 @@ impl Executor {
     }
 
     async fn spawn(&self, spec: SpawnSpec) -> Result<Spawned> {
-        if !crate::placement::accepts(&self.hub.accept, &spec.project) {
-            let name = config::load(&self.ctx.paths, None, &toml::Table::new())
-                .map_or_else(|_| "local".into(), |(c, _)| c.machine_name());
-            let m = format!(
-                "refused: {name} does not accept {}",
-                spec.project.escape_debug()
-            );
-            tracing::warn!("{m}");
-            return Err(err(m));
-        }
+        self.accepted(&spec.project)?;
         validate(&spec).await?;
-        let lock = self.spawn_locks.lock_for(spec.at.run);
+        let lock = HUB_RUNS.lock_for(spec.at.run);
         let _g = lock.lock().await;
         let at = &spec.at;
         let known = self.ctx.store.link_launch(&at.launch_id).await?;
-        if let Some(link) = &known {
-            if link.hub_run != at.run || link.hub_n != at.launch_n {
-                return Err(err("launch id is already used by another launch"));
-            }
-            if link.stopped_at.is_some() {
-                return Err(err("refused: launch was stopped"));
-            }
-            if let Some(s) = stored(link) {
-                return Ok(s);
-            }
-            let launches = self.ctx.store.list_launches(link.local_run).await?;
-            if launches.iter().any(|l| l.id == link.launch_id) {
-                // a tab was opened (or tried) for this id: never open a second one
-                let run = self.ctx.store.get_run(link.local_run).await?;
-                if self
-                    .live(&run)
-                    .await?
-                    .is_none_or(|l| l.id != link.launch_id)
-                {
-                    return Err(err("this launch has no live tab on this host"));
-                }
-                return self.record(link.clone(), &spec, &run).await;
-            }
+        if let Some(link) = &known
+            && let Some(s) = self.repeated(link, &spec).await?
+        {
+            return Ok(s);
         }
-        let same_number =
-            self.ctx.store.link_launches().await?.iter().any(|l| {
-                l.hub_run == at.run && l.hub_n == at.launch_n && l.launch_id != at.launch_id
-            });
-        if same_number || self.newer_known(at).await? {
+        if self.superseded(at).await? {
             return Err(err(STALE));
         }
 
@@ -336,6 +364,148 @@ impl Executor {
         self.record(link, &spec, &run).await
     }
 
+    /// The answer to a request whose launch id is already known: `None` when nothing was
+    /// opened for it yet.
+    async fn repeated(&self, link: &LinkLaunch, spec: &SpawnSpec) -> Result<Option<Spawned>> {
+        if link.hub_run != spec.at.run || link.hub_n != spec.at.launch_n {
+            return Err(err("launch id is already used by another launch"));
+        }
+        if link.stopped_at.is_some() {
+            return Err(err("refused: launch was stopped"));
+        }
+        if let Some(s) = stored(link) {
+            return Ok(Some(s));
+        }
+        let launches = self.ctx.store.list_launches(link.local_run).await?;
+        if !launches.iter().any(|l| l.id == link.launch_id) {
+            return Ok(None);
+        }
+        // a tab was opened (or tried) for this id: never open a second one
+        let run = self.ctx.store.get_run(link.local_run).await?;
+        if self
+            .live(&run)
+            .await?
+            .is_none_or(|l| l.id != link.launch_id)
+        {
+            return Err(err("this launch has no live tab on this host"));
+        }
+        self.record(link.clone(), spec, &run).await.map(Some)
+    }
+
+    /// Refuse a project `[hub] accept` does not name.
+    fn accepted(&self, project: &str) -> Result<()> {
+        accepted(&self.ctx.paths, &self.hub.accept, project)
+    }
+
+    /// End the launch `from` and start `spec.at` for the same run, in the worktree and run_dir
+    /// this host already has.
+    async fn relaunch(&self, from: &LaunchRef, spec: SpawnSpec) -> Result<Spawned> {
+        validate(&spec).await?;
+        self.accepted(&spec.project)?;
+        if from.run != spec.at.run || spec.at.launch_n <= from.launch_n {
+            return Err(err("refused: not a later launch of the same run"));
+        }
+        let lock = HUB_RUNS.lock_for(spec.at.run);
+        let _g = lock.lock().await;
+        let at = &spec.at;
+        let known = self.ctx.store.link_launch(&at.launch_id).await?;
+        let link = match known {
+            Some(link) => {
+                if let Some(s) = self.repeated(&link, &spec).await? {
+                    return Ok(s);
+                }
+                // a late resend of a launch that never opened replaces nothing newer
+                if self.superseded(at).await? {
+                    return Err(err(STALE));
+                }
+                link
+            }
+            None => {
+                let (_, run, _) = self.linked(from).await?;
+                LinkLaunch {
+                    launch_id: at.launch_id.clone(),
+                    local_run: run.id,
+                    hub_run: at.run,
+                    hub_n: at.launch_n,
+                    spawned: None,
+                    stopped_at: None,
+                }
+            }
+        };
+        // nothing of the run changes under another launch of it
+        let run_lock = self.ctx.run_locks.lock_for(link.local_run);
+        let _r = run_lock.lock().await;
+        let run = self.ctx.store.get_run(link.local_run).await?;
+        if run.project != spec.project || run.ticket != spec.ticket || run.kind != spec.kind {
+            return Err(err("the hub run changed its project, ticket or kind"));
+        }
+        if run.state == RunState::Closed {
+            return Err(err(format!("{} is closed", run.ticket)));
+        }
+        self.latest_attempt(&run).await?;
+        let cfg = (self.ctx.cfg_for)(&spec.project);
+        check_runtime(&spec, &cfg)?;
+        let guard = guard(&spec, &cfg);
+        let sf = SpawnFile {
+            title: title(&spec.title),
+            goal: spec.goal.clone(),
+            ..spawn_file(&run)?
+        };
+        // a held account must not cost the live worker its tab
+        if spawn::live_launch(&self.ctx, &run).await?.is_some() {
+            let runtime = spec.runtime.as_deref().or(run.runtime.as_deref());
+            let runtime = runtime.unwrap_or(&cfg.defaults.runtime);
+            let requested = spec
+                .account
+                .as_deref()
+                .or_else(|| spawn::sticky_account(&cfg, runtime, run.account.as_deref()));
+            let picked =
+                spawn::pick_account(&self.ctx, &cfg, &run.project, runtime, requested).await?;
+            if let Pick::Hold(reason) = picked {
+                return Err(err(format!("not relaunched: {reason}")));
+            }
+        }
+        spawn::write_run_dir(&self.ctx, Path::new(&run.run_dir), &spec.brief, &guard, &sf)?;
+        self.apply(&spec, run.id, &guard, spec.model.clone())
+            .await?;
+        // a relaunch by the hub retires a stale failure kind, as a manual one does
+        self.ctx.store.set_fail_kind(run.id, None).await?;
+        self.ctx.store.insert_link_launch(&link).await?;
+        if !spec.inbox.is_empty() {
+            append_inbox(Path::new(&run.run_dir), &spec.inbox)?;
+        }
+        let run = self.launch_held(&spec, run.id).await?;
+        self.record(link, &spec, &run).await
+    }
+
+    /// The settings of the spec on the local run; `None` keeps the run's own.
+    async fn apply(
+        &self,
+        spec: &SpawnSpec,
+        id: RunId,
+        guard: &GuardSpec,
+        model: Option<String>,
+    ) -> Result<RunRow> {
+        let params = RunParams {
+            exec: Some(guard.exec),
+            exec_host: guard.host.clone(),
+            runtime: spec.runtime.clone(),
+            persona: spec.persona.clone(),
+            model,
+            effort: spec.effort.clone(),
+            rounds: spec.rounds,
+            ..Default::default()
+        };
+        let run = self.ctx.store.update_run_params(id, params).await?;
+        if spec.account.is_some() {
+            self.ctx
+                .store
+                .set_run_account(id, spec.account.as_deref())
+                .await?;
+        }
+        Ok(run)
+    }
+
     /// Store what was launched so a repeated spawn answers the same.
     async fn record(
         &self,
@@ -348,30 +518,8 @@ impl Executor {
             .into_iter()
             .find(|l| l.id == link.launch_id)
             .ok_or_else(|| err("the launch opened no tab"))?;
-        let cfg = (self.ctx.cfg_for)(&run.project);
-        let cwd = run.cwd.clone().unwrap_or_else(|| ".".into());
-        let branch = match &spec.worktree {
-            Some(w) => Some(w.branch.clone()),
-            None => git(Path::new(&cwd), &["rev-parse", "--abbrev-ref", "HEAD"])
-                .await
-                .ok(),
-        };
-        let spawned = Spawned {
-            cwd,
-            branch,
-            session: run
-                .rex_session
-                .clone()
-                .or(cfg.rex_session)
-                .unwrap_or_default(),
-            window_id: launch
-                .window_id
-                .ok_or_else(|| err("the launch opened no tab"))?,
-            block_id: launch.block_id,
-            label: spawn::label(&spec.ticket, "running", &title(&spec.title)),
-            account: launch.account,
-            model: launch.model,
-        };
+        let branch = spec.worktree.as_ref().map(|w| w.branch.clone());
+        let spawned = opened(&self.ctx, run, launch, branch, &title(&spec.title)).await?;
         link.spawned = Some(serde_json::to_string(&spawned).map_err(|e| err(e.to_string()))?);
         self.ctx.store.insert_link_launch(&link).await?;
         Ok(spawned)
@@ -392,9 +540,8 @@ impl Executor {
             };
             if !origin.is_some_and(|o| same_repo(&o, &spec.repo, &self.gh_host)) {
                 return Err(err(format!(
-                    "refused: {} exists and its origin is not {}",
-                    dir.display(),
-                    spec.repo
+                    "refused: the clone of {} exists and its origin is not {}/{}",
+                    spec.project, self.gh_host, spec.repo
                 )));
             }
         } else {
@@ -459,9 +606,9 @@ impl Executor {
         };
         let (status, stderr) = done.map_err(|e| err(format!("gh repo clone: {e}")))?;
         if !status.success() {
+            tracing::warn!(stderr = %String::from_utf8_lossy(&stderr).trim(), "gh repo clone failed");
             return Err(err(format!(
-                "gh repo clone failed: {}",
-                String::from_utf8_lossy(&stderr).trim()
+                "gh repo clone failed ({status}): see the host's log"
             )));
         }
         Ok(())
@@ -473,11 +620,7 @@ impl Executor {
         let ctx = &self.ctx;
         let links = ctx.store.link_launches().await?;
         let cfg = (ctx.cfg_for)(&spec.project);
-        if let Some(r) = &spec.runtime
-            && !cfg.runtimes.contains_key(r)
-        {
-            return Err(err(format!("unknown runtime {r:?}")));
-        }
+        check_runtime(spec, &cfg)?;
         let reused = match spec.reuse_run {
             Some(hub_run) => {
                 let link = links
@@ -525,7 +668,7 @@ impl Executor {
             Some(l) => Some(ctx.store.get_run(l.local_run).await?),
             None => None,
         };
-        let run = match mine.filter(|r| r.state != RunState::Closed) {
+        match mine.filter(|r| r.state != RunState::Closed) {
             Some(run) => {
                 if run.project != spec.project || run.ticket != spec.ticket || run.kind != spec.kind
                 {
@@ -535,21 +678,7 @@ impl Executor {
                 if let Some(cwd) = &cwd {
                     ctx.store.set_run_cwd(run.id, cwd).await?;
                 }
-                ctx.store
-                    .update_run_params(
-                        run.id,
-                        RunParams {
-                            exec: Some(guard.exec),
-                            exec_host,
-                            runtime: spec.runtime.clone(),
-                            persona: spec.persona.clone(),
-                            model,
-                            effort: spec.effort.clone(),
-                            rounds: spec.rounds,
-                            ..Default::default()
-                        },
-                    )
-                    .await?
+                self.apply(spec, run.id, &guard, model).await
             }
             None => {
                 let prev = ctx
@@ -585,22 +714,36 @@ impl Executor {
                     rounds: spec.rounds,
                     oc_session: None,
                 };
-                spawn::enqueue_run(ctx, new, &spec.brief, &guard, &sf).await?
+                let link = LinkLaunch {
+                    launch_id: spec.at.launch_id.clone(),
+                    local_run: 0,
+                    hub_run: spec.at.run,
+                    hub_n: spec.at.launch_n,
+                    spawned: None,
+                    stopped_at: None,
+                };
+                let run =
+                    spawn::enqueue_run(ctx, new, Some(&link), &spec.brief, &guard, &sf).await?;
+                if spec.account.is_some() {
+                    ctx.store
+                        .set_run_account(run.id, spec.account.as_deref())
+                        .await?;
+                }
+                Ok(run)
             }
-        };
-        if spec.account.is_some() {
-            ctx.store
-                .set_run_account(run.id, spec.account.as_deref())
-                .await?;
         }
-        Ok(run)
     }
 
     /// Open the tab of the local run with the hub's launch id.
     async fn launch(&self, spec: &SpawnSpec, id: RunId) -> Result<RunRow> {
-        let ctx = &self.ctx;
-        let lock = ctx.run_locks.lock_for(id);
+        let lock = self.ctx.run_locks.lock_for(id);
         let _g = lock.lock().await;
+        self.launch_held(spec, id).await
+    }
+
+    /// `launch` with the run's lock held by the caller.
+    async fn launch_held(&self, spec: &SpawnSpec, id: RunId) -> Result<RunRow> {
+        let ctx = &self.ctx;
         let run = ctx.store.get_run(id).await?;
         let cause = match run.state {
             RunState::Queued | RunState::Spawning => Cause::Scheduler,
@@ -705,6 +848,10 @@ async fn is_branch(b: &str) -> bool {
 
 async fn validate(s: &SpawnSpec) -> Result<()> {
     let bad = |what: &str| Err(err(format!("refused: bad {what}")));
+    // the launch this host starts next takes the number after it
+    if s.at.launch_n == u32::MAX {
+        return bad("launch number");
+    }
     if !is_uuid(&s.at.launch_id) {
         return bad("launch id");
     }
@@ -840,10 +987,23 @@ async fn check_head(root: &Path, w: &WorktreeReq, sha: &str) -> Result<()> {
     Err(err(format!("HEAD of {} is {head}, not {sha}", w.branch)))
 }
 
-/// The inbox entries of `text`: one per `## ` header, else the whole text.
+/// Whether `text` starts with the header of an inbox message, `## <time> manager`. Other
+/// `## ` lines are headings inside a message.
+fn is_header(text: &str) -> bool {
+    text.lines()
+        .next()
+        .and_then(|l| l.strip_prefix("## "))
+        .is_some_and(|l| l.starts_with(|c: char| c.is_ascii_digit()) && l.ends_with(" manager"))
+}
+
+/// The inbox entries of `text`: one per message header, else the whole text.
 fn entries(text: &str) -> impl Iterator<Item = &str> {
     let mut starts = vec![0];
-    starts.extend(text.match_indices("\n## ").map(|(i, _)| i + 1));
+    starts.extend(
+        text.match_indices('\n')
+            .map(|(i, _)| i + 1)
+            .filter(|&i| is_header(&text[i..])),
+    );
     starts.push(text.len());
     let parts: Vec<&str> = starts
         .windows(2)
@@ -859,10 +1019,10 @@ fn holds(all: &str, entry: &str) -> bool {
         let (before, after) = (&all[..i], &all[i + entry.len()..]);
         let starts = before.is_empty()
             || before.ends_with("\n\n")
-            || (entry.starts_with("## ") && before.ends_with('\n'));
+            || (is_header(entry) && before.ends_with('\n'));
         let ends = after.trim_start_matches('\n').is_empty()
-            || after.starts_with("\n\n")
-            || after.starts_with("\n## ");
+            || after.strip_prefix('\n').is_some_and(is_header)
+            || after.strip_prefix("\n\n").is_some_and(is_header);
         starts && ends
     })
 }
@@ -880,7 +1040,7 @@ fn append_inbox(run_dir: &Path, text: &str) -> Result<()> {
             all.push('\n');
         }
         // a blank line before every entry, as `say` writes them
-        if !all.is_empty() || entry.starts_with("## ") {
+        if !all.is_empty() || is_header(entry) {
             all.push('\n');
         }
         all.push_str(entry);
@@ -893,6 +1053,261 @@ fn append_inbox(run_dir: &Path, text: &str) -> Result<()> {
     std::fs::write(&path, all).map_err(|e| Error::Io { path, source: e })
 }
 
+fn check_runtime(spec: &SpawnSpec, cfg: &config::Config) -> Result<()> {
+    match &spec.runtime {
+        Some(r) if !cfg.runtimes.contains_key(r) => Err(err(format!("unknown runtime {r:?}"))),
+        _ => Ok(()),
+    }
+}
+
+fn spawn_file(run: &RunRow) -> Result<SpawnFile> {
+    let path = Path::new(&run.run_dir).join("spawn.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| Error::Io { path, source: e })?;
+    serde_json::from_str(&text).map_err(|e| err(format!("spawn.json: {e}")))
+}
+
+/// What was opened for `launch`; `branch` is read from the checkout when not given.
+async fn opened(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    launch: LaunchRow,
+    branch: Option<String>,
+    title: &str,
+) -> Result<Spawned> {
+    let cfg = (ctx.cfg_for)(&run.project);
+    let cwd = run.cwd.clone().unwrap_or_else(|| ".".into());
+    let branch = match branch {
+        Some(b) => Some(b),
+        None => git(Path::new(&cwd), &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .ok(),
+    };
+    Ok(Spawned {
+        cwd,
+        branch,
+        session: run
+            .rex_session
+            .clone()
+            .or(cfg.rex_session)
+            .unwrap_or_default(),
+        window_id: launch
+            .window_id
+            .ok_or_else(|| err("the launch opened no tab"))?,
+        block_id: launch.block_id,
+        label: spawn::label(&run.ticket, "running", title),
+        account: launch.account,
+        model: launch.model,
+    })
+}
+
+pub(crate) async fn is_linked(ctx: &SpawnCtx, run: RunId) -> Result<bool> {
+    Ok(!links_of(&*ctx.store, run).await?.is_empty())
+}
+
+/// The refusal of a project `accept` does not name.
+pub(crate) fn accepted(paths: &Paths, accept: &[String], project: &str) -> Result<()> {
+    if !crate::placement::accepts(accept, project) {
+        let name = config::load(paths, None, &toml::Table::new())
+            .map_or_else(|_| "local".into(), |(c, _)| c.machine_name());
+        let m = format!("refused: {name} does not accept {}", project.escape_debug());
+        tracing::warn!("{m}");
+        return Err(err(m));
+    }
+    Ok(())
+}
+
+/// The launch id of the next launch of `run` this host starts itself, its link row written:
+/// `None` for a run no hub placed. A row that never got a launch keeps its id; any other launch
+/// replaces the last one the hub knows and takes the number after it.
+pub(crate) async fn next_launch(ctx: &SpawnCtx, run: RunId) -> Result<Option<String>> {
+    let links = links_of(&*ctx.store, run).await?;
+    let Some(last) = links.last() else {
+        return Ok(None);
+    };
+    if last.stopped_at.is_some() {
+        return Ok(None);
+    }
+    let launches = ctx.store.list_launches(run).await?;
+    if last.spawned.is_none() && launches.iter().all(|l| l.id != last.launch_id) {
+        return Ok(Some(last.launch_id.clone()));
+    }
+    let hub = last_known(&*ctx.store, &links).await?;
+    let hub_n = hub.as_ref().unwrap_or(last).hub_n;
+    let hub_n = hub_n
+        .checked_add(1)
+        .ok_or_else(|| err("refused: the launch number is at its limit"))?;
+    let launch_id = spawn::new_uuid()?;
+    ctx.store.meta_set(&own_key(&launch_id), "1").await?;
+    ctx.store
+        .insert_link_launch(&LinkLaunch {
+            launch_id: launch_id.clone(),
+            hub_n,
+            spawned: None,
+            ..last.clone()
+        })
+        .await?;
+    Ok(Some(launch_id))
+}
+
+fn signal(ctx: &SpawnCtx, link: &LinkLaunch, body: SignalBody) -> Result<OutboxEntry> {
+    let now = ctx.clock.now().as_millisecond();
+    worker::signal_row(spawn::new_uuid()?, link, &body, now)
+}
+
+/// Record the tab of the newest launch of `run` when nothing is stored for it yet, and queue
+/// `Launched` when the hub knows an earlier launch it replaces. The caller holds the run's lock.
+pub(crate) async fn announce(ctx: &SpawnCtx, run: RunId) -> Result<()> {
+    let mut links = links_of(&*ctx.store, run).await?;
+    let Some(mut link) = links.pop() else {
+        return Ok(());
+    };
+    if link.spawned.is_some() || link.stopped_at.is_some() {
+        return Ok(());
+    }
+    let launches = ctx.store.list_launches(run).await?;
+    let Some(launch) = launches.into_iter().find(|l| {
+        l.id == link.launch_id && l.window_id.is_some() && l.verdict != Some(Verdict::Abandoned)
+    }) else {
+        return Ok(());
+    };
+    let run = ctx.store.get_run(run).await?;
+    let title = spawn_file(&run)?.title;
+    let title = if title.is_empty() {
+        &run.ticket
+    } else {
+        &title
+    };
+    let spawned = opened(ctx, &run, launch, None, title).await?;
+    link.spawned = Some(serde_json::to_string(&spawned).map_err(|e| err(e.to_string()))?);
+    match last_known(&*ctx.store, &links).await? {
+        Some(old) => {
+            let body = SignalBody::Launched {
+                replaces: old.launch_id,
+                spawned,
+            };
+            let out = signal(ctx, &link, body)?;
+            ctx.store.record_link_launch(&link, &out).await
+        }
+        None => ctx.store.insert_link_launch(&link).await,
+    }
+}
+
+/// The relaunch cap of a linked run: the hub is told once, nobody on this host. `false` for a
+/// run no hub placed.
+pub(crate) async fn cap_linked(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    n: u32,
+    window_secs: i64,
+) -> Result<bool> {
+    let links = links_of(&*ctx.store, run.id).await?;
+    let Some(link) = last_known(&*ctx.store, &links).await? else {
+        return Ok(false);
+    };
+    let reason = crate::reviewq::Reason::RelaunchCap.as_str();
+    let text = format!("{n} relaunches in {} min", window_secs / 60);
+    // recorded here as any owner notice; the hub is who tells the owner
+    raise_needs_owner(&ctx.hub, &Quiet, run, reason, &text).await?;
+    let body = SignalBody::NeedsOwner {
+        reason: reason.into(),
+        text,
+    };
+    let out = signal(ctx, &link, body)?;
+    ctx.store.cap_link_run(run.id, &out).await?;
+    Ok(true)
+}
+
+/// A worker host has no queue pass: every queued linked run is launched here, and a tab whose
+/// launch was not recorded (a crash) is.
+pub(crate) async fn relaunch_linked(ctx: &SpawnCtx) -> Result<()> {
+    let newest: std::collections::BTreeMap<RunId, LinkLaunch> = ctx
+        .store
+        .link_launches()
+        .await?
+        .into_iter()
+        .map(|l| (l.local_run, l))
+        .collect();
+    for (id, link) in newest {
+        if link.stopped_at.is_some() {
+            continue;
+        }
+        let queued = match ctx.store.get_run(id).await {
+            Ok(run) => run.state == RunState::Queued,
+            Err(e) => {
+                tracing::warn!(error = %e, run = id, "reading a linked run failed");
+                continue;
+            }
+        };
+        if !queued && link.spawned.is_some() {
+            continue;
+        }
+        let hub = HUB_RUNS.lock_for(link.hub_run);
+        let _g = hub.lock().await;
+        if let Err(e) = relaunch_one(ctx, id).await {
+            tracing::warn!(error = %e, run = id, "relaunching a linked run failed");
+        }
+    }
+    Ok(())
+}
+
+async fn relaunch_one(ctx: &SpawnCtx, id: RunId) -> Result<()> {
+    let run = ctx.store.get_run(id).await?;
+    if run.state != RunState::Queued {
+        let lock = ctx.run_locks.lock_for(id);
+        let _g = lock.lock().await;
+        return announce(ctx, id).await;
+    }
+    let retry = ctx.store.meta_get(&ops::relaunch_retry_key(id)).await?;
+    if let Some((_, next_at)) = retry.as_deref().and_then(ops::parse_relaunch_retry)
+        && next_at > ctx.clock.now().as_second()
+    {
+        return Ok(());
+    }
+    let cfg = (ctx.cfg_for)(&run.project);
+    if !crate::placement::accepts(&cfg.hub.accept, &run.project) {
+        return refuse(ctx, &run).await;
+    }
+    // asked first, so that a held run is not claimed and put back on every pass
+    if let Err(e) = ctx.term.list_blocks(None).await {
+        return ctx.store.set_waiting_reason(id, Some(e.to_string())).await;
+    }
+    let runtime = run.runtime.as_deref().unwrap_or(&cfg.defaults.runtime);
+    let sticky = spawn::sticky_account(&cfg, runtime, run.account.as_deref());
+    if let Pick::Hold(reason) =
+        spawn::pick_account(ctx, &cfg, &run.project, runtime, sticky).await?
+    {
+        return ctx.store.set_waiting_reason(id, Some(reason)).await;
+    }
+    let lock = ctx.run_locks.lock_for(id);
+    let _g = lock.lock().await;
+    // deferring: a transient failure holds the run for the next pass. The detached trust
+    // watcher needs nothing here
+    spawn::launch_locked(ctx, id, Cause::Scheduler, true, &Default::default()).await?;
+    Ok(())
+}
+
+/// The host no longer accepts the run's project: it waits, and the hub is told once per launch.
+async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+    let text = format!("this host does not accept {}", run.project);
+    ctx.store
+        .set_waiting_reason(run.id, Some(text.clone()))
+        .await?;
+    let links = links_of(&*ctx.store, run.id).await?;
+    let Some(link) = last_known(&*ctx.store, &links).await? else {
+        return Ok(());
+    };
+    let key = format!("link_refused:{}", link.launch_id);
+    if ctx.store.meta_get(&key).await?.is_some() {
+        return Ok(());
+    }
+    let body = SignalBody::NeedsOwner {
+        reason: "spawn_failed".into(),
+        text,
+    };
+    worker::push_signal(&*ctx.store, &link, body).await?;
+    ctx.store.meta_set(&key, "1").await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,11 +1316,11 @@ mod tests {
     fn inbox_compares_whole_entries() {
         let dir = tempfile::TempDir::new().unwrap();
         let read = || std::fs::read_to_string(dir.path().join("inbox.md")).unwrap();
-        let older = "\n## 10:00 manager\nplease do not wait\n";
-        let newer = "\n## 10:05 manager\nwait\n";
+        let older = "\n## 2026-12-23 10:00:00 manager\nplease do not wait\n";
+        let newer = "\n## 2026-12-23 10:05:00 manager\nwait\n";
         append_inbox(dir.path(), older).unwrap();
         append_inbox(dir.path(), newer).unwrap();
-        assert!(read().contains("## 10:05 manager\nwait"), "{}", read());
+        assert!(read().contains("10:05:00 manager\nwait"), "{}", read());
         // a resend, also of both at once, adds nothing
         let all = read();
         for again in [
@@ -922,6 +1337,20 @@ mod tests {
         let all = read();
         append_inbox(dir.path(), "not").unwrap();
         assert_eq!(read(), all);
+    }
+
+    #[test]
+    fn inbox_keeps_sections_inside_a_message() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let read = || std::fs::read_to_string(dir.path().join("inbox.md")).unwrap();
+        append_inbox(
+            dir.path(),
+            "\n## 2026-12-23 10:00:00 manager\nother\n\n## Scope\nall\n",
+        )
+        .unwrap();
+        let newer = "\n## 2026-12-23 10:05:00 manager\nplan\n\n## Scope\nall\n";
+        append_inbox(dir.path(), newer).unwrap();
+        assert!(read().ends_with(newer), "{}", read());
     }
 
     #[test]
