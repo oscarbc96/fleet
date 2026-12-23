@@ -1269,11 +1269,24 @@ fn main() -> anyhow::Result<()> {
             let paths = paths_from_env();
             // the caller resolves the Rex session; fleetd never runs `whoami`
             let mut params = params;
-            if params.rex_session.is_none() {
+            // a worker host uses its own session, so none of this machine's is looked up
+            if params.rex_session.is_none() || params.host.is_some() {
                 let (cfg, _) =
                     fleet_orchestrator::config::load(&paths, Some(&project), &toml::Table::new())?;
-                params.rex_session =
-                    Some(rex_session(&paths, cfg.rex_session, "pass --session NAME")?);
+                let worker = params.host.as_deref().filter(|h| {
+                    cfg.host(h)
+                        .is_some_and(|h| h.role == fleet_orchestrator::config::HostRole::Worker)
+                });
+                match (worker, &params.rex_session) {
+                    (Some(h), Some(_)) => {
+                        fail(&format!("host {h} uses its own session: drop --session"))
+                    }
+                    (None, None) => {
+                        params.rex_session =
+                            Some(rex_session(&paths, cfg.rex_session, "pass --session NAME")?);
+                    }
+                    _ => {}
+                }
             }
             let run: serde_json::Value = client
                 .call("spawn", &params)
