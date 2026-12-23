@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use fleet_orchestrator::capacity::Capacity;
 use fleet_orchestrator::dash::{
     Alerts, Handled, Model, OscRecord, ReviewCall, ReviewInput, ReviewRow, Row, SelKey,
-    closed_windows, focus_selected, handle_line, handle_review_key, jump, osc7501, record_for_row,
+    closed_windows, focus_selected, handle_line, handle_review_key, osc7501, record_for_row,
     render, run_loop,
 };
 use fleet_orchestrator::paths::Paths;
@@ -1642,24 +1642,33 @@ async fn an_unreachable_rex_says_nothing_about_tabs() {
 
 #[tokio::test]
 async fn enter_says_why_it_could_not_jump() {
-    let fx = one_window_rex();
-    let mut m = sample();
-    m.running[0].window_id = Some("w9".into());
-    m.running[0].session = Some("S-test".into());
     for (file, body, said) in [
         ("fail", "3", "tab is gone"),
         ("down", "", "rex unreachable"),
     ] {
-        fs::write(fx.dir.path().join(file), body).unwrap();
-        let mut ui = Ui::default();
-        jump(&m, 1, &fx.cli(), &mut ui).await;
-        assert_eq!(ui.flash.as_deref(), Some(said));
+        drive(async |d| {
+            fs::write(d.dir.join(file), body).unwrap();
+            d.press(KeyCode::Enter);
+            d.until("the error", |s| s.contains(said)).await;
+            // about the selected row: no ticket in front
+            assert!(!d.saw(&format!("T-1: {said}")));
+        })
+        .await;
     }
-    // a line with no tab at all (the FYI count, a queued row) says nothing about one
-    m.fyi = 2;
-    let mut ui = Ui::default();
-    jump(&m, 0, &fx.cli(), &mut ui).await;
-    assert_eq!(ui.flash, None);
+}
+
+#[tokio::test]
+async fn enter_on_the_fyi_line_says_nothing_about_a_tab() {
+    drive_with(&["fyi"], None, async |d| {
+        d.press(KeyCode::Char('k'));
+        d.until("the fyi line", |s| selected(s, "FYI 1")).await;
+        d.press(KeyCode::Enter);
+        d.press(KeyCode::Char('p'));
+        d.settle(2).await;
+        assert!(!d.saw("waiting for rex"));
+        assert!(!d.saw("tab is gone") && !d.saw("rex unreachable"));
+    })
+    .await;
 }
 
 /// The dashboard with its footer overlays, as the loop draws it.
@@ -1731,6 +1740,9 @@ fn fake_fleetd(sock: &Path, appears: Option<PathBuf>) {
     let listener = UnixListener::bind(sock).unwrap();
     // a file next to the socket adds a second run, T-2
     let two = sock.with_extension("two").exists();
+    let fyi = sock.with_extension("fyi").exists();
+    // once this file appears T-1 is closed
+    let close = sock.with_extension("close");
     let subs: Arc<Mutex<Vec<UnixStream>>> = Arc::default();
     let blocked = Arc::new(AtomicBool::new(false));
     std::thread::spawn(move || {
@@ -1738,6 +1750,7 @@ fn fake_fleetd(sock: &Path, appears: Option<PathBuf>) {
             let stream = stream.unwrap();
             let (subs, blocked) = (subs.clone(), blocked.clone());
             let appears = appears.clone();
+            let close = close.clone();
             std::thread::spawn(move || {
                 let mut out = stream.try_clone().unwrap();
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
@@ -1766,7 +1779,10 @@ fn fake_fleetd(sock: &Path, appears: Option<PathBuf>) {
                                     "window_id": format!("w{id}"), "block_id": format!("b{id}"),
                                     "run_dir": "/nowhere", "updated_at": 1})
                             };
-                            let mut runs = vec![run(1, state)];
+                            let mut runs = Vec::new();
+                            if !close.exists() {
+                                runs.push(run(1, state));
+                            }
                             if two {
                                 runs.push(run(2, "running"));
                             }
@@ -1774,6 +1790,7 @@ fn fake_fleetd(sock: &Path, appears: Option<PathBuf>) {
                         }
                         "capacity" => json!({"slots": 1, "light_slots": 1, "limit": null,
                             "light_limit": null, "live": 1, "light_live": 0, "free_gb": 1.0}),
+                        "review.ls" if fyi => json!({"items": [item(9, "T-9", "fyi", 1)]}),
                         "review.ls" => json!({"items": []}),
                         _ => json!({}),
                     };
@@ -1781,6 +1798,19 @@ fn fake_fleetd(sock: &Path, appears: Option<PathBuf>) {
                     let _ = writeln!(out, "{reply}");
                     if method == "subscribe" {
                         subs.lock().unwrap().push(out.try_clone().unwrap());
+                        let (mut sub, close) = (out.try_clone().unwrap(), close.clone());
+                        std::thread::spawn(move || {
+                            for _ in 0..600 {
+                                if close.exists() {
+                                    let event = json!({"jsonrpc": "2.0", "method": "event",
+                                        "params": ev("state_changed", "T-1", 3,
+                                            json!({"to": "closed"}))});
+                                    let _ = writeln!(sub, "{event}");
+                                    return;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                        });
                     }
                     if method == "subscribe" && !blocked.load(Ordering::SeqCst) {
                         let (subs, blocked) = (subs.clone(), blocked.clone());
@@ -1933,7 +1963,7 @@ impl ratatui::backend::Backend for Watched {
     }
 }
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// What a script sees of a running dashboard.
 struct Driver {
@@ -1976,6 +2006,53 @@ impl Driver {
         .unwrap_or_else(|_| panic!("rex never got {what} {n} times"));
     }
 
+    /// Wait for `n` more frames: the loop draws one per key, so `n` keys have been handled.
+    async fn settle(&mut self, n: usize) {
+        let want = self.frames.borrow().len() + n;
+        tokio::time::timeout(WAIT, self.frames.wait_for(|f| f.len() >= want))
+            .await
+            .expect("no frames")
+            .expect("the dashboard is gone");
+    }
+
+    /// Wait until every rex process held on `name` has been killed: its call was cancelled.
+    async fn killed(&self, name: &str) {
+        let pids = fs::read_to_string(self.dir.join(format!("held.{name}"))).unwrap();
+        let alive = |pid: &str| {
+            std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        tokio::time::timeout(WAIT, async {
+            while pids.lines().any(alive) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the held {name} call was not cancelled"));
+    }
+
+    /// Wait until a jump reached the app client, its last call.
+    async fn jumped(&self) {
+        tokio::time::timeout(WAIT, async {
+            while !fs::read_to_string(self.dir.join("sent.log"))
+                .is_ok_and(|l| l.contains("client.perform"))
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the jump never completed");
+    }
+
+    fn close_t1(&self) {
+        let paths = dash_paths(&self.dir);
+        fs::write(paths.socket_path.with_extension("close"), "").unwrap();
+    }
+
     fn hold(&self, name: &str) {
         fs::write(self.dir.join(format!("hold.{name}")), "").unwrap();
     }
@@ -1996,22 +2073,42 @@ fn selected(s: &str, ticket: &str) -> bool {
 /// Run the dashboard over a fake fleetd (T-1 and T-2, each with a tab) and fake rex, and drive
 /// it with `script`, which starts with T-1 selected and blocked. `q` is pressed at its end and
 /// the loop must return at once.
-async fn drive(script: impl AsyncFnOnce(&mut Driver)) {
-    let fx = one_window_rex();
-    let t = fx.dir.path().to_path_buf();
-    fs::write(t.join("alive/b2"), "").unwrap();
-    fs::write(t.join("screen.b1"), "SCREEN-ONE\n").unwrap();
-    fs::write(t.join("screen.b2"), "SCREEN-TWO\n").unwrap();
-    let paths = Paths::from_lookup(|k| match k {
+async fn drive(script: impl AsyncFnOnce(&mut Driver)) -> Vec<String> {
+    drive_with(&[], None, script).await
+}
+
+fn dash_paths(t: &Path) -> Paths {
+    Paths::from_lookup(|k| match k {
         "HOME" => Some(t.join("home").display().to_string()),
         "FLEET_STATE_DIR" => Some(t.join("state").display().to_string()),
         "FLEET_CLAUDE_HOME" => Some(t.join("claude").display().to_string()),
         "FLEET_OPENCODE_BIN" => Some("/nonexistent".into()),
         _ => None,
-    });
+    })
+}
+
+/// [`drive`] with extra fake fleetd flags and a rex call timeout. Returns every frame.
+async fn drive_with(
+    flags: &[&str],
+    timeout: Option<std::time::Duration>,
+    script: impl AsyncFnOnce(&mut Driver),
+) -> Vec<String> {
+    let fx = one_window_rex();
+    let t = fx.dir.path().to_path_buf();
+    fs::write(t.join("alive/b2"), "").unwrap();
+    fs::write(t.join("screen.b1"), "SCREEN-ONE\n").unwrap();
+    fs::write(t.join("screen.b2"), "SCREEN-TWO\n").unwrap();
+    let paths = dash_paths(&t);
     fs::create_dir_all(paths.socket_path.parent().unwrap()).unwrap();
     fs::write(paths.socket_path.with_extension("two"), "").unwrap();
+    for f in flags {
+        fs::write(paths.socket_path.with_extension(f), "").unwrap();
+    }
     fake_fleetd(&paths.socket_path, None);
+    let mut cli = fx.cli();
+    if let Some(timeout) = timeout {
+        cli = cli.with_timeout(timeout);
+    }
     let (keys, key_rx) = tokio::sync::mpsc::unbounded_channel();
     let (tx, frames) = tokio::sync::watch::channel(Vec::new());
     let mut screen = Terminal::new(Watched {
@@ -2019,7 +2116,7 @@ async fn drive(script: impl AsyncFnOnce(&mut Driver)) {
         frames: tx,
     })
     .unwrap();
-    let dash = run_loop(&paths, Arc::new(fx.cli()), &mut screen, Vec::new(), key_rx);
+    let dash = run_loop(&paths, Arc::new(cli), &mut screen, Vec::new(), key_rx);
     let mut d = Driver {
         dir: t.clone(),
         keys,
@@ -2027,7 +2124,9 @@ async fn drive(script: impl AsyncFnOnce(&mut Driver)) {
     };
     let script = async {
         d.until("the synced rows", |s| {
-            selected(s, "T-1") && s.contains("blocked") && s.contains("T-2")
+            (selected(s, "T-1") || selected(s, "FYI 1"))
+                && s.contains("blocked")
+                && s.contains("T-2")
         })
         .await;
         script(&mut d).await;
@@ -2041,6 +2140,7 @@ async fn drive(script: impl AsyncFnOnce(&mut Driver)) {
     tokio::time::timeout(std::time::Duration::from_secs(12), both)
         .await
         .expect("the dashboard did not quit");
+    d.frames.borrow().clone()
 }
 
 #[tokio::test]
@@ -2052,47 +2152,48 @@ async fn a_pending_peek_keeps_keys_working_and_is_not_started_twice() {
             .await;
         d.called("capture", 1).await;
         d.press(KeyCode::Char('p'));
-        d.press(KeyCode::Char('/'));
-        d.press(KeyCode::Esc);
-        d.press(KeyCode::Char('p'));
+        d.settle(1).await;
         d.release("capture");
+        // a second task would have asked for the screen before the popup could show
         d.until("the popup", |s| s.contains("SCREEN-ONE")).await;
-        // `/` took the screen from the first peek, so the last `p` asked again
-        assert_eq!(d.calls("capture"), 2);
+        assert_eq!(d.calls("capture"), 1);
         d.press(KeyCode::Esc);
         d.until("the popup closed", |s| !s.contains("SCREEN-ONE"))
             .await;
+        // `/` takes the screen from a pending peek, so `p` asks again
         d.hold("capture");
         d.press(KeyCode::Char('p'));
+        d.called("capture", 2).await;
+        d.press(KeyCode::Char('/'));
+        d.press(KeyCode::Esc);
         d.press(KeyCode::Char('p'));
-        d.press(KeyCode::Char('p'));
-        d.press(KeyCode::Char('j'));
-        d.until("T-2", |s| selected(s, "T-2")).await;
+        d.called("capture", 3).await;
         d.release("capture");
-        assert!(d.calls("capture") <= 3, "presses piled up");
+        d.until("the popup", |s| s.contains("SCREEN-ONE")).await;
+        d.press(KeyCode::Esc);
     })
     .await;
 }
 
 #[tokio::test]
-async fn esc_closes_a_pending_peek_without_quitting() {
-    drive(async |d| {
+async fn esc_while_waiting_still_quits() {
+    let frames = drive(async |d| {
         d.hold("capture");
         d.press(KeyCode::Char('p'));
         d.called("capture", 1).await;
         d.press(KeyCode::Esc);
         d.press(KeyCode::Char('j'));
-        d.until("still running, no wait", |s| {
-            selected(s, "T-2") && !s.contains("waiting for rex")
-        })
-        .await;
-        d.release("capture");
-        d.press(KeyCode::Char('p'));
-        d.until("the popup", |s| s.contains("SCREEN-TWO")).await;
-        assert!(!d.saw("SCREEN-ONE"), "a closed peek came back");
-        d.press(KeyCode::Esc);
     })
     .await;
+    assert!(
+        !frames.iter().any(|f| selected(f, "T-2")),
+        "esc did not quit"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|f| f.contains("esc cancel)") && f.contains("rex"))
+    );
 }
 
 #[tokio::test]
@@ -2124,11 +2225,9 @@ async fn a_newer_peek_replaces_a_pending_jump() {
         d.until("the wait", |s| s.contains("jump: waiting for rex"))
             .await;
         d.called("session.focus_window", 1).await;
-        d.press(KeyCode::Enter);
         d.press(KeyCode::Char('p'));
         d.until("the popup", |s| s.contains("SCREEN-ONE")).await;
-        assert_eq!(d.calls("session.focus_window"), 1);
-        d.release("session.focus_window");
+        d.killed("session.focus_window").await;
         // the dropped jump never got as far as selecting the window in the app
         assert_eq!(d.calls("client.list"), 0);
         d.press(KeyCode::Esc);
@@ -2137,17 +2236,77 @@ async fn a_newer_peek_replaces_a_pending_jump() {
 }
 
 #[tokio::test]
-async fn a_jump_reports_through_the_footer() {
+async fn a_pending_jump_is_not_started_twice() {
     drive(async |d| {
         d.hold("session.focus_window");
         d.press(KeyCode::Enter);
         d.called("session.focus_window", 1).await;
-        fs::write(d.dir.join("down"), "").unwrap();
+        d.press(KeyCode::Enter);
+        d.settle(1).await;
         d.release("session.focus_window");
-        d.until("the error", |s| {
+        // a second jump would have called focus before reaching the app client
+        d.jumped().await;
+        assert_eq!(d.calls("session.focus_window"), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn enter_then_j_moves_on_and_still_jumps() {
+    drive(async |d| {
+        d.hold("session.focus_window");
+        d.press(KeyCode::Enter);
+        d.called("session.focus_window", 1).await;
+        d.press(KeyCode::Char('j'));
+        d.until("T-2, still waiting", |s| {
+            selected(s, "T-2") && s.contains("jump: waiting for rex")
+        })
+        .await;
+        d.release("session.focus_window");
+        d.jumped().await;
+        d.until("the wait over", |s| !s.contains("waiting for rex"))
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_jump_left_behind_names_its_ticket_in_the_error() {
+    for close in [false, true] {
+        drive(async |d| {
+            d.hold("session.focus_window");
+            d.press(KeyCode::Enter);
+            d.called("session.focus_window", 1).await;
+            if close {
+                d.close_t1();
+                d.until("T-1 gone, still waiting", |s| {
+                    !s.contains("demo T-1") && s.contains("jump: waiting for rex")
+                })
+                .await;
+            } else {
+                d.press(KeyCode::Char('j'));
+                d.until("T-2", |s| selected(s, "T-2")).await;
+            }
+            fs::write(d.dir.join("down"), "").unwrap();
+            d.release("session.focus_window");
+            d.until("the error", |s| s.contains("T-1: rex unreachable"))
+                .await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_jump_that_times_out_says_rex_is_unreachable() {
+    // rex's own `--timeout` plus the 5 s margin
+    drive_with(&[], Some(std::time::Duration::ZERO), async |d| {
+        d.hold("session.focus_window");
+        d.press(KeyCode::Enter);
+        d.until("the timeout", |s| {
             s.contains("rex unreachable") && !s.contains("waiting for rex")
         })
         .await;
+        d.release("session.focus_window");
     })
     .await;
 }

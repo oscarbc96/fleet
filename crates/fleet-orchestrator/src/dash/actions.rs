@@ -697,7 +697,7 @@ pub fn render_ui(frame: &mut Frame, model: &Model, sel: usize, ui: &Ui) {
     } else if ui.filtering {
         format!("/{}_  (enter keep, esc clear)", ui.filter)
     } else if let Some(w) = ui.waiting {
-        format!("{w}: waiting for rex (esc cancel)")
+        format!("{w}: waiting for rex")
     } else if let Some(f) = &ui.flash {
         f.clone()
     } else if !ui.filter.is_empty() {

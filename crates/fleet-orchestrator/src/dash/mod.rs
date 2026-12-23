@@ -867,13 +867,6 @@ pub async fn focus_selected(model: &Model, sel: usize, term: &dyn Terminal) -> b
     matches!(focus(model, sel, term).await, Some(Ok(())))
 }
 
-/// `enter` on a run row: jump to its tab, or say in the footer why it could not.
-pub async fn jump(model: &Model, sel: usize, term: &dyn Terminal, ui: &mut Ui) {
-    if let Some(said) = jump_error(focus(model, sel, term).await) {
-        ui.flash = Some(said.into());
-    }
-}
-
 /// The footer line of a jump that failed.
 fn jump_error(res: Option<crate::rex::Result<()>>) -> Option<&'static str> {
     match res {
@@ -1117,8 +1110,9 @@ enum RexAction {
 struct Pending {
     id: u64,
     action: RexAction,
-    /// The row it was asked for.
+    /// The row it was asked for, and its ticket.
     key: SelKey,
+    ticket: String,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1150,6 +1144,7 @@ fn start_rex(
     {
         return;
     }
+    let ticket = row.ticket.clone();
     *last_id += 1;
     let id = *last_id;
     let (view, term, tx) = (view.clone(), term.clone(), tx.clone());
@@ -1167,6 +1162,7 @@ fn start_rex(
         id,
         action,
         key,
+        ticket,
         task,
     });
 }
@@ -1392,11 +1388,14 @@ where
         let mut view = model.filtered(&ui.filter);
         view.unset_tabs(&closed);
         sel = sel.min(view.len().saturating_sub(1));
-        // Another row was picked, or something else took the screen a popup would cover.
+        // A peek is dropped once another row is picked or something else takes the screen its
+        // popup would cover. A jump always completes.
         if asked.as_ref().is_some_and(|p| {
-            view.sel_key(sel).as_ref() != Some(&p.key)
-                || (p.action == RexAction::Peek
-                    && (ui.modal() || review_input.prompt.is_some() || ui.outcomes))
+            p.action == RexAction::Peek
+                && (view.sel_key(sel).as_ref() != Some(&p.key)
+                    || ui.modal()
+                    || review_input.prompt.is_some()
+                    || ui.outcomes)
         }) {
             asked = None;
         }
@@ -1452,11 +1451,15 @@ where
                 }
                 Msg::Outcomes(Err(e)) => outcomes_err = Some(e),
                 Msg::Jumped(id, said) => {
-                    if asked.as_ref().is_some_and(|p| p.id == id) {
-                        asked = None;
-                        if let Some(said) = said {
-                            ui.flash = Some(said.into());
-                        }
+                    if let Some(p) = asked.take_if(|p| p.id == id)
+                        && let Some(said) = said
+                    {
+                        // name the ticket when the footer is no longer beside its row
+                        ui.flash = Some(if view.sel_key(sel).as_ref() == Some(&p.key) {
+                            said.into()
+                        } else {
+                            format!("{}: {said}", p.ticket)
+                        });
                     }
                 }
                 Msg::Peeked(id, shown) => {
@@ -1553,8 +1556,6 @@ where
                             let _ = tx.send(Msg::RunCall(label, run_run_call(&p, &call)));
                         });
                     }
-                    // esc closes a wait before it would quit
-                    Keyed::No if code == KeyCode::Esc && asked.is_some() => asked = None,
                     Keyed::No => match action_for(code, popup.is_some()) {
                     Action::Quit => break,
                     Action::Up => sel = sel.saturating_sub(1),

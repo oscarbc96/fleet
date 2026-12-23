@@ -79,6 +79,7 @@ fi
 if [ -e "$d/hang" ]; then exec sleep 5; fi
 
 hold() { # hold NAME: block while $d/hold.NAME exists
+  [ -e "$d/hold.$1" ] && echo $$ >> "$d/held.$1"
   while [ -e "$d/hold.$1" ]; do sleep 0.02; done
 }
 
