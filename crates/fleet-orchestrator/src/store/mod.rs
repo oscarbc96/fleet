@@ -543,6 +543,9 @@ pub enum ApplyResult {
 
 #[async_trait]
 pub trait Store: Send + Sync {
+    /// Changes after every committed write that inserted an event, whoever wrote it.
+    fn events_written(&self) -> tokio::sync::watch::Receiver<u64>;
+
     async fn upsert_project(&self, project: &Project) -> Result<()>;
     /// Set `adopted_at` to now (`upsert_project` keeps the old value on conflict).
     async fn mark_adopted(&self, project: &str) -> Result<()>;

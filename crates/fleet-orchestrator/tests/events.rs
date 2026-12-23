@@ -10,8 +10,11 @@ use events_support::{MemStore, Probe, idle_count, mem, serve};
 use fleet_orchestrator::clock::FakeClock;
 use fleet_orchestrator::events::{EventKind, Hub};
 use fleet_orchestrator::paths::Paths;
-use fleet_orchestrator::protocol::SubscribeParams;
+use fleet_orchestrator::protocol::{AskParams, SubscribeParams};
+use fleet_orchestrator::spool::SpoolOp;
+use fleet_orchestrator::state::RunState;
 use fleet_orchestrator::store::{EventRow, Store};
+use support::fake_store::FakeStore;
 use support::{ChildGuard, TestEnv};
 
 fn hub(store: &Arc<MemStore>) -> Arc<Hub> {
@@ -550,4 +553,39 @@ fn follow_exits_when_the_state_dir_is_removed() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+// #30: the event is written inside the store, no `Hub::emit` follows it
+#[tokio::test]
+async fn worker_ask_wakes_subscribers_without_another_emit() {
+    let fx = FakeStore::with_run("/r", RunState::Running, "l1").await;
+    let store = Arc::new(fx.s);
+    let h = Hub::new(
+        store.clone(),
+        Arc::new(FakeClock::new("2026-12-19T10:00:00Z".parse().unwrap())),
+    );
+    let (mut rx, _acks) = h.subscribe(SubscribeParams {
+        consumer: None,
+        project: None,
+        judgment_only: true,
+        tail: None,
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    store
+        .apply_spool_once(
+            "e1",
+            SpoolOp::Ask(AskParams {
+                run_dir: "/r".into(),
+                launch_id: "l1".into(),
+                question: "which region?".into(),
+                entry: Default::default(),
+            }),
+        )
+        .await
+        .unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("no wake for BLOCKED")
+        .unwrap();
+    assert_eq!(msg["params"]["kind"], EventKind::Blocked.wire());
 }

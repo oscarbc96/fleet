@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ::turso::{Builder, Connection, Database, Value};
 use async_trait::async_trait;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use super::*;
 use crate::Error;
@@ -52,7 +52,9 @@ impl From<::turso::Error> for Error {
 
 pub struct TursoStore {
     db: Database,
-    conn: Mutex<Connection>,
+    conn: Mutex<Conn>,
+    /// Bumped after every commit that inserted an event.
+    events: watch::Sender<u64>,
     clock: Arc<dyn Clock>,
     /// Test hook: fail the next `requeue_with_params` after its UPDATE, before its transition.
     #[cfg(feature = "test-hooks")]
@@ -60,6 +62,31 @@ pub struct TursoStore {
     /// Test hook: fail the next `update_run_params`.
     #[cfg(feature = "test-hooks")]
     fail_update_params: std::sync::atomic::AtomicBool,
+}
+
+/// The store's connection, noting whether the open transaction inserted an event, so the
+/// commit can wake the followers (#30).
+struct Conn {
+    conn: Connection,
+    inserted: std::sync::atomic::AtomicBool,
+    events: watch::Sender<u64>,
+}
+
+impl Conn {
+    fn new(conn: Connection) -> Conn {
+        Conn {
+            conn,
+            inserted: Default::default(),
+            events: watch::channel(0).0,
+        }
+    }
+}
+
+impl std::ops::Deref for Conn {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
 }
 
 struct R(::turso::Row);
@@ -398,7 +425,7 @@ async fn get_run_on(c: &Connection, id: RunId) -> Result<RunRow> {
 }
 
 async fn transition_on(
-    c: &Connection,
+    c: &Conn,
     (now, now_ms): (i64, i64),
     id: RunId,
     to: RunState,
@@ -518,7 +545,7 @@ async fn add_launch_tokens_on(c: &Connection, launch: &str, t: Tokens) -> Result
 /// Apply a spooled op inside the caller's transaction. Refusals are decided before
 /// any write, so they leave nothing behind.
 async fn apply_op(
-    c: &Connection,
+    c: &Conn,
     now: i64,
     now_ms: i64,
     op: &SpoolOp,
@@ -704,7 +731,8 @@ async fn apply_op(
     Ok(ApplyResult::Applied)
 }
 
-async fn insert_event_on(c: &Connection, ts: i64, e: &NewEvent) -> Result<EventId> {
+async fn insert_event_on(c: &Conn, ts: i64, e: &NewEvent) -> Result<EventId> {
+    c.inserted.store(true, std::sync::atomic::Ordering::SeqCst);
     exec(
         c,
         "INSERT INTO events(ts, project, run_id, ticket, kind, judgment, payload) VALUES (?1,?2,?3,?4,?5,?6,?7)",
@@ -723,12 +751,16 @@ async fn insert_event_on(c: &Connection, ts: i64, e: &NewEvent) -> Result<EventI
 }
 
 /// Commit on success, roll back on error.
-async fn finish<T>(c: &Connection, r: Result<T>) -> Result<T> {
+async fn finish<T>(c: &Conn, r: Result<T>) -> Result<T> {
+    let inserted = c.inserted.swap(false, std::sync::atomic::Ordering::SeqCst);
     match r {
         Ok(v) => {
             if let Err(e) = c.execute("COMMIT", ()).await {
                 let _ = c.execute("ROLLBACK", ()).await;
                 return Err(e.into());
+            }
+            if inserted {
+                c.events.send_modify(|n| *n += 1);
             }
             Ok(v)
         }
@@ -763,10 +795,11 @@ impl TursoStore {
             .experimental_vacuum(true)
             .build()
             .await?;
-        let conn = db.connect()?;
+        let conn = Conn::new(db.connect()?);
         migrate(&conn, path).await?;
         Ok(TursoStore {
             db,
+            events: conn.events.clone(),
             conn: Mutex::new(conn),
             clock,
             #[cfg(feature = "test-hooks")]
@@ -788,9 +821,10 @@ impl TursoStore {
             .read_only(true)
             .build()
             .await?;
-        let conn = db.connect()?;
+        let conn = Conn::new(db.connect()?);
         Ok(TursoStore {
             db,
+            events: conn.events.clone(),
             conn: Mutex::new(conn),
             clock: Arc::new(crate::clock::SystemClock),
             #[cfg(feature = "test-hooks")]
@@ -863,7 +897,7 @@ impl TursoStore {
 
     /// Lock the connection. A future dropped between BEGIN and COMMIT leaves the
     /// transaction open, so roll it back before anyone else uses the connection.
-    async fn lock(&self) -> Result<tokio::sync::MutexGuard<'_, Connection>> {
+    async fn lock(&self) -> Result<tokio::sync::MutexGuard<'_, Conn>> {
         let g = self.conn.lock().await;
         if !g.is_autocommit()? {
             g.execute("ROLLBACK", ()).await?;
@@ -897,7 +931,7 @@ impl TursoStore {
         finish(&c, r).await
     }
 
-    async fn begin(&self) -> Result<tokio::sync::MutexGuard<'_, Connection>> {
+    async fn begin(&self) -> Result<tokio::sync::MutexGuard<'_, Conn>> {
         let g = self.lock().await?;
         g.execute("BEGIN IMMEDIATE", ()).await?;
         Ok(g)
@@ -936,7 +970,7 @@ where
     f().await
 }
 
-async fn migrate(c: &Connection, path: &Path) -> Result<()> {
+async fn migrate(c: &Conn, path: &Path) -> Result<()> {
     let version = match one(c, "PRAGMA user_version", vec![]).await? {
         Some(r) => usize::try_from(r.i(0)?).map_err(|e| Error::Db(e.to_string()))?,
         None => 0,
@@ -984,6 +1018,10 @@ async fn migrate(c: &Connection, path: &Path) -> Result<()> {
 
 #[async_trait]
 impl Store for TursoStore {
+    fn events_written(&self) -> watch::Receiver<u64> {
+        self.events.subscribe()
+    }
+
     async fn upsert_project(&self, p: &Project) -> Result<()> {
         let c = self.begin().await?;
         let now = self.now();
