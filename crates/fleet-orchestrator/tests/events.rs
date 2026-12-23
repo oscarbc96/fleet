@@ -38,6 +38,15 @@ fn setup() -> (TestEnv, Paths) {
 
 /// Run `fleet events ...`, read the first stdout line, kill the CLI.
 async fn first_line(env: &TestEnv, args: &[&str], extra: &[(&str, &str)]) -> String {
+    spawn_first_line(env, args, extra).await.0
+}
+
+/// Run `fleet events ...` and read the first stdout line; the CLI lives until the guard drops.
+async fn spawn_first_line(
+    env: &TestEnv,
+    args: &[&str],
+    extra: &[(&str, &str)],
+) -> (String, ChildGuard) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleet"));
     cmd.env_clear()
         .arg("events")
@@ -58,7 +67,15 @@ async fn first_line(env: &TestEnv, args: &[&str], extra: &[(&str, &str)]) -> Str
     })
     .await
     .unwrap();
-    line.trim_end().to_owned()
+    (line.trim_end().to_owned(), child)
+}
+
+/// First line of a `manager:demo` follower, killed only once its ack moved the cursor to `want`:
+/// the CLI acks after it prints, so an earlier kill can lose the ack.
+async fn acked_line(env: &TestEnv, store: &MemStore, want: i64) -> String {
+    let (line, _child) = spawn_first_line(env, &ARGS, &[]).await;
+    wait_cursor(store, "manager:demo", want).await;
+    line
 }
 
 async fn wait_cursor(store: &MemStore, consumer: &str, want: i64) {
@@ -107,8 +124,7 @@ async fn cursor_survives_cli_restart() {
     let h = hub(&store);
     let _s = serve(&paths.socket_path, h.clone());
     blocked(&h, "one").await;
-    assert_eq!(first_line(&env, &ARGS, &[]).await, "BLOCKED T-1 one (#1)");
-    wait_cursor(&store, "manager:demo", 1).await;
+    assert_eq!(acked_line(&env, &store, 1).await, "BLOCKED T-1 one (#1)");
     blocked(&h, "two").await;
     assert_eq!(first_line(&env, &ARGS, &[]).await, "BLOCKED T-1 two (#2)");
 }
@@ -120,8 +136,7 @@ async fn cursor_survives_fleetd_restart() {
     let h = hub(&store);
     let s = serve(&paths.socket_path, h.clone());
     blocked(&h, "one").await;
-    assert_eq!(first_line(&env, &ARGS, &[]).await, "BLOCKED T-1 one (#1)");
-    wait_cursor(&store, "manager:demo", 1).await;
+    assert_eq!(acked_line(&env, &store, 1).await, "BLOCKED T-1 one (#1)");
     s.abort();
     let h2 = hub(&store);
     blocked(&h2, "two").await;
