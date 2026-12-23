@@ -823,7 +823,8 @@ pub(crate) async fn launch_locked(
                 if let Ok(run) = ctx.store.get_run(id).await
                     && run.state == RunState::Spawning
                 {
-                    fail_launch(ctx, &run, Progress::default(), e.to_string()).await?;
+                    let reason = format!("{e} (a previous tab may still be open)");
+                    fail_launch(ctx, &run, Progress::default(), reason).await?;
                     return Ok(None);
                 }
                 return Err(e);

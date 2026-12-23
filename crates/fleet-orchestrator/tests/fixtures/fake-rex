@@ -152,6 +152,11 @@ case "$cmd" in
       block.method)
         b=$(field block_id "$args")
         m=$(field method "$args")
+        if [ "$m" = process ] && [ -e "$d/procfail/$b" ]; then # exit code of this block's probe
+          code=$(cat "$d/procfail/$b")
+          echo "Error: probe of $b failed (code $code)" >&2
+          exit "$code"
+        fi
         case "$m" in
           process)
             if [ -e "$d/alive/$b" ]; then

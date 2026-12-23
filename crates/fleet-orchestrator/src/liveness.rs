@@ -122,7 +122,15 @@ async fn recover_spawning(ctx: &SpawnCtx, id: i64, now_s: i64) -> Result<()> {
                         return Ok(());
                     }
                     Ok(ProcState::Exited { .. }) | Err(RexError::NotFound { .. }) => {}
-                    Err(_) => return Ok(()),
+                    Err(RexError::Unreachable(_)) => return Ok(()),
+                    // Rex answered but cannot say: the worker may be alive, never requeued
+                    Err(e) => {
+                        let text = format!(
+                            "spawn interrupted for {}: a tab may be open ({bid}): {e}",
+                            run.ticket
+                        );
+                        return fail_stuck(ctx, id, "spawn_interrupted", &text).await;
+                    }
                 }
             }
         }

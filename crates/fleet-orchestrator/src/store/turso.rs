@@ -62,7 +62,11 @@ pub struct TursoStore {
     /// Test hook: fail the next `update_run_params`.
     #[cfg(feature = "test-hooks")]
     fail_update_params: std::sync::atomic::AtomicBool,
+    /// Test hook: fail the next `latest_launch`.
+    #[cfg(feature = "test-hooks")]
     fail_latest_launch: std::sync::atomic::AtomicBool,
+    /// Test hook: fail the next clearing of a waiting reason.
+    #[cfg(feature = "test-hooks")]
     fail_clear_waiting: std::sync::atomic::AtomicBool,
 }
 
@@ -808,7 +812,9 @@ impl TursoStore {
             fail_requeue: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_update_params: Default::default(),
+            #[cfg(feature = "test-hooks")]
             fail_latest_launch: Default::default(),
+            #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
         })
     }
@@ -835,7 +841,9 @@ impl TursoStore {
             fail_requeue: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_update_params: Default::default(),
+            #[cfg(feature = "test-hooks")]
             fail_latest_launch: Default::default(),
+            #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
         })
     }
