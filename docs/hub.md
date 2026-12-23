@@ -121,6 +121,10 @@ that is not set, with `hub.port`. `accept` is copied from the `[[hosts]]` entry.
 
 `machine.name` on the worker must be the same as the `name` of its `[[hosts]]` entry on the hub.
 
+On a worker host, `rex_session` is read only from the host's own global config; a value in the
+project's `.fleet.toml` or `projects/<name>.toml` is ignored there and logged once. Without one,
+runs open in the session labelled `fleet`.
+
 Check the host:
 
 ```sh
