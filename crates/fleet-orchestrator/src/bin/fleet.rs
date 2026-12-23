@@ -1817,14 +1817,23 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
                 .host(&name)
                 .unwrap_or_else(|| fail(&unknown_host(&name, "host", &all)));
             let repo = fleet_orchestrator::vm::current_project().map(|p| p.root);
+            let worker_of_this_hub = coordinator && h.role == HostRole::Worker;
+            // doctor changes nothing: it names the command that opens a missing session
+            let fix = if worker_of_this_hub {
+                format!("fleet hosts bootstrap {name}")
+            } else {
+                format!("fleet vm doctor --host {name}")
+            };
+            let host = remote(h).reporting_only(fix).within(doctor_limit());
             let checks =
-                remote::doctor::doctor(&remote(h), h, repo.as_deref(), cfg.capacity.min_disk_gb);
+                remote::doctor::doctor(&host, h, repo.as_deref(), cfg.capacity.min_disk_gb);
             let mut bad = false;
             for c in &checks {
-                println!("{c}");
+                // text from the host
+                println!("{}", printable(&c.to_string()));
                 bad |= !c.ok;
             }
-            if coordinator && h.role == HostRole::Worker {
+            if worker_of_this_hub {
                 println!("as fleetd on {name} sees it:");
                 let reply = connect_long(paths).call::<_, Vec<remote::doctor::Check>>(
                     "hosts.doctor",
@@ -1954,6 +1963,18 @@ fn exec_view(h: &fleet_orchestrator::config::HostCfg) -> fleet_orchestrator::hos
         link: None,
         last_beat_age_s: None,
     }
+}
+
+/// The time `hosts doctor` gives all the Rex checks of one host.
+fn doctor_limit() -> std::time::Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("FLEET_TEST_DOCTOR_LIMIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    std::time::Duration::from_secs(30)
 }
 
 /// Text a host sent, safe to print.

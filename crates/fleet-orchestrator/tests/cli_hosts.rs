@@ -119,6 +119,18 @@ impl Fx {
         support::Fleetd { child, socket }
     }
 
+    /// The Rex state of one host of the fake.
+    fn rex_host(&self, rex: &str) -> PathBuf {
+        let dir = self.path("rexstate/hosts").join(rex);
+        fs::create_dir_all(dir.join("sessions")).unwrap();
+        dir
+    }
+    fn session(&self, rex: &str) {
+        fs::write(self.rex_host(rex).join("sessions/fleet"), "").unwrap();
+    }
+    fn rex_log(&self) -> String {
+        fs::read_to_string(self.path("rexstate/calls.log")).unwrap_or_default()
+    }
     fn home(&self) -> PathBuf {
         self.path("rexstate/hosts/vm/home")
     }
@@ -302,6 +314,7 @@ fn upgrade_refuses_a_version_that_is_not_semver() {
 fn doctor_runs_the_checks_over_rex() {
     let fx = Fx::new();
     fx.standalone();
+    fx.session("box");
     let out = fx.run(&["hosts", "doctor", "box"]);
     let t = text(&out);
     assert!(t.contains("rex reachable"), "{t}");
@@ -374,4 +387,86 @@ fn doctor_asks_fleetd_about_a_worker() {
         t.contains("as fleetd on vm sees it:") && t.contains("FAIL link"),
         "{t}"
     );
+}
+
+/// A fleet run with a short limit for the Rex checks of `hosts doctor`.
+fn doctor_within(fx: &Fx, name: &str) -> (Output, std::time::Duration) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_fleet"));
+    c.env_clear()
+        .args(["hosts", "doctor", name])
+        .current_dir(fx.env.temp.path())
+        .stdin(Stdio::null());
+    c.envs(fx.env.env_vars()).envs(fx.rex_env());
+    c.env("FLEET_TEST_DOCTOR_LIMIT_MS", "1500");
+    let start = std::time::Instant::now();
+    let out = c.output().unwrap();
+    (out, start.elapsed())
+}
+
+#[test]
+fn doctor_gives_up_on_a_stalled_rex_and_still_asks_fleetd() {
+    // the listing stalls, then only the command does
+    for stall in ["stall", "stallrun"] {
+        let fx = Fx::new();
+        fx.hub();
+        let _d = fx.fleetd();
+        fx.session("vm");
+        fs::write(fx.rex_host("vm").join(stall), "").unwrap();
+        let (out, took) = doctor_within(&fx, "vm");
+        let t = text(&out);
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}: {t}");
+        assert!(t.contains("FAIL rex timeout"), "{stall}: {t}");
+        assert!(
+            t.contains("as fleetd on vm sees it:") && t.contains("FAIL link"),
+            "{stall}: {t}"
+        );
+        assert_eq!(out.status.code(), Some(1), "{t}");
+    }
+}
+
+#[test]
+fn doctor_prints_no_control_characters_from_the_host() {
+    let fx = Fx::new();
+    fx.standalone();
+    fx.session("box");
+    let version = "[ \"$1\" = exec ] && { shift 2; exec \"$@\"; }\n\
+                   [ \"$1\" = --version ] && printf '\\033[31m2026.1.1\\007\\n'\nexit 0\n";
+    let junk = "printf 'junk\\033]0;title\\007\\n'\n";
+    for (mise, want) in [
+        (version, "mise [31m2026.1.1"),
+        (junk, "unexpected output: junk]0"),
+    ] {
+        script(&fx.bin.join("mise"), mise);
+        let out = fx.run(&["hosts", "doctor", "box"]);
+        let t = text(&out);
+        assert!(t.contains(want), "{t:?}");
+        assert!(!t.contains('\u{1b}') && !t.contains('\u{7}'), "{t:?}");
+    }
+}
+
+#[test]
+fn doctor_reports_a_missing_session_and_does_not_create_it() {
+    let fx = Fx::new();
+    fx.standalone();
+    let out = fx.run(&["hosts", "doctor", "box"]);
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{t}");
+    assert!(t.contains("FAIL rex no session fleet on box"), "{t}");
+    assert!(t.contains("`fleet vm doctor --host box`"), "{t}");
+    assert!(!fx.rex_log().contains(" new "), "{}", fx.rex_log());
+    // the named command does create it
+    fx.run(&["vm", "doctor", "--host", "box"]);
+    assert!(fx.rex_host("box").join("sessions/fleet").exists());
+}
+
+#[test]
+fn doctor_names_bootstrap_for_a_worker_without_a_session() {
+    let fx = Fx::new();
+    fx.hub();
+    // no fleetd: its probe of a worker opens the session by itself
+    let t = text(&fx.run(&["hosts", "doctor", "vm"]));
+    assert!(t.contains("`fleet hosts bootstrap vm`"), "{t}");
+    // the named command does create it
+    fx.ok(&["hosts", "bootstrap", "vm", "--yes"]);
+    assert!(fx.rex_host("vm").join("sessions/fleet").exists());
 }

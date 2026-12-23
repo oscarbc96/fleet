@@ -25,7 +25,7 @@ use crate::link::conn::{self, Caps, HostKeys, Inbound, KnownHost, Peer};
 use crate::link::tailnet::{Tailnet, TailscaleCli};
 use crate::link::wire::{
     Ack, Beat, Compat, HelloParams, HelloReply, HostCall, HostReply, LINK_VERSION, compat,
-    is_beat_account,
+    is_beat_name,
 };
 use crate::notify::Notifier;
 use crate::placement::{HostState, WorkerHost};
@@ -200,7 +200,7 @@ fn check_beat(b: &Beat) -> Result<()> {
         && b.accounts.len() <= 64
         && b.accounts
             .iter()
-            .all(|a| is_beat_account(&a.name) && is_id(&a.runtime));
+            .all(|a| is_beat_name(&a.name) && is_id(&a.runtime));
     ok.then_some(()).ok_or_else(bad_params)
 }
 

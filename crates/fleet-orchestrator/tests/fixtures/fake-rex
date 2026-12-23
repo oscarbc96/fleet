@@ -14,6 +14,9 @@ if [ "${1:-}" = "-S" ]; then
   [ -e "$h/down" ] && { echo "Error: cannot reach $rex" >&2; exit 4; }
   hcmd="${1:-}"
   shift || true
+  # `stall` hangs every call, `stallrun` only the commands
+  [ -e "$h/stall" ] && exec sleep 20
+  [ "$hcmd" = run ] && [ -e "$h/stallrun" ] && exec sleep 20
   case "$hcmd" in
     ls)
       echo "NAME WINDOWS"

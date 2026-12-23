@@ -41,6 +41,8 @@ pub struct RemoteHost {
     root: String,
     /// When set, every `rex` child that is still running at this instant is killed.
     deadline: Option<Instant>,
+    /// When set, a missing session is an error that names this command, and none is opened.
+    session_fix: Option<String>,
 }
 
 /// A `rex` command that honours the host's deadline: a child still running at the deadline is
@@ -145,7 +147,22 @@ impl RemoteHost {
             rex_bin: rex_bin.to_path_buf(),
             root: h.root.clone(),
             deadline: None,
+            session_fix: None,
         }
+    }
+
+    /// This host, looked at without being changed: a missing session is not opened, and the
+    /// error says to run `fix`.
+    pub fn reporting_only(self, fix: String) -> RemoteHost {
+        RemoteHost {
+            session_fix: Some(fix),
+            ..self
+        }
+    }
+
+    /// Whether the time given by [`within`](Self::within) is over.
+    pub(crate) fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     fn rex(&self) -> TimedCmd {
@@ -157,17 +174,41 @@ impl RemoteHost {
         }
     }
 
-    fn has_session(&self) -> bool {
-        let out = self.rex().arg("ls").stderr(Stdio::null()).output();
-        let Ok(out) = out else { return false };
-        String::from_utf8_lossy(&out.stdout)
+    /// The `rex ls` of the host; `None` when `rex` did not run to the end.
+    fn list(&self) -> Option<Output> {
+        self.rex().arg("ls").stderr(Stdio::null()).output().ok()
+    }
+
+    fn listed(&self, ls: &Output) -> bool {
+        String::from_utf8_lossy(&ls.stdout)
             .lines()
             .skip(1)
             .any(|l| l.split_whitespace().next() == Some(self.session.as_str()))
     }
 
+    fn has_session(&self) -> bool {
+        self.list().is_some_and(|ls| self.listed(&ls))
+    }
+
     /// The remote session dies with its last window; keep one alive with a sleep window.
     pub fn ensure_session(&self) -> Result<(), RemoteError> {
+        if let Some(fix) = &self.session_fix {
+            // a listing that failed says nothing about the session
+            let Some(ls) = self.list().filter(|ls| ls.status.success()) else {
+                return Err(RemoteError::Unreachable(format!(
+                    "cannot list the sessions on {}",
+                    self.rex
+                )));
+            };
+            return if self.listed(&ls) {
+                Ok(())
+            } else {
+                Err(RemoteError::Unreachable(format!(
+                    "no session {} on {}; run `{fix}`",
+                    self.session, self.rex
+                )))
+            };
+        }
         if self.has_session() {
             return Ok(());
         }
@@ -212,7 +253,7 @@ impl RemoteHost {
     }
 
     /// This host with every `rex` child killed `timeout` from now.
-    pub(crate) fn within(&self, timeout: Duration) -> RemoteHost {
+    pub fn within(&self, timeout: Duration) -> RemoteHost {
         RemoteHost {
             deadline: Some(Instant::now() + timeout),
             ..self.clone()
