@@ -527,18 +527,19 @@ async fn red(
         }
     }
     if relaunching {
-        ops::inbox_note(ctx, dir, &message)?;
+        ops::leave_note(ctx, run, &message).await?;
     }
     if !placed {
-        ops::inbox_note(
+        ops::leave_note(
             ctx,
-            dir,
+            run,
             &format!(
                 "CI is red on {}: see {}",
                 sha7(&pr.head_sha),
                 file.display()
             ),
-        )?;
+        )
+        .await?;
     }
     ctx.store.bump_fix_round(run.id).await?;
     ctx.store.meta_set(&sha_key, &pr.head_sha).await?;
@@ -582,7 +583,7 @@ async fn red(
                 .transition(run.id, RunState::Running, Cause::ChangesAsked, None)
                 .await?;
             review::on_changes_asked(ctx, run.id).await?;
-            ops::inbox_note(ctx, dir, &message)?;
+            ops::leave_note(ctx, run, &message).await?;
             ops::relaunch_or_fail(
                 ctx,
                 &run_ref(run),

@@ -18,7 +18,7 @@ use crate::guard::GuardSpec;
 use crate::link::wire::{
     HeldLaunch, HostCall, HostReply, LaunchRef, SignalBody, SpawnSpec, Spawned,
 };
-use crate::link::worker::{self, known, last_known, links_of, own_key};
+use crate::link::worker::{self, known, last_known, links_of, newest, own_key};
 use crate::notify::Quiet;
 use crate::ops;
 use crate::paths::{Paths, RunKind};
@@ -33,7 +33,7 @@ use crate::store::{
 };
 use crate::{Error, Result};
 
-const STALE: &str = "stale launch";
+pub(crate) const STALE: &str = "stale launch";
 const GH_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_TITLE: usize = 200;
 
@@ -183,47 +183,68 @@ impl Executor {
         Ok((open && ops::alive(&self.ctx, &session, block).await?).then_some(l))
     }
 
-    /// The link row and local run of `at`, when it is the newest launch of its hub run and of
-    /// its local run.
+    /// The link row and local run of `at`, when it opened and no later launch the hub knows took
+    /// over. One this host started itself does not make the hub's one stale.
     async fn current(&self, at: &LaunchRef) -> Result<(LinkLaunch, RunRow)> {
-        match self.linked(at).await? {
-            (link, run, true) => Ok((link, run)),
-            _ => Err(err(STALE)),
+        let (link, opened) = self.linked(at).await?;
+        if !opened || self.taken_over(at).await? {
+            return Err(err(STALE));
         }
+        let latest = self.ctx.store.latest_launch(link.local_run).await?;
+        let mut later = links_of(&*self.ctx.store, link.local_run)
+            .await?
+            .into_iter()
+            .skip_while(|l| l.launch_id != link.launch_id);
+        if latest.is_none_or(|l| !later.any(|o| o.launch_id == l.id)) {
+            return Err(err(STALE));
+        }
+        let run = self.ctx.store.get_run(link.local_run).await?;
+        Ok((link, run))
     }
 
-    /// As `current`, also for a launch that never opened (held, or its worktree failed): the
-    /// flag says whether it did.
-    async fn linked(&self, at: &LaunchRef) -> Result<(LinkLaunch, RunRow, bool)> {
+    /// The link row of `at`, and whether the launch opened: a held one, or one whose worktree
+    /// failed, did not.
+    async fn linked(&self, at: &LaunchRef) -> Result<(LinkLaunch, bool)> {
         let link = self.ctx.store.link_launch(&at.launch_id).await?;
         let Some(link) = link.filter(|l| l.hub_run == at.run && l.hub_n == at.launch_n) else {
             return Err(err(STALE));
         };
-        // a launch of this host's own the hub never heard of does not make the hub's one stale
-        let mut newer = self.ctx.store.link_launches().await?;
-        newer.retain(|l| l.hub_run == at.run && l.hub_n > at.launch_n);
-        for l in &newer {
-            if known(&*self.ctx.store, l).await? {
-                return Err(err(STALE));
+        let opened = self.ctx.store.launch_run(&link.launch_id).await?.is_some();
+        let opened = opened || link.spawned.is_some();
+        Ok((link, opened))
+    }
+
+    /// A newer launch the hub knows took over. Only one that opened does: the tabs of older
+    /// launches are closed before a launch gets its row in `launches`, so without that row an
+    /// older worker may still run, and the hub must be able to reach it. This makes `stale` a
+    /// final answer: nothing older is left to stop. (A stop and a spawn of one run hold the same
+    /// lock, so no launch is seen half opened.)
+    async fn taken_over(&self, at: &LaunchRef) -> Result<bool> {
+        let store = &self.ctx.store;
+        for l in store.link_launches().await? {
+            if l.hub_run == at.run
+                && l.hub_n > at.launch_n
+                && store.launch_run(&l.launch_id).await?.is_some()
+                && known(&**store, &l).await?
+            {
+                return Ok(true);
             }
         }
+        Ok(false)
+    }
+
+    /// Another launch that opened a tab in the local run of `link` and was not stopped.
+    async fn holds_another(&self, link: &LinkLaunch) -> Result<bool> {
         let launches = self.ctx.store.list_launches(link.local_run).await?;
-        let opened = launches.iter().any(|l| l.id == link.launch_id);
-        if opened {
-            let latest = self.ctx.store.latest_launch(link.local_run).await?;
-            let mut own = links_of(&*self.ctx.store, link.local_run)
-                .await?
-                .into_iter()
-                .skip_while(|l| l.launch_id != link.launch_id)
-                .skip(1);
-            if latest.is_none_or(|l| l.id != link.launch_id && !own.any(|o| o.launch_id == l.id)) {
-                return Err(err(STALE));
-            }
-        } else if link.spawned.is_some() {
-            return Err(err(STALE));
-        }
-        let run = self.ctx.store.get_run(link.local_run).await?;
-        Ok((link, run, opened))
+        let links = self.ctx.store.link_launches().await?;
+        Ok(links.iter().any(|x| {
+            x.local_run == link.local_run
+                && x.launch_id != link.launch_id
+                && x.stopped_at.is_none()
+                && launches
+                    .iter()
+                    .any(|l| l.id == x.launch_id && l.window_id.is_some())
+        }))
     }
 
     /// Another launch the hub knows has this one's number, or a newer one: the hub's resend
@@ -257,9 +278,20 @@ impl Executor {
     ) -> Result<Option<Tokens>> {
         let lock = HUB_RUNS.lock_for(at.run);
         let _g = lock.lock().await;
-        let (link, run, _) = self.linked(at).await?;
+        let (link, opened) = self.linked(at).await?;
+        let run = self.ctx.store.get_run(link.local_run).await?;
+        // A launch that never opened is always marked stopped, so that it never opens later. The
+        // run is closed with it only when no other launch has it: a tab in it is not this one's.
+        let spare = if opened {
+            self.current(at).await?;
+            false
+        } else {
+            run.state == RunState::Closed
+                || self.taken_over(at).await?
+                || self.holds_another(&link).await?
+        };
         // superseded by a later attempt on this ticket: nothing left to stop
-        if ops::find(&self.ctx, &run_ref(&run)).await?.id == run.id {
+        if !spare && ops::find(&self.ctx, &run_ref(&run)).await?.id == run.id {
             let r = run_ref(&run);
             match (close, run.state) {
                 (Some(_), RunState::Closed) => {
@@ -281,7 +313,8 @@ impl Executor {
                 (None, _) => ops::stop(&self.ctx, &r).await?,
             }
         }
-        // and the launches after it the hub never heard of: none of them is to start again
+        // and the launches after it the hub never heard of: none of them is to start again.
+        // One the hub knows gets a stop of its own
         let now = self.ctx.clock.now().as_second();
         let links = links_of(&*self.ctx.store, run.id).await?;
         for mut l in links
@@ -289,6 +322,9 @@ impl Executor {
             .skip_while(|l| l.launch_id != link.launch_id)
             .filter(|l| l.stopped_at.is_none())
         {
+            if l.launch_id != link.launch_id && (spare || known(&*self.ctx.store, &l).await?) {
+                continue;
+            }
             l.stopped_at = Some(now);
             self.ctx.store.insert_link_launch(&l).await?;
         }
@@ -425,10 +461,16 @@ impl Executor {
                 link
             }
             None => {
-                let (_, run, _) = self.linked(from).await?;
+                let (old, opened) = self.linked(from).await?;
+                if opened {
+                    self.current(from).await?;
+                }
+                if self.superseded(at).await? {
+                    return Err(err(STALE));
+                }
                 LinkLaunch {
                     launch_id: at.launch_id.clone(),
-                    local_run: run.id,
+                    local_run: old.local_run,
                     hub_run: at.run,
                     hub_n: at.launch_n,
                     spawned: None,
@@ -1217,7 +1259,7 @@ pub(crate) fn accepted(paths: &Paths, accept: &[String], project: &str) -> Resul
 /// replaces the last one the hub knows and takes the number after it.
 pub(crate) async fn next_launch(ctx: &SpawnCtx, run: RunId) -> Result<Option<String>> {
     let links = links_of(&*ctx.store, run).await?;
-    let Some(last) = links.last() else {
+    let Some(last) = newest(&*ctx.store, &links).await? else {
         return Ok(None);
     };
     if last.stopped_at.is_some() {
@@ -1228,7 +1270,7 @@ pub(crate) async fn next_launch(ctx: &SpawnCtx, run: RunId) -> Result<Option<Str
         return Ok(Some(last.launch_id.clone()));
     }
     let hub = last_known(&*ctx.store, &links).await?;
-    let hub_n = hub.as_ref().unwrap_or(last).hub_n;
+    let hub_n = hub.as_ref().unwrap_or(&last).hub_n;
     let hub_n = hub_n
         .checked_add(1)
         .ok_or_else(|| err("refused: the launch number is at its limit"))?;
@@ -1254,9 +1296,10 @@ fn signal(ctx: &SpawnCtx, link: &LinkLaunch, body: SignalBody) -> Result<OutboxE
 /// `Launched` when the hub knows an earlier launch it replaces. The caller holds the run's lock.
 pub(crate) async fn announce(ctx: &SpawnCtx, run: RunId) -> Result<()> {
     let mut links = links_of(&*ctx.store, run).await?;
-    let Some(mut link) = links.pop() else {
+    let Some(mut link) = newest(&*ctx.store, &links).await? else {
         return Ok(());
     };
+    links.retain(|l| l.launch_id != link.launch_id);
     if link.spawned.is_some() || link.stopped_at.is_some() {
         return Ok(());
     }
@@ -1316,14 +1359,14 @@ pub(crate) async fn cap_linked(
 /// A worker host has no queue pass: every queued linked run is launched here, and a tab whose
 /// launch was not recorded (a crash) is.
 pub(crate) async fn relaunch_linked(ctx: &SpawnCtx) -> Result<()> {
-    let newest: std::collections::BTreeMap<RunId, LinkLaunch> = ctx
-        .store
-        .link_launches()
-        .await?
-        .into_iter()
-        .map(|l| (l.local_run, l))
-        .collect();
-    for (id, link) in newest {
+    let mut runs = std::collections::BTreeMap::<RunId, Vec<LinkLaunch>>::new();
+    for l in ctx.store.link_launches().await? {
+        runs.entry(l.local_run).or_default().push(l);
+    }
+    for (id, links) in runs {
+        let Some(link) = newest(&*ctx.store, &links).await? else {
+            continue;
+        };
         if link.stopped_at.is_some() {
             continue;
         }

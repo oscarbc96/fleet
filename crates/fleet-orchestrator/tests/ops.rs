@@ -434,6 +434,38 @@ async fn say_queued_saved() {
     assert!(fx.calls().is_empty(), "no rex call: {}", fx.calls());
 }
 
+/// A launch takes the inbox along under the run's lock, so a message waits for it.
+#[tokio::test]
+async fn say_writes_the_inbox_only_under_the_run_lock() {
+    for state in ["queued", "busy", "dead"] {
+        let fx = Fx::new().await;
+        let run = match state {
+            "queued" => fx.queue("T-1").await,
+            _ => fx.spawn("T-1").await,
+        };
+        match state {
+            "busy" => fx.screen("b1", "\u{273b} Working\u{2026}\n"),
+            "dead" => fs::remove_file(fx.rex().join("alive/b1")).unwrap(),
+            _ => {}
+        }
+        let inbox = || fs::read_to_string(fx.run_dir().join("inbox.md")).unwrap_or_default();
+        let lock = fx.ctx.run_locks.lock_for(run.id);
+        let held = lock.lock().await;
+        let r = fx.r("T-1");
+        let mut say = std::pin::pin!(ops::say(&fx.ctx, &r, "later please"));
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut say).await;
+        assert!(early.is_err(), "{state}");
+        assert!(!inbox().contains("later please"), "{state}");
+        drop(held);
+        let said = tokio::time::timeout(Duration::from_secs(60), say).await;
+        let out = said.expect("no deadlock").unwrap();
+        let read = |f| fs::read_to_string(fx.run_dir().join(f)).unwrap_or_default();
+        // a relaunch has moved it on to the new worker
+        let kept = inbox() + &read("inbox.now.md") + &read("inbox.delivered.md");
+        assert!(kept.contains("later please"), "{state}: {}", out.message);
+    }
+}
+
 #[tokio::test]
 async fn say_closed_refused() {
     let fx = Fx::new().await;

@@ -1039,7 +1039,7 @@ pub async fn fix_round(
         note_flight(ctx, run, &mut f, &text).await?;
         store_flight(ctx, run.id, &f).await?;
     } else {
-        ops::inbox_note(ctx, Path::new(&run.run_dir), &text)?;
+        ops::leave_note(ctx, run, &text).await?;
     }
     ctx.store.bump_pr_round(run.id).await?;
     let typed = if run.state == RunState::Running {

@@ -22,13 +22,13 @@ use fleet_orchestrator::link::wire::{
 use fleet_orchestrator::paths::Paths;
 use fleet_orchestrator::placement::{HostState as WorkerState, WorkerHost};
 use fleet_orchestrator::project::Project;
-use fleet_orchestrator::protocol::{AskParams, RunRef, SpawnOverrides, SpawnParams};
+use fleet_orchestrator::protocol::{AskParams, RunRef, SetParams, SpawnOverrides, SpawnParams};
 use fleet_orchestrator::queue::{RecentSpawns, pass_placed};
 use fleet_orchestrator::remote::hostcache::NoHosts;
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::spool::SpoolOp;
-use fleet_orchestrator::state::{Cause, RunState};
+use fleet_orchestrator::state::{Cause, RunState, WorkerState as SetState};
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{LaunchRow, NewLaunch, RunId, RunRow, Store, Verdict};
 use fleet_orchestrator::{Error, ops};
@@ -683,19 +683,122 @@ async fn an_unanswered_relaunch_does_not_hold_other_runs_back() {
     let answer = fx.link.hold("relaunch");
     fx.replace(&run).await;
     fx.calls(3).await;
-    let ask = asks(&at);
-    let signals = vec![ask.clone(), program(&other_at), asks(&other_at)];
-    let theirs = [signals[1].uuid.clone(), signals[2].uuid.clone()];
+    let signals = vec![asks(&at), program(&other_at), asks(&other_at)];
+    let all: Vec<String> = signals.iter().map(|s| s.uuid.clone()).collect();
     let reply = fx.send("vm", signals).await;
     assert!(reply.stop.is_empty(), "{:?}", reply.stop);
-    assert_eq!(reply.acked, theirs);
+    assert_eq!(reply.acked, all);
     assert_eq!(fx.run(other.id).await.state, RunState::Blocked);
+    assert_eq!(fx.run(run.id).await.state, RunState::Spawning);
     fx.link.answer("stop", stopped());
     assert!(answer.send(refusal()).is_ok());
-    fx.state(run.id, RunState::Running).await;
-    let reply = fx.send("vm", vec![ask]).await;
+    fx.state(run.id, RunState::Blocked).await;
+}
+
+// --- N1, N4: a signal for a run that cannot take it yet is stored, never held
+
+impl Fx {
+    async fn kept(&self, at: &LaunchRef) -> bool {
+        let key = format!("kept_signal:{}", at.launch_id);
+        self.store.meta_get(&key).await.unwrap().is_some()
+    }
+
+    /// Wait until the stored signal of a launch is applied or dropped.
+    async fn settled(&self, at: &LaunchRef) {
+        for _ in 0..500 {
+            if !self.kept(at).await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the signal of {} is still stored", at.launch_id);
+    }
+
+    async fn asked(&self) -> usize {
+        let all = self.needs_owner().await;
+        all.iter().filter(|n| n.contains("why?")).count()
+    }
+}
+
+fn sets_review(at: &LaunchRef) -> SignalEnvelope {
+    let op = SpoolOp::Set(SetParams {
+        run_dir: "/host/run".into(),
+        launch_id: "host-launch".into(),
+        state: SetState::Review,
+        note: None,
+        verdict: None,
+        entry: uuid::Uuid::new_v4().to_string(),
+    });
+    signal(at, SignalBody::Spool { op, git: None })
+}
+
+#[tokio::test]
+async fn an_ask_and_its_launched_in_one_batch_are_both_acked() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.link
+        .answer("spawn", Err(Error::HostUnclear("vm".into())));
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let at = spec(&fx.calls(1).await[0].1).at.clone();
+    let batch = vec![asks(&at), launched(run.id, &at, HOSTS_OWN, 2)];
+    let reply = fx.send("vm", batch).await;
+    assert_eq!((reply.acked.len(), reply.stop.len()), (2, 0));
+    // another launch took over: what the first one asked is dropped
+    fx.settled(&at).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+    assert_eq!(fx.asked().await, 1);
+}
+
+#[tokio::test]
+async fn an_ask_while_queued_blocks_after_a_refused_relaunch_and_a_restart() {
+    let mut fx = Fx::new().await;
+    let (run, at) = fx.running().await;
+    fx.link
+        .answer("relaunch", Err(Error::HostAway("vm down".into())));
+    fx.replace(&run).await;
+    fx.state(run.id, RunState::Queued).await;
+    let reply = fx.send("vm", vec![asks(&at), asks(&at)]).await;
+    assert_eq!((reply.acked.len(), reply.stop.len()), (2, 0));
+    assert_eq!(fx.run(run.id).await.state, RunState::Queued);
+    assert_eq!(fx.asked().await, 1);
+    fx.restart();
+    fx.link.answer("relaunch", refusal());
+    fx.link.answer("stop", stopped());
+    fx.pass_on(&["vm"], &[worker("vm")]).await;
+    fx.state(run.id, RunState::Blocked).await;
+    fx.settled(&at).await;
+    assert_eq!(fx.asked().await, 1);
+}
+
+#[tokio::test]
+async fn a_review_set_while_spawning_applies_after_a_refusal() {
+    let fx = Fx::new().await;
+    let (run, at) = fx.running().await;
+    let answer = fx.link.hold("relaunch");
+    fx.replace(&run).await;
+    fx.calls(2).await;
+    fs::write(fx.file(&run, "report.md"), "Result: ok\n- `true` -> ok\n").unwrap();
+    let reply = fx.send("vm", vec![sets_review(&at)]).await;
     assert_eq!(reply.acked.len(), 1);
-    assert_eq!(fx.run(run.id).await.state, RunState::Blocked);
+    assert_eq!(fx.run(run.id).await.state, RunState::Spawning);
+    fx.link.answer("stop", stopped());
+    assert!(answer.send(refusal()).is_ok());
+    fx.state(run.id, RunState::Review).await;
+}
+
+#[tokio::test]
+async fn a_stored_ask_is_dropped_when_the_relaunch_opens() {
+    let fx = Fx::new().await;
+    let (run, at) = fx.running().await;
+    let answer = fx.link.hold("relaunch");
+    fx.replace(&run).await;
+    fx.calls(2).await;
+    fx.send("vm", vec![asks(&at)]).await;
+    assert!(fx.kept(&at).await);
+    assert!(answer.send(ok()).is_ok());
+    fx.state(run.id, RunState::Running).await;
+    fx.settled(&at).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
 }
 
 // --- "was in review" is kept in the store
@@ -719,7 +822,7 @@ impl Fx {
         run
     }
 
-    async fn launch_from_review(&self, id: RunId) -> Option<String> {
+    async fn review_mark(&self, id: RunId) -> Option<String> {
         let key = format!("launch_from_review:{id}");
         self.store.meta_get(&key).await.unwrap()
     }
@@ -734,12 +837,12 @@ async fn a_late_refusal_returns_the_run_to_review() {
         .await
         .unwrap();
     fx.calls(2).await;
-    assert!(fx.launch_from_review(run.id).await.is_some());
+    assert!(fx.review_mark(run.id).await.is_some());
     fx.link.answer("stop", stopped());
     assert!(answer.send(refusal()).is_ok());
     fx.state(run.id, RunState::Review).await;
     fx.calls(3).await;
-    assert_eq!(fx.launch_from_review(run.id).await, None);
+    assert_eq!(fx.review_mark(run.id).await, None);
 }
 
 #[tokio::test]
@@ -1311,4 +1414,83 @@ async fn text_the_hub_worker_had_is_not_put_back_by_a_failed_move() {
     spawn::start(&fx.ctx, run.id).await.unwrap();
     assert_eq!(fx.run(run.id).await.state, RunState::Queued);
     assert_eq!(fx.inbox(&run), "hello\n");
+}
+
+// --- N2: the queue pass keeps a run whose worker is alive
+
+#[tokio::test]
+async fn a_queue_failure_before_the_send_keeps_the_live_worker() {
+    let fx = Fx::new().await;
+    let (run, _) = fx.running().await;
+    fx.link
+        .answer("relaunch", Err(Error::HostAway("vm down".into())));
+    fx.replace(&run).await;
+    fx.state(run.id, RunState::Queued).await;
+    fs::remove_file(fx.file(&run, "spawn.json")).unwrap();
+    fx.pass_on(&["vm"], &[worker("vm")]).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+    let n = fx.needs_owner().await;
+    assert!(n.iter().any(|n| n.starts_with("spawn_failed: ")), "{n:?}");
+}
+
+// --- N3: only the command that relaunches says where the run came from
+
+#[tokio::test]
+async fn a_run_reviewed_earlier_stays_working_after_a_refused_replace() {
+    let fx = Fx::new().await;
+    let (run, _) = fx.running().await;
+    for (to, why) in [
+        (RunState::Review, Cause::Worker),
+        (RunState::Running, Cause::ChangesAsked),
+    ] {
+        fx.store.transition(run.id, to, why, None).await.unwrap();
+    }
+    fx.link.answer("relaunch", refusal());
+    fx.link.answer("stop", stopped());
+    ops::relaunch(&fx.ctx, &run_ref(&run), true, false, &Default::default())
+        .await
+        .unwrap();
+    fx.calls(3).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+}
+
+#[tokio::test]
+async fn a_relaunch_refused_before_its_claim_leaves_no_review_origin() {
+    let fx = Fx::new().await;
+    let run = fx.reviewed().await;
+    let spawn_file = fx.file(&run, "spawn.json");
+    let kept = fs::read(&spawn_file).unwrap();
+    fs::remove_file(&spawn_file).unwrap();
+    let launched = ops::relaunch(&fx.ctx, &run_ref(&run), true, false, &Default::default()).await;
+    assert!(launched.is_err(), "no spawn file");
+    assert!(fx.review_mark(run.id).await.is_none());
+    fs::write(&spawn_file, kept).unwrap();
+    fx.link.answer("relaunch", refusal());
+    fx.link.answer("stop", stopped());
+    ops::relaunch(&fx.ctx, &run_ref(&run), true, false, &Default::default())
+        .await
+        .unwrap();
+    fx.calls(3).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+}
+
+// --- N5: the old hub tab goes before the host launch, however long Rex is down
+
+#[tokio::test]
+async fn the_old_hub_tab_is_closed_once_rex_is_back() {
+    let fx = Fx::new().await;
+    let run = fx.queued_with_hub_tab().await;
+    assert!(fx.store.place_run(run.id, Some("vm")).await.unwrap());
+    let down = fx.dir.path().join("rex/down");
+    fs::write(&down, "").unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(fx.run(run.id).await.state, RunState::Queued);
+    fs::remove_file(&down).unwrap();
+    let _ = fs::remove_file(fx.dir.path().join("rex/calls.log"));
+    let _answer = fx.link.hold("spawn");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert!(fx.rex_calls().contains("w1"), "{:?}", fx.rex_calls());
+    fx.calls(1).await;
+    let booked = fx.store.list_outcomes(run.id).await.unwrap();
+    assert!(booked.iter().any(|o| o.launch_id == "l-hub"), "{booked:?}");
 }

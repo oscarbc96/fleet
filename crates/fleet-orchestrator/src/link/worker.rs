@@ -89,17 +89,32 @@ pub(crate) async fn known(store: &dyn Store, l: &LinkLaunch) -> Result<bool> {
     Ok(l.spawned.is_some() || store.meta_get(&own_key(&l.launch_id)).await?.is_none())
 }
 
-/// The newest of `links` (oldest first) the hub knows.
+/// The newest of `links` (oldest first). One that was stopped before it opened hides no other.
+pub(crate) async fn newest(store: &dyn Store, links: &[LinkLaunch]) -> Result<Option<LinkLaunch>> {
+    for l in links.iter().rev() {
+        if l.stopped_at.is_none() || store.launch_run(&l.launch_id).await?.is_some() {
+            return Ok(Some(l.clone()));
+        }
+    }
+    Ok(links.last().cloned())
+}
+
+/// The newest of `links` (oldest first) the hub knows. One that never opened loses, as in
+/// [`Store::link_launch_of_run`]: the hub judges what it hears against a launch that did.
 pub(crate) async fn last_known(
     store: &dyn Store,
     links: &[LinkLaunch],
 ) -> Result<Option<LinkLaunch>> {
+    let mut unopened = None;
     for l in links.iter().rev() {
         if known(store, l).await? {
-            return Ok(Some(l.clone()));
+            if store.launch_run(&l.launch_id).await?.is_some() {
+                return Ok(Some(l.clone()));
+            }
+            unopened.get_or_insert_with(|| l.clone());
         }
     }
-    Ok(None)
+    Ok(unopened)
 }
 
 /// `reason` plus the last launch the hub knows: a notice keyed by it goes once per episode.

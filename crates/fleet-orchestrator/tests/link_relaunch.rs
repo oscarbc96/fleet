@@ -115,6 +115,60 @@ async fn hub_relaunch_starts_next_launch() {
     assert_eq!(links(&fx).await.pop().unwrap().hub_n, 2);
 }
 
+/// Launch 1 of hub run 7 is live; launch 2 is recorded, then the host cannot write its inbox.
+async fn refused_second() -> Fx {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let inbox = std::path::Path::new(&fx.runs().await[0].run_dir).join("inbox.md");
+    let _ = fs::remove_file(&inbox);
+    fs::create_dir(&inbox).unwrap();
+    let mut s = spec(7, 2);
+    s.inbox = "hello".into();
+    fx.err(s).await;
+    fs::remove_dir(&inbox).unwrap();
+    assert_eq!((links(&fx).await.len(), fx.tabs()), (2, 1));
+    fx
+}
+
+#[tokio::test]
+async fn hub_relaunch_replaces_the_worker_beside_a_launch_that_never_opened() {
+    let fx = refused_second().await;
+    let s = relaunch(&fx, at(7, 1), spec(7, 3)).await.unwrap();
+    assert_eq!(s.window_id, "w2");
+    assert!(!fx.t().join("rex/alive/b1").exists());
+}
+
+#[tokio::test]
+async fn a_launch_stopped_before_it_opened_does_not_end_own_relaunches() {
+    let fx = refused_second().await;
+    fx.call(HostCall::Stop {
+        at: at(7, 2),
+        close: Some(Verdict::Abandoned),
+        note: None,
+    })
+    .await
+    .unwrap();
+    kill(&fx).await;
+    pass(&fx).await;
+    pass(&fx).await;
+    assert_eq!(fx.tabs(), 2);
+    let got = signals(&fx).await;
+    assert_eq!(got.len(), 1);
+    // the hub judges it against launch 1, the last one that opened
+    assert_eq!(launched(&got[0]).0, at(7, 1).launch_id);
+    assert_eq!(got[0].at.launch_n, 2);
+    // the stop of launch 2 comes again, then the worker is stopped under its own launch
+    let stop = |at| HostCall::Stop {
+        at,
+        close: Some(Verdict::Pass),
+        note: None,
+    };
+    fx.call(stop(at(7, 2))).await.unwrap();
+    assert_eq!(fx.runs().await[0].state, RunState::Running);
+    fx.call(stop(got[0].at.clone())).await.unwrap();
+    assert_eq!(fx.runs().await[0].state, RunState::Closed);
+}
+
 #[tokio::test]
 async fn hub_relaunch_twice_starts_one() {
     let fx = Fx::new().await;

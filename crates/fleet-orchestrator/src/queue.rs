@@ -394,7 +394,10 @@ pub(crate) fn placed_gate(
 
 /// `spawn --host` asked for a machine other than this one, and no candidate is that machine:
 /// the run waits, it never runs here instead.
-fn asked_elsewhere(run: &crate::store::RunRow, machine_name: Option<&str>) -> Option<String> {
+pub(crate) fn asked_elsewhere(
+    run: &crate::store::RunRow,
+    machine_name: Option<&str>,
+) -> Option<String> {
     let list = run
         .requires
         .iter()

@@ -71,6 +71,9 @@ pub struct TursoStore {
     /// Test hook: fail the next `list_launches`.
     #[cfg(feature = "test-hooks")]
     fail_list_launches: std::sync::atomic::AtomicBool,
+    /// Test hook: fail the next `transition`.
+    #[cfg(feature = "test-hooks")]
+    fail_transition: std::sync::atomic::AtomicBool,
     /// Test hook: fail the next clearing of a waiting reason.
     #[cfg(feature = "test-hooks")]
     fail_clear_waiting: std::sync::atomic::AtomicBool,
@@ -1112,6 +1115,8 @@ impl TursoStore {
             #[cfg(feature = "test-hooks")]
             fail_list_launches: Default::default(),
             #[cfg(feature = "test-hooks")]
+            fail_transition: Default::default(),
+            #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
         })
     }
@@ -1142,6 +1147,8 @@ impl TursoStore {
             fail_update_params: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_list_launches: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            fail_transition: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
         })
@@ -1213,6 +1220,14 @@ impl TursoStore {
     #[cfg(feature = "test-hooks")]
     pub fn fail_next_list_launches(&self) {
         self.fail_list_launches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next `transition` fail, as a store error would.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next_transition(&self) {
+        self.fail_transition
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -1643,6 +1658,13 @@ impl Store for TursoStore {
         cause: Cause,
         note: Option<String>,
     ) -> Result<RunRow> {
+        #[cfg(feature = "test-hooks")]
+        if self
+            .fail_transition
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Other("transition failed (test hook)".into()));
+        }
         let c = self.begin().await?;
         let now = self.now();
         let r = transition_on(&c, (now, self.now_ms()), id, to, cause, note, None).await;
@@ -1969,6 +1991,19 @@ impl Store for TursoStore {
         finish(&c, r).await
     }
 
+    async fn append_outcome_note(&self, launch: &str, text: &str) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "UPDATE outcomes SET note=CASE WHEN note IS NULL THEN ?1 ELSE note || '; ' || ?1 END \
+             WHERE launch_id=?2 AND (note IS NULL OR instr(note, ?1)=0)",
+            vec![Value::Text(text.into()), Value::Text(launch.into())],
+        )
+        .await
+        .map(drop);
+        finish(&c, r).await
+    }
+
     async fn insert_outcome(&self, o: Outcome) -> Result<bool> {
         let c = self.begin().await?;
         let r = async {
@@ -2285,8 +2320,11 @@ impl Store for TursoStore {
         one(
             &c,
             &format!(
+                // one that never opened loses: the run's tab is an older launch's
                 "SELECT {LINK_LAUNCH_COLS} FROM link_launches WHERE local_run=?1 \
-                 ORDER BY rowid DESC LIMIT 1"
+                 ORDER BY NOT EXISTS \
+                 (SELECT 1 FROM launches WHERE id=link_launches.launch_id) ASC, \
+                 rowid DESC LIMIT 1"
             ),
             vec![Value::Integer(run)],
         )
@@ -2630,6 +2668,19 @@ impl Store for TursoStore {
         .transpose()
     }
 
+    async fn meta_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            "SELECT key, value FROM meta WHERE substr(key, 1, length(?1))=?1 ORDER BY key",
+            vec![Value::Text(prefix.into())],
+        )
+        .await?
+        .iter()
+        .map(|r| Ok((r.s(0)?, r.s(1)?)))
+        .collect()
+    }
+
     async fn meta_set(&self, key: &str, value: &str) -> Result<()> {
         let c = self.begin().await?;
         let r = exec(
@@ -2652,6 +2703,23 @@ impl Store for TursoStore {
         .await
         .map(|_| ());
         finish(&c, r).await
+    }
+
+    async fn meta_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            // a range, not substr: it reads the key index
+            "SELECT key FROM meta WHERE key >= ?1 AND key < ?2 ORDER BY key",
+            vec![
+                Value::Text(prefix.into()),
+                Value::Text(format!("{prefix}{}", char::MAX)),
+            ],
+        )
+        .await?
+        .iter()
+        .map(|r| r.s(0))
+        .collect()
     }
 
     async fn list_consumers(&self) -> Result<Vec<String>> {

@@ -191,7 +191,6 @@ pub async fn try_carry_over(
 }
 
 /// Where the reviewer of a placed pair gets the work run's code.
-#[allow(dead_code)] // the placed launch uses it (M6a Task 10b)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReviewSource {
     /// The work run's worktree on the hub.
@@ -202,7 +201,6 @@ pub(crate) enum ReviewSource {
     Worktree(WorktreeReq),
 }
 
-#[allow(dead_code)] // the placed launch uses it (M6a Task 10b)
 pub(crate) async fn source(ctx: &SpawnCtx, run: &RunRow) -> Result<ReviewSource> {
     let ticket = &run.ticket;
     let gone = || err(format!("{ticket}: the work run of this review is gone"));
