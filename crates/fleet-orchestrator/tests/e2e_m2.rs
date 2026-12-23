@@ -483,7 +483,8 @@ fn m2_end_to_end() {
     assert_eq!(rig.state("T-2"), "queued");
     let windows = rig.window_news().len();
     fs::remove_file(&down).unwrap();
-    rig.wait_for("T-2 running", 15, || rig.state("T-2") == "running");
+    // a tripled deadline: quick recovery means within 15 s
+    rig.wait_for("T-2 running", 5, || rig.state("T-2") == "running");
     assert_eq!(rig.window_news().len(), windows + 1);
 
     // 8. an abandoned, never-pushed worktree is cleaned up by the janitor

@@ -417,8 +417,8 @@ async fn events_backoff_doubles_and_caps() {
     // first gap ~250 ms (initial), then doubled to the 500 ms cap and held there
     assert!(gaps[0] >= 240, "{gaps:?}");
     assert!(gaps[1..].iter().all(|g| *g >= 475), "{gaps:?}");
-    // a load spike stretches one gap, never shortens it: without the cap every gap from the
-    // third on is 1 s or more, so one gap under 1 s proves it
+    // under load a stamp can be late, which stretches one gap and may shorten the next;
+    // without the cap every gap from the third on is 1 s or more, so one gap under 1 s proves it
     assert!(
         gaps[2..].iter().any(|g| *g < 1000),
         "cap not applied: {gaps:?}"

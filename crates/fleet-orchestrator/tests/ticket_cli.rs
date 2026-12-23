@@ -566,6 +566,8 @@ fn ticket_locked_op_raises_the_shared_alert() {
         .failure()
         .code(1)
         .stderr(predicates::str::contains("1Password locked"));
+    // fleetd's startup sync reads the same locked secret, so either it or the call above
+    // raises the alert: this checks that it is raised, not which of the two did it
     let db = s.env.temp.path().join("state/fleet.db");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
