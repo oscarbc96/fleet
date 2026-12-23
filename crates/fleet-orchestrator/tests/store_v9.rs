@@ -368,6 +368,19 @@ async fn place_run_refuses_spawning_without_a_launch() {
 }
 
 #[tokio::test]
+async fn place_run_refuses_spawning_after_an_ended_launch() {
+    let f = fx().await;
+    let s = &f.s;
+    let id = run(s, "T-1").await;
+    assert!(s.claim_queued(id).await.unwrap());
+    launch(s, id, "l1").await;
+    s.end_launch("l1", Verdict::Stopped, None).await.unwrap();
+    assert_eq!(s.get_run(id).await.unwrap().state, RunState::Spawning);
+    assert!(!s.place_run(id, Some("vm")).await.unwrap());
+    assert_eq!(s.get_run(id).await.unwrap().host, None);
+}
+
+#[tokio::test]
 async fn place_run_accepts_a_queued_run_with_a_live_launch() {
     let f = fx().await;
     let s = &f.s;

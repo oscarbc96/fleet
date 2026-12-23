@@ -738,7 +738,7 @@ pub trait Store: Send + Sync {
         ts_ms: Option<i64>,
     ) -> Result<ApplyResult>;
     /// Set `runs.host`. Only while the run is queued or has no live launch; `false`, with
-    /// nothing written, otherwise. A `spawning` run with no launch row counts as live.
+    /// nothing written, otherwise. A `spawning` run is always refused.
     async fn place_run(&self, id: RunId, host: Option<&str>) -> Result<bool>;
     /// Insert or update a host. `drain` of a known host and `strand_notified_at` are kept,
     /// except that a host that is `up` or `locked` ends its down period and forgets the alert.

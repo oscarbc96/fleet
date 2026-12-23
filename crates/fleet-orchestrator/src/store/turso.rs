@@ -1816,6 +1816,10 @@ impl Store for TursoStore {
         let c = self.begin().await?;
         let r = async {
             let run = get_run_on(&c, id).await?;
+            // A local start may be in progress, whatever the launches say.
+            if run.state == RunState::Spawning {
+                return Ok(false);
+            }
             if run.state != RunState::Queued {
                 let latest = one(
                     &c,
@@ -1823,12 +1827,9 @@ impl Store for TursoStore {
                     vec![Value::Integer(id)],
                 )
                 .await?;
-                let live = match latest {
-                    Some(l) => l.oi(0)?.is_none(),
-                    // Claimed, the launch row is not written yet.
-                    None => run.state == RunState::Spawning,
-                };
-                if live {
+                if let Some(l) = latest
+                    && l.oi(0)?.is_none()
+                {
                     return Ok(false);
                 }
             }
