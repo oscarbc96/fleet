@@ -1,0 +1,247 @@
+# Hub mode
+
+In hub mode one Mac, the hub, places runs on other Macs, the worker hosts, over the tailnet. A
+placed run has its tab, worktree, git, commit signing and model on the worker host. The hub keeps
+the queue, the run state, pull request checks and merges.
+
+Hub mode is off unless you set `machine.mode = "hub"`. This is not the same as
+`exec = "remote:<host>"`, which runs only builds and tests elsewhere ([hosts.md](hosts.md)).
+
+## What you need
+
+- Two or more Macs with fleet 0.6.0 or newer, on the same tailnet.
+- 1Password access through `op` on every machine, with the desktop app or a service account.
+  fleet stores no token and never creates or copies a key.
+- On each worker host: Rex, mise, `gh` logged in to github.com, commit signing that works with
+  nobody present, and the runtimes and accounts your runs use.
+- Rex on the hub can reach each worker host (`rex -S <rex>`).
+
+## Open the port
+
+The worker host dials the hub on TCP port 7493. The hub never dials this port on a worker.
+Allow it in your tailnet policy, for example:
+
+```json
+{
+  "hosts": { "hub": "100.64.0.1", "mini": "100.64.0.2" },
+  "acls": [{ "action": "accept", "src": ["mini"], "dst": ["hub:7493"] }]
+}
+```
+
+The hub listens only on its own Tailscale address. It refuses `0.0.0.0` and LAN addresses. It
+finds the Tailscale CLI on `PATH`, else inside the macOS app.
+
+## Make a key
+
+Each worker host has its own key. In 1Password, generate a password of 64 characters and save it
+as one item per host. Configs hold only the `op://` reference to it. The key must be at least 32
+characters. The hub and that worker host must both be able to read the item.
+
+## Set up the hub
+
+In the hub's global config (`<config dir>/config.toml`):
+
+```toml
+[machine]
+name = "hub"
+mode = "hub"
+
+[hub]
+role = "coordinator"
+
+[[hosts]]
+name = "mini"
+rex = "mini.example.ts.net"
+role = "worker"
+tailnet = "mini.example.ts.net"
+key_ref = "op://Vault/item/field"
+accept = ["my-project"]
+max_runs = 4
+```
+
+`tailnet` is the full name of the node that fleetd on the worker connects from. A short name is
+refused. If a Mac has more than one tailnet node, use the Mac's own node.
+
+Then restart:
+
+```sh
+fleet daemon restart
+```
+
+fleetd reads these tables when it starts. Restart it after every change to them.
+
+## Set up a worker host
+
+From the hub:
+
+```sh
+fleet hosts bootstrap mini
+```
+
+It shows the changes to the host's mise config and fleet config, asks you to confirm, installs
+fleet and starts the service. It does not copy the key. It ends by naming the 1Password item that
+the host must be able to read. It does not replace a different `[machine]` or `[hub]` that the
+host already has.
+
+The host's global config looks like this:
+
+```toml
+[machine]
+name = "mini"
+mode = "hub"
+
+[hub]
+role = "worker"
+addr = "hub.example.ts.net:7493"
+key_ref = "op://Vault/item/field"
+accept = ["my-project"]
+root = "~/work"
+```
+
+`machine.name` on the worker must be the same as the `name` of its `[[hosts]]` entry on the hub.
+
+Check the host:
+
+```sh
+fleet hosts doctor mini
+fleet hosts ls
+```
+
+`fleet hosts ls` shows `up` when the link works.
+
+## Place a project on a host
+
+In the project's `.fleet.toml`:
+
+```toml
+[requires]
+hosts = ["mini"]
+```
+
+A run goes to a worker host only when all of these are true:
+
+- `requires.hosts` names the host, or one of its tags;
+- `requires.not_hosts` does not;
+- the hub's `[[hosts]]` `accept` matches the project;
+- the worker's own `[hub] accept` matches the project.
+
+`accept` is a list of globs. It matches the project name only, not the path, repository or
+ticket. An empty list accepts nothing. The hub's list and the worker's list must both match.
+
+With `requires.hosts` unset, runs stay on the hub. To let the hub take runs too, add `"local"` to
+the list. The order of the list is the order of preference, after the host of the previous
+launch. Ticket labels cannot set hosts. To narrow one run to a listed host:
+
+```sh
+fleet spawn T-3 --host mini
+```
+
+`fleet ls` shows why a run waits, for example `waiting: mini full (4 of 4)` or
+`waiting: mini op locked`.
+
+## What runs where
+
+- The worker clones the repository with `gh` into `<root>/<project>` on first use. The clone's
+  origin must be on github.com. A directory that exists with another origin is refused.
+- Guards come from the hub. The hub's `secrets_allow` is used as sent: the worker host does not
+  narrow it. The host's own config can only add `block` entries.
+- A worker host has no queue of its own. `fleet spawn`, `fleet adopt` and auto start are refused
+  there: spawn on the hub.
+- While the hub is away, workers keep running and their signals wait on the host. They are sent
+  in order when the link returns. A host relaunches its own dead workers, within the
+  `liveness.relaunch_max` cap.
+
+## Host states
+
+| State | Meaning | What to do |
+| --- | --- | --- |
+| `never` | The host has not connected yet. | Check the service on the host, the ACL, `hub.addr`, the key and `tailnet`. Read the fleetd logs for `refused`. |
+| `up` | A beat arrived in the last 45 s. | Nothing. |
+| `locked` | The host is connected, but `op` there is locked. Runs that sign or need secrets wait. | Unlock 1Password on the host. |
+| `stale` | No beat for 45 s. No new runs go there. | Wait. If `fleet hosts ls` says `fleetd answers, link is down`, check the ACL and the key. |
+| `down` | No beat for 2 min, and fleetd does not answer over Rex. | Check that the Mac is awake and the service runs. Wait, or move the runs. |
+| `skewed` | The host's link version has another major. No new runs go there. Its workers keep running and their signals wait. | `fleet hosts upgrade mini`. |
+
+To stop new runs on a host, without touching the running ones:
+
+```sh
+fleet hosts drain mini
+fleet hosts undrain mini
+```
+
+## Move a run
+
+fleet never moves a run by itself. The worktree and unpushed work are on its host. When a host
+stays `down` for `hub.strand_after` (default `30m`), you get one `NEEDS_OWNER` notice per host.
+Wait for the host, or move the run:
+
+```sh
+fleet relaunch T-3 --host local
+```
+
+`local` is the hub. You can also name another worker host that the project allows. The new launch
+starts from the pushed branch. **Unpushed work stays on the old host.** A branch that was never
+pushed cannot move. When the old host returns, its old tab is closed and its worktree stays.
+Until then, the old worker can still push to the branch.
+
+## Jump to a tab
+
+```sh
+fleet focus T-3
+```
+
+It prints the host, the Rex session and the tab label. It also asks Rex to select the tab, but
+the app may not switch. If it does not, click the tab in the Rex sidebar.
+
+## Rotate a key
+
+The hub can keep a key it has read for up to 10 minutes. If you change the value in an existing
+item, the hub can refuse the new key during that time. Use `key_ref_next` to rotate without a
+gap:
+
+1. Make a new 1Password item with a new 64 character password.
+2. On the hub, set `key_ref_next` to its reference. Run `fleet daemon restart`.
+3. On the worker host, set `[hub] key_ref` to the same reference. Run `fleet daemon restart`.
+4. On the hub, set `key_ref` to that reference and remove `key_ref_next`. Run
+   `fleet daemon restart`.
+
+## Upgrade
+
+Upgrade the worker hosts first, then the hub. From the hub:
+
+```sh
+fleet hosts upgrade mini --to <version>
+```
+
+Without names it upgrades every worker host, one at a time, and stops at the first failure.
+Without `--to` it uses the version of the hub's CLI, so pass `--to` when the hub is still on the
+old version. Restarting fleetd does not close tabs. `fleet doctor` flags a host whose version
+differs from the hub's.
+
+## Keys
+
+| Key | Where | Default | Meaning |
+| --- | --- | --- | --- |
+| `machine.name` | both | `local` | Required in hub mode. Lower case letters, digits and `-`, at most 63. `local` is reserved and always means the hub. No worker host can have the name of another machine. |
+| `machine.mode` | both | `standalone` | `standalone` or `hub`. |
+| `hub.role` | both | none | `coordinator` on the hub, `worker` on a worker host. Required in hub mode. |
+| `hub.port` | hub | `7493` | Port the hub listens on. |
+| `hub.bind` | hub | the Tailscale address | Must be a Tailscale address of the hub. |
+| `hub.strand_after` | hub | `30m` | How long a host is `down` before the notice. |
+| `hub.addr` | worker | required | The hub as `name:port`. |
+| `hub.key_ref` | worker | required | `op://` reference to the host's key. |
+| `hub.accept` | worker | `[]` | Projects the host takes. |
+| `hub.root` | worker | `~/work` | Where the host keeps its clones. |
+
+The `[[hosts]]` keys are in [hosts.md](hosts.md). `[machine]` and `[hub]` belong to the global
+config. In a project file they are ignored with a warning.
+
+## Limits
+
+- Jumping to a tab on a worker host is best effort.
+- Closing a run while its host is away books no tokens for it.
+- There is no federated mode: when the hub sleeps, no new runs start and pull request checks and
+  merges wait. `machine.mode = "federated"` is refused.
+- Do not delete or rebuild the hub's `fleet.db` while worker hosts keep theirs. Run numbers start
+  again and collide with the hosts' old records.
+- Worker hosts are Macs. A live run does not move with its worktree.

@@ -4,6 +4,13 @@ A project can run its workers' builds and tests on another machine, a VM or a sp
 can reach. The tab, git, commit signing and secrets stay on your Mac; only commands run on the
 host.
 
+## Roles
+
+Each `[[hosts]]` entry has a `role`:
+
+- `exec` (default): runs builds and tests for workers on your Mac, as this page describes.
+- `worker`: runs whole workers through its own fleetd, in hub mode. See [hub.md](hub.md).
+
 ## Configure a host
 
 Hosts belong to the machine, so they go in the global config (`[[hosts]]` in a project file is
@@ -21,11 +28,29 @@ rex = "vm.example.com"
 | `rex` | required | Address Rex uses (`rex -S <rex>`). |
 | `root` | `~/work` | Directory on the host that holds mirrored checkouts. |
 | `slots` | `2` | Build slots: `vm run` commands that may run at once on the host. |
-| `max_runs` | `slots` | Cap on live remote runs on the host. |
+| `max_runs` | `slots` | Cap on live remote runs on the host. On a worker host, the cap on runs placed there. |
 | `tags` | `[]` | Labels that `requires.hosts` and `requires.not_hosts` also match. |
 | `session` | `fleet` | Rex session on the host that commands run in. |
 | `tmp` | `/tmp` | Scratch directory on the host for bundles and output. |
 | `run_gb` | `4` | Estimated memory in GB of one run on this host: runs placed since the last host sample are counted at this figure when the memory gate decides whether another run fits. Must be a finite number greater than 0; `0`, a negative number, `inf` and `nan` are refused at load. |
+| `role` | `exec` | `exec` or `worker`. |
+| `key_ref` | none | Worker hosts, required: `op://` reference to the link key. |
+| `key_ref_next` | none | Worker hosts: `op://` reference to the next key during a rotation. |
+| `tailnet` | none | Worker hosts, required: full tailnet name, like `mini.example.ts.net`. |
+| `accept` | `[]` | Worker hosts: globs of project names the host takes. Empty takes nothing. The host's own `[hub] accept` must match too. |
+
+In hub mode, a worker host's `name` must be lower case letters, digits and `-`, at most 63, not
+`local`, and not the `machine.name` of another machine. Names of `exec` hosts have no new rule.
+
+## The hosts commands
+
+- `fleet hosts ls [--json]` lists each host with its role, state, runs, free memory, `op` state,
+  version and last beat.
+- `fleet hosts doctor <name>` checks a host over Rex. For a connected worker host it also checks
+  `op`, `gh`, `git`, signing, Tailscale and disk as its fleetd sees them.
+- `fleet hosts drain <name>` and `undrain <name>` stop and allow new runs on a host.
+- `fleet hosts bootstrap <name> [--yes]` sets up a worker host.
+- `fleet hosts upgrade [<name>..] [--to <version>]` upgrades worker hosts, one at a time.
 
 ## Run a project on a host
 
