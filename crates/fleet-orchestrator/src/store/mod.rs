@@ -490,7 +490,8 @@ pub struct EventFilter {
     pub run_id: Option<RunId>,
     pub kind: Option<String>,
     pub judgment_only: bool,
-    /// With `project`: also match the machine-wide power events (no project).
+    /// With `project`: also match the machine-wide power events (no project) and the host
+    /// notices whose `projects` (those with open runs there when written) name it.
     pub with_global: bool,
 }
 
@@ -772,8 +773,9 @@ pub trait Store: Send + Sync {
     async fn list_hosts(&self) -> Result<Vec<HostRow>>;
     /// Creates an unknown host in state `never`.
     async fn set_host_drain(&self, name: &str, on: bool) -> Result<()>;
-    /// True once per down period of a `down` host.
-    async fn claim_strand_alert(&self, name: &str, now: i64) -> Result<bool>;
+    /// True once per down period of a `down` host. `event` is appended in the same
+    /// transaction as the claim, so there is no claim without it.
+    async fn claim_strand_alert(&self, name: &str, now: i64, event: NewEvent) -> Result<bool>;
     async fn placed(&self, id: RunId) -> Result<Option<PlacedRow>>;
     async fn upsert_placed(&self, p: &PlacedRow) -> Result<()>;
     async fn link_launch(&self, id: &str) -> Result<Option<LinkLaunch>>;
@@ -784,6 +786,14 @@ pub trait Store: Send + Sync {
     /// Insert by `launch_id` and point `link_runs` at its run pair. For a known launch only
     /// `spawned` and `stopped_at` are written, and `None` keeps what is stored.
     async fn insert_link_launch(&self, l: &LinkLaunch) -> Result<()>;
+    /// [`Store::insert_run`] and [`Store::insert_link_launch`] of the new run in one
+    /// transaction; `local_run` of `l` is ignored.
+    async fn insert_linked_run(&self, run: NewRun, l: &LinkLaunch) -> Result<RunRow>;
+    /// Store `spawned` of a known launch and queue `out` in the same transaction, only when
+    /// none was stored before.
+    async fn record_link_launch(&self, l: &LinkLaunch, out: &OutboxEntry) -> Result<()>;
+    /// Mark a dead-worker run `relaunch_cap` and queue `out`, once, in one transaction.
+    async fn cap_link_run(&self, run: RunId, out: &OutboxEntry) -> Result<()>;
     /// [`Store::apply_spool_at`] that also queues `out` in the same transaction, only when
     /// the op is applied now. A uuid of `out` that is already queued is an error.
     async fn apply_spool_linked(
@@ -823,6 +833,7 @@ pub trait Store: Send + Sync {
     async fn set_waiting_reason(&self, id: RunId, reason: Option<String>) -> Result<()>;
     /// Records the directory the run's worker works in (a created worktree).
     async fn set_run_cwd(&self, id: RunId, cwd: &str) -> Result<()>;
+    async fn set_run_rex_session(&self, id: RunId, session: &str) -> Result<()>;
     /// Small key/value settings (`None` when unset).
     async fn meta_get(&self, key: &str) -> Result<Option<String>>;
     async fn meta_set(&self, key: &str, value: &str) -> Result<()>;

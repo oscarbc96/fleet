@@ -150,18 +150,12 @@ fn setup(seed: Seed) -> Setup {
         cmd.env(k, v);
     }
     cmd.stderr(Stdio::null());
-    let child = cmd.spawn().expect("spawn fleetd");
-    let socket = env.socket_path();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-        assert!(Instant::now() < deadline, "fleetd did not start");
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    let daemon = support::start_daemon(cmd, env.socket_path(), Duration::from_secs(15));
     Setup {
         env,
         root,
         name: project.name,
-        _daemon: Fleetd { child, socket },
+        _daemon: daemon,
     }
 }
 

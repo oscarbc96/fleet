@@ -1,17 +1,22 @@
 //! Hub-side state of worker hosts.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{HostCfg, HostRole};
-use crate::link::wire::{AccountSeen, Beat, Compat, LINK_VERSION, OpState, compat};
+use crate::link::wire::{
+    AccountSeen, Beat, Compat, HeldLaunch, LINK_VERSION, LaunchRef, OpState, compat,
+};
 use crate::paths::RunKind;
 use crate::placement::{HostState, WorkerHost};
+use crate::protocol::RunView;
 use crate::queue::{SlotClass, holds_slot, slot_class};
+use crate::redact::redact;
 use crate::state::RunState;
-use crate::store::{HostRow, RunId, RunRow};
+use crate::store::{HostRow, LaunchId, RunId, RunRow};
 
 /// `FLEET_TEST_LINK_TIMERS=<factor>` multiplies the link timers, so tests need not wait for
 /// minutes.
@@ -174,6 +179,21 @@ pub fn fill(
     }
 }
 
+/// Set `host_state` on the placed runs whose host is not up, `unknown` for a host `hosts`
+/// does not list (gone from the config, or no link). `hosts` is the coordinator's memory: no
+/// I/O.
+pub fn fill_host_state(views: &mut [RunView], hosts: &[WorkerHost]) {
+    for v in views {
+        v.host_state = v.placed_on.as_deref().and_then(|name| {
+            match hosts.iter().find(|h| h.cfg.name == name) {
+                Some(h) if h.state == HostState::Up => None,
+                Some(h) => Some(h.state.as_str().into()),
+                None => Some("unknown".into()),
+            }
+        });
+    }
+}
+
 /// Params of `hosts.drain` and `hosts.undrain`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostName {
@@ -199,6 +219,9 @@ pub struct HostView {
     pub version: Option<String>,
     pub link: Option<(u32, u32)>,
     pub last_beat_age_s: Option<u64>,
+    /// When the strand alert of this down period was claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strand_notified_at: Option<i64>,
 }
 
 /// The `hosts.ls` reply: every configured worker host, in config order.
@@ -227,6 +250,7 @@ pub fn views(cfgs: &[HostCfg], rows: &[HostRow], open: &[RunRow], now: i64) -> V
                 runtimes: beat.map(|b| b.runtimes.clone()).unwrap_or_default(),
                 version: row.and_then(|r| r.version.clone()),
                 link: row.and_then(link_of),
+                strand_notified_at: row.and_then(|r| r.strand_notified_at),
                 last_beat_age_s: row
                     .and_then(|r| r.last_beat)
                     .map(|t| u64::try_from(now.saturating_sub(t)).unwrap_or(0)),
@@ -243,4 +267,223 @@ pub fn op_name(op: OpState) -> &'static str {
         OpState::Missing => "missing",
         OpState::Unknown => "unknown",
     }
+}
+
+/// One of the hub's launches of a run on the host that reconnected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchOnHost {
+    pub id: LaunchId,
+    pub n: u32,
+    /// A tab was opened for it.
+    pub opened: bool,
+    pub ended: bool,
+}
+
+/// A hub run with what it has on the host that reconnected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOnHost {
+    pub run: RunId,
+    pub state: RunState,
+    /// The run's current launch (the highest `n` of `launches`) lives on this host.
+    pub current_here: bool,
+    pub launches: Vec<LaunchOnHost>,
+}
+
+/// What the hub does about a host's launches. A launch id is in at most one list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Resync {
+    /// Held by the host and the run's from now on; at most one per run.
+    pub adopt: Vec<LaunchRef>,
+    /// Send the same launch again.
+    pub resend: Vec<LaunchRef>,
+    /// Held by the host and not wanted.
+    pub stop: Vec<LaunchRef>,
+    /// Opened on the host, which no longer knows it.
+    pub lost: Vec<LaunchRef>,
+}
+
+impl RunOnHost {
+    /// The current launch, when it lives on this host.
+    fn current(&self) -> Option<&LaunchOnHost> {
+        self.launches
+            .iter()
+            .max_by_key(|l| l.n)
+            .filter(|_| self.current_here)
+    }
+
+    /// The newest launch that is open or did open: a later one that was refused leaves this
+    /// one as the run's worker.
+    fn live(&self) -> Option<&LaunchOnHost> {
+        self.current()?;
+        self.launches
+            .iter()
+            .filter(|l| l.opened || !l.ended)
+            .max_by_key(|l| l.n)
+    }
+}
+
+enum Verdict {
+    Adopt,
+    Stop,
+    Leave,
+}
+
+/// What a held launch is to its run, before the run's other held launches are counted.
+fn judge(run: Option<&RunOnHost>, at: &LaunchRef) -> Verdict {
+    let Some((run, current)) = run
+        .filter(|r| r.state != RunState::Closed)
+        .and_then(|r| Some((r, r.current()?)))
+    else {
+        return Verdict::Stop;
+    };
+    let closing = run.state == RunState::Closing;
+    if at.launch_id == current.id {
+        // the close is under way
+        return if closing {
+            Verdict::Leave
+        } else {
+            Verdict::Adopt
+        };
+    }
+    if at.launch_n > current.n {
+        // a closing run takes no new launch
+        return if closing {
+            Verdict::Stop
+        } else {
+            Verdict::Adopt
+        };
+    }
+    if at.launch_n == current.n {
+        // the hub refused its own launch with that number
+        let refused = !current.opened && current.ended;
+        return if refused && !closing {
+            Verdict::Adopt
+        } else {
+            Verdict::Stop
+        };
+    }
+    // an unanswered relaunch: the host's older worker may be all the run has
+    let unanswered = !current.opened && !current.ended;
+    // every newer launch was refused: the held one is the run's live one
+    let superseded = run
+        .launches
+        .iter()
+        .any(|l| l.n > at.launch_n && (l.opened || !l.ended));
+    if unanswered || !superseded {
+        Verdict::Leave
+    } else {
+        Verdict::Stop
+    }
+}
+
+/// Compare the hub's runs with the launches a host says it holds. No I/O. The lists are sorted
+/// by run, launch number and id.
+pub fn resync(hub: &[RunOnHost], held: &[HeldLaunch]) -> Resync {
+    let runs: HashMap<RunId, &RunOnHost> = hub.iter().map(|r| (r.run, r)).collect();
+    let owners: HashMap<&str, RunId> = hub
+        .iter()
+        .flat_map(|r| r.launches.iter().map(|l| (l.id.as_str(), r.run)))
+        .collect();
+    let mut by_id: BTreeMap<&str, Vec<&LaunchRef>> = BTreeMap::new();
+    for h in held {
+        by_id.entry(&h.at.launch_id).or_default().push(&h.at);
+    }
+
+    let mut out = Resync::default();
+    let mut adoptable: BTreeMap<RunId, Vec<&LaunchRef>> = BTreeMap::new();
+    for (id, refs) in &mut by_id {
+        refs.sort_by_key(|at| (at.run, at.launch_n));
+        // a known launch under another run id: the hub database was rebuilt
+        let foreign = owners
+            .get(id)
+            .and_then(|owner| refs.iter().find(|at| at.run != *owner));
+        if let Some(&at) = foreign {
+            out.stop.push(at.clone());
+            continue;
+        }
+        let at = refs[0];
+        match judge(runs.get(&at.run).copied(), at) {
+            Verdict::Adopt => adoptable.entry(at.run).or_default().push(at),
+            Verdict::Stop => out.stop.push(at.clone()),
+            Verdict::Leave => {}
+        }
+    }
+    // one worker per run: the highest number, the hub's own id before another
+    for (&run, refs) in &mut adoptable {
+        let current = runs.get(&run).and_then(|r| r.current()).map(|l| &l.id);
+        refs.sort_by_key(|at| (Reverse(at.launch_n), Some(&at.launch_id) != current));
+        out.adopt.push(refs[0].clone());
+        out.stop.extend(refs[1..].iter().map(|&at| at.clone()));
+    }
+
+    for run in hub {
+        let Some(current) = run.live() else {
+            continue;
+        };
+        if by_id.contains_key(current.id.as_str()) || adoptable.contains_key(&run.run) {
+            continue;
+        }
+        let at = LaunchRef {
+            run: run.run,
+            launch_id: current.id.clone(),
+            launch_n: current.n,
+        };
+        match run.state {
+            RunState::Spawning if !current.ended => out.resend.push(at),
+            RunState::Running | RunState::Blocked | RunState::Review
+                if current.opened && !current.ended =>
+            {
+                out.lost.push(at)
+            }
+            _ => {}
+        }
+    }
+
+    for list in [
+        &mut out.adopt,
+        &mut out.resend,
+        &mut out.stop,
+        &mut out.lost,
+    ] {
+        list.sort_by(|a, b| {
+            (a.run, a.launch_n, &a.launch_id).cmp(&(b.run, b.launch_n, &b.launch_id))
+        });
+    }
+    out
+}
+
+/// Reason of the notice for a host that stays down with open runs.
+pub const STRANDED_REASON: &str = "host_stranded";
+/// Reason of the notice for a host with another link version.
+pub const SKEWED_REASON: &str = "host_skewed";
+
+/// Runs named in a strand alert.
+const STRAND_NAMED: usize = 10;
+/// Characters of a host or label name in a strand alert.
+const STRAND_NAME_MAX: usize = 64;
+
+/// Text of a host made safe to show: no control characters, secrets redacted, cut.
+pub(crate) fn shown(s: &str) -> String {
+    let plain: String = s.chars().filter(|c| !c.is_control()).collect();
+    redact(&plain).chars().take(STRAND_NAME_MAX).collect()
+}
+
+/// The needs-owner text for a host that has been down for `down` with `runs` (id and label)
+/// open on it.
+pub fn strand_text(host: &str, down: Duration, runs: &[(RunId, String)]) -> String {
+    let named: Vec<String> = runs
+        .iter()
+        .take(STRAND_NAMED)
+        .map(|(id, label)| format!("#{id} {}", shown(label)))
+        .collect();
+    let mut list = named.join(", ");
+    if runs.len() > STRAND_NAMED {
+        list = format!("{list} and {} more", runs.len() - STRAND_NAMED);
+    }
+    format!(
+        "{STRANDED_REASON}: host {} down for {} min with open runs: {list}. Wait for it to come back, \
+         or move a run with `fleet relaunch RUN --host local`",
+        shown(host),
+        down.as_secs() / 60
+    )
 }

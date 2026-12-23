@@ -9,8 +9,8 @@ use fleet_orchestrator::ops::SayResult;
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::{self, Project};
 use fleet_orchestrator::protocol::{
-    AdoptParams, CloseParams, HelloResult, ListParams, NotifyTestParams, PeekParams,
-    RelaunchParams, RunRef, RunView, SayParams, ShutdownParams, SpawnOverrides,
+    AdoptParams, CloseParams, FocusParams, FocusReply, HelloResult, ListParams, NotifyTestParams,
+    PeekParams, RelaunchParams, RunRef, RunView, SayParams, ShutdownParams, SpawnOverrides,
 };
 use fleet_orchestrator::rpc::client::{Client, ClientError, ConnectError, connect_upgrading};
 use fleet_orchestrator::state::WorkerState;
@@ -85,6 +85,8 @@ enum Cmd {
         #[arg(default_value_t = 40)]
         lines: u32,
     },
+    /// Select a run's tab; for a run on a worker host, print where it is.
+    Focus { ticket: String },
     /// Interrupt a worker (one ctrl+c), book it stopped and close the run; the tab stays.
     Stop { ticket: String },
     /// Open a failed run again (or, with --replace, a running one).
@@ -952,6 +954,7 @@ fn main() -> anyhow::Result<()> {
             let text = v["text"].as_str().unwrap_or("");
             println!("{}", text.trim_end());
         }
+        Some(Cmd::Focus { ticket }) => palette_focus(&paths, run_ref(&ticket), false),
         Some(Cmd::Stop { ticket }) => {
             let mut c = connect_long(&paths);
             let _: serde_json::Value = call_or_exit(&mut c, "stop", &run_ref(&ticket));
@@ -1019,6 +1022,7 @@ fn main() -> anyhow::Result<()> {
                     note,
                 },
             );
+            tab_still_open(&v, &ticket);
             if v["already_closed"] == true {
                 println!("already closed: outcome not recorded again");
             } else {
@@ -1265,10 +1269,24 @@ fn main() -> anyhow::Result<()> {
             let paths = paths_from_env();
             // the caller resolves the Rex session; fleetd never runs `whoami`
             let mut params = params;
-            if params.rex_session.is_none() {
+            // a worker host uses its own session, so none of this machine's is looked up
+            if params.rex_session.is_none() || params.host.is_some() {
                 let (cfg, _) =
                     fleet_orchestrator::config::load(&paths, Some(&project), &toml::Table::new())?;
-                params.rex_session = Some(rex_session(&paths, cfg.rex_session)?);
+                let worker = params.host.as_deref().filter(|h| {
+                    cfg.host(h)
+                        .is_some_and(|h| h.role == fleet_orchestrator::config::HostRole::Worker)
+                });
+                match (worker, &params.rex_session) {
+                    (Some(h), Some(_)) => {
+                        fail(&format!("host {h} uses its own session: drop --session"))
+                    }
+                    (None, None) => {
+                        params.rex_session =
+                            Some(rex_session(&paths, cfg.rex_session, "pass --session NAME")?);
+                    }
+                    _ => {}
+                }
             }
             let run: serde_json::Value = client
                 .call("spawn", &params)
@@ -1356,8 +1374,18 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The Rex session to open a tab in: the config's, else this one.
-fn rex_session(paths: &Paths, configured: Option<String>) -> anyhow::Result<String> {
+/// The run closed but Rex would not close its tab: say which, and exit 1.
+fn tab_still_open(reply: &serde_json::Value, ticket: &str) {
+    if let Some(tab) = reply["tab_open"].as_str() {
+        fail(&format!(
+            "closed {ticket}, but its tab could not be closed: {tab}"
+        ));
+    }
+}
+
+/// The Rex session to open a tab in: the config's, else this one. `advice` says what the
+/// caller's command accepts when there is neither.
+fn rex_session(paths: &Paths, configured: Option<String>, advice: &str) -> anyhow::Result<String> {
     use fleet_orchestrator::rex::Terminal;
     if let Some(s) =
         configured.or_else(|| std::env::var("REX_SESSION").ok().filter(|s| !s.is_empty()))
@@ -1368,8 +1396,14 @@ fn rex_session(paths: &Paths, configured: Option<String>) -> anyhow::Result<Stri
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(rex.whoami())
-        .map_err(|e| anyhow::anyhow!("rex whoami: {e}"))
+    use fleet_orchestrator::rex::RexError;
+    rt.block_on(rex.whoami()).map_err(|e| match e {
+        // no fallback: the project's session is not the caller's
+        RexError::Call { msg, .. } if msg == "no session_id" => {
+            anyhow::anyhow!("no Rex session here: {advice}")
+        }
+        e => anyhow::anyhow!("rex whoami: {e}"),
+    })
 }
 
 fn account(paths: &Paths, cmd: AccountCmd) -> anyhow::Result<()> {
@@ -1580,7 +1614,11 @@ fn open_login(paths: &Paths, name: &str, home: Option<&std::path::Path>) -> anyh
     }
     argv.extend(["claude", "/login"].map(str::to_owned));
     let window = OpenWindow {
-        session: rex_session(paths, cfg.rex_session)?,
+        session: rex_session(
+            paths,
+            cfg.rex_session,
+            "run it in a Rex tab, or set REX_SESSION to a session id",
+        )?,
         label: format!("login {name}"),
         cwd: paths.home.display().to_string(),
         env: Vec::new(),
@@ -1817,14 +1855,26 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
                 .host(&name)
                 .unwrap_or_else(|| fail(&unknown_host(&name, "host", &all)));
             let repo = fleet_orchestrator::vm::current_project().map(|p| p.root);
+            let worker_of_this_hub = coordinator && h.role == HostRole::Worker;
+            // doctor changes nothing: it names the command that opens a missing session
+            let fix = if worker_of_this_hub {
+                format!("run `fleet hosts bootstrap {name}`")
+            } else {
+                format!(
+                    "run `fleet vm doctor --host {name}` outside a project whose `requires` \
+                     excludes {name}"
+                )
+            };
+            let host = remote(h).reporting_only(fix).within(doctor_limit());
             let checks =
-                remote::doctor::doctor(&remote(h), h, repo.as_deref(), cfg.capacity.min_disk_gb);
+                remote::doctor::doctor(&host, h, repo.as_deref(), cfg.capacity.min_disk_gb);
             let mut bad = false;
             for c in &checks {
-                println!("{c}");
+                // text from the host
+                println!("{}", printable(&c.to_string()));
                 bad |= !c.ok;
             }
-            if coordinator && h.role == HostRole::Worker {
+            if worker_of_this_hub {
                 println!("as fleetd on {name} sees it:");
                 let reply = connect_long(paths).call::<_, Vec<remote::doctor::Check>>(
                     "hosts.doctor",
@@ -1952,8 +2002,21 @@ fn exec_view(h: &fleet_orchestrator::config::HostCfg) -> fleet_orchestrator::hos
         runtimes: Vec::new(),
         version: None,
         link: None,
+        strand_notified_at: None,
         last_beat_age_s: None,
     }
+}
+
+/// The time `hosts doctor` gives all the Rex checks of one host.
+fn doctor_limit() -> std::time::Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("FLEET_TEST_DOCTOR_LIMIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    std::time::Duration::from_secs(30)
 }
 
 /// Text a host sent, safe to print.
@@ -3533,7 +3596,7 @@ fn palette(
                 usage("verdict must be pass, fail, abandoned or unverified");
             };
             let mut c = connect_long(paths);
-            let _: serde_json::Value = call_or_exit(
+            let v: serde_json::Value = call_or_exit(
                 &mut c,
                 "close",
                 &CloseParams {
@@ -3542,6 +3605,7 @@ fn palette(
                     note: text,
                 },
             );
+            tab_still_open(&v, &target);
             println!("closed {target}");
         }
         "review-done" => palette_review_set(paths, &target, "done", None),
@@ -3595,7 +3659,20 @@ fn palette(
 
 fn palette_focus(paths: &Paths, r: RunRef, json: bool) {
     use fleet_orchestrator::rex::{RexCli, Terminal};
-    let v = get_run_by_ref(paths, r);
+    let v = get_run_by_ref(paths, r.clone());
+    if v.placed_on.is_some() {
+        let reply: FocusReply =
+            call_or_exit(&mut connect_long(paths), "focus", &FocusParams { run: r });
+        let line = reply
+            .line()
+            .unwrap_or_else(|| fail(&format!("{} is no longer placed", v.ticket)));
+        // there is no local tab for the Rex palette to jump to: it shows the line as its warning
+        if json {
+            fail(&line);
+        }
+        println!("{line}");
+        return;
+    }
     let Some(window) = v.window_id.clone() else {
         fail(&format!("{} has no open tab", v.ticket));
     };

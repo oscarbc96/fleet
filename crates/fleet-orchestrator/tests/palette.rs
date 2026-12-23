@@ -396,3 +396,41 @@ fn needs_you_excludes_changes_items() {
     let v: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v, serde_json::json!([]));
 }
+
+#[test]
+fn needs_you_of_a_placed_run_carries_no_local_window() {
+    let run = |ticket: &str, placed: Option<&str>| {
+        let mut v = serde_json::json!({
+            "id": 1, "project": "demo", "ticket": ticket, "kind": "work", "attempt": 1,
+            "state": "blocked", "exec": "local", "runtime": "claude", "launch_n": 1,
+            "run_dir": "/r", "updated_at": 1,
+            "rex_session": "sess-x", "window_id": "win-x",
+        });
+        if let Some(h) = placed {
+            v["placed_on"] = h.into();
+        }
+        serde_json::from_value::<fleet_orchestrator::protocol::RunView>(v).unwrap()
+    };
+    let out = fleet_orchestrator::palette::needs_you(
+        &[run("T-1", Some("vm")), run("T-2", None)],
+        &[],
+        10,
+    );
+    let row = |t: &str| {
+        out.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["ref"] == t)
+            .unwrap()
+            .clone()
+    };
+    let placed = row("T-1");
+    assert!(
+        placed["session"].is_null() && placed["window_id"].is_null(),
+        "{out}"
+    );
+    assert_eq!(placed["placed_on"], "vm");
+    let local = row("T-2");
+    assert_eq!(local["window_id"], "win-x");
+    assert!(local.get("placed_on").is_none(), "{out}");
+}

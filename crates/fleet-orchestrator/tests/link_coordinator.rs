@@ -161,6 +161,7 @@ fn deps(
         net: net.clone(),
         probe: probe.clone(),
         apply: None,
+        strand_after: Duration::from_secs(1800),
     }
 }
 

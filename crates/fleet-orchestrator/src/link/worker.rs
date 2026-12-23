@@ -19,14 +19,16 @@ use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
 use crate::buildlock;
-use crate::config::{self, Config, valid_account_name};
+use crate::config::{self, Config};
+use crate::hosts::{link_version, scaled};
 use crate::link::auth::{LinkKey, Role};
 use crate::link::conn::{self, Backoff, Caps, Inbound, Peer};
 use crate::link::exec::Executor;
 use crate::link::tailnet::TailscaleCli;
+pub use crate::link::wire::REPORT_MAX;
 use crate::link::wire::{
-    AccountSeen, Ack, Beat, GitFacts, HelloParams, HelloReply, HostCall, LINK_VERSION, LaunchRef,
-    OpState, ReportParams, SignalBody, SignalEnvelope, SignalReply,
+    AccountSeen, Ack, Beat, GitFacts, HelloParams, HelloReply, HostCall, LaunchRef, OpState,
+    ReportParams, SignalBody, SignalEnvelope, SignalReply, is_beat_name,
 };
 use crate::probe::{MacSampler, Sampler, SystemSample};
 use crate::redact::redact;
@@ -38,8 +40,6 @@ use crate::store::gate::read_report;
 use crate::store::{LinkLaunch, OutboxEntry, RunId, SpoolOp, Store};
 use crate::{Error, Result};
 
-/// Most bytes of a forwarded report.
-pub const REPORT_MAX: usize = 256 * 1024;
 const REPORT_HEAD: usize = 192 * 1024;
 const REPORT_TAIL: usize = 48 * 1024;
 /// Most bytes of a note, question or message carried by a signal.
@@ -49,7 +49,6 @@ const WORD_MAX: usize = 64;
 /// What the hub takes in a beat.
 const BEAT_RUNTIMES: usize = 16;
 const BEAT_ACCOUNTS: usize = 64;
-const BEAT_NAME: usize = 64;
 /// An outbox whose oldest entry is older than this is worth a warning.
 const STALE_OUTBOX: Duration = Duration::from_secs(3600);
 /// Between two warnings of the same kind.
@@ -69,6 +68,47 @@ static OP_LOCK: Notify = Notify::const_new();
 
 pub fn op_lock_seen() {
     OP_LOCK.notify_one();
+}
+
+// ---- which launch the hub knows ----
+
+/// The link rows of one local run, oldest first.
+pub(crate) async fn links_of(store: &dyn Store, run: RunId) -> Result<Vec<LinkLaunch>> {
+    let mut links = store.link_launches().await?;
+    links.retain(|l| l.local_run == run);
+    Ok(links)
+}
+
+/// Marks a launch id this host made: the hub knows it only once it is announced.
+pub(crate) fn own_key(launch_id: &str) -> String {
+    format!("link_own:{launch_id}")
+}
+
+/// Whether the hub knows this launch: it gave the id, or it was announced to it.
+pub(crate) async fn known(store: &dyn Store, l: &LinkLaunch) -> Result<bool> {
+    Ok(l.spawned.is_some() || store.meta_get(&own_key(&l.launch_id)).await?.is_none())
+}
+
+/// The newest of `links` (oldest first) the hub knows.
+pub(crate) async fn last_known(
+    store: &dyn Store,
+    links: &[LinkLaunch],
+) -> Result<Option<LinkLaunch>> {
+    for l in links.iter().rev() {
+        if known(store, l).await? {
+            return Ok(Some(l.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// `reason` plus the last launch the hub knows: a notice keyed by it goes once per episode.
+pub(crate) async fn episode_key(store: &dyn Store, run: RunId, reason: &str) -> Result<String> {
+    let links = links_of(store, run).await?;
+    Ok(match last_known(store, &links).await? {
+        Some(l) => format!("{reason}/{}", l.launch_id),
+        None => reason.into(),
+    })
 }
 
 // ---- what goes into the outbox ----
@@ -103,7 +143,7 @@ fn row(
     })
 }
 
-fn signal_row(
+pub(crate) fn signal_row(
     uuid: String,
     link: &LinkLaunch,
     body: &SignalBody,
@@ -150,7 +190,9 @@ pub async fn hub_notice(
     reason: &str,
     text: &str,
 ) -> Result<Option<bool>> {
-    let Some(link) = store.link_launch_of_run(run).await? else {
+    // under the newest launch the hub knows: it drops a notice under one it never heard of
+    let links = links_of(store, run).await?;
+    let Some(link) = last_known(store, &links).await? else {
         return Ok(None);
     };
     let body = SignalBody::NeedsOwner {
@@ -362,10 +404,6 @@ impl OpProbe for OpCliProbe {
     }
 }
 
-fn beat_name(name: &str) -> bool {
-    name.len() <= BEAT_NAME && valid_account_name(name)
-}
-
 /// What a host says about itself. Accounts go by name and runtime only. The hub refuses a whole
 /// beat for one name outside its rules or one list too long, so those are left out.
 pub fn beat(
@@ -385,7 +423,7 @@ pub fn beat(
         accounts: cfg
             .accounts
             .iter()
-            .filter(|(name, _)| beat_name(name))
+            .filter(|(name, _)| is_beat_name(name))
             .take(BEAT_ACCOUNTS)
             .map(|(name, a)| AccountSeen {
                 name: name.clone(),
@@ -394,11 +432,11 @@ pub fn beat(
             .collect(),
         runtimes: runtimes
             .into_iter()
-            .filter(|r| beat_name(r))
+            .filter(|r| is_beat_name(r))
             .take(BEAT_RUNTIMES)
             .collect(),
         version: env!("CARGO_PKG_VERSION").into(),
-        link: LINK_VERSION,
+        link: link_version(),
     }
 }
 
@@ -421,7 +459,7 @@ pub struct Timers {
 impl Default for Timers {
     fn default() -> Self {
         Timers {
-            beat: Duration::from_secs(15),
+            beat: scaled(Duration::from_secs(15)),
             reply: Duration::from_secs(15),
             poll: Duration::from_millis(500),
             retry: Duration::from_secs(2),
@@ -591,7 +629,7 @@ impl Service {
                 launches: self.held().await,
                 host,
                 version: env!("CARGO_PKG_VERSION").into(),
-                link: LINK_VERSION,
+                link: link_version(),
             };
             let reply: HelloReply = self.call(&peer, "host.hello", &hello).await?;
             self.stop_launches(reply.stop);

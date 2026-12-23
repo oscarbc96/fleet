@@ -13,17 +13,20 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fake_store::RecordingNotifier;
 use fleet_orchestrator::clock::{Clock, FakeClock};
-use fleet_orchestrator::config::{self, AccountCfg, Config, ExecLevel};
+use fleet_orchestrator::config::{self, AccountCfg, Config, ExecLevel, HostCfg};
+use fleet_orchestrator::link::HostLink;
 use fleet_orchestrator::link::auth::LinkKey;
-use fleet_orchestrator::link::conn::{self, Caps, HostKeys, Inbound, KnownHost, Peer};
+use fleet_orchestrator::link::conn::{self, Backoff, Caps, HostKeys, Inbound, KnownHost, Peer};
+use fleet_orchestrator::link::coordinator::{Coordinator, Deps, Prober};
 use fleet_orchestrator::link::tailnet::Tailnet;
-use fleet_orchestrator::link::wire::{OpState, SignalEnvelope};
+use fleet_orchestrator::link::wire::{HostCall, HostReply, LaunchRef, OpState, SignalEnvelope};
 use fleet_orchestrator::link::worker::{
     self, OpCliProbe, OpProbe, REPORT_MAX, Service, Timers, cap_report,
 };
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::probe::{Sampler, SystemSample};
 use fleet_orchestrator::protocol::SetParams;
+use fleet_orchestrator::remote::doctor::Check;
 use fleet_orchestrator::rex::{RexCli, RexEvent};
 use fleet_orchestrator::secrets::{SecretError, SecretSource};
 use fleet_orchestrator::spawn::SpawnCtx;
@@ -1185,4 +1188,201 @@ async fn a_report_that_is_no_regular_file_is_not_read() {
         fx.set(WorkerState::Review, 2).await,
         ApplyResult::Refused(_)
     ));
+}
+
+// ---- the doctor, the test link version and the test timers ----
+
+/// Fake `op`, `gh`, `git`, `tailscale` and `df` for this process; `gh` is not signed in.
+fn fake_tools(dir: &Path, op: &str) {
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    support::script(&bin.join("op"), op);
+    support::script(&bin.join("gh"), "exit 1\n");
+    support::script(
+        &bin.join("git"),
+        "[ \"$1\" = config ] && echo ABCD\nexit 0\n",
+    );
+    support::script(&bin.join("tailscale"), "exit 0\n");
+    support::script(
+        &bin.join("df"),
+        "echo header\necho 'd 209715200 0 104857600 0% /'\n",
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    // SAFETY: nextest runs each test in its own process.
+    unsafe {
+        std::env::set_var("PATH", path);
+        std::env::set_var("HOME", dir);
+        std::env::set_var("FLEET_OP_BIN", bin.join("op"));
+        std::env::set_var("FLEET_TAILSCALE_BIN", bin.join("tailscale"));
+    }
+}
+
+fn names_and_ok(checks: &[Check]) -> Vec<(&str, bool)> {
+    checks.iter().map(|c| (c.name.as_str(), c.ok)).collect()
+}
+
+const DOCTOR: [(&str, bool); 6] = [
+    ("op", true),
+    ("gh", false),
+    ("git", true),
+    ("signing", true),
+    ("tailscale", true),
+    ("disk", true),
+];
+
+struct NoProbe;
+
+#[async_trait]
+impl Prober for NoProbe {
+    async fn probe(&self, _host: &HostCfg) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn doctor_through_a_linked_worker() {
+    let fx = Fx::new().await;
+    fake_tools(&fx.t(), "exit 0\n");
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new("2026-01-05T10:00:00Z".parse().unwrap()));
+    let store = fake_store::open(&fx.t().join("hub"), clock.clone()).await;
+    let host: HostCfg = toml::from_str(
+        "name='vm'\nrex='vm'\nrole='worker'\nkey_ref='op://vault/item/key'\n\
+         tailnet='vm.example.ts.net'\naccept=['*']",
+    )
+    .unwrap();
+    let coordinator = Coordinator::load(Deps {
+        store: store.clone(),
+        hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
+        notifier: Arc::new(RecordingNotifier::default()),
+        clock,
+        hosts: vec![host],
+        secrets: Arc::new(Secret),
+        net: Arc::new(Net),
+        probe: Arc::new(NoProbe),
+        apply: None,
+        strand_after: Duration::from_secs(1800),
+    })
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _stop = fx.start(addr);
+    tokio::spawn(coordinator.clone().serve(listener));
+
+    let mut reply = None;
+    for _ in 0..500 {
+        match coordinator.call("vm", HostCall::Doctor).await {
+            Err(e) if e.to_string().contains("host vm ") => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => {
+                reply = Some(other);
+                break;
+            }
+        }
+    }
+    match reply.expect("the worker connects").unwrap() {
+        HostReply::Checks(checks) => assert_eq!(names_and_ok(&checks), DOCTOR),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_slow_doctor_does_not_delay_a_beat_or_a_peek() {
+    let fx = Fx::new().await;
+    fx.store
+        .set_launch_rex(LAUNCH, Some("w1"), "b1")
+        .await
+        .unwrap();
+    fs::write(fx.t().join("rex/screen.b1"), "on screen\n").unwrap();
+    let started = fx.t().join("op-started");
+    fake_tools(
+        &fx.t(),
+        &format!("touch '{}'\nsleep 3\n", started.display()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hub = Arc::new(FakeHub::default());
+    let _stop = fx.start(addr);
+    let (sock, _) = listener.accept().await.unwrap();
+    let (host, framed) = conn::accept(sock, &Keys, &Net).await.unwrap();
+    let peer = Arc::new(conn::run_conn(
+        framed,
+        host,
+        fleet_orchestrator::link::auth::Role::Coordinator,
+        hub.clone(),
+        Caps::default(),
+    ));
+    hub.wait("first beat", |h| !h.calls("host.beat").is_empty())
+        .await;
+
+    let ask = |call: HostCall| {
+        let peer = peer.clone();
+        async move {
+            let v = serde_json::to_value(call).unwrap();
+            let method = v["method"].as_str().unwrap().to_owned();
+            let params = v.get("params").cloned().unwrap_or(Value::Null);
+            let reply = peer.request(&method, params, Duration::from_secs(20)).await;
+            serde_json::from_value::<HostReply>(reply.unwrap()).unwrap()
+        }
+    };
+    let doctor = tokio::spawn(ask(HostCall::Doctor));
+    for _ in 0..500 {
+        if started.exists() || doctor.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let beats = hub.calls("host.beat").len();
+    let at = LaunchRef {
+        run: 7,
+        launch_id: LAUNCH.into(),
+        launch_n: 1,
+    };
+    let screen = ask(HostCall::Peek { at, lines: 5 }).await;
+    assert!(matches!(screen, HostReply::Screen { .. }), "{screen:?}");
+    hub.wait("beats during the doctor", |h| {
+        h.calls("host.beat").len() >= beats + 3
+    })
+    .await;
+    assert!(!doctor.is_finished(), "the doctor held up the host");
+    assert!(matches!(doctor.await.unwrap(), HostReply::Checks(_)));
+}
+
+#[tokio::test]
+async fn worker_hello_uses_the_test_link_version() {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("FLEET_TEST_LINK_VERSION", "7.3") };
+    let fx = Fx::new().await;
+    let (addr, hub) = hub(FakeHub::default()).await;
+    let _stop = fx.start(addr);
+    hub.wait("beat", |h| !h.calls("host.beat").is_empty()).await;
+    assert_eq!(hub.calls("host.hello")[0]["link"], json!([7, 3]));
+    assert_eq!(hub.calls("host.beat")[0]["link"], json!([7, 3]));
+}
+
+#[tokio::test]
+async fn link_timers_apply_to_the_worker() {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("FLEET_TEST_LINK_TIMERS", "0.01") };
+    let ms = Duration::from_millis;
+    assert_eq!(Timers::default().beat, ms(150));
+    let mut b = Backoff::without_jitter();
+    let delays: Vec<_> = (0..8).map(|_| b.next_delay()).collect();
+    assert_eq!(delays, [10, 20, 40, 80, 160, 320, 600, 600].map(ms));
+    b.connected(ms(600));
+    assert_eq!(b.next_delay(), ms(10));
+
+    // the service redials on that schedule: unscaled, 3 s allow about two tries
+    let fx = Fx::new().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _stop = fx.start(addr);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for _ in 0..7 {
+            drop(listener.accept().await.unwrap());
+        }
+    })
+    .await
+    .expect("seven dials within 3 s");
 }

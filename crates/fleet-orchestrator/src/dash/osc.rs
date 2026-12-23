@@ -113,6 +113,15 @@ pub fn record_for_row(row: &Row) -> OscRecord {
             msg: row.text.clone(),
         };
     }
+    if row.host_line {
+        return OscRecord {
+            id: format!("fleet/host-{}", row.ticket),
+            state: "blocked",
+            kind: None,
+            title: row.ticket.clone(),
+            msg: row.text.clone(),
+        };
+    }
     let id = row_id(row);
     OscRecord {
         id: format!("fleet/{id}"),
@@ -143,6 +152,7 @@ type Key = (String, String, String);
 fn key_of(r: &Row) -> Key {
     let kind = match &r.review {
         Some(rv) => format!("review-{}", rv.id),
+        None if r.host_line => "host".into(),
         None => r.kind.as_str().to_string(),
     };
     (r.project.clone(), r.ticket.clone(), kind)

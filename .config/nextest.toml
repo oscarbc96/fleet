@@ -1,0 +1,3 @@
+[profile.default]
+# a hung test ends after 10 minutes instead of holding a build slot
+slow-timeout = { period = "60s", terminate-after = 10 }

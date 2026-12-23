@@ -16,9 +16,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
-use crate::config::{self, HostCfg, HostRole, HubCfg, valid_account_name};
+use crate::config::{self, HostCfg, HostRole, HubCfg};
 use crate::events::{EventKind, Hub};
-use crate::hosts::{self, Timers, next_state, scaled};
+use crate::hosts::{self, SKEWED_REASON, STRANDED_REASON, Timers, next_state, scaled};
 use crate::link::HostLink;
 use crate::link::apply::{apply_batch, apply_report};
 use crate::link::auth::{LinkKey, Role};
@@ -26,16 +26,16 @@ use crate::link::conn::{self, Caps, HostKeys, Inbound, KnownHost, Peer};
 use crate::link::tailnet::{Tailnet, TailscaleCli};
 use crate::link::wire::{
     Ack, Beat, Compat, HelloParams, HelloReply, HostCall, HostReply, LINK_VERSION, ReportParams,
-    SignalParams, compat,
+    SignalParams, compat, is_beat_name,
 };
-use crate::notify::Notifier;
+use crate::notify::{Handoff, Notifier};
 use crate::placement::{HostState, WorkerHost};
 use crate::project::validate_ticket;
 use crate::remote::RemoteHost;
 use crate::secrets::{Cached, OpCli, SecretError, SecretSource};
 use crate::spawn::SpawnCtx;
 use crate::spool::SetHook;
-use crate::store::{HostRow, Store};
+use crate::store::{HostRow, RunFilter, Store};
 use crate::{Error, Result};
 
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(600);
@@ -43,7 +43,6 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const LISTEN_RETRY: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_secs(1);
-const SKEWED_REASON: &str = "host_skewed";
 
 /// Asks a host's fleetd whether it is there, by another way than the link.
 #[async_trait]
@@ -79,6 +78,8 @@ pub struct Deps {
     pub probe: Arc<dyn Prober>,
     /// Where `host.signal` and `host.report` are applied; with none the host keeps them.
     pub apply: Option<(Arc<SpawnCtx>, Arc<dyn SetHook>)>,
+    /// `hub.strand_after`, before the test scale.
+    pub strand_after: Duration,
 }
 
 struct Conn {
@@ -188,10 +189,6 @@ fn is_id(s: &str) -> bool {
     validate_ticket(s).is_ok()
 }
 
-fn is_account(s: &str) -> bool {
-    s.len() <= 64 && valid_account_name(s)
-}
-
 fn is_version(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.chars()
@@ -208,7 +205,7 @@ fn check_beat(b: &Beat) -> Result<()> {
         && b.accounts.len() <= 64
         && b.accounts
             .iter()
-            .all(|a| is_account(&a.name) && is_id(&a.runtime));
+            .all(|a| is_beat_name(&a.name) && is_id(&a.runtime));
     ok.then_some(()).ok_or_else(bad_params)
 }
 
@@ -217,6 +214,7 @@ enum Notice {
     Clear(String),
     NeedsOwner {
         host: String,
+        reason: &'static str,
         title: String,
         text: String,
     },
@@ -341,6 +339,9 @@ impl Coordinator {
             if let Err(e) = self.refresh(&cfg.name).await {
                 tracing::warn!(host = %cfg.name, error = %e, "host state not saved");
             }
+            if let Err(e) = self.strand(&cfg.name).await {
+                tracing::warn!(host = %cfg.name, error = %e, "stranded host not reported");
+            }
             if let Some(beat) = due {
                 let (coord, cfg) = (self.clone(), cfg.clone());
                 probes.push(tokio::spawn(async move {
@@ -363,6 +364,63 @@ impl Coordinator {
         probes
     }
 
+    /// Tell the owner, once per down period, of the open runs on a host that stays down.
+    async fn strand(&self, name: &str) -> Result<()> {
+        let down = HostState::Down.as_str();
+        let seen_down = self
+            .lock()
+            .get(name)
+            .and_then(|h| h.row.as_ref())
+            .is_some_and(|r| r.state == down);
+        if !seen_down {
+            return Ok(());
+        }
+        let Some(row) = self.stored(name).await? else {
+            return Ok(());
+        };
+        let now = self.now();
+        let Some(since) = row.down_since else {
+            return Ok(());
+        };
+        let age = Duration::from_secs(u64::try_from(now - since).unwrap_or(0));
+        if row.state != down
+            || row.strand_notified_at.is_some()
+            || age < scaled(self.deps.strand_after)
+        {
+            return Ok(());
+        }
+        let filter = RunFilter {
+            open_only: true,
+            ..Default::default()
+        };
+        let mut runs = Vec::new();
+        for run in self.deps.store.list_runs(filter).await? {
+            if run.host.as_deref() == Some(name) {
+                let label = self.deps.store.placed(run.id).await?.and_then(|p| p.label);
+                runs.push((run.id, label.unwrap_or(run.ticket)));
+            }
+        }
+        // nothing is claimed, so a run placed later still gets the alert
+        if runs.is_empty() {
+            return Ok(());
+        }
+        runs.sort_by_key(|r| r.0);
+        let text = hosts::strand_text(name, age, &runs);
+        let event = EventKind::NeedsOwner.new_event(None, None, Some(name), &text);
+        // one transaction: a claimed alert always has its event
+        if !self.deps.store.claim_strand_alert(name, now, event).await? {
+            return Ok(());
+        }
+        self.deps.hub.wake_followers();
+        self.send(Some(Notice::NeedsOwner {
+            host: name.to_owned(),
+            reason: STRANDED_REASON,
+            title: format!("fleet: host {name} needs you"),
+            text,
+        }))
+        .await
+    }
+
     async fn stored(&self, name: &str) -> Result<Option<HostRow>> {
         let rows = self.deps.store.list_hosts().await?;
         Ok(rows.into_iter().find(|r| r.name == name))
@@ -376,8 +434,7 @@ impl Coordinator {
         };
         let notice = self.save(old.clone(), old, false).await;
         drop(writer);
-        self.send(notice?);
-        Ok(())
+        self.send(notice?).await
     }
 
     /// Change the row of a host that said something on connection `generation`. `change`
@@ -432,7 +489,9 @@ impl Coordinator {
         }
         let notice = self.save(old, new, true).await;
         drop(writer);
-        self.send(notice.map_err(|e| internal(name, e))?);
+        self.send(notice.map_err(|e| internal(name, e))?)
+            .await
+            .map_err(|e| internal(name, e))?;
         Ok(())
     }
 
@@ -502,6 +561,7 @@ impl Coordinator {
                 .await?;
             return Ok(Some(Notice::NeedsOwner {
                 host: name.to_owned(),
+                reason: SKEWED_REASON,
                 title: format!("fleet: host {name} needs you"),
                 text,
             }));
@@ -511,22 +571,34 @@ impl Coordinator {
     }
 
     /// Outside the writer: the notifier runs a command and must not hold up the other hosts.
-    fn send(&self, notice: Option<Notice>) {
+    async fn send(&self, notice: Option<Notice>) -> Result<()> {
         match notice {
             Some(Notice::Clear(host)) => {
                 let _ = self.deps.notifier.clear(&host, SKEWED_REASON);
             }
-            Some(Notice::NeedsOwner { host, title, text }) => {
-                let sent = self
-                    .deps
-                    .notifier
-                    .needs_owner(&host, SKEWED_REASON, &title, &text);
-                if sent.is_err() {
-                    tracing::warn!(host, "notification failed");
+            Some(Notice::NeedsOwner {
+                host,
+                reason,
+                title,
+                text,
+            }) => match self.deps.notifier.host_notice(&host, reason, &title, &text) {
+                Ok(Handoff::Delivered) => {}
+                Ok(Handoff::Undelivered) => {
+                    let detail =
+                        format!("{reason}: no dash attached and macOS notifications are off");
+                    let event = EventKind::Undelivered.new_event(None, None, Some(&host), &detail);
+                    self.deps.hub.emit(event).await?;
                 }
-            }
+                Err(_) => {
+                    tracing::warn!(host, "notification failed");
+                    let detail = format!("{reason}: the notification failed");
+                    let event = EventKind::Undelivered.new_event(None, None, Some(&host), &detail);
+                    self.deps.hub.emit(event).await?;
+                }
+            },
             None => {}
         }
+        Ok(())
     }
 
     async fn inbound(
@@ -835,6 +907,7 @@ pub async fn start(
             rex_bin: ctx.paths.rex_bin.clone(),
         }),
         apply: Some((ctx.clone(), hook)),
+        strand_after: cfg.hub.strand_after,
     })
     .await?;
     let _ = ctx.link.set(coord.clone());

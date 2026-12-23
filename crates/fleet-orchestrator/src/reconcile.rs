@@ -44,11 +44,11 @@ fn first_word(label: &str) -> &str {
     label.split_whitespace().next().unwrap_or("")
 }
 
-fn matches_record(r: &ResumeRecord, run: &RunRow, launch: &LaunchRow) -> bool {
+pub(crate) fn matches_record(r: &ResumeRecord, run: &RunRow, launch_id: &str) -> bool {
     r.trusted
         && r.chosen
         && r.env.get("FLEET_RUN").map(String::as_str) == Some(run.run_dir.as_str())
-        && r.env.get("FLEET_LAUNCH").map(String::as_str) == Some(launch.id.as_str())
+        && r.env.get("FLEET_LAUNCH").map(String::as_str) == Some(launch_id)
 }
 
 enum Decision {
@@ -76,6 +76,50 @@ async fn try_transition(hub: &Hub, run: &RunRow, to: RunState, cause: Cause, not
             false
         }
     }
+}
+
+/// Open runs stored with a session label (before fleet resolved it at spawn) get the id, and
+/// so do those stored with no session whose project configures a label. One that cannot be
+/// resolved is left as it is, with one warning. `false`: Rex did not answer, try again later.
+pub async fn resolve_sessions(ctx: &crate::spawn::SpawnCtx) -> Result<bool> {
+    let open = RunFilter {
+        open_only: true,
+        ..Default::default()
+    };
+    for run in ctx.store.list_runs(open).await? {
+        // a placed run's session is on its host: the local Rex knows nothing of it
+        if run.host.is_some() {
+            continue;
+        }
+        let cfg = (ctx.cfg_for)(&run.project);
+        // one queued that may still go to a worker host keeps its label until it is placed
+        if run.state == RunState::Queued
+            && crate::placement::may_leave(&cfg, &run.requires)
+            && !ctx
+                .store
+                .latest_launch(run.id)
+                .await?
+                .is_some_and(|l| l.on_hub())
+        {
+            continue;
+        }
+        let Some(given) = run.rex_session.clone().or_else(|| cfg.rex_session.clone()) else {
+            continue;
+        };
+        match crate::rex::resolve_session(&*ctx.term, &given).await {
+            // a configured id stays unstored, so the run keeps following the config
+            Ok(id) if id != given => ctx.store.set_run_rex_session(run.id, &id).await?,
+            Ok(_) => {}
+            Err(e @ Error::Terminal(_)) => {
+                tracing::debug!(error = %e, "session labels wait for rex");
+                return Ok(false);
+            }
+            Err(e) => {
+                tracing::warn!(ticket = %run.ticket, error = %e, "run keeps its session label")
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Reconcile the store with the blocks Rex has right now. All Rex reads happen
@@ -281,7 +325,7 @@ fn candidates<'a>(
                 && first_word(&b.label) == run.ticket
                 && records
                     .get(&b.block_id)
-                    .is_some_and(|rs| rs.iter().any(|r| matches_record(r, run, launch)))
+                    .is_some_and(|rs| rs.iter().any(|r| matches_record(r, run, &launch.id)))
         })
         .collect()
 }

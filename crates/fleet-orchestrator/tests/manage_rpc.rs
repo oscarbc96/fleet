@@ -3,7 +3,6 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use support::TestEnv;
 
@@ -67,14 +66,11 @@ impl Rig {
         for (k, v) in self.extra() {
             cmd.env(k, v);
         }
-        let child = cmd.spawn().expect("spawn fleetd");
-        let socket = self.env.socket_path();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-            assert!(Instant::now() < deadline, "fleetd did not start");
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        support::Fleetd { child, socket }
+        support::start_daemon(
+            cmd,
+            self.env.socket_path(),
+            std::time::Duration::from_secs(20),
+        )
     }
 
     fn ok(&self, cwd: &Path, args: &[&str]) -> String {

@@ -27,6 +27,15 @@ pub enum RexError {
     Call { method: String, msg: String },
 }
 
+impl RexError {
+    /// Rex refused the connection, so the request never reached it. Every other failure to
+    /// reach it (a timeout, a lost reply) may have been carried out.
+    pub fn refused(&self) -> bool {
+        matches!(self, Self::Unreachable(m)
+            if m.contains("connection refused") || m.contains("no Rex server is running"))
+    }
+}
+
 pub type Result<T> = std::result::Result<T, RexError>;
 
 #[derive(Debug, Clone)]
@@ -37,6 +46,44 @@ pub struct OpenWindow {
     pub env: Vec<(String, String)>,
     pub keep_open: bool,
     pub argv: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: String,
+    pub label: String,
+}
+
+/// The session id for what a caller gave: an id (`session:...`, or one Rex lists) or a label.
+/// An unknown label, or one that several sessions carry, is refused naming the candidates.
+pub async fn resolve_session(term: &dyn Terminal, given: &str) -> crate::Result<String> {
+    if given.starts_with("session:") {
+        return Ok(given.to_owned());
+    }
+    let all = term
+        .sessions()
+        .await
+        .map_err(|e| crate::Error::Terminal(e.to_string()))?;
+    if all.iter().any(|s| s.id == given) {
+        return Ok(given.to_owned());
+    }
+    let hits: Vec<&SessionInfo> = all.iter().filter(|s| s.label == given).collect();
+    if let [one] = hits[..] {
+        return Ok(one.id.clone());
+    }
+    let (what, candidates) = if hits.is_empty() {
+        ("no Rex session", all.iter().collect())
+    } else {
+        ("more than one Rex session", hits)
+    };
+    let names: Vec<String> = candidates
+        .iter()
+        .map(|s| format!("{} ({})", s.label, s.id))
+        .collect();
+    Err(crate::Error::Other(format!(
+        "{what} is labelled \"{given}\": pass a session id; candidates: {}",
+        names.join(", ")
+    )))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,8 +217,13 @@ pub enum RexEvent {
 /// the session explicitly because rex calls need it.
 #[async_trait]
 pub trait Terminal: Send + Sync {
+    /// Create the session `name` when Rex has none with that id or label.
+    async fn ensure_session(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
     /// Session id of the calling shell.
     async fn whoami(&self) -> Result<String>;
+    async fn sessions(&self) -> Result<Vec<SessionInfo>>;
     async fn open_window(&self, w: OpenWindow) -> Result<WindowRef>;
     async fn set_label(&self, session: &str, window_id: &str, label: &str) -> Result<()>;
     async fn close_window(&self, session: &str, window_id: &str) -> Result<()>;

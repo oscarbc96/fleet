@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::valid_account_name;
 use crate::guard::GuardSpec;
 use crate::ops::SayResult;
 use crate::paths::RunKind;
@@ -14,6 +15,13 @@ use crate::store::{LaunchId, RunId, SpoolOp, Tokens, Uuid, Verdict};
 pub const LINK_VERSION: (u32, u32) = (1, 0);
 /// The previous major, accepted for one release after a major bump.
 pub const PREVIOUS_MAJOR: Option<u32> = None;
+/// Largest report.md the hub stores; a host caps its own to it.
+pub const REPORT_MAX: usize = 256 * 1024;
+
+/// An account name as a beat carries it: the host leaves out what the hub would refuse.
+pub(crate) fn is_beat_name(name: &str) -> bool {
+    name.len() <= 64 && valid_account_name(name)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compat {

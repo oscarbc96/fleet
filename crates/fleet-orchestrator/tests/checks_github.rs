@@ -199,18 +199,17 @@ async fn fleetd_watches_pr_and_says_on_red() {
         .env("FAKE_REX_DIR", &rexdir)
         .env("FLEET_GITHUB_API", gh.uri())
         .env("FLEET_GITHUB_TOKEN", "test-token");
-    let mut child = cmd.spawn().expect("spawn fleetd");
+    let daemon = support::ChildGuard(cmd.spawn().expect("spawn fleetd"));
     let deadline = Instant::now() + Duration::from_secs(10);
     let sent = rexdir.join("sent.log");
     loop {
         if fs::read_to_string(&sent).is_ok_and(|s| s.contains("ci-failure.md")) {
             break;
         }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("no paste naming ci-failure.md within 10 s");
-        }
+        assert!(
+            Instant::now() <= deadline,
+            "no paste naming ci-failure.md within 10 s"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let out = env
@@ -227,8 +226,7 @@ async fn fleetd_watches_pr_and_says_on_red() {
             .unwrap()
             .contains("error[E0308]: mismatched types")
     );
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(daemon);
 
     let reqs = gh.received_requests().await.unwrap();
     assert!(!reqs.is_empty());

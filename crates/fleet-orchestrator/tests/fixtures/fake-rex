@@ -14,8 +14,13 @@ if [ "${1:-}" = "-S" ]; then
   [ -e "$h/down" ] && { echo "Error: cannot reach $rex" >&2; exit 4; }
   hcmd="${1:-}"
   shift || true
+  # `stall` hangs every call, `stallrun` only the commands
+  [ -e "$h/stall" ] && exec sleep 20
+  [ "$hcmd" = run ] && [ -e "$h/stallrun" ] && exec sleep 20
   case "$hcmd" in
     ls)
+      # `lshold` leaves a helper behind that keeps stdout open
+      [ -e "$h/lshold" ] && { sleep 30 2>/dev/null & }
       echo "NAME WINDOWS"
       for f in "$h"/sessions/*; do [ -e "$f" ] && echo "$(basename "$f") 1"; done
       exit 0
@@ -65,6 +70,16 @@ if [ -e "$d/fail" ]; then # content: 1 (bad_request) or 3 (not_found)
   esac
 fi
 
+# only opening a tab fails: `down_new` as unreachable, `fail_new` as a bad request. `lost_new`
+# (further down) opens the tab and loses the reply; with content `down` Rex is then gone, with
+# `fail_close` closing a tab then fails
+case "$*" in
+  *"window new"*)
+    [ -e "$d/down_new" ] && { echo "Error: connecting to Rex server: connection refused" >&2; exit 4; }
+    [ -e "$d/fail_new" ] && { echo 'Error: bad input (status=400 code=bad_request)' >&2; exit 1; }
+    ;;
+esac
+
 field() { # field NAME JSON -> string value of "NAME":"..."
   printf '%s' "$2" | sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p"
 }
@@ -86,7 +101,14 @@ hold() { # hold NAME: block while $d/hold.NAME exists
 cmd="${1:-}"
 shift || true
 case "$cmd" in
+  new)
+    mkdir -p "$d/sessions"
+    touch "$d/sessions/$1"
+    echo "S-$1"
+    ;;
   whoami)
+    # a caller outside any pane gets an answer without a session
+    [ -e "$d/no_pane" ] && { echo '{}'; exit 0; }
     echo '{"session_id":"S-test"}'
     ;;
   window)
@@ -106,16 +128,30 @@ case "$cmd" in
     printf '%s\n' "$*" > "$d/win.w$n"
     printf '%s' "$label" > "$d/labels/w$n"
     touch "$d/alive/b$n"
+    if [ -e "$d/lost_new" ]; then
+      [ "$(cat "$d/lost_new")" = down ] && touch "$d/down"
+      [ "$(cat "$d/lost_new")" = fail_close ] && touch "$d/fail_close"
+      echo "Error: connecting to Rex server timed out after 10s: context deadline exceeded" >&2
+      exit 4
+    fi
     echo "{\"window_id\":\"w$n\",\"block_ids\":[\"b$n\"]}"
     ;;
   api)
     [ "${1:-}" = call ] || { echo "unsupported api cmd" >&2; exit 2; }
     shift
+    sess=""
     while [ $# -gt 0 ]; do
-      case "$1" in -s) shift 2 ;; *) break ;; esac
+      case "$1" in -s) sess="$2"; shift 2 ;; *) break ;; esac
     done
     method="$1"
     args="${2:-{\}}"
+    # `strict_ids`: as Rex, a session is named by its id, never by its label
+    [ -e "$d/strict_ids" ] && for s in "$sess" "$(field session_id "$args")"; do
+      case "$s" in
+        ""|S-*|session:*) ;;
+        *) echo 'Error: invalid session_id (status=400 code=bad_request)' >&2; exit 1 ;;
+      esac
+    done
     hold "$method"
     case "$method" in
       session.set_window_label)
@@ -124,6 +160,7 @@ case "$cmd" in
         echo '{"revision":1}'
         ;;
       session.close_window)
+        [ -e "$d/fail_close" ] && { echo "Error: cannot reach the Rex server" >&2; exit 4; }
         w=$(field window_id "$args")
         rm -f "$d/alive/b${w#w}"
         echo '{"revision":1}'
@@ -144,7 +181,14 @@ case "$cmd" in
         if [ -e "$d/clients.json" ]; then cat "$d/clients.json"; else echo '{"clients":[{"client_id":"client:fake","info":{"kind":"app"},"principal":{"kind":"peer","transport":"unix","display":"uid 1"},"connected_at":"2026-01-01T00:00:00Z","connection_state":"connected","session_ids":["S-test"]}]}'; fi
         ;;
       session.list)
-        echo '{"sessions":[{"session_id":"S-test","label":"test"}]}'
+        if [ -e "$d/sessions.json" ]; then cat "$d/sessions.json"; exit 0; fi
+        out='{"session_id":"S-test","label":"test"}'
+        for f in "$d"/sessions/*; do
+          [ -e "$f" ] || continue
+          l=$(basename "$f")
+          out="$out,{\"session_id\":\"S-$l\",\"label\":\"$l\"}"
+        done
+        echo "{\"sessions\":[$out]}"
         ;;
       session.list_blocks)
         out=""
@@ -174,6 +218,7 @@ case "$cmd" in
             fi
             ;;
           program_resume_records)
+            [ -e "$d/fail_records" ] && { echo 'Error: bad input (status=400 code=bad_request)' >&2; exit 1; }
             cat "$d/resume/$b.json" 2>/dev/null || echo '{"records":[]}'
             ;;
           program_status)

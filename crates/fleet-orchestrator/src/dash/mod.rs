@@ -19,17 +19,19 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 pub use actions::{
-    CTRL_C, CTRL_P, Keyed, OutcomeStats, PaletteState, RunCall, SayPrompt, Ui, VERDICTS,
+    CTRL_C, CTRL_P, HostsUi, Keyed, OutcomeStats, PaletteState, RunCall, SayPrompt, Ui, VERDICTS,
     call_footer, fetch_outcomes, handle_key, key_code, outcome_stats, palette_items, palette_sel,
-    render_outcomes, render_ui, run_ref, run_run_call,
+    render_hosts, render_outcomes, render_ui, run_ref, run_run_call,
 };
 pub use osc::{Alerts, OscRecord, osc7501, record_for_row};
 
 use crate::capacity::Capacity;
+use crate::hosts::{HostView, SKEWED_REASON, STRANDED_REASON, shown};
 use crate::paths::{Paths, RunKind};
+use crate::placement::HostState;
 use crate::protocol::{
-    ListParams, PROTOCOL_VERSION, ReviewItemView, ReviewLsParams, ReviewLsReply, ReviewSetParams,
-    RunView,
+    ListParams, PROTOCOL_VERSION, PeekParams, ReviewItemView, ReviewLsParams, ReviewLsReply,
+    ReviewSetParams, RunView,
 };
 use crate::rex::{RexError, Terminal};
 use crate::rpc::client::Client;
@@ -67,6 +69,12 @@ pub struct Row {
     /// The state the open NEEDS_OWNER flag was raised in; the flag ends when the run leaves
     /// `failed` or `blocked` that it was raised in, not before.
     pub owner_state: String,
+    /// Worker host the run is placed on: its tab is there, not in this machine's Rex.
+    pub placed_on: Option<String>,
+    /// That host's state when it is not up.
+    pub host_state: Option<String>,
+    /// A notice about a worker host (the ticket is its name), not a run.
+    pub host_line: bool,
     /// Set for a review queue item (`#<n> <ticket> <kind> <title>`), not a run.
     pub review: Option<ReviewRow>,
 }
@@ -127,6 +135,9 @@ impl Row {
             stalled: false,
             review_auto: true,
             owner_state: String::new(),
+            placed_on: None,
+            host_state: None,
+            host_line: false,
             review: None,
         }
     }
@@ -145,6 +156,33 @@ impl Row {
             state: i.state.clone(),
         });
         r
+    }
+
+    /// The NEEDS YOU line of a host that is down or stale with its strand alert claimed, or skewed.
+    fn from_host(h: &HostView) -> Option<Row> {
+        let name = shown(&h.name);
+        // a link that answers over Rex but stays down flaps to `stale`: same outage
+        let down = h.state == HostState::Down.as_str() || h.state == HostState::Stale.as_str();
+        let (text, since) = if let Some(since) = h.strand_notified_at.filter(|_| down) {
+            let text = format!(
+                "host {name} down with open runs: wait, or `fleet relaunch RUN --host local`"
+            );
+            (text, since)
+        } else if h.state == HostState::Skewed.as_str() {
+            let other = h.detail.as_deref().unwrap_or("another link version");
+            let text = format!("host {name} has {}, upgrade fleet there", shown(other));
+            (text, 0)
+        } else {
+            return None;
+        };
+        let mut r = Row::new("fleet", &h.name);
+        r.state = h.state.clone();
+        r.since = since;
+        r.signal = since;
+        r.owner = true;
+        r.text = text;
+        r.host_line = true;
+        Some(r)
     }
 
     fn from_view(v: &RunView) -> Row {
@@ -200,6 +238,9 @@ impl Row {
             } else {
                 String::new()
             },
+            placed_on: v.placed_on.clone(),
+            host_state: v.host_state.clone(),
+            host_line: false,
             review: None,
         }
     }
@@ -263,6 +304,8 @@ pub struct Model {
     pub auto_review: bool,
     /// Remote hosts from `capacity`.
     pub hosts: Vec<crate::capacity::HostCapacity>,
+    /// Configured worker hosts (`hosts.ls`); empty unless this machine is a hub with some.
+    pub workers: Vec<HostView>,
     /// Review items filed as FYI: shown as a `FYI <n>` line under the NEEDS YOU header.
     pub fyi: usize,
 }
@@ -286,7 +329,10 @@ pub enum Target<'a> {
 impl Model {
     /// The window of every row that has a tab.
     pub fn window_ids(&self) -> HashSet<String> {
-        self.rows().filter_map(|r| r.window_id.clone()).collect()
+        self.rows()
+            .filter(|r| r.placed_on.is_none())
+            .filter_map(|r| r.window_id.clone())
+            .collect()
     }
 
     /// Unset the tab of every row whose window is in `closed`. The dash applies it to each
@@ -298,7 +344,7 @@ impl Model {
             .chain(&mut self.running)
             .chain(&mut self.queue)
         {
-            if r.window_id.as_ref().is_some_and(|w| closed.contains(w)) {
+            if r.placed_on.is_none() && r.window_id.as_ref().is_some_and(|w| closed.contains(w)) {
                 r.window_id = None;
                 r.block_id = None;
             }
@@ -316,6 +362,15 @@ impl Model {
             }
         }
         sort_needs(&mut self.needs_you);
+    }
+
+    /// Replace the worker hosts, and with them the host lines of NEEDS YOU.
+    pub fn set_workers(&mut self, workers: Vec<HostView>) {
+        self.needs_you.retain(|r| !r.host_line);
+        self.needs_you
+            .extend(workers.iter().filter_map(Row::from_host));
+        sort_needs(&mut self.needs_you);
+        self.workers = workers;
     }
 
     /// 1 when the FYI line takes the first selection slot.
@@ -364,11 +419,16 @@ impl Model {
             now: old.now,
             auto_review: old.auto_review,
             hosts: old.hosts.clone(),
+            workers: old.workers.clone(),
             fyi: old.fyi,
             ..Model::default()
         };
-        m.needs_you
-            .extend(old.needs_you.iter().filter(|r| r.review.is_some()).cloned());
+        m.needs_you.extend(
+            old.needs_you
+                .iter()
+                .filter(|r| r.review.is_some() || r.host_line)
+                .cloned(),
+        );
         for v in views {
             let mut row = Row::from_view(v);
             let section = if row.owner {
@@ -446,6 +506,7 @@ impl Model {
         let probes: [&dyn Fn(&Row) -> bool; 2] = [
             &|r| {
                 r.review.is_none()
+                    && !r.host_line
                     && match run_id {
                         Some(id) => r.run_id == id,
                         None => r.ticket == ticket && r.project == project,
@@ -488,6 +549,17 @@ impl Model {
         let Some(ticket) = ev.ticket.as_deref() else {
             return false;
         };
+        // A host's notice has no run and no row of its own: the resync reads the host list.
+        if ev.kind == "NEEDS_OWNER"
+            && ev.run_id.is_none()
+            && detail(ev.payload.as_ref()).is_some_and(|d| {
+                [STRANDED_REASON, SKEWED_REASON]
+                    .iter()
+                    .any(|r| d.split(": ").next() == Some(r))
+            })
+        {
+            return true;
+        }
         let project = ev.project.clone().unwrap_or_default();
         let (state, section) = match ev.kind.as_str() {
             "BLOCKED" => ("blocked".to_string(), Section::Needs),
@@ -660,17 +732,35 @@ fn state_col(r: &Row) -> String {
 }
 
 /// Worker column text: the worker, with its non-local exec tag.
-fn worker_col(r: &Row) -> String {
-    if r.exec.is_empty() {
+fn worker_col(r: &Row, workers: &[HostView]) -> String {
+    let worker = if r.exec.is_empty() {
         r.worker.clone()
     } else {
         format!("{} {}", r.worker, r.exec)
+    };
+    format!("{worker}{}", host_mark(r, workers))
+}
+
+/// ` @vm` for a placed run, with the host's state when it is not up. The state is the one of
+/// the hosts list, so a row and the `H` view cannot disagree; a host not listed there keeps
+/// what the run list said.
+fn host_mark(r: &Row, workers: &[HostView]) -> String {
+    let Some(host) = &r.placed_on else {
+        return String::new();
+    };
+    let state = match workers.iter().find(|w| w.name == *host) {
+        Some(w) => Some(w.state.as_str()).filter(|s| *s != "up"),
+        None => r.host_state.as_deref(),
+    };
+    match state {
+        Some(s) => format!(" @{host} {s}"),
+        None => format!(" @{host}"),
     }
 }
 
 /// Marks a row `enter` cannot jump to.
 fn tab_mark(r: &Row) -> &'static str {
-    if r.window_id.is_none() {
+    if r.window_id.is_none() && r.placed_on.is_none() {
         "[no tab] "
     } else {
         ""
@@ -711,13 +801,22 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
             idx += 1;
             continue;
         }
+        if r.host_line {
+            let since = match r.since {
+                0 => String::new(),
+                since => format!("  {}", age(model.now, since)),
+            };
+            lines.push(row_line(format!("{}{since}", r.text), idx == sel));
+            idx += 1;
+            continue;
+        }
         lines.push(row_line(
             format!(
                 "{}{} {} {} {} {} {} {}  {}",
                 tab_mark(r),
                 r.project,
                 r.ticket,
-                worker_col(r),
+                worker_col(r, &model.workers),
                 state_col(r),
                 age(model.now, r.since),
                 r.checks,
@@ -760,7 +859,7 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
                 tab_mark(r),
                 r.project,
                 r.ticket,
-                worker_col(r),
+                worker_col(r, &model.workers),
                 state_col(r),
                 age(model.now, r.signal),
                 r.checks,
@@ -776,22 +875,34 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
             sel_line = lines.len();
         }
         lines.push(row_line(
-            format!("{}{} {} {}", tab_mark(r), r.project, r.ticket, r.text),
+            format!(
+                "{}{} {}{} {}",
+                tab_mark(r),
+                r.project,
+                r.ticket,
+                host_mark(r, &model.workers),
+                r.text
+            ),
             idx == sel,
         ));
         idx += 1;
     }
-    let hints: &[&str] = if model.selected(sel).is_some_and(|r| r.review.is_some()) {
-        &["o open  d done  S seen  c changes"]
+    let mut hints: Vec<String> = if model.selected(sel).is_some_and(|r| r.review.is_some()) {
+        vec!["o open  d done  S seen  c changes".into()]
     } else {
-        &[
-            "up/down select  enter jump  p peek  s say  r relaunch  x close  q quit",
-            "/ filter  : palette  tab outcomes  d done  c changes  o open  S seen",
+        vec![
+            "up/down select  enter jump  p peek  s say  r relaunch  x close  q quit".into(),
+            "/ filter  : palette  tab outcomes  d done  c changes  o open  S seen".into(),
         ]
     };
+    if !model.workers.is_empty()
+        && let Some(last) = hints.last_mut()
+    {
+        last.push_str("  H hosts");
+    }
     let help: Vec<Line> = hints
-        .iter()
-        .map(|&h| Line::from(Span::styled(h, Style::default().fg(Color::DarkGray))))
+        .into_iter()
+        .map(|h| Line::from(Span::styled(h, Style::default().fg(Color::DarkGray))))
         .collect();
     // the notice and the key help stay put; the last line is free for the footer overlays
     let [top, list, bottom, _footer] = Layout::vertical([
@@ -855,6 +966,9 @@ async fn session_of(term: &dyn Terminal, row: &Row, window_id: &str) -> crate::r
 /// Focus the tab of the selected row; `None` when it has none.
 async fn focus(model: &Model, sel: usize, term: &dyn Terminal) -> Option<crate::rex::Result<()>> {
     let row = model.selected(sel)?;
+    if row.placed_on.is_some() {
+        return None;
+    }
     let window = row.window_id.as_deref()?;
     Some(match session_of(term, row, window).await {
         Ok(session) => term.focus(&session, window).await,
@@ -892,9 +1006,27 @@ pub async fn closed_windows(
     Some(shown)
 }
 
-/// `p`: the last screen lines of the selected run's block.
-pub async fn peek_selected(model: &Model, sel: usize, term: &dyn Terminal) -> Option<String> {
+/// `p`: the last screen lines of the selected run's block; fleetd fetches those of a placed
+/// run from its host.
+pub async fn peek_selected(
+    paths: &Paths,
+    model: &Model,
+    sel: usize,
+    term: &dyn Terminal,
+) -> Option<String> {
     let row = model.selected(sel)?;
+    if row.placed_on.is_some() {
+        let (paths, run) = (paths.clone(), actions::row_ref(row));
+        let reply = tokio::task::spawn_blocking(move || {
+            actions::placed_call::<_, Value>(&paths, "peek", &PeekParams { run, lines: 40 })
+        })
+        .await
+        .ok()?;
+        return Some(match reply {
+            Ok(v) => v["text"].as_str().unwrap_or_default().to_string(),
+            Err(e) => format!("peek: {e}"),
+        });
+    }
     let (window, block) = (row.window_id.clone()?, row.block_id.clone()?);
     let session = session_of(term, row, &window).await.ok()?;
     let screen = term.capture(&session, &block, u32::MAX).await.ok()?;
@@ -1092,10 +1224,12 @@ enum Msg {
     ReviewSet(Result<(), String>),
     /// A run call (say, relaunch, close) finished: its label and result.
     RunCall(&'static str, Result<Option<String>, String>),
+    /// A `hosts.ls` for the worker hosts finished.
+    Workers(Option<Vec<HostView>>),
     /// The outcomes list for the `tab` view.
     Outcomes(Result<Vec<crate::protocol::OutcomeView>, String>),
-    /// A jump finished: its request id and the footer line if it failed.
-    Jumped(u64, Option<&'static str>),
+    /// A jump finished: its request id and the footer line, if there is one.
+    Jumped(u64, Option<String>),
     /// A peek finished: its request id and the popup's title and text.
     Peeked(u64, Option<(String, String)>),
 }
@@ -1113,6 +1247,8 @@ struct Pending {
     /// The row it was asked for, and its ticket.
     key: SelKey,
     ticket: String,
+    /// The worker host asked, for a placed run.
+    host: Option<String>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1125,10 +1261,10 @@ impl Drop for Pending {
 /// Ask Rex in the background to jump to, or peek at, the selected row. The newest request
 /// replaces the one in flight; the same request again is ignored.
 fn start_rex(
+    (paths, term): (&Paths, &Arc<dyn Terminal>),
     action: RexAction,
     view: &Model,
     sel: usize,
-    term: &Arc<dyn Terminal>,
     tx: &mpsc::UnboundedSender<Msg>,
     pending: &mut Option<Pending>,
     last_id: &mut u64,
@@ -1136,7 +1272,9 @@ fn start_rex(
     let (Some(row), Some(key)) = (view.selected(sel), view.sel_key(sel)) else {
         return;
     };
-    let tab = row.window_id.is_some() && (action == RexAction::Jump || row.block_id.is_some());
+    let placed = row.placed_on.is_some().then(|| actions::row_ref(row));
+    let tab = placed.is_some()
+        || row.window_id.is_some() && (action == RexAction::Jump || row.block_id.is_some());
     if !tab
         || pending
             .as_ref()
@@ -1144,15 +1282,25 @@ fn start_rex(
     {
         return;
     }
-    let ticket = row.ticket.clone();
+    let (ticket, host) = (row.ticket.clone(), row.placed_on.clone());
     *last_id += 1;
     let id = *last_id;
-    let (view, term, tx) = (view.clone(), term.clone(), tx.clone());
+    let (view, term, tx, paths) = (view.clone(), term.clone(), tx.clone(), paths.clone());
     let task = tokio::spawn(async move {
         let _ = tx.send(match action {
-            RexAction::Jump => Msg::Jumped(id, jump_error(focus(&view, sel, term.as_ref()).await)),
+            RexAction::Jump => Msg::Jumped(
+                id,
+                match placed {
+                    Some(run) => {
+                        tokio::task::spawn_blocking(move || actions::placed_jump(&paths, run))
+                            .await
+                            .unwrap_or_default()
+                    }
+                    None => jump_error(focus(&view, sel, term.as_ref()).await).map(Into::into),
+                },
+            ),
             RexAction::Peek => {
-                let text = peek_selected(&view, sel, term.as_ref()).await;
+                let text = peek_selected(&paths, &view, sel, term.as_ref()).await;
                 let title = view.selected(sel).map(|r| r.ticket.clone());
                 Msg::Peeked(id, title.zip(text))
             }
@@ -1163,6 +1311,7 @@ fn start_rex(
         action,
         key,
         ticket,
+        host,
         task,
     });
 }
@@ -1193,7 +1342,11 @@ fn resync(paths: &Paths, model: &mut Model) -> Sync {
     let review = client
         .call::<_, ReviewLsReply>("review.ls", &ReviewLsParams::default())
         .ok();
+    let workers = client.call::<_, Vec<HostView>>("hosts.ls", &json!({})).ok();
     let mut fresh = Model::from_runs(&views, model);
+    if let Some(w) = workers {
+        fresh.set_workers(w);
+    }
     if let Some(r) = review {
         fresh.set_review(&r.items);
     }
@@ -1305,15 +1458,21 @@ fn start_listing(
     });
 }
 
+/// Ask fleetd for the worker hosts in the background: their beats raise no event.
+fn start_workers(paths: &Paths, tx: &mpsc::UnboundedSender<Msg>) {
+    let (paths, tx) = (paths.clone(), tx.clone());
+    tokio::task::spawn_blocking(move || {
+        let found = actions::placed_call(&paths, "hosts.ls", &json!({})).ok();
+        let _ = tx.send(Msg::Workers(found));
+    });
+}
+
 const DEBOUNCE: Duration = Duration::from_millis(250);
 const LIST_BLOCKS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Run the dashboard until `q`. Alerts go to stdout (the dash's own terminal).
 pub fn run(paths: &Paths, term: Arc<dyn Terminal>) -> anyhow::Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
+    block_on_then_leave(async {
         let (keys, key_rx) = mpsc::unbounded_channel::<KeyCode>();
         std::thread::spawn(move || {
             while let Ok(ev) = event::read() {
@@ -1331,6 +1490,18 @@ pub fn run(paths: &Paths, term: Arc<dyn Terminal>) -> anyhow::Result<()> {
         ratatui::restore();
         result
     })
+}
+
+/// Run the dashboard's future `dash` to its end, then return without waiting for what it
+/// left behind: dropping the runtime would wait for a call to a hung host, on its blocking
+/// thread, until that call timed out.
+pub fn block_on_then_leave<T>(dash: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = rt.block_on(dash);
+    rt.shutdown_background();
+    result
 }
 
 /// The event loop of [`run`]: draws on `terminal`, writes alerts to `alerts_out` and takes
@@ -1380,6 +1551,7 @@ where
     let mut closed = HashSet::new();
     let (mut listing, mut relist) = (false, false);
     let mut asked: Option<Pending> = None;
+    let mut asking_workers = false;
     let mut last_id = 0u64;
 
     loop {
@@ -1395,7 +1567,8 @@ where
                 && (view.sel_key(sel).as_ref() != Some(&p.key)
                     || ui.modal()
                     || review_input.prompt.is_some()
-                    || ui.outcomes)
+                    || ui.outcomes
+                    || ui.hosts.is_some())
         }) {
             asked = None;
         }
@@ -1403,8 +1576,11 @@ where
             RexAction::Jump => "jump",
             RexAction::Peek => "peek",
         });
+        ui.waiting_on = asked.as_ref().and_then(|p| p.host.clone());
         terminal.draw(|f| {
-            if ui.outcomes {
+            if let Some(h) = &ui.hosts {
+                render_hosts(f, &view, h);
+            } else if ui.outcomes {
                 render_outcomes(f, &outcomes, outcomes_err.as_deref());
             } else {
                 render(f, &view, sel);
@@ -1424,6 +1600,10 @@ where
                     inflight = true;
                     pending.clear();
                     start_resync(paths, &model, &tx);
+                }
+                if connected && !model.workers.is_empty() && !asking_workers {
+                    asking_workers = true;
+                    start_workers(paths, &tx);
                 }
             }
             _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
@@ -1445,6 +1625,22 @@ where
                         resync_due = Some(tokio::time::Instant::now());
                     }
                 }
+                Msg::Workers(found) => {
+                    asking_workers = false;
+                    if let Some(found) = found {
+                        // a host that changed state changes the run list too, and a
+                        // claimed strand alert is a new line to announce
+                        let states = |w: &[HostView]| {
+                            w.iter()
+                                .map(|h| (h.state.clone(), h.strand_notified_at))
+                                .collect::<Vec<_>>()
+                        };
+                        if states(&found) != states(&model.workers) {
+                            resync_due = Some(tokio::time::Instant::now());
+                        }
+                        model.set_workers(found);
+                    }
+                }
                 Msg::Outcomes(Ok(list)) => {
                     outcomes = list;
                     outcomes_err = None;
@@ -1456,7 +1652,7 @@ where
                     {
                         // name the ticket when the footer is no longer beside its row
                         ui.flash = Some(if view.sel_key(sel).as_ref() == Some(&p.key) {
-                            said.into()
+                            said
                         } else {
                             format!("{}: {said}", p.ticket)
                         });
@@ -1544,10 +1740,10 @@ where
                         });
                     }
                     Keyed::Run(RunCall::Focus) => {
-                        start_rex(RexAction::Jump, &view, sel, &term, &tx, &mut asked, &mut last_id);
+                        start_rex((paths, &term), RexAction::Jump, &view, sel, &tx, &mut asked, &mut last_id);
                     }
                     Keyed::Run(RunCall::Peek) => {
-                        start_rex(RexAction::Peek, &view, sel, &term, &tx, &mut asked, &mut last_id);
+                        start_rex((paths, &term), RexAction::Peek, &view, sel, &tx, &mut asked, &mut last_id);
                     }
                     Keyed::Run(call) => {
                         let (p, tx) = (paths.clone(), tx.clone());
@@ -1562,10 +1758,10 @@ where
                     Action::Down => sel += 1,
                     Action::ClosePopup => popup = None,
                     Action::Focus => {
-                        start_rex(RexAction::Jump, &view, sel, &term, &tx, &mut asked, &mut last_id);
+                        start_rex((paths, &term), RexAction::Jump, &view, sel, &tx, &mut asked, &mut last_id);
                     }
                     Action::Peek => {
-                        start_rex(RexAction::Peek, &view, sel, &term, &tx, &mut asked, &mut last_id);
+                        start_rex((paths, &term), RexAction::Peek, &view, sel, &tx, &mut asked, &mut last_id);
                     }
                     Action::None => {}
                     },

@@ -13,6 +13,7 @@ use crate::capacity;
 use crate::clock::{Clock, SystemClock};
 use crate::config::{self, Config};
 use crate::events::{self, Hub, IdleProbe};
+use crate::link::wire::{HostCall, HostReply, LaunchRef};
 use crate::notify::{Notifier, Osascript, Rex};
 use crate::ops;
 use crate::paths::Paths;
@@ -25,7 +26,7 @@ use crate::spawn::{self, SpawnCtx};
 use crate::state::RunState;
 use crate::store::EventKind;
 use crate::store::turso::TursoStore;
-use crate::store::{RunFilter, RunId, RunRow, Store};
+use crate::store::{PlacedRow, RunFilter, RunId, RunRow, Store};
 
 /// Exit code that makes the mise user service restart fleetd.
 pub const EXIT_RESTART: i32 = 75;
@@ -420,6 +421,18 @@ async fn finish_closing_reviews(ctx: &SpawnCtx) {
     }
 }
 
+/// Turn stored and configured session labels into ids; `pending` stays set while Rex does not
+/// answer, so the tick tries again.
+async fn resolve_labels(ctx: &SpawnCtx, pending: &std::sync::atomic::AtomicBool) {
+    let answered = crate::reconcile::resolve_sessions(ctx)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "resolving session labels failed");
+            true
+        });
+    pending.store(!answered, std::sync::atomic::Ordering::Release);
+}
+
 /// Project roots by name, for per-project config lookups from sync code.
 type Roots = Arc<std::sync::Mutex<HashMap<String, std::path::PathBuf>>>;
 
@@ -604,12 +617,14 @@ impl Handler for DaemonHandler {
             }
             "ls" => {
                 let p: ListParams = serde_json::from_value(params).map_err(bad)?;
-                let out = ops::ls(&self.spawn, &p).await.map_err(op_err)?;
+                let mut out = ops::ls(&self.spawn, &p).await.map_err(op_err)?;
+                self.fill_host_state(&mut out);
                 serde_json::to_value(out).map_err(internal)
             }
             "get" => {
                 let r: RunRef = serde_json::from_value(params).map_err(bad)?;
-                let v = ops::get(&self.spawn, &r).await.map_err(op_err)?;
+                let mut v = ops::get(&self.spawn, &r).await.map_err(op_err)?;
+                self.fill_host_state(std::slice::from_mut(&mut v));
                 serde_json::to_value(v).map_err(internal)
             }
             "say" => {
@@ -642,6 +657,11 @@ impl Handler for DaemonHandler {
                     .await
                     .map_err(op_err)?;
                 Ok(json!({ "text": text }))
+            }
+            "focus" => {
+                let p: FocusParams = serde_json::from_value(params).map_err(bad)?;
+                let reply = self.focus(&p.run).await?;
+                serde_json::to_value(reply).map_err(internal)
             }
             "stop" => {
                 let r: RunRef = serde_json::from_value(params).map_err(bad)?;
@@ -678,10 +698,13 @@ impl Handler for DaemonHandler {
                 {
                     return Ok(json!({ "already_closed": true }));
                 }
-                ops::close(&self.spawn, &p.run, p.verdict, p.note.as_deref())
+                let left = ops::close(&self.spawn, &p.run, p.verdict, p.note.as_deref())
                     .await
                     .map_err(op_err)?;
-                Ok(json!({}))
+                Ok(match left {
+                    Some(tab) => json!({ "tab_open": tab }),
+                    None => json!({}),
+                })
             }
             "outcomes" => {
                 let p: OutcomesParams = serde_json::from_value(params).map_err(bad)?;
@@ -972,7 +995,6 @@ impl Handler for DaemonHandler {
                 Ok(json!({}))
             }
             "hosts.doctor" => {
-                use crate::link::wire::{HostCall, HostReply};
                 let p: crate::hosts::HostName = serde_json::from_value(params).map_err(bad)?;
                 let link = self.spawn.link.get().ok_or_else(|| {
                     RpcError::new(ERR_NOT_FOUND, "this machine has no link to worker hosts")
@@ -1025,6 +1047,61 @@ impl Handler for DaemonHandler {
 }
 
 impl DaemonHandler {
+    fn fill_host_state(&self, views: &mut [RunView]) {
+        if views.iter().any(|v| v.placed_on.is_some()) {
+            let hosts = self.spawn.link.get().map(|l| l.hosts());
+            crate::hosts::fill_host_state(views, &hosts.unwrap_or_default());
+        }
+    }
+
+    /// Select the run's tab: here, or best effort on its worker host. Run state is only read.
+    async fn focus(&self, r: &RunRef) -> Result<FocusReply, RpcError> {
+        let run = ops::find(&self.spawn, r).await.map_err(op_err)?;
+        let launch = self.store.latest_launch(run.id).await.map_err(internal)?;
+        if let Some(host) = &run.host {
+            let placed = self.store.placed(run.id).await.map_err(internal)?;
+            let at = launch.map(|l| LaunchRef {
+                run: run.id,
+                launch_id: l.id,
+                launch_n: l.n,
+            });
+            return Ok(focus_placed(
+                self.spawn.link.get().map(AsRef::as_ref),
+                host,
+                at,
+                placed.as_ref(),
+                crate::hosts::scaled(FOCUS_TIMEOUT),
+            )
+            .await);
+        }
+        let Some(window) = launch.and_then(|l| l.window_id) else {
+            return Err(bad(format!("{} has no open tab", run.ticket)));
+        };
+        let blocks = self.spawn.term.list_blocks(None).await;
+        let block = blocks
+            .iter()
+            .flatten()
+            .find(|b| b.window_id.as_deref() == Some(window.as_str()));
+        let Some(session) = run
+            .rex_session
+            .clone()
+            .or_else(|| block.map(|b| b.session.clone()))
+        else {
+            return Err(bad(format!("no Rex session for {}", run.ticket)));
+        };
+        self.spawn
+            .term
+            .focus(&session, &window)
+            .await
+            .map_err(internal)?;
+        Ok(FocusReply {
+            selected: true,
+            host: None,
+            session,
+            label: block.map_or_else(|| run.ticket.clone(), |b| b.label.clone()),
+        })
+    }
+
     /// Track who holds a build slot and log it as a non-judgment `lock` event. A `release`
     /// that arrives before its `acquire` (the daemon restarted in between) is accepted.
     async fn lock_event(&self, p: LockParams) -> Result<Value, RpcError> {
@@ -1077,6 +1154,54 @@ impl DaemonHandler {
             self.store.append_event(ev).await.map_err(internal)?;
         }
         Ok(json!({}))
+    }
+}
+
+/// How long `focus` waits for a worker host.
+const FOCUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ask `host` to select the tab of launch `at` (`None`: never launched), waiting at most
+/// `wait`. Whatever happens the reply names the tab to look for: the host's answer, else the
+/// stored one.
+pub async fn focus_placed(
+    link: Option<&dyn crate::link::HostLink>,
+    host: &str,
+    at: Option<LaunchRef>,
+    placed: Option<&PlacedRow>,
+    wait: Duration,
+) -> FocusReply {
+    let answer = match (link, at) {
+        (Some(link), Some(at)) => {
+            tokio::time::timeout(wait, link.call(host, HostCall::Focus { at }))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }
+        _ => None,
+    };
+    let (selected, session, label) = match answer {
+        Some(HostReply::Focused { session, label }) => (true, Some(session), Some(label)),
+        _ => (false, None, None),
+    };
+    // the host's text is data: it reaches a terminal
+    let text = |answered: Option<String>, stored: Option<&String>| {
+        answered
+            .into_iter()
+            .chain(stored.cloned())
+            .map(|s| {
+                s.chars()
+                    .filter(|c| !c.is_control())
+                    .take(200)
+                    .collect::<String>()
+            })
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".into())
+    };
+    FocusReply {
+        selected,
+        host: Some(host.to_owned()),
+        session: text(session, placed.and_then(|p| p.rex_session.as_ref())),
+        label: text(label, placed.and_then(|p| p.label.as_ref())),
     }
 }
 
@@ -1619,11 +1744,23 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     // spawning right now, nor spawn over a tab it has not matched yet.
     let reconciled = Arc::new(tokio::sync::Notify::new());
     let reconciled_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let labels_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rex_task = {
         let ctx = spawn_ctx.clone();
         let reconciled = reconciled.clone();
         let reconciled_once = reconciled_once.clone();
+        let roots = roots.clone();
+        let labels_pending = labels_pending.clone();
         tokio::spawn(async move {
+            // `cfg_for` reads a project's own config through its root
+            match ctx.store.list_projects().await {
+                Ok(all) => roots
+                    .lock()
+                    .expect("roots lock")
+                    .extend(all.into_iter().map(|p| (p.name, p.root))),
+                Err(e) => tracing::warn!(error = %e, "listing projects failed"),
+            }
+            resolve_labels(&ctx, &labels_pending).await;
             match crate::reconcile::startup(&ctx.hub, &*ctx.notifier, &*ctx.term, &*ctx.clock).await
             {
                 Ok(r) if r.deferred => {
@@ -1750,6 +1887,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         let (locks, liveness, unseen) = (locks.clone(), liveness.clone(), unseen.clone());
         let (sync_runner, tracker_opener) = (sync_runner.clone(), tracker_opener.clone());
         let idle_every = global.timers.idle_every;
+        let labels_pending = labels_pending.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = reconciled.notified() => {}
@@ -1776,6 +1914,9 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                         g.values().map(|h| (h.pid, h.run_dir.clone())),
                     )
                 };
+                if labels_pending.load(std::sync::atomic::Ordering::Acquire) {
+                    resolve_labels(&ctx, &labels_pending).await;
+                }
                 // pending account switches; a deferred relaunch is retried by liveness
                 if let Err(e) = crate::switch::tick(&ctx).await {
                     tracing::warn!(error = %e, "switch pass failed");
