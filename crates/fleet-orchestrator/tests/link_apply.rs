@@ -790,13 +790,18 @@ async fn signal_during_spawning_waits_for_the_spawn() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn signal_of_a_run_still_spawning_is_not_acked() {
+async fn signal_of_a_run_still_spawning_is_acked_and_applied_later() {
     let fx = Fx::new().await;
     let at = spawning_run(&fx).await;
     let id = at.run;
     let batch = vec![set(at, WorkerState::Blocked, "why?")];
-    assert!(fx.send(batch.clone()).await.acked.is_empty());
+    assert_eq!(fx.send(batch.clone()).await.acked.len(), 1);
+    assert_eq!(
+        fx.store.get_run(id).await.unwrap().state,
+        RunState::Spawning
+    );
     spawn_reply(&fx, id).await;
+    // the host need not send it again: any later batch of the run applies it first
     assert_eq!(fx.send(batch).await.acked.len(), 1);
     assert_eq!(fx.store.get_run(id).await.unwrap().state, RunState::Blocked);
 }
@@ -1083,7 +1088,7 @@ async fn waiting_for_spawns_is_bounded_per_batch() {
             spawn_reply(&fx, id).await;
         }
     );
-    assert_eq!(reply.acked.len(), 1);
+    assert_eq!(reply.acked.len(), 2);
     let waited = start.elapsed();
     assert!(waited < Duration::from_secs(6), "{waited:?}");
 }

@@ -103,9 +103,9 @@ impl Replayer {
 /// Review flow after an applied worker `set` (live or replayed): queue the reviewer, record a
 /// verdict. Failures are logged; the set itself already applied. A worker host runs no review
 /// flow: the hub does.
-struct ReviewHook {
-    ctx: Arc<SpawnCtx>,
-    worker: bool,
+pub(crate) struct ReviewHook {
+    pub(crate) ctx: Arc<SpawnCtx>,
+    pub(crate) worker: bool,
 }
 
 #[async_trait::async_trait]
