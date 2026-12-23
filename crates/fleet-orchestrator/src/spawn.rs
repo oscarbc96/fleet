@@ -1888,13 +1888,15 @@ async fn prepare_placed(
         redeliver_inbox(&run_dir)?;
     }
     let prev = crate::link::apply::current_launch(&launches).cloned();
-    // the dead tab of an earlier launch here goes; another machine's ids are never used here
-    if let Some(p) = &prev
-        && p.on_hub()
-        && p.ended_at.is_none()
-        && let Some(session) = run.rex_session.clone().or_else(|| cfg.rex_session.clone())
-    {
-        retire_previous(ctx, run, &session, std::slice::from_ref(&p.id)).await?;
+    // the dead tabs of earlier launches here go; another machine's ids are never used here. One
+    // already ended as relaunched but not booked is a tab whose close failed.
+    let tabs: Vec<String> = launches
+        .iter()
+        .filter(|l| l.on_hub() && (l.ended_at.is_none() || l.verdict == Some(Verdict::Relaunched)))
+        .map(|l| l.id.clone())
+        .collect();
+    if let Some(session) = run.rex_session.clone().or_else(|| cfg.rex_session.clone()) {
+        retire_previous(ctx, run, &session, &tabs).await?;
     }
     deliver_inbox(&run_dir)?;
     spec.inbox = std::fs::read_to_string(run_dir.join("inbox.now.md")).unwrap_or_default();

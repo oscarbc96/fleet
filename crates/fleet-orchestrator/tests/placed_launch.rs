@@ -1113,3 +1113,24 @@ async fn a_relaunch_refused_before_its_claim_leaves_no_review_origin() {
     fx.calls(3).await;
     assert_eq!(fx.run(run.id).await.state, RunState::Running);
 }
+
+// --- N5: the old hub tab goes before the host launch, however long Rex is down
+
+#[tokio::test]
+async fn the_old_hub_tab_is_closed_once_rex_is_back() {
+    let fx = Fx::new().await;
+    let run = fx.queued_with_hub_tab().await;
+    assert!(fx.store.place_run(run.id, Some("vm")).await.unwrap());
+    let down = fx.dir.path().join("rex/down");
+    fs::write(&down, "").unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(fx.run(run.id).await.state, RunState::Queued);
+    fs::remove_file(&down).unwrap();
+    let _ = fs::remove_file(fx.dir.path().join("rex/calls.log"));
+    let _answer = fx.link.hold("spawn");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert!(fx.rex_calls().contains("w1"), "{:?}", fx.rex_calls());
+    fx.calls(1).await;
+    let booked = fx.store.list_outcomes(run.id).await.unwrap();
+    assert!(booked.iter().any(|o| o.launch_id == "l-hub"), "{booked:?}");
+}
