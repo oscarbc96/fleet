@@ -52,11 +52,14 @@ project that the `accept` lists match, `TICKET` is a throwaway ticket of that pr
    ```sh
    VERSION="$("$SRC/fleet" --version | awk '{print $2}')"
    echo "$VERSION"
+   test "$VERSION" = 0.6.0 && echo "version ok" || echo "wrong version: stop"
    mise ls --installed github:oscarbc96/fleet
    ```
 
-   `VERSION` must not be in that list: the candidate needs a version of its own. If it is there,
-   stop. If not, on both:
+   It must print `version ok`: `VERSION` is the release being tried, `0.6.0`. A candidate built
+   before the version bump still says `0.5.3`, and the list below does not catch that on a machine
+   without 0.5.3. `VERSION` also must not be in that list: the candidate needs a version of its
+   own. If either check fails, stop. If both pass, on both:
 
    ```sh
    dir="$HOME/.local/share/mise/installs/github-oscarbc96-fleet/$VERSION"
@@ -237,11 +240,12 @@ Then restart fleetd on the machine that changed:
 "$FLEET" daemon restart
 ```
 
-Wait at least 60 seconds, so that an earlier `up` is gone. Then, on the hub, spawn a ticket that
+Wait 90 seconds: the host may take up to 60 seconds to dial again, and an earlier `up` must be
+gone. Then, on the hub, spawn a ticket that
 must stay waiting, and read only the new log lines:
 
 ```sh
-sleep 60
+sleep 90
 "$FLEET" spawn TICKET --brief brief.md
 tail -n "+$((seen + 1))" "$LOG" | grep -E "link handshake refused|link cannot listen"
 "$FLEET" events --last 20
@@ -322,10 +326,11 @@ sleep 330
 ```
 
 Must be seen: `down` at the first `hosts ls` (if it still shows `stale`, wait 30 seconds and look
-again); at the end one notice that starts with `host_stranded`.
+again); at the end one notice line that contains `host_stranded`.
 
 Moving the run needs `--host` on `relaunch`. If `relaunch --help` does not list it, this build
-cannot move the run: record that and skip to the start of `HOST`. If it does:
+cannot move the run: record that and skip to the start of `HOST`. If it does, on the hub, in the
+repository of `SIDE` (`get` takes the project from the current directory):
 
 ```sh
 "$FLEET" get TICKET
@@ -345,7 +350,8 @@ mise bootstrap services apply --yes
 Must be seen: the old tab on `HOST` closes and its worktree stays; only one tab of the run is
 open.
 
-Remove `strand_after`, set `requires.hosts` back and restart the hub.
+Remove `strand_after`, set `requires.hosts` back to `["HOST"]` (check 6 needs the run on `HOST`;
+"After" removes it) and restart the hub.
 
 Result: ______
 
@@ -356,7 +362,8 @@ Purpose: a host with another link version shows `skewed` and comes back without 
 On the hub, in a throwaway worktree of the candidate, set `LINK_VERSION` to `(0, 9)` in
 `crates/fleet-orchestrator/src/link/wire.rs`, run `cargo build --release` and copy the two
 binaries to `fleet-skew/` on `HOST`, as in "Before you start", step 2. With a run of `TICKET` open
-on `HOST`, note its tab on the hub:
+on `HOST`, note its tab on the hub, in the repository of `SIDE`, not in the throwaway worktree
+(`get` takes the project from the current directory):
 
 ```sh
 "$FLEET" get TICKET | jq -r .window_id
@@ -373,11 +380,12 @@ for b in fleet fleetd; do cp "$HOME/fleet-skew/$b" "$dir/$b.new" && mv -f "$dir/
 On the hub:
 
 ```sh
+sleep 15
 "$FLEET" hosts ls
 "$FLEET" events --all --last 20
 ```
 
-Must be seen: `skewed`, with one notice.
+The host has to dial again before it shows as skewed. Must be seen: `skewed`, with one notice.
 
 `hosts upgrade` does not replace a version that mise has already installed. So put the candidate
 binaries back first, again by rename. On `HOST`:
@@ -386,8 +394,8 @@ binaries back first, again by rename. On `HOST`:
 for b in fleet fleetd; do cp "$HOME/fleet-candidate/$b" "$dir/$b.new" && mv -f "$dir/$b.new" "$dir/$b"; done
 ```
 
-Then, on the hub, with `VERSION` the candidate's own version (the upgrade waits for a beat with
-exactly this version and refuses a lower one):
+Then, on the hub, in the repository of `SIDE`, with `VERSION` the candidate's own version (the
+upgrade waits for a beat with exactly this version and refuses a lower one):
 
 ```sh
 "$FLEET" hosts upgrade HOST --to "$VERSION"
@@ -403,10 +411,13 @@ Result: ______
 
 Record the results above with neutral host names.
 
+Remove `requires.hosts` from `SIDE`'s `.fleet.toml`, whether you keep the release or go back.
+
 To keep the release: once it is out under the same version number, mise still sees the hand-made
-directory. On each machine replace it:
+directory. On each machine set `VERSION` again and replace it:
 
 ```sh
+VERSION=0.6.0
 mise uninstall github:oscarbc96/fleet@"$VERSION"
 mise install github:oscarbc96/fleet
 "$(mise which fleet)" daemon restart
@@ -419,10 +430,13 @@ of step 1:
 
 1. Remove the `[machine]` and `[hub]` tables from the fleet config, and the `role`, `tailnet`,
    `key_ref`, `key_ref_next` and `accept` keys from its `[[hosts]]` entries (or copy
-   `"$B/fleet-config.toml"` back).
+   `"$B/fleet-config.toml"` back). `requires.hosts` must be gone from `SIDE`'s `.fleet.toml` too.
 2. `launchctl bootout gui/$(id -u)/dev.mise.fleetd`
-3. In `~/Library/Application Support/fleet`, delete `fleet.db-wal` and `fleet.db-shm`.
-4. There, copy `fleet.db.v8.bak` over `fleet.db`. Changes made since the upgrade are lost.
+3. In `~/Library/Application Support/fleet`, first check that the copy for step 4 exists. It is
+   named after the schema of the old version: `fleet.db.v7.bak` from 0.5.0, `fleet.db.v8.bak` from
+   0.5.1 to 0.5.3. Then delete `fleet.db-wal` and `fleet.db-shm`.
+4. There, copy that file over `fleet.db`. If it is missing, copy `"$B/fleet.db"` and, if present,
+   `"$B/fleet.db-wal"` back together instead. Changes made since the upgrade are lost.
 5. Put the old version back: copy `"$B/mise-config.toml"` to `~/.config/mise/config.toml`, then
    `mise install`.
 6. `mise bootstrap services apply --yes`
