@@ -838,6 +838,8 @@ pub trait Store: Send + Sync {
     async fn meta_get(&self, key: &str) -> Result<Option<String>>;
     async fn meta_set(&self, key: &str, value: &str) -> Result<()>;
     async fn meta_delete(&self, key: &str) -> Result<()>;
+    /// The meta keys that start with `prefix`.
+    async fn meta_keys(&self, prefix: &str) -> Result<Vec<String>>;
     /// Names of every event consumer that has a cursor, sorted.
     async fn list_consumers(&self) -> Result<Vec<String>>;
     /// Every consumer with the time it was last seen, sorted by name.

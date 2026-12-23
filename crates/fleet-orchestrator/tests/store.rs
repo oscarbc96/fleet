@@ -1139,6 +1139,25 @@ async fn index_violation_maps_to_run_exists_other_constraints_do_not() {
 }
 
 #[tokio::test]
+async fn meta_keys_lists_one_prefix() {
+    let (_d, s, _) = open().await;
+    for k in [
+        "kept:b",
+        "kept:a",
+        "kept",
+        "kept;",
+        "kept9",
+        "KEPT:a",
+        "kept:\u{e9}",
+    ] {
+        s.meta_set(k, "v").await.unwrap();
+    }
+    let got = s.meta_keys("kept:").await.unwrap();
+    assert_eq!(got, ["kept:a", "kept:b", "kept:\u{e9}"]);
+    assert!(s.meta_keys("none:").await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn meta_roundtrip() {
     let (_d, s, _) = open().await;
     assert_eq!(s.meta_get("k").await.unwrap(), None);

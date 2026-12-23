@@ -27,9 +27,9 @@ use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{
-    LaunchRow, NewLaunch, NewRun, PlacedRow, RunId, RunRow, Store, Verdict,
+    LaunchRow, NewLaunch, NewRun, PlacedRow, RunId, RunRow, Store, Tokens, Verdict,
 };
-use fleet_orchestrator::{Error, ops};
+use fleet_orchestrator::{Error, ops, switch};
 use queue_fx::{FakeSampler, clock, sample, vm_cfg};
 use support::fake_link::FakeLink;
 use tempfile::TempDir;
@@ -856,4 +856,692 @@ async fn text_of_an_unanswered_launch_reaches_the_next_one() {
         .unwrap();
     fx.calls(2).await;
     assert!(spec(&fx.link.calls()[1].1).inbox.contains("hello"));
+}
+
+// --- operating a placed run ---
+
+fn said(outcome: ops::SayOutcome) -> fleet_orchestrator::Result<HostReply> {
+    Ok(HostReply::Said(ops::SayResult {
+        outcome,
+        message: "from the host".into(),
+    }))
+}
+
+fn tokens(input: u64) -> Tokens {
+    Tokens {
+        input,
+        output: 2,
+        cache_read: 3,
+        cache_write: 4,
+    }
+}
+
+impl Fx {
+    /// The worker of the run's first launch exited and the run failed.
+    async fn worker_exited(&self, run: &RunRow) {
+        let id = self.launches(run.id).await[0].id.clone();
+        self.store
+            .end_launch(&id, Verdict::Abandoned, None)
+            .await
+            .unwrap();
+        self.store
+            .transition(run.id, RunState::Failed, Cause::Daemon, None)
+            .await
+            .unwrap();
+    }
+
+    /// A placed run whose first launch opened on `vm`: one `Spawn` call so far.
+    async fn running(&self) -> RunRow {
+        let run = self.placed("SIDE-1").await;
+        self.link.answer("spawn", ok());
+        spawn::start(&self.ctx, run.id).await.unwrap();
+        self.state(run.id, RunState::Running).await
+    }
+
+    async fn to(&self, id: RunId, state: RunState) -> RunRow {
+        self.store
+            .transition(id, state, Cause::Worker, None)
+            .await
+            .unwrap()
+    }
+
+    /// The calls after the launch.
+    fn after_spawn(&self) -> Vec<(String, HostCall)> {
+        self.link.calls().split_off(1)
+    }
+
+    fn file(&self, run: &RunRow, name: &str) -> String {
+        fs::read_to_string(Path::new(&run.run_dir).join(name)).unwrap_or_default()
+    }
+
+    async fn say(&self, run: &RunRow, text: &str) -> fleet_orchestrator::Result<ops::SayResult> {
+        ops::say(&self.ctx, &run_ref(run), text).await
+    }
+}
+
+#[tokio::test]
+async fn ops_route_to_host() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    fx.link.answer("say", said(ops::SayOutcome::Typed));
+    let r = fx.say(&run, "go on").await.unwrap();
+    assert_eq!(r.message, "from the host");
+    let screen = "one\n\ntoken ghp_0123456789abcdefghijABCDEFGHIJ012345\nlast\n";
+    fx.link.answer(
+        "peek",
+        Ok(HostReply::Screen {
+            text: screen.into(),
+        }),
+    );
+    let seen = ops::peek(&fx.ctx, &run_ref(&run), 10).await.unwrap();
+    assert_eq!(seen, ops::tail_redacted(screen, 10));
+    assert!(!seen.contains("ghp_0123456789"), "{seen}");
+    fx.link.answer("stop", stopped());
+    ops::stop(&fx.ctx, &run_ref(&run)).await.unwrap();
+    assert_eq!(fx.run(run.id).await.state, RunState::Closed);
+    let other = fx.placed("SIDE-2").await;
+    fx.link.answer("spawn", ok());
+    spawn::start(&fx.ctx, other.id).await.unwrap();
+    fx.state(other.id, RunState::Running).await;
+    fx.link.answer("stop", stopped());
+    ops::close(&fx.ctx, &run_ref(&other), Verdict::Pass, None)
+        .await
+        .unwrap();
+    let calls = fx.after_spawn();
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    let launch = &fx.launches(run.id).await[0];
+    assert!(calls.iter().all(|(h, _)| h == "vm"));
+    let HostCall::Say { at, text } = &calls[0].1 else {
+        panic!("{:?}", calls[0]);
+    };
+    assert_eq!(
+        (at.launch_id.as_str(), text.as_str()),
+        (launch.id.as_str(), "go on")
+    );
+    assert!(matches!(calls[1].1, HostCall::Peek { lines: 10, .. }));
+    assert!(matches!(calls[2].1, HostCall::Stop { close: None, .. }));
+    assert!(matches!(
+        calls[4].1,
+        HostCall::Stop {
+            close: Some(Verdict::Pass),
+            ..
+        }
+    ));
+    assert_eq!(fx.file(&run, "inbox.md"), "");
+    assert!(fx.file(&run, "inbox.delivered.md").contains("go on"));
+    assert_eq!(launch.verdict, Some(Verdict::Stopped));
+    assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn peek_without_an_open_launch_has_no_tab() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    let e = ops::peek(&fx.ctx, &run_ref(&run), 10).await.unwrap_err();
+    assert_eq!(e.to_string(), "SIDE-1 has no tab");
+    assert_eq!(fx.link.calls().len(), 0);
+}
+
+#[tokio::test]
+async fn say_passes_host_errors_through() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    for (reply, kind) in [
+        (Error::HostUnclear("vm: timed out".into()), "unclear"),
+        (Error::HostRefused("vm: no".into()), "refused"),
+        (Error::HostAway("host vm: not sent, x".into()), "away"),
+    ] {
+        fx.link.answer("say", Err(reply));
+        let e = fx.say(&run, "go on").await.unwrap_err();
+        match kind {
+            "unclear" => assert!(matches!(e, Error::HostUnclear(_)), "{e:?}"),
+            "refused" => assert!(matches!(e, Error::HostRefused(_)), "{e:?}"),
+            _ => assert!(matches!(e, Error::HostAway(_)), "{e:?}"),
+        }
+    }
+    fx.link.away("vm", "host vm not connected");
+    let e = fx.say(&run, "go on").await.unwrap_err();
+    assert!(matches!(e, Error::HostAway(_)), "{e:?}");
+    assert_eq!(e.to_string(), "host vm down");
+    assert_eq!(fx.file(&run, "inbox.md"), "");
+    assert_eq!(fx.file(&run, "inbox.delivered.md"), "");
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+    assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn say_is_ok_when_the_hub_bookkeeping_fails() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    // the delivered log cannot be appended to
+    fs::create_dir(Path::new(&run.run_dir).join("inbox.delivered.md")).unwrap();
+    fx.link.answer("say", said(ops::SayOutcome::Typed));
+    let r = fx.say(&run, "go on").await.unwrap();
+    assert_eq!(r.outcome, ops::SayOutcome::Typed);
+}
+
+#[tokio::test]
+async fn inboxed_say_leaves_the_hub_inbox_alone() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    let mut state = RunState::Running;
+    for next in [RunState::Running, RunState::Blocked, RunState::Review] {
+        if next != state {
+            if state == RunState::Blocked {
+                fx.to(run.id, RunState::Running).await;
+            }
+            fx.to(run.id, next).await;
+            state = next;
+        }
+        fx.link.answer("say", said(ops::SayOutcome::Inboxed));
+        let r = fx.say(&run, "later").await.unwrap();
+        assert_eq!(r.outcome, ops::SayOutcome::Inboxed);
+        assert_eq!(r.message, "from the host");
+        assert_eq!(fx.run(run.id).await.state, next);
+    }
+    assert_eq!(fx.file(&run, "inbox.md"), "");
+    assert_eq!(fx.file(&run, "inbox.delivered.md"), "");
+}
+
+#[tokio::test]
+async fn say_sets_the_hub_program_status() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    for outcome in [ops::SayOutcome::Typed, ops::SayOutcome::InboxedRelaunched] {
+        fx.store
+            .set_program_status(run.id, Some("idle"), None, None)
+            .await
+            .unwrap();
+        fx.link.answer("say", said(outcome));
+        fx.say(&run, "go on").await.unwrap();
+        assert_eq!(
+            fx.run(run.id).await.prog_state.as_deref(),
+            Some("working"),
+            "{outcome:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn say_answers_a_blocked_run() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    fx.to(run.id, RunState::Blocked).await;
+    fx.link.answer("say", said(ops::SayOutcome::Typed));
+    fx.say(&run, "yes").await.unwrap();
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+    assert!(fx.file(&run, "status").starts_with("working\n"));
+    assert_eq!(fx.launches(run.id).await[0].messages, 1);
+}
+
+#[tokio::test]
+async fn changes_asked_reaches_host_as_say() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    fx.to(run.id, RunState::Review).await;
+    fx.store
+        .set_run_verdict(run.id, Some(Verdict::Pass))
+        .await
+        .unwrap();
+    let review = fx.review(&run, None, SHA).await;
+    fx.link.answer("say", said(ops::SayOutcome::Typed));
+    fx.say(&run, "please change it").await.unwrap();
+    let calls = fx.after_spawn();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(matches!(&calls[0].1, HostCall::Say { text, .. } if text == "please change it"));
+    let run = fx.run(run.id).await;
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(run.verdict, None);
+    let review = fx.run(review.id).await;
+    assert_eq!(review.state, RunState::Closed);
+    assert_eq!(review.verdict.as_deref(), Some("abandoned"));
+}
+
+#[tokio::test]
+async fn direct_launch_paths_are_routed() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    fx.worker_exited(&run).await;
+    fx.link.answer("relaunch", ok());
+    let r = fx.say(&run, "try again").await.unwrap();
+    assert_eq!(r.outcome, ops::SayOutcome::InboxedRelaunched);
+    fx.state(run.id, RunState::Running).await;
+    let calls = fx.calls(2).await;
+    assert!(spec(&calls[1].1).inbox.contains("try again"));
+    // a manual relaunch, with the hub's battery gate closed
+    fx.store
+        .meta_set(fleet_orchestrator::queue::NO_SPAWN_KEY, "battery low")
+        .await
+        .unwrap();
+    fx.link.answer("relaunch", ok());
+    ops::relaunch_manual(
+        &fx.ctx,
+        &run_ref(&run),
+        true,
+        false,
+        &Default::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    fx.state(run.id, RunState::Running).await;
+    assert!(matches!(fx.calls(3).await[2].1, HostCall::Relaunch { .. }));
+    assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn say_on_a_failed_run_with_the_host_down_writes_nothing() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    fx.worker_exited(&run).await;
+    fx.link.away("vm", "host vm skewed");
+    let e = fx.say(&run, "try again").await.unwrap_err();
+    assert!(matches!(e, Error::HostAway(_)), "{e:?}");
+    assert_eq!(e.to_string(), "host vm skewed");
+    assert_eq!(fx.file(&run, "inbox.md"), "");
+    assert_eq!(fx.run(run.id).await.state, RunState::Failed);
+    assert_eq!(fx.launches(run.id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn say_while_spawning_waits_in_the_hub_inbox() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    let reply = fx.link.hold("spawn");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.calls(1).await;
+    let r = fx.say(&run, "one more thing").await.unwrap();
+    assert_eq!(r.outcome, ops::SayOutcome::Inboxed);
+    fx.link.answer("say", said(ops::SayOutcome::Typed));
+    reply.send(ok()).ok();
+    let calls = fx.calls(2).await;
+    assert!(matches!(&calls[1].1, HostCall::Say { text, .. } if text.contains("one more thing")));
+}
+
+#[tokio::test]
+async fn relaunch_with_the_host_down_changes_nothing() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    fx.to(run.id, RunState::Review).await;
+    fx.say_later(&run, "keep me\n");
+    fx.link.away("vm", "host vm down");
+    let o = fleet_orchestrator::protocol::SpawnOverrides {
+        model: Some("other".into()),
+        ..Default::default()
+    };
+    let e = ops::relaunch(&fx.ctx, &run_ref(&run), true, false, &o)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::HostAway(_)), "{e:?}");
+    assert_eq!(e.to_string(), "host vm down");
+    assert!(
+        ops::relaunch_or_fail(&fx.ctx, &run_ref(&run), &o)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let after = fx.run(run.id).await;
+    assert_eq!(after.state, RunState::Review);
+    assert_eq!(after.model, run.model);
+    assert_eq!(fx.inbox(&run), "keep me\n");
+    assert_eq!(fx.launches(run.id).await.len(), 1);
+    let retry = fx.store.meta_get(&ops::relaunch_retry_key(run.id)).await;
+    assert!(retry.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn relaunch_of_queued_placed_run_stays_queued() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    let o = fleet_orchestrator::protocol::SpawnOverrides {
+        model: Some("other".into()),
+        account: Some("work".into()),
+        ..Default::default()
+    };
+    ops::relaunch_manual(&fx.ctx, &run_ref(&run), false, false, &o, false)
+        .await
+        .unwrap();
+    let run = fx.run(run.id).await;
+    assert_eq!(run.state, RunState::Queued);
+    assert_eq!(run.host.as_deref(), Some("vm"));
+    assert_eq!(run.model.as_deref(), Some("other"));
+    assert_eq!(run.account.as_deref(), Some("work"));
+    assert!(run.priority > 0);
+    assert_eq!(fx.launches(run.id).await.len(), 0);
+    assert_eq!(fx.link.calls().len(), 0);
+
+    // asked for another machine and not placed yet
+    let p = SpawnParams {
+        host: Some("vm".into()),
+        account: None,
+        requires: None,
+        project_root: fx.project.root.display().to_string(),
+        ticket: "SIDE-2".into(),
+        runtime: None,
+        persona: None,
+        model: None,
+        effort: None,
+        exec: None,
+        brief_path: None,
+        goal: None,
+        worktree: None,
+        cwd: None,
+        rex_session: Some("S-test".into()),
+        force: false,
+        rounds: None,
+    };
+    let mut cfg = fx.cfg.clone();
+    cfg.requires.hosts = Some(vec!["vm".into()]);
+    cfg.hosts = vec![worker("vm").cfg];
+    let asked = spawn::prepare_run(&fx.ctx, &fx.project, &cfg, &p)
+        .await
+        .unwrap();
+    assert_eq!(asked.host, None);
+    ops::relaunch(&fx.ctx, &run_ref(&asked), false, false, &Default::default())
+        .await
+        .unwrap();
+    let asked = fx.run(asked.id).await;
+    assert_eq!(asked.state, RunState::Queued);
+    assert!(asked.priority > 0);
+    assert_eq!(fx.launches(asked.id).await.len(), 0);
+    assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn close_books_host_tokens() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    let launch = fx.launches(run.id).await[0].id.clone();
+    fx.store
+        .raise_launch_tokens(&launch, tokens(1))
+        .await
+        .unwrap();
+    fx.link.answer(
+        "stop",
+        Ok(HostReply::Stopped {
+            tokens: Some(tokens(50)),
+        }),
+    );
+    ops::close(&fx.ctx, &run_ref(&run), Verdict::Pass, Some("done"))
+        .await
+        .unwrap();
+    let calls = fx.after_spawn();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let HostCall::Stop { at, close, note } = &calls[0].1 else {
+        panic!("{:?}", calls[0]);
+    };
+    assert_eq!(at.launch_id, launch);
+    assert_eq!(*close, Some(Verdict::Pass));
+    assert_eq!(note.as_deref(), Some("done"));
+    let out = fx.store.list_outcomes(run.id).await.unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].tokens, Some(tokens(50)));
+    assert_eq!(out[0].note.as_deref(), Some("done"));
+    assert_eq!(fx.run(run.id).await.state, RunState::Closed);
+    assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn close_with_host_down_closes_without_tokens() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    fx.link.away("vm", "host vm not connected");
+    ops::close(&fx.ctx, &run_ref(&run), Verdict::Pass, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.run(run.id).await.state, RunState::Closed);
+    let out = fx.store.list_outcomes(run.id).await.unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].tokens, None);
+    assert_eq!(
+        out[0].note.as_deref(),
+        Some("host vm down: tokens not booked, it stops the worker when it is back")
+    );
+    assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn close_stops_each_launch_on_its_own_machine() {
+    let fx = Fx::new().await;
+    let run = fx.queued_with_hub_tab().await;
+    assert!(fx.store.place_run(run.id, Some("vm")).await.unwrap());
+    fx.store
+        .insert_launch(NewLaunch {
+            id: "l-vm".into(),
+            run_id: run.id,
+            account: None,
+            claude_home: None,
+            runtime: Some("claude".into()),
+            model: None,
+            host: Some("vm".into()),
+        })
+        .await
+        .unwrap();
+    fx.store
+        .set_launch_rex("l-vm", Some("w7"), "b7")
+        .await
+        .unwrap();
+    fx.link.answer("stop", stopped());
+    ops::close(&fx.ctx, &run_ref(&run), Verdict::Abandoned, None)
+        .await
+        .unwrap();
+    let calls = fx.link.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(matches!(&calls[0].1, HostCall::Stop { at, .. } if at.launch_id == "l-vm"));
+    let rex = fx.rex_calls();
+    assert!(rex.contains("w1"), "{rex}");
+    assert!(!rex.contains("w7"), "{rex}");
+    assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn stop_with_host_down_changes_nothing() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    fx.link.away("vm", "host vm not connected");
+    let e = ops::stop(&fx.ctx, &run_ref(&run)).await.unwrap_err();
+    assert_eq!(e.to_string(), "host vm down");
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+    assert_eq!(fx.launches(run.id).await[0].ended_at, None);
+    assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn stop_while_spawning_asks_to_retry() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    let _reply = fx.link.hold("spawn");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.calls(1).await;
+    let e = ops::stop(&fx.ctx, &run_ref(&run)).await.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "SIDE-1 is still starting on vm, retry in a moment"
+    );
+    assert_eq!(fx.run(run.id).await.state, RunState::Spawning);
+    assert_eq!(fx.link.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn switch_refuses_placed_runs() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    let e = switch::request(
+        &fx.ctx,
+        fleet_orchestrator::protocol::SwitchParams {
+            run: "SIDE-1".into(),
+            account: "work".into(),
+            now: true,
+            project: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "switch is not available for runs on a worker host yet"
+    );
+    fx.store.set_switch_to(run.id, Some("work")).await.unwrap();
+    switch::tick(&fx.ctx).await.unwrap();
+    assert_eq!(fx.run(run.id).await.switch_to, None);
+    assert_eq!(fx.link.calls().len(), 1);
+}
+
+// --- open launches, whatever the run's state ---
+
+impl Fx {
+    /// A `Failed` run whose first launch is still open: the host refused the relaunch.
+    async fn failed_with_a_worker(&self) -> RunRow {
+        let run = self.running().await;
+        self.link.answer(
+            "relaunch",
+            Err(Error::HostRefused("host vm: refused: no".into())),
+        );
+        self.link.answer("stop", stopped());
+        spawn::launch(&self.ctx, run.id, Cause::RelaunchReplace)
+            .await
+            .unwrap();
+        self.calls(3).await;
+        // the refused relaunch keeps the run running: it fails later, its worker still open
+        self.state(run.id, RunState::Running).await;
+        self.store
+            .transition(run.id, RunState::Failed, Cause::Daemon, None)
+            .await
+            .unwrap();
+        self.run(run.id).await
+    }
+
+    /// A `Queued` run whose first launch is still open: the relaunch never left the hub.
+    async fn queued_with_a_worker(&self) -> RunRow {
+        let run = self.running().await;
+        self.link
+            .answer("relaunch", Err(Error::HostAway("host vm down".into())));
+        spawn::launch(&self.ctx, run.id, Cause::RelaunchReplace)
+            .await
+            .unwrap();
+        self.calls(2).await;
+        self.state(run.id, RunState::Queued).await
+    }
+
+    async fn open_launch(&self, run: &RunRow, id: &str, host: &str) {
+        self.store
+            .insert_launch(NewLaunch {
+                id: id.into(),
+                run_id: run.id,
+                account: None,
+                claude_home: None,
+                runtime: Some("claude".into()),
+                model: None,
+                host: Some(host.into()),
+            })
+            .await
+            .unwrap();
+        self.store
+            .set_launch_rex(id, Some("w9"), "b9")
+            .await
+            .unwrap();
+    }
+
+    fn stops(&self, after: usize) -> Vec<(String, String)> {
+        let mut stops: Vec<_> = self
+            .link
+            .calls()
+            .split_off(after)
+            .into_iter()
+            .map(|(h, c)| match c {
+                HostCall::Stop { at, .. } => (h, at.launch_id),
+                c => panic!("{c:?}"),
+            })
+            .collect();
+        stops.sort();
+        stops
+    }
+}
+
+#[tokio::test]
+async fn failed_run_with_an_open_launch_reaches_its_worker() {
+    let fx = Fx::new().await;
+    let run = fx.failed_with_a_worker().await;
+    let first = fx.launches(run.id).await[0].id.clone();
+    fx.link.answer("say", said(ops::SayOutcome::Typed));
+    let status = fx.file(&run, "status");
+    fx.say(&run, "still there?").await.unwrap();
+    let calls = fx.link.calls();
+    assert!(
+        matches!(&calls[3].1, HostCall::Say { at, .. } if at.launch_id == first),
+        "{calls:?}"
+    );
+    assert_eq!(fx.run(run.id).await.state, RunState::Failed);
+    assert_eq!(fx.file(&run, "status"), status);
+    fx.link.answer("stop", stopped());
+    ops::stop(&fx.ctx, &run_ref(&run)).await.unwrap();
+    assert_eq!(fx.stops(4), [("vm".into(), first)]);
+    assert_eq!(fx.run(run.id).await.state, RunState::Closed);
+    assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 2);
+    assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn close_of_a_failed_run_stops_its_open_launch() {
+    let fx = Fx::new().await;
+    let run = fx.failed_with_a_worker().await;
+    let first = fx.launches(run.id).await[0].id.clone();
+    fx.link.answer("stop", stopped());
+    ops::close(&fx.ctx, &run_ref(&run), Verdict::Abandoned, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.stops(3), [("vm".into(), first)]);
+    assert_eq!(fx.run(run.id).await.state, RunState::Closed);
+}
+
+#[tokio::test]
+async fn queued_run_with_an_open_launch_is_stopped_not_lost() {
+    let fx = Fx::new().await;
+    let run = fx.queued_with_a_worker().await;
+    let first = fx.launches(run.id).await[0].id.clone();
+    ops::relaunch(&fx.ctx, &run_ref(&run), false, false, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(fx.run(run.id).await.state, RunState::Queued);
+    assert_eq!(fx.launches(run.id).await[0].ended_at, None);
+    fx.link.answer("stop", stopped());
+    ops::stop(&fx.ctx, &run_ref(&run)).await.unwrap();
+    assert_eq!(fx.stops(2), [("vm".into(), first)]);
+    assert_eq!(fx.run(run.id).await.state, RunState::Closed);
+}
+
+#[tokio::test]
+async fn close_of_a_queued_run_stops_its_open_launch() {
+    let fx = Fx::new().await;
+    let run = fx.queued_with_a_worker().await;
+    let first = fx.launches(run.id).await[0].id.clone();
+    fx.link.answer("stop", stopped());
+    ops::close(&fx.ctx, &run_ref(&run), Verdict::Abandoned, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.stops(2), [("vm".into(), first)]);
+    assert_eq!(fx.run(run.id).await.state, RunState::Closed);
+}
+
+#[tokio::test]
+async fn close_stops_every_open_launch_on_every_host() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    let first = fx.launches(run.id).await[0].id.clone();
+    fx.open_launch(&run, "l-second", "vm").await;
+    fx.open_launch(&run, "l-other", "vm2").await;
+    for _ in 0..3 {
+        fx.link.answer("stop", stopped());
+    }
+    ops::close(&fx.ctx, &run_ref(&run), Verdict::Abandoned, None)
+        .await
+        .unwrap();
+    let mut want = vec![
+        ("vm".to_owned(), first),
+        ("vm".to_owned(), "l-second".to_owned()),
+        ("vm2".to_owned(), "l-other".to_owned()),
+    ];
+    want.sort();
+    assert_eq!(fx.stops(1), want);
+    assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 3);
 }

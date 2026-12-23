@@ -28,8 +28,8 @@ use crate::review::ReviewSource;
 use crate::rex::{OpenWindow, ProcState, RexError, Terminal};
 use crate::state::{Cause, RunState};
 use crate::store::{
-    EventFilter, LaunchRow, LinkLaunch, NewLaunch, NewRun, Outcome, PlacedRow, RunFilter, RunGate,
-    RunId, RunParams, RunRow, Store, Verdict,
+    LaunchRow, LinkLaunch, NewLaunch, NewRun, Outcome, PlacedRow, RunFilter, RunGate, RunId,
+    RunParams, RunRow, Store, Verdict,
 };
 use crate::tracker::{LocalTracker, Tracker};
 use crate::{Error, Result};
@@ -2162,10 +2162,10 @@ pub(crate) async fn launch_placed(
         }
         crate::state::check(run.state, RunState::Spawning, cause)?;
     }
-    // for the queue a failure fails the run; a command gets it back with nothing changed
+    // for the queue a failure is one of the launch; a command gets the run back unchanged
     let refuse = async |e: Error| -> Result<()> {
         if queue {
-            fail_launch(ctx, &run, Progress::default(), e.to_string()).await
+            fail_placed(ctx, &run, &host, None, e.to_string()).await
         } else {
             Err(e)
         }
@@ -2191,13 +2191,6 @@ pub(crate) async fn launch_placed(
         Err(e) => return refuse(e).await,
     };
     if !queue {
-        // where the run came from is kept in the store: the reply may come after a restart, and
-        // a run held for a host that is away is launched again from the queue
-        if just_left_review(ctx, id).await? {
-            ctx.store.meta_set(&from_review_key(id), "1").await?;
-        } else {
-            ctx.store.meta_delete(&from_review_key(id)).await?;
-        }
         ctx.store
             .transition(id, RunState::Spawning, cause, None)
             .await?;
@@ -2290,13 +2283,15 @@ async fn prepare_placed(
         redeliver_inbox(&run_dir)?;
     }
     let prev = crate::link::apply::current_launch(&launches).cloned();
-    // the dead tab of an earlier launch here goes; another machine's ids are never used here
-    if let Some(p) = &prev
-        && p.on_hub()
-        && p.ended_at.is_none()
-        && let Some(session) = run.rex_session.clone().or_else(|| cfg.rex_session.clone())
-    {
-        retire_previous(ctx, run, &session, std::slice::from_ref(&p.id)).await?;
+    // the dead tabs of earlier launches here go; another machine's ids are never used here. One
+    // already ended as relaunched but not booked is a tab whose close failed.
+    let tabs: Vec<String> = launches
+        .iter()
+        .filter(|l| l.on_hub() && (l.ended_at.is_none() || l.verdict == Some(Verdict::Relaunched)))
+        .map(|l| l.id.clone())
+        .collect();
+    if let Some(session) = run.rex_session.clone().or_else(|| cfg.rex_session.clone()) {
+        retire_previous(ctx, run, &session, &tabs).await?;
     }
     let launch_id = match &o.launch_id {
         Some(l) => l.clone(),
@@ -2379,21 +2374,6 @@ pub(crate) fn from_review_key(run: RunId) -> String {
     format!("launch_from_review:{run}")
 }
 
-/// Whether the run's last state change took it out of `review`. The command launching it does
-/// that right before the launch, under the same lock (`ops::relaunch`), and every launch that
-/// was claimed since moved the state again.
-async fn just_left_review(ctx: &SpawnCtx, id: RunId) -> Result<bool> {
-    let filter = EventFilter {
-        run_id: Some(id),
-        kind: Some("state_changed".into()),
-        ..Default::default()
-    };
-    let last = ctx.store.events_after(0, filter, 10_000).await?.pop();
-    Ok(last
-        .and_then(|e| e.payload)
-        .is_some_and(|p| p["from"] == "review" && p["cause"] == "changes_asked"))
-}
-
 /// A placed launch failed. A worker of the run still open on the host keeps the run: it goes
 /// back to its live state and the owner is told. Without one the run fails.
 async fn fail_placed(
@@ -2464,7 +2444,9 @@ async fn fail_placed(
         "spawn_failed",
         &text,
     )
-    .await
+    .await?;
+    crate::link::apply::settle_kept(ctx, run.id);
+    Ok(())
 }
 
 /// Stop a launch on a host without waiting for it.
@@ -2706,6 +2688,7 @@ impl Sent {
         ctx.store
             .transition(id, RunState::Running, Cause::SpawnOk, None)
             .await?;
+        crate::link::apply::settle_kept(ctx, id);
         Ok(())
     }
 

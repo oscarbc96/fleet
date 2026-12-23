@@ -5,10 +5,15 @@
 //! before they reach the store. A refused or stale signal is logged and acked, so it cannot
 //! wedge the host's outbox; a store error is not acked and stops the batch.
 
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+use tokio::sync::OwnedMutexGuard;
+
+use crate::daemon::ReviewHook;
 use crate::events::raise_needs_owner;
 pub use crate::link::wire::REPORT_MAX;
 use crate::link::wire::{
@@ -19,7 +24,7 @@ use crate::placed::is_repo;
 use crate::redact::redact;
 use crate::spawn::{RunLocks, SpawnCtx};
 use crate::spool::{ApplyGate, SetHook, SpoolOp, apply_op_ordered, hook_mark};
-use crate::state::{Cause, RunState};
+use crate::state::{Cause, RunState, WorkerState};
 use crate::store::{
     ApplyResult, LaunchId, LaunchRow, NewLaunch, PlacedRow, RunId, RunRow, Tokens, Verdict,
 };
@@ -146,7 +151,7 @@ async fn hold(
     ctx: &SpawnCtx,
     gate: Option<&dyn ApplyGate>,
     run: RunId,
-) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+) -> Result<Option<OwnedMutexGuard<()>>> {
     Ok(match (gate, find(ctx, run).await?) {
         (Some(g), Some(r)) => g.try_enter(&r.run_dir).await?,
         _ => None,
@@ -166,20 +171,10 @@ pub async fn apply_batch(
         stop: Vec::new(),
     };
     let mut budget = SPAWN_BUDGET;
-    // runs whose launch has not answered: their later signals wait, in order, for a resend
-    let mut held = std::collections::HashSet::new();
     for envelope in signals {
         let uuid = envelope.uuid.clone();
-        let run = envelope.at.run;
-        if held.contains(&run) {
-            continue;
-        }
         match apply_one(ctx, hook, gate, host, envelope, &mut budget).await {
-            Ok(Applied::Held) => {
-                tracing::warn!(host = ?host, uuid = ?uuid, run, "signal waits for the launch reply");
-                held.insert(run);
-            }
-            Ok(Applied::Done(stop)) => {
+            Ok(stop) => {
                 if let Some(id) = stop
                     && !reply.stop.contains(&id)
                 {
@@ -196,15 +191,249 @@ pub async fn apply_batch(
     Ok(reply)
 }
 
-/// What became of one signal.
-enum Applied {
-    /// Acked, with the launch the host must stop, if any.
-    Done(Option<LaunchId>),
-    /// Left unacked: it moves a run whose launch has not answered.
-    Held,
+/// The latest `set` or `ask` of a launch whose run cannot take it yet. It replaces what was
+/// stored before it, but for a `working`: only through that is, say, review -> blocked legal,
+/// and it ends the review that was open.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    uuid: String,
+    op: SpoolOp,
+    /// The `working` the launch said before `op`, with its uuid: applied first.
+    #[serde(default)]
+    resumed: Option<(String, SpoolOp)>,
 }
 
-/// One signal.
+impl Kept {
+    /// What is left to apply once the launch says `op` after `before`.
+    fn after(before: Option<&Kept>, uuid: String, op: SpoolOp) -> Kept {
+        let resumed = before.and_then(|b| {
+            if b.uuid == uuid {
+                // the same signal again: only its mark is missing
+                b.resumed.clone()
+            } else if is_working(&op) {
+                None
+            } else if is_working(&b.op) {
+                Some((b.uuid.clone(), b.op.clone()))
+            } else {
+                b.resumed.clone()
+            }
+        });
+        Kept { uuid, op, resumed }
+    }
+}
+
+fn is_working(op: &SpoolOp) -> bool {
+    matches!(op, SpoolOp::Set(p) if p.state == WorkerState::Working)
+}
+
+const KEPT: &str = "kept_signal:";
+
+fn kept_key(launch: &str) -> String {
+    format!("{KEPT}{launch}")
+}
+
+/// A run's lock already held, handed to the store apply of one `set` or `ask`: it takes it
+/// through the gate and lets it go before the hook, which takes the lock itself. So what was
+/// read under it still holds when the op is applied.
+struct Held(Mutex<Option<OwnedMutexGuard<()>>>);
+
+impl Held {
+    async fn take(ctx: &SpawnCtx, gate: Option<&dyn ApplyGate>, run: RunId) -> Result<Held> {
+        Ok(Held(Mutex::new(hold(ctx, gate, run).await?)))
+    }
+
+    fn guard(&self) -> Option<OwnedMutexGuard<()>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+#[async_trait::async_trait]
+impl ApplyGate for Held {
+    async fn enter(&self, _run_dir: &str) -> Option<OwnedMutexGuard<()>> {
+        self.guard()
+    }
+
+    async fn try_enter(&self, _run_dir: &str) -> Result<Option<OwnedMutexGuard<()>>> {
+        Ok(self.guard())
+    }
+}
+
+/// What is stored under `key`. A value that cannot be read never will be: it is dropped.
+async fn stored(ctx: &SpawnCtx, key: &str) -> Result<Option<Kept>> {
+    let Some(value) = ctx.store.meta_get(key).await? else {
+        return Ok(None);
+    };
+    match serde_json::from_str(&value) {
+        Ok(kept) => Ok(Some(kept)),
+        Err(e) => {
+            tracing::warn!(key, error = %e, "an unreadable stored signal is dropped");
+            ctx.store.meta_delete(key).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// Store what the launch said last, in place of `before`. An ask is told to the owner at once,
+/// once per question.
+async fn keep(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    key: &str,
+    before: Option<&Kept>,
+    kept: &Kept,
+) -> Result<()> {
+    if let SpoolOp::Ask(ask) = &kept.op
+        && !matches!(before.map(|k| &k.op), Some(SpoolOp::Ask(a)) if a.question == ask.question)
+    {
+        ctx.store.clear_notified(run.id, "ask").await?;
+        raise_needs_owner(&ctx.hub, ctx.notifier.as_ref(), run, "ask", &ask.question).await?;
+    }
+    save(ctx, key, kept).await
+}
+
+async fn save(ctx: &SpawnCtx, key: &str, kept: &Kept) -> Result<()> {
+    let value = serde_json::to_string(kept).map_err(|e| Error::Other(e.to_string()))?;
+    ctx.store.meta_set(key, &value).await
+}
+
+/// Apply or drop what [`keep`] stored for a run. From a task of its own: the callers hold the
+/// run's lock, which the normal path and its hook take themselves.
+pub(crate) fn settle_kept(ctx: &SpawnCtx, run: RunId) {
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        let _one = APPLYING.lock_for(run).lock_owned().await;
+        let hook = review_hook(&ctx);
+        if let Err(e) = flush_kept(&ctx, run, Some(&hook), Some(&ctx)).await {
+            tracing::warn!(run, error = %e, "a stored signal was not applied");
+        }
+    });
+}
+
+fn review_hook(ctx: &SpawnCtx) -> ReviewHook {
+    ReviewHook {
+        ctx: Arc::new(ctx.clone()),
+        worker: false,
+    }
+}
+
+/// [`sweep_kept`] as the hub's periodic pass runs it, the first time at its start.
+pub(crate) async fn periodic_sweep(ctx: &SpawnCtx) -> Result<()> {
+    sweep_kept(ctx, Some(&review_hook(ctx)), Some(ctx)).await
+}
+
+/// Apply or drop every stored signal: what a restart or a failed [`settle_kept`] left behind.
+/// A run that cannot be settled is logged and waits for the next pass.
+pub async fn sweep_kept(
+    ctx: &SpawnCtx,
+    hook: Option<&dyn SetHook>,
+    gate: Option<&dyn ApplyGate>,
+) -> Result<()> {
+    let mut runs = BTreeSet::new();
+    for key in ctx.store.meta_keys(KEPT).await? {
+        let looked = match ctx.store.launch_run(&key[KEPT.len()..]).await {
+            Ok(Some(run)) => {
+                runs.insert(run);
+                Ok(())
+            }
+            Ok(None) => ctx.store.meta_delete(&key).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = looked {
+            tracing::warn!(key, error = %e, "a stored signal waits for the next pass");
+        }
+    }
+    for run in runs {
+        let _one = APPLYING.lock_for(run).lock_owned().await;
+        if let Err(e) = flush_kept(ctx, run, hook, gate).await {
+            tracing::warn!(run, error = %e, "a stored signal was not applied");
+        }
+    }
+    Ok(())
+}
+
+/// The caller holds the run's [`APPLYING`] lock. A launch that has ended or lost the run to
+/// another, or a closed run: what it said is dropped. The current one's is applied once the run
+/// is live again.
+async fn flush_kept(
+    ctx: &SpawnCtx,
+    run: RunId,
+    hook: Option<&dyn SetHook>,
+    gate: Option<&dyn ApplyGate>,
+) -> Result<()> {
+    for launch in ctx.store.list_launches(run).await? {
+        flush_launch(ctx, run, &launch.id, hook, gate).await?;
+    }
+    Ok(())
+}
+
+/// [`flush_kept`] for one launch.
+async fn flush_launch(
+    ctx: &SpawnCtx,
+    run: RunId,
+    launch: &str,
+    hook: Option<&dyn SetHook>,
+    gate: Option<&dyn ApplyGate>,
+) -> Result<()> {
+    let key = kept_key(launch);
+    // one op a turn: its hook runs without the lock, so the next is decided anew
+    while let Some(mut kept) = stored(ctx, &key).await? {
+        // decided under the run's lock: a relaunch cannot claim the run before the apply
+        let held = Held::take(ctx, gate, run).await?;
+        let Some(row) = find(ctx, run).await? else {
+            return Ok(());
+        };
+        let launches = ctx.store.list_launches(run).await?;
+        let current = current_launch(&launches).is_some_and(|l| l.id == launch);
+        let kept_beside = kept_beside(&launches).is_some_and(|l| l.id == launch);
+        let ended = launches
+            .iter()
+            .any(|l| l.id == launch && l.ended_at.is_some());
+        if row.state != RunState::Closed && !ended && (current || kept_beside) {
+            let live = matches!(
+                row.state,
+                RunState::Running | RunState::Blocked | RunState::Review
+            );
+            if !(live && current) {
+                return Ok(());
+            }
+            if let Some((uuid, op)) = kept.resumed.take() {
+                apply_spool(ctx, &uuid, op, hook, Some(&held)).await?;
+                save(ctx, &key, &kept).await?;
+                continue;
+            }
+            apply_spool(ctx, &kept.uuid, kept.op, hook, Some(&held)).await?;
+        }
+        ctx.store.meta_delete(&key).await?;
+    }
+    Ok(())
+}
+
+/// One `set`, `ask` or other op through the store. An error leaves it to be tried again.
+async fn apply_spool(
+    ctx: &SpawnCtx,
+    uuid: &str,
+    op: SpoolOp,
+    hook: Option<&dyn SetHook>,
+    gate: Option<&dyn ApplyGate>,
+) -> Result<()> {
+    let hooked = hook.and_then(|_| hook_mark(uuid, &op));
+    match apply_op_ordered(&*ctx.store, uuid, op, hook, gate).await? {
+        ApplyResult::Refused(why) => {
+            tracing::warn!(uuid = ?uuid, why = ?why, "signal refused");
+        }
+        // the hook did not finish: an error, so the replay runs it again
+        _ => {
+            if let Some(key) = hooked
+                && ctx.store.meta_get(&key).await?.is_none()
+            {
+                return Err(Error::Other("set hook not done".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One signal: the launch the host must stop, if any.
 async fn apply_one(
     ctx: &SpawnCtx,
     hook: Option<&dyn SetHook>,
@@ -212,33 +441,37 @@ async fn apply_one(
     host: &str,
     envelope: SignalEnvelope,
     budget: &mut Duration,
-) -> Result<Applied> {
+) -> Result<Option<LaunchId>> {
     let (at, ts_ms) = (envelope.at.clone(), envelope.ts_ms);
     if !is_uuid(&envelope.uuid) {
         tracing::warn!(host = ?host, run = at.run, len = envelope.uuid.len(), "signal with a bad uuid");
-        return Ok(Applied::Done(None));
+        return Ok(None);
     }
     let signal = match envelope.decode() {
         Ok(s) => s,
         Err((uuid, why)) => {
             tracing::warn!(host = ?host, uuid = ?uuid, reason = ?why, "undecodable signal");
-            return Ok(Applied::Done(match current(ctx, host, &at).await? {
+            return Ok(match current(ctx, host, &at).await? {
                 Ok(_) => None,
                 Err(why) => refused(host, &at, why),
-            }));
+            });
         }
     };
     let uuid = signal.uuid;
-    // only these two move the run's state, which the store refuses while it is spawning
-    if let SignalBody::Spool {
-        op: SpoolOp::Set(_) | SpoolOp::Ask(_),
-        ..
-    } = &signal.body
-        && !wait_out_spawning(ctx, host, &at, budget).await?
-    {
-        return Ok(Applied::Held);
+    let moves = matches!(
+        signal.body,
+        SignalBody::Spool {
+            op: SpoolOp::Set(_) | SpoolOp::Ask(_),
+            ..
+        }
+    );
+    // only these two move the run's state: give a spawn reply that is on its way a chance
+    if moves {
+        wait_out_spawning(ctx, host, &at, budget).await?;
     }
     let _one = APPLYING.lock_for(at.run).lock_owned().await;
+    // what was stored comes before anything said since
+    flush_kept(ctx, at.run, hook, gate).await?;
     // set once the signal's effects are in, so a replay cannot roll the run's host facts back
     let mark = format!("link_applied/{uuid}");
     let seen = ctx.store.meta_get(&mark).await?.is_some();
@@ -246,29 +479,46 @@ async fn apply_one(
         SignalBody::Spool { op, git } => {
             let run = match current(ctx, host, &at).await? {
                 Ok(run) => run,
-                Err(why) => return Ok(Applied::Done(refused(host, &at, why))),
+                Err(why) => return Ok(refused(host, &at, why)),
             };
+            // stored or applied before: by now the launch may have said something newer
+            if moves && seen {
+                return Ok(None);
+            }
             // before the op: the review flow it starts reads the head from here
             if let Some(git) = git.filter(|_| !seen) {
                 store_git(ctx, &run, host, ts_ms, git).await?;
             }
             let op = rebind(op, &run.run_dir, &at.launch_id);
-            let hooked = hook.and_then(|_| hook_mark(&uuid, &op));
-            match apply_op_ordered(&*ctx.store, &uuid, op, hook, gate).await? {
-                ApplyResult::Refused(why) => {
-                    tracing::warn!(host = ?host, run = run.id, why = ?why, "signal refused");
-                }
-                // the hook did not finish: unacked, so the replay runs it again
-                _ => {
-                    if let Some(key) = hooked
-                        && ctx.store.meta_get(&key).await?.is_none()
-                    {
-                        return Err(Error::Other("set hook not done".into()));
+            if !moves {
+                apply_spool(ctx, &uuid, op, hook, gate).await?;
+            } else {
+                // whether it is stored or applied is decided under the run's lock
+                let held = Held::take(ctx, gate, run.id).await?;
+                let run = match current(ctx, host, &at).await? {
+                    Ok(run) => run,
+                    Err(why) => return Ok(refused(host, &at, why)),
+                };
+                let key = kept_key(&at.launch_id);
+                let before = stored(ctx, &key).await?;
+                let kept = Kept::after(before.as_ref(), uuid, op);
+                let waits = matches!(run.state, RunState::Spawning | RunState::Queued);
+                if waits || kept.resumed.is_some() {
+                    // more than one op, or not now: stored first, so a crash loses nothing
+                    keep(ctx, &run, &key, before.as_ref(), &kept).await?;
+                    drop(held);
+                    flush_launch(ctx, run.id, &at.launch_id, hook, gate).await?;
+                } else {
+                    // the run may be back only since the flush: what is stored is older than
+                    // this signal and goes first, so that a failed hook does not leave it
+                    if before.is_some() {
+                        ctx.store.meta_delete(&key).await?;
                     }
+                    apply_spool(ctx, &kept.uuid, kept.op, hook, Some(&held)).await?;
                 }
             }
             ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
-            Ok(Applied::Done(None))
+            Ok(None)
         }
         SignalBody::Launched { replaces, spawned } => {
             let _held = hold(ctx, gate, at.run).await?;
@@ -277,16 +527,16 @@ async fn apply_one(
             if stop.is_none() && !seen {
                 ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
             }
-            Ok(Applied::Done(stop))
+            Ok(stop)
         }
         body => {
             let _held = hold(ctx, gate, at.run).await?;
             let run = match current(ctx, host, &at).await? {
                 Ok(run) => run,
-                Err(why) => return Ok(Applied::Done(refused(host, &at, why))),
+                Err(why) => return Ok(refused(host, &at, why)),
             };
             if seen {
-                return Ok(Applied::Done(None));
+                return Ok(None);
             }
             match body {
                 SignalBody::Exited { tokens: Some(t) } => {
@@ -316,28 +566,27 @@ async fn apply_one(
                 | SignalBody::Launched { .. } => {}
             }
             ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
-            Ok(Applied::Done(None))
+            Ok(None)
         }
     }
 }
 
 /// Wait, without any run lock, for the spawn reply of a current launch to land. The time
-/// waited comes out of the batch's `budget`; `false` when it ran out.
+/// waited comes out of the batch's `budget`.
 async fn wait_out_spawning(
     ctx: &SpawnCtx,
     host: &str,
     at: &LaunchRef,
     budget: &mut Duration,
-) -> Result<bool> {
+) -> Result<()> {
     let step = Duration::from_millis(25);
-    while matches!(current(ctx, host, at).await?, Ok(r) if r.state == RunState::Spawning) {
-        if budget.is_zero() {
-            return Ok(false);
-        }
+    while !budget.is_zero()
+        && matches!(current(ctx, host, at).await?, Ok(r) if r.state == RunState::Spawning)
+    {
         tokio::time::sleep(step).await;
         *budget = budget.saturating_sub(step);
     }
-    Ok(true)
+    Ok(())
 }
 
 /// The host's op with the hub's run dir and launch (nothing a host sends picks a path) and
@@ -540,6 +789,7 @@ async fn adopt(
             .transition(run.id, RunState::Running, Cause::SpawnOk, None)
             .await?;
     }
+    settle_kept(ctx, run.id);
     Ok(None)
 }
 
