@@ -1729,6 +1729,8 @@ fn fake_fleetd(sock: &Path, appears: Option<PathBuf>) {
     use std::sync::{Arc, Mutex};
 
     let listener = UnixListener::bind(sock).unwrap();
+    // a file next to the socket adds a second run, T-2
+    let two = sock.with_extension("two").exists();
     let subs: Arc<Mutex<Vec<UnixStream>>> = Arc::default();
     let blocked = Arc::new(AtomicBool::new(false));
     std::thread::spawn(move || {
@@ -1757,11 +1759,18 @@ fn fake_fleetd(sock: &Path, appears: Option<PathBuf>) {
                             } else {
                                 "running"
                             };
-                            json!([{"id": 1, "project": "demo", "ticket": "T-1",
-                                "kind": "work", "attempt": 1, "state": state,
-                                "exec": "local", "runtime": "claude", "launch_n": 1,
-                                "window_id": "w1", "block_id": "b1", "run_dir": "/nowhere",
-                                "updated_at": 1}])
+                            let run = |id: i64, state: &str| {
+                                json!({"id": id, "project": "demo", "ticket": format!("T-{id}"),
+                                    "kind": "work", "attempt": 1, "state": state,
+                                    "exec": "local", "runtime": "claude", "launch_n": 1,
+                                    "window_id": format!("w{id}"), "block_id": format!("b{id}"),
+                                    "run_dir": "/nowhere", "updated_at": 1})
+                            };
+                            let mut runs = vec![run(1, state)];
+                            if two {
+                                runs.push(run(2, "running"));
+                            }
+                            json!(runs)
                         }
                         "capacity" => json!({"slots": 1, "light_slots": 1, "limit": null,
                             "light_limit": null, "live": 1, "light_live": 0, "free_gb": 1.0}),
@@ -1866,6 +1875,296 @@ async fn a_window_one_listing_misses_is_unmarked_by_the_next() {
     let line = s.lines().find(|l| l.contains("T-1")).unwrap();
     assert!(line.contains("blocked"), "{s}");
     assert!(!line.contains("[no tab]"), "{s}");
+}
+
+/// A [`TestBackend`] that publishes every frame, so a test can wait for what is on screen
+/// while the loop runs.
+struct Watched {
+    inner: TestBackend,
+    frames: tokio::sync::watch::Sender<Vec<String>>,
+}
+
+impl ratatui::backend::Backend for Watched {
+    type Error = std::convert::Infallible;
+
+    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        self.inner.draw(content)
+    }
+    fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+        self.inner.hide_cursor()
+    }
+    fn show_cursor(&mut self) -> Result<(), Self::Error> {
+        self.inner.show_cursor()
+    }
+    fn get_cursor_position(&mut self) -> Result<ratatui::layout::Position, Self::Error> {
+        self.inner.get_cursor_position()
+    }
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+        &mut self,
+        p: P,
+    ) -> Result<(), Self::Error> {
+        self.inner.set_cursor_position(p)
+    }
+    fn clear(&mut self) -> Result<(), Self::Error> {
+        self.inner.clear()
+    }
+    fn clear_region(&mut self, t: ratatui::backend::ClearType) -> Result<(), Self::Error> {
+        self.inner.clear_region(t)
+    }
+    fn size(&self) -> Result<ratatui::layout::Size, Self::Error> {
+        self.inner.size()
+    }
+    fn window_size(&mut self) -> Result<ratatui::backend::WindowSize, Self::Error> {
+        self.inner.window_size()
+    }
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        let text: Vec<String> = self
+            .inner
+            .buffer()
+            .content()
+            .chunks(100)
+            .map(|r| r.iter().map(|c| c.symbol()).collect())
+            .collect();
+        self.frames.send_modify(|f| f.push(text.join("\n")));
+        self.inner.flush()
+    }
+}
+
+const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a script sees of a running dashboard.
+struct Driver {
+    dir: PathBuf,
+    keys: tokio::sync::mpsc::UnboundedSender<KeyCode>,
+    frames: tokio::sync::watch::Receiver<Vec<String>>,
+}
+
+impl Driver {
+    fn press(&self, code: KeyCode) {
+        self.keys.send(code).unwrap();
+    }
+
+    /// Wait until the newest frame satisfies `p`.
+    async fn until(&mut self, what: &str, p: impl Fn(&str) -> bool) {
+        let seen = tokio::time::timeout(
+            WAIT,
+            self.frames.wait_for(|f| f.last().is_some_and(|s| p(s))),
+        )
+        .await
+        .is_ok();
+        let last = self.frames.borrow().last().cloned().unwrap_or_default();
+        assert!(seen, "never saw {what}:\n{last}");
+    }
+
+    /// Rex calls made so far that mention `what`.
+    fn calls(&self, what: &str) -> usize {
+        let log = fs::read_to_string(self.dir.join("calls.log")).unwrap_or_default();
+        log.lines().filter(|l| l.contains(what)).count()
+    }
+
+    async fn called(&self, what: &str, n: usize) {
+        tokio::time::timeout(WAIT, async {
+            while self.calls(what) < n {
+                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("rex never got {what} {n} times"));
+    }
+
+    fn hold(&self, name: &str) {
+        fs::write(self.dir.join(format!("hold.{name}")), "").unwrap();
+    }
+
+    fn release(&self, name: &str) {
+        fs::remove_file(self.dir.join(format!("hold.{name}"))).unwrap();
+    }
+
+    fn saw(&self, text: &str) -> bool {
+        self.frames.borrow().iter().any(|f| f.contains(text))
+    }
+}
+
+fn selected(s: &str, ticket: &str) -> bool {
+    s.lines().any(|l| l.starts_with('>') && l.contains(ticket))
+}
+
+/// Run the dashboard over a fake fleetd (T-1 and T-2, each with a tab) and fake rex, and drive
+/// it with `script`, which starts with T-1 selected and blocked. `q` is pressed at its end and
+/// the loop must return at once.
+async fn drive(script: impl AsyncFnOnce(&mut Driver)) {
+    let fx = one_window_rex();
+    let t = fx.dir.path().to_path_buf();
+    fs::write(t.join("alive/b2"), "").unwrap();
+    fs::write(t.join("screen.b1"), "SCREEN-ONE\n").unwrap();
+    fs::write(t.join("screen.b2"), "SCREEN-TWO\n").unwrap();
+    let paths = Paths::from_lookup(|k| match k {
+        "HOME" => Some(t.join("home").display().to_string()),
+        "FLEET_STATE_DIR" => Some(t.join("state").display().to_string()),
+        "FLEET_CLAUDE_HOME" => Some(t.join("claude").display().to_string()),
+        "FLEET_OPENCODE_BIN" => Some("/nonexistent".into()),
+        _ => None,
+    });
+    fs::create_dir_all(paths.socket_path.parent().unwrap()).unwrap();
+    fs::write(paths.socket_path.with_extension("two"), "").unwrap();
+    fake_fleetd(&paths.socket_path, None);
+    let (keys, key_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, frames) = tokio::sync::watch::channel(Vec::new());
+    let mut screen = Terminal::new(Watched {
+        inner: TestBackend::new(100, 30),
+        frames: tx,
+    })
+    .unwrap();
+    let dash = run_loop(&paths, Arc::new(fx.cli()), &mut screen, Vec::new(), key_rx);
+    let mut d = Driver {
+        dir: t.clone(),
+        keys,
+        frames,
+    };
+    let script = async {
+        d.until("the synced rows", |s| {
+            selected(s, "T-1") && s.contains("blocked") && s.contains("T-2")
+        })
+        .await;
+        script(&mut d).await;
+        d.press(KeyCode::Char('q'));
+    };
+    let both = async {
+        let (done, ()) = tokio::join!(dash, script);
+        done.unwrap();
+    };
+    // shorter than rex's own timeout: a quit that waited for a held call fails here
+    tokio::time::timeout(std::time::Duration::from_secs(12), both)
+        .await
+        .expect("the dashboard did not quit");
+}
+
+#[tokio::test]
+async fn a_pending_peek_keeps_keys_working_and_is_not_started_twice() {
+    drive(async |d| {
+        d.hold("capture");
+        d.press(KeyCode::Char('p'));
+        d.until("the wait", |s| s.contains("peek: waiting for rex"))
+            .await;
+        d.called("capture", 1).await;
+        d.press(KeyCode::Char('p'));
+        d.press(KeyCode::Char('/'));
+        d.press(KeyCode::Esc);
+        d.press(KeyCode::Char('p'));
+        d.release("capture");
+        d.until("the popup", |s| s.contains("SCREEN-ONE")).await;
+        // `/` took the screen from the first peek, so the last `p` asked again
+        assert_eq!(d.calls("capture"), 2);
+        d.press(KeyCode::Esc);
+        d.until("the popup closed", |s| !s.contains("SCREEN-ONE"))
+            .await;
+        d.hold("capture");
+        d.press(KeyCode::Char('p'));
+        d.press(KeyCode::Char('p'));
+        d.press(KeyCode::Char('p'));
+        d.press(KeyCode::Char('j'));
+        d.until("T-2", |s| selected(s, "T-2")).await;
+        d.release("capture");
+        assert!(d.calls("capture") <= 3, "presses piled up");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn esc_closes_a_pending_peek_without_quitting() {
+    drive(async |d| {
+        d.hold("capture");
+        d.press(KeyCode::Char('p'));
+        d.called("capture", 1).await;
+        d.press(KeyCode::Esc);
+        d.press(KeyCode::Char('j'));
+        d.until("still running, no wait", |s| {
+            selected(s, "T-2") && !s.contains("waiting for rex")
+        })
+        .await;
+        d.release("capture");
+        d.press(KeyCode::Char('p'));
+        d.until("the popup", |s| s.contains("SCREEN-TWO")).await;
+        assert!(!d.saw("SCREEN-ONE"), "a closed peek came back");
+        d.press(KeyCode::Esc);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_peek_of_a_row_no_longer_picked_is_dropped() {
+    drive(async |d| {
+        d.hold("capture");
+        d.press(KeyCode::Char('p'));
+        d.called("capture", 1).await;
+        d.press(KeyCode::Char('j'));
+        d.until("T-2, not waiting", |s| {
+            selected(s, "T-2") && !s.contains("waiting for rex")
+        })
+        .await;
+        d.press(KeyCode::Char('p'));
+        d.called("capture", 2).await;
+        d.release("capture");
+        d.until("the popup", |s| s.contains("SCREEN-TWO")).await;
+        assert!(!d.saw("SCREEN-ONE"), "the older peek showed");
+        d.press(KeyCode::Esc);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_newer_peek_replaces_a_pending_jump() {
+    drive(async |d| {
+        d.hold("session.focus_window");
+        d.press(KeyCode::Enter);
+        d.until("the wait", |s| s.contains("jump: waiting for rex"))
+            .await;
+        d.called("session.focus_window", 1).await;
+        d.press(KeyCode::Enter);
+        d.press(KeyCode::Char('p'));
+        d.until("the popup", |s| s.contains("SCREEN-ONE")).await;
+        assert_eq!(d.calls("session.focus_window"), 1);
+        d.release("session.focus_window");
+        // the dropped jump never got as far as selecting the window in the app
+        assert_eq!(d.calls("client.list"), 0);
+        d.press(KeyCode::Esc);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_jump_reports_through_the_footer() {
+    drive(async |d| {
+        d.hold("session.focus_window");
+        d.press(KeyCode::Enter);
+        d.called("session.focus_window", 1).await;
+        fs::write(d.dir.join("down"), "").unwrap();
+        d.release("session.focus_window");
+        d.until("the error", |s| {
+            s.contains("rex unreachable") && !s.contains("waiting for rex")
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn quit_does_not_wait_for_a_pending_call() {
+    for (key, held) in [
+        (KeyCode::Char('p'), "capture"),
+        (KeyCode::Enter, "session.focus_window"),
+    ] {
+        drive(async |d| {
+            d.hold(held);
+            d.press(key);
+            d.called(held, 1).await;
+        })
+        .await;
+    }
 }
 
 #[test]

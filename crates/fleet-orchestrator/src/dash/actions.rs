@@ -116,6 +116,8 @@ pub struct Ui {
     pub confirm: Option<(RunRef, bool)>,
     /// One-line result of the last run call (or its error), cleared by the next key.
     pub flash: Option<String>,
+    /// The Rex call in flight (`jump` or `peek`), shown in the footer until it answers.
+    pub waiting: Option<&'static str>,
     /// `x` waiting for a verdict: the run and the highlighted verdict.
     pub verdict: Option<(RunRef, usize)>,
     /// `/` is being typed.
@@ -694,6 +696,8 @@ pub fn render_ui(frame: &mut Frame, model: &Model, sel: usize, ui: &Ui) {
         )
     } else if ui.filtering {
         format!("/{}_  (enter keep, esc clear)", ui.filter)
+    } else if let Some(w) = ui.waiting {
+        format!("{w}: waiting for rex (esc cancel)")
     } else if let Some(f) = &ui.flash {
         f.clone()
     } else if !ui.filter.is_empty() {
