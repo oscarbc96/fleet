@@ -490,11 +490,7 @@ async fn worker_role_does_not_schedule() {
         child,
         socket: socket.clone(),
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-        assert!(std::time::Instant::now() < deadline, "fleetd did not start");
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    support::wait_ready(&mut daemon.child, &socket, Duration::from_secs(10));
     for (method, params) in [
         (
             "spawn",

@@ -371,17 +371,11 @@ impl Rig {
         for (k, v) in self.extra_env() {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn fleetd");
+        let child = cmd.spawn().expect("spawn fleetd");
         let socket = self.env.socket_path();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-            if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
-                let _ = child.kill();
-                panic!("fleetd did not start");
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        Fleetd { child, socket }
+        let mut daemon = Fleetd { child, socket };
+        support::wait_ready(&mut daemon.child, &daemon.socket, Duration::from_secs(20));
+        daemon
     }
 
     fn cli_in(

@@ -312,11 +312,7 @@ fn focus_rpc_selects_a_local_tab() {
         .spawn()
         .map(support::ChildGuard)
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while std::os::unix::net::UnixStream::connect(env.socket_path()).is_err() {
-        assert!(std::time::Instant::now() < deadline, "fleetd did not start");
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    support::wait_ready(&mut child, &env.socket_path(), Duration::from_secs(10));
     let mut client = Client::connect(&env.paths()).unwrap();
     let focus =
         |ticket: &str| json!({"run": {"project": "demo", "ticket": ticket, "kind": "work"}});

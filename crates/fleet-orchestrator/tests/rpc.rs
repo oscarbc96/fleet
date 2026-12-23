@@ -657,3 +657,20 @@ fn a_daemon_that_never_answers_is_not_left_running() {
     }
     assert!(!alive, "pid {pid} outlived the failed start");
 }
+
+#[test]
+fn a_bound_socket_without_an_answered_hello_is_not_started() {
+    // fleetd binds before it opens the store: a connect alone says nothing
+    let env = TestEnv::new();
+    let socket = env.temp.path().join("mute.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut cmd = std::process::Command::new("/bin/sleep");
+    cmd.arg("30");
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        support::start_daemon(cmd, socket, std::time::Duration::from_secs(1));
+    }));
+    assert!(
+        failed.is_err(),
+        "a socket nobody answers on counted as started"
+    );
+}
