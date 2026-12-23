@@ -1101,8 +1101,7 @@ async fn a_relaunch_refused_before_its_claim_leaves_no_review_origin() {
     fs::remove_file(&spawn_file).unwrap();
     ops::relaunch(&fx.ctx, &run_ref(&run), true, false, &Default::default())
         .await
-        .err()
-        .expect("no spawn file");
+        .expect_err("no spawn file");
     assert!(fx.review_mark(run.id).await.is_none());
     fs::write(&spawn_file, kept).unwrap();
     fx.link.answer("relaunch", refusal());
