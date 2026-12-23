@@ -33,6 +33,8 @@ struct Seed {
     sync_cursor: Option<&'static str>,
     config: Option<String>,
     daemon_env: Vec<(String, String)>,
+    /// 1Password is locked from before fleetd starts.
+    op_locked: bool,
 }
 
 struct Setup {
@@ -137,6 +139,11 @@ fn setup(seed: Seed) -> Setup {
         }
     });
     drop(rt);
+    if seed.op_locked {
+        // before fleetd: its first sync reads the token, and a later `ticket` call would
+        // share that in-flight `op read` and get its pre-lock answer
+        std::fs::write(env.temp.path().join("op/locked"), "").unwrap();
+    }
     let mut cmd = env.fleetd_command();
     cmd.env("PATH", sys_path());
     for (k, v) in &seed.daemon_env {
@@ -551,9 +558,9 @@ fn ticket_locked_op_raises_the_shared_alert() {
             "[tracker]\nbackend = \"github\"\nrepo = \"example-org/demo\"\n\n[tracker.auth]\ntoken = \"op://v/i/f\"\n"
                 .into(),
         ),
+        op_locked: true,
         ..Default::default()
     });
-    std::fs::write(s.env.temp.path().join("op/locked"), "").unwrap();
     s.fleet(&["ticket", "list"])
         .assert()
         .failure()
