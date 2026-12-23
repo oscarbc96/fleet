@@ -1664,7 +1664,8 @@ async fn enter_on_the_fyi_line_says_nothing_about_a_tab() {
         d.until("the fyi line", |s| selected(s, "FYI 1")).await;
         d.press(KeyCode::Enter);
         d.press(KeyCode::Char('p'));
-        d.settle(2).await;
+        d.press(KeyCode::Char('j'));
+        d.until("off the fyi line", |s| selected(s, "T-1")).await;
         assert!(!d.saw("waiting for rex"));
         assert!(!d.saw("tab is gone") && !d.saw("rex unreachable"));
     })
@@ -2006,13 +2007,16 @@ impl Driver {
         .unwrap_or_else(|_| panic!("rex never got {what} {n} times"));
     }
 
-    /// Wait for `n` more frames: the loop draws one per key, so `n` keys have been handled.
-    async fn settle(&mut self, n: usize) {
-        let want = self.frames.borrow().len() + n;
-        tokio::time::timeout(WAIT, self.frames.wait_for(|f| f.len() >= want))
-            .await
-            .expect("no frames")
-            .expect("the dashboard is gone");
+    /// Wait until a rex call is held on `name` and has recorded its pid.
+    async fn held(&self, name: &str) {
+        let file = self.dir.join(format!("held.{name}"));
+        tokio::time::timeout(WAIT, async {
+            while !fs::read_to_string(&file).is_ok_and(|p| p.ends_with('\n')) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no rex call held on {name}"));
     }
 
     /// Wait until every rex process held on `name` has been killed: its call was cancelled.
@@ -2152,7 +2156,7 @@ async fn a_pending_peek_keeps_keys_working_and_is_not_started_twice() {
             .await;
         d.called("capture", 1).await;
         d.press(KeyCode::Char('p'));
-        d.settle(1).await;
+        // no settling: the key is queued for the loop before the released call can answer
         d.release("capture");
         // a second task would have asked for the screen before the popup could show
         d.until("the popup", |s| s.contains("SCREEN-ONE")).await;
@@ -2225,6 +2229,7 @@ async fn a_newer_peek_replaces_a_pending_jump() {
         d.until("the wait", |s| s.contains("jump: waiting for rex"))
             .await;
         d.called("session.focus_window", 1).await;
+        d.held("session.focus_window").await;
         d.press(KeyCode::Char('p'));
         d.until("the popup", |s| s.contains("SCREEN-ONE")).await;
         d.killed("session.focus_window").await;
@@ -2242,7 +2247,9 @@ async fn a_pending_jump_is_not_started_twice() {
         d.press(KeyCode::Enter);
         d.called("session.focus_window", 1).await;
         d.press(KeyCode::Enter);
-        d.settle(1).await;
+        d.press(KeyCode::Char('j'));
+        d.until("the second enter handled", |s| selected(s, "T-2"))
+            .await;
         d.release("session.focus_window");
         // a second jump would have called focus before reaching the app client
         d.jumped().await;
