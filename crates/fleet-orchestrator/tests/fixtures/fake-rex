@@ -139,11 +139,19 @@ case "$cmd" in
   api)
     [ "${1:-}" = call ] || { echo "unsupported api cmd" >&2; exit 2; }
     shift
+    sess=""
     while [ $# -gt 0 ]; do
-      case "$1" in -s) shift 2 ;; *) break ;; esac
+      case "$1" in -s) sess="$2"; shift 2 ;; *) break ;; esac
     done
     method="$1"
     args="${2:-{\}}"
+    # `strict_ids`: as Rex, a session is named by its id, never by its label
+    [ -e "$d/strict_ids" ] && for s in "$sess" "$(field session_id "$args")"; do
+      case "$s" in
+        ""|S-*|session:*) ;;
+        *) echo 'Error: invalid session_id (status=400 code=bad_request)' >&2; exit 1 ;;
+      esac
+    done
     hold "$method"
     case "$method" in
       session.set_window_label)

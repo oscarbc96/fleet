@@ -87,6 +87,7 @@ impl Fx {
             fs::create_dir_all(t.join(d)).unwrap();
         }
         fs::write(t.join("bin/fleet"), "").unwrap();
+        fs::write(t.join("rex/strict_ids"), "").unwrap();
         fs::write(t.join("config/config.toml"), "[machine]\nname = \"vm\"\n").unwrap();
         let state = t.join("state");
         let paths = Paths::from_lookup(|k| match k {
