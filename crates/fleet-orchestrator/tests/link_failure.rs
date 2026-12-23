@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+use fleet_orchestrator::Error;
 use fleet_orchestrator::Result;
 use fleet_orchestrator::clock::FakeClock;
 use fleet_orchestrator::config::{ExecLevel, HostCfg};
-use fleet_orchestrator::events::Hub;
+use fleet_orchestrator::events::{EventKind, Hub};
 use fleet_orchestrator::hosts::{LaunchOnHost, Resync, RunOnHost, resync};
 use fleet_orchestrator::link::conn::Inbound;
 use fleet_orchestrator::link::coordinator::{Coordinator, Deps, Prober};
@@ -277,6 +278,16 @@ fn resync_table() {
             nothing(),
         ),
         (
+            "closing, own number where the hub's was refused",
+            vec![on(
+                1,
+                Closing,
+                vec![lo("a", 1, true, false), lo("b", 2, false, true)],
+            )],
+            vec![held(1, "z", 2)],
+            stop(at(1, "z", 2)),
+        ),
+        (
             "closing, newer number",
             vec![open(Closing)],
             vec![held(1, "z", 3)],
@@ -484,6 +495,8 @@ struct Notes {
     hosts: Mutex<Vec<(String, String)>>,
     /// Nobody can be reached.
     unreachable: AtomicBool,
+    /// The notification command fails.
+    failing: AtomicBool,
 }
 impl Notifier for Notes {
     fn host_notice(&self, host: &str, reason: &str, title: &str, body: &str) -> Result<Handoff> {
@@ -493,6 +506,9 @@ impl Notifier for Notes {
             .push((host.into(), reason.into()));
         if self.unreachable.load(Ordering::SeqCst) {
             return Ok(Handoff::Undelivered);
+        }
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(Error::Db("osascript failed".into()));
         }
         self.notify(title, body).map(|()| Handoff::Delivered)
     }
@@ -593,11 +609,15 @@ impl Rig {
     }
 
     async fn run(&self, ticket: &str, host: Option<&str>) -> RunId {
+        self.run_of("side-app", ticket, host).await
+    }
+
+    async fn run_of(&self, project: &str, ticket: &str, host: Option<&str>) -> RunId {
         let id = self
             .store
             .insert_run(NewRun {
                 requires: Vec::new(),
-                project: "side-app".into(),
+                project: project.into(),
                 ticket: ticket.into(),
                 kind: RunKind::Work,
                 parent_run: None,
@@ -825,28 +845,80 @@ async fn host_notice_nobody_got_is_recorded() {
 }
 
 #[tokio::test]
+async fn host_notice_that_failed_is_recorded() {
+    let r = rig().await;
+    r.run("T-1", Some("vm")).await;
+    r.go_down().await;
+    r.notes.failing.store(true, Ordering::SeqCst);
+    r.advance(STRAND);
+    r.tick().await;
+    let events = r
+        .store
+        .events_after(0, Default::default(), 1000)
+        .await
+        .unwrap();
+    let lost: Vec<_> = events.iter().filter(|e| e.kind == "undelivered").collect();
+    assert_eq!(lost.len(), 1, "{events:?}");
+    assert_eq!(lost[0].ticket.as_deref(), Some("vm"));
+}
+
+impl Rig {
+    /// Host notices in the feed of a project's manager.
+    async fn feed(&self, project: &str) -> usize {
+        let filter = EventFilter {
+            project: Some(project.into()),
+            with_global: true,
+            ..Default::default()
+        };
+        let events = self.store.events_after(0, filter, 1000).await.unwrap();
+        events.iter().filter(|e| e.kind == "NEEDS_OWNER").count()
+    }
+
+    async fn close(&self, id: RunId) {
+        self.store
+            .transition(id, RunState::Closed, Cause::Cancel, None)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn project_feed_gets_the_hosts_of_its_open_runs() {
     let r = rig().await;
     let id = r.run("T-1", Some("vm")).await;
     r.go_down().await;
     r.advance(STRAND);
     r.tick().await;
-    let feed = async |project: &str| {
-        let filter = EventFilter {
-            project: Some(project.into()),
-            with_global: true,
-            ..Default::default()
-        };
-        let events = r.store.events_after(0, filter, 1000).await.unwrap();
-        events.iter().filter(|e| e.kind == "NEEDS_OWNER").count()
-    };
-    assert_eq!(feed("side-app").await, 1);
-    assert_eq!(feed("other-app").await, 0);
-    r.store
-        .transition(id, RunState::Closed, Cause::Cancel, None)
-        .await
-        .unwrap();
-    assert_eq!(feed("side-app").await, 0);
+    assert_eq!(r.feed("side-app").await, 1);
+    assert_eq!(r.feed("other-app").await, 0);
+    // a replay after the runs closed still tells its own project
+    r.close(id).await;
+    assert_eq!(r.feed("side-app").await, 1);
+}
+
+#[tokio::test]
+async fn run_placed_after_the_outage_brings_no_old_notice() {
+    let r = rig().await;
+    let id = r.run("T-1", Some("vm")).await;
+    r.go_down().await;
+    r.advance(STRAND);
+    r.tick().await;
+    r.close(id).await;
+    r.advance(24 * 3600);
+    r.beat().await;
+    r.run_of("other-app", "T-2", Some("vm")).await;
+    assert_eq!(r.feed("other-app").await, 0);
+}
+
+#[tokio::test]
+async fn any_host_notice_is_addressed_when_written() {
+    let r = rig().await;
+    r.run("T-1", Some("vm")).await;
+    let event = EventKind::NeedsOwner.new_event(None, None, Some("vm"), "host_skewed: x");
+    r.store.append_event(event).await.unwrap();
+    r.run_of("other-app", "T-2", Some("vm")).await;
+    assert_eq!(r.feed("side-app").await, 1);
+    assert_eq!(r.feed("other-app").await, 0);
 }
 
 #[tokio::test]

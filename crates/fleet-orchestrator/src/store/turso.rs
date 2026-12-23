@@ -847,7 +847,33 @@ fn link_launch_row(r: &R) -> Result<LinkLaunch> {
     })
 }
 
+/// The payload as stored. A host's notice (no run, no project; `ticket` is the host) also
+/// records the projects with open runs there now: its audience, whatever is placed later.
+async fn stored_payload(c: &Conn, e: &NewEvent) -> Result<Value> {
+    let Some(mut payload) = e.payload.clone() else {
+        return Ok(Value::Null);
+    };
+    if e.kind == "NEEDS_OWNER"
+        && e.run_id.is_none()
+        && e.project.is_none()
+        && let (Some(host), Some(fields)) = (&e.ticket, payload.as_object_mut())
+    {
+        let projects = all(
+            c,
+            "SELECT DISTINCT project FROM runs WHERE host=?1 AND state<>'closed' ORDER BY project",
+            vec![Value::Text(host.clone())],
+        )
+        .await?
+        .iter()
+        .map(|r| r.s(0))
+        .collect::<Result<Vec<_>>>()?;
+        fields.insert("projects".into(), projects.into());
+    }
+    Ok(Value::Text(payload.to_string()))
+}
+
 async fn insert_event_on(c: &Conn, ts: i64, e: &NewEvent) -> Result<EventId> {
+    let payload = stored_payload(c, e).await?;
     c.inserted.store(true, std::sync::atomic::Ordering::SeqCst);
     exec(
         c,
@@ -859,7 +885,7 @@ async fn insert_event_on(c: &Conn, ts: i64, e: &NewEvent) -> Result<EventId> {
             text(&e.ticket),
             Value::Text(e.kind.clone()),
             Value::Integer(i64::from(e.judgment)),
-            e.payload.as_ref().map_or(Value::Null, |p| Value::Text(p.to_string())),
+            payload,
         ],
     )
     .await?;
@@ -1732,14 +1758,18 @@ impl Store for TursoStore {
         let mut conds = vec!["id > ?1".to_string()];
         let mut params = vec![Value::Integer(cursor)];
         if let Some(p) = f.project {
+            // as it reads inside the `projects` array of a host's notice
+            let quoted = serde_json::Value::from(p.as_str()).to_string();
             params.push(Value::Text(p));
             let n = params.len();
             conds.push(if f.with_global {
-                // and the notices of the hosts that hold open runs of the project
+                // and the notices of the hosts that held open runs of the project
+                params.push(Value::Text(quoted));
+                let q = params.len();
                 format!(
                     "(project = ?{n} OR (project IS NULL AND (kind IN ('NO_SPAWN','NO_SPAWN_CLEARED') \
-                     OR (kind = 'NEEDS_OWNER' AND run_id IS NULL AND ticket IN \
-                     (SELECT host FROM runs WHERE project = ?{n} AND state <> 'closed' AND host IS NOT NULL)))))"
+                     OR (kind = 'NEEDS_OWNER' AND run_id IS NULL \
+                     AND instr(json_extract(payload, '$.projects'), ?{q}) > 0))))"
                 )
             } else {
                 format!("project = ?{n}")

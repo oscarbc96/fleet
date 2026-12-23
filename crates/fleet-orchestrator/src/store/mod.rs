@@ -490,7 +490,8 @@ pub struct EventFilter {
     pub run_id: Option<RunId>,
     pub kind: Option<String>,
     pub judgment_only: bool,
-    /// With `project`: also match the machine-wide power events (no project).
+    /// With `project`: also match the machine-wide power events (no project) and the host
+    /// notices whose `projects` (those with open runs there when written) name it.
     pub with_global: bool,
 }
 

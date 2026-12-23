@@ -2839,3 +2839,19 @@ fn host_notices_are_needs_you_lines_until_the_host_is_back() {
     let out = String::from_utf8(a.into_inner()).unwrap();
     assert!(out.len() > announced.len(), "{out}");
 }
+
+#[test]
+fn a_flapping_link_keeps_the_stranded_line_and_alerts_once() {
+    let mut m = Model::default();
+    let mut a = Alerts::new(Vec::<u8>::new());
+    for state in ["down", "stale", "down", "stale", "down"] {
+        let mut h = stranded("vm");
+        h.state = state.into();
+        m.set_workers(vec![h]);
+        assert_eq!(host_lines(&m).len(), 1, "{state}");
+        a.sync(&m).unwrap();
+    }
+    let out = out(a);
+    assert_eq!(out.matches("state=blocked").count(), 1, "{out:?}");
+    assert_eq!(out.matches("state=clear").count(), 0, "{out:?}");
+}

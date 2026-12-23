@@ -585,7 +585,12 @@ impl Coordinator {
                     let event = EventKind::Undelivered.new_event(None, None, Some(&host), &detail);
                     self.deps.hub.emit(event).await?;
                 }
-                Err(_) => tracing::warn!(host, "notification failed"),
+                Err(e) => {
+                    tracing::warn!(host, error = %e, "notification failed");
+                    let detail = format!("{reason}: the notification failed");
+                    let event = EventKind::Undelivered.new_event(None, None, Some(&host), &detail);
+                    self.deps.hub.emit(event).await?;
+                }
             },
             None => {}
         }

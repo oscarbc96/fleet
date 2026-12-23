@@ -356,7 +356,7 @@ fn judge(run: Option<&RunOnHost>, at: &LaunchRef) -> Verdict {
     if at.launch_n == current.n {
         // the hub refused its own launch with that number
         let refused = !current.opened && current.ended;
-        return if refused {
+        return if refused && !closing {
             Verdict::Adopt
         } else {
             Verdict::Stop
