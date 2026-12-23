@@ -80,6 +80,16 @@ pub fn append(path: &Path, entry: &SpoolEntry) -> Result<()> {
     )))
 }
 
+/// Whether an op of `launch_id` still waits in the spool (live file or one being replayed).
+pub fn pending_for_launch(paths: &Paths, launch_id: &str) -> bool {
+    let needle = format!("\"{launch_id}\"");
+    let mut files = replaying_files(&paths.state_dir);
+    files.push(paths.spool_path.clone());
+    files
+        .iter()
+        .any(|f| std::fs::read_to_string(f).is_ok_and(|s| s.contains(&needle)))
+}
+
 /// Replaying files oldest first: by timestamp, then pid (both numeric), then name.
 fn replaying_files(dir: &Path) -> Vec<PathBuf> {
     let key = |p: &PathBuf| {

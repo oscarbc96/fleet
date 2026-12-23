@@ -723,3 +723,172 @@ async fn held_launch_clears_the_recovery_key() {
     assert_eq!(fx.row(id).await.state, RunState::Queued);
     assert_eq!(fx.store.meta_get(&key).await.unwrap(), None);
 }
+
+/// Write a status file the way a `fleet` that never reaches fleetd does.
+fn status_file(fx: &Fx, ticket: &str, word: &str) {
+    let p = fx.run_dir(ticket).join("status");
+    fs::write(&p, format!("{word}\n2026-12-19 10:00:00 all done\n")).unwrap();
+    set_mtime(&p, fx.now());
+}
+
+fn set_mtime(p: &Path, secs: i64) {
+    let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+    f.set_modified(st(secs)).unwrap();
+}
+
+fn report(fx: &Fx, ticket: &str) {
+    let p = fx.run_dir(ticket).join("report.md");
+    fs::write(&p, "Result: ok\n- `true` -> ok\n").unwrap();
+    set_mtime(&p, fx.now());
+}
+
+fn git_init(root: &Path) {
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    ] {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+}
+
+/// NEEDS_OWNER events raised for a refused status file, with their text.
+async fn refusals(fx: &Fx) -> Vec<String> {
+    let events = fx.store.events_after(0, Default::default(), 1000).await;
+    let all = events.unwrap().into_iter().map(|e| format!("{e:?}"));
+    all.filter(|e| e.contains("status_refused:")).collect()
+}
+
+/// A running run whose last state change lies one tick in the past.
+async fn running(fx: &Fx) -> fleet_orchestrator::store::RunRow {
+    let run = fx.spawn("T-1").await;
+    fx.pass(&none()).await;
+    fx.clock.advance(Duration::from_secs(TICK));
+    run
+}
+
+#[tokio::test]
+async fn status_file_without_rpc_is_applied_on_the_second_tick() {
+    let fx = Fx::new().await;
+    git_init(&fx.project.root);
+    let run = running(&fx).await;
+    report(&fx, "T-1");
+    status_file(&fx, "T-1", "review");
+
+    fx.pass(&none()).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    fx.run_for(TICK, &none()).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Review);
+    let runs = fx.store.list_runs(Default::default()).await.unwrap();
+    let review: Vec<_> = runs.iter().filter(|r| r.kind == RunKind::Review).collect();
+    assert_eq!(review.len(), 1, "{runs:?}");
+    assert!(refusals(&fx).await.is_empty());
+}
+
+#[tokio::test]
+async fn status_file_refused_by_the_report_gate_tells_the_owner_once_per_change() {
+    let fx = Fx::new().await;
+    let run = running(&fx).await;
+    status_file(&fx, "T-1", "review");
+
+    fx.pass(&none()).await;
+    fx.run_for(4 * TICK, &none()).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    let told = refusals(&fx).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("says review but the run is running"),
+        "{told:?}"
+    );
+
+    status_file(&fx, "T-1", "review");
+    fx.run_for(4 * TICK, &none()).await;
+    assert_eq!(refusals(&fx).await.len(), 2);
+}
+
+#[tokio::test]
+async fn status_file_waits_for_a_pending_spool_entry() {
+    let fx = Fx::new().await;
+    let run = running(&fx).await;
+    let launch = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    report(&fx, "T-1");
+    status_file(&fx, "T-1", "review");
+    fs::create_dir_all(fx.ctx.paths.spool_path.parent().unwrap()).unwrap();
+    fs::write(
+        &fx.ctx.paths.spool_path,
+        format!("{{\"launch_id\":\"{}\"}}\n", launch.id),
+    )
+    .unwrap();
+
+    fx.pass(&none()).await;
+    fx.run_for(3 * TICK, &none()).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    assert!(refusals(&fx).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_old_status_file_never_moves_a_run_back() {
+    let fx = Fx::new().await;
+    let run = running(&fx).await;
+    report(&fx, "T-1");
+    status_file(&fx, "T-1", "blocked");
+    fx.clock.advance(Duration::from_secs(TICK));
+    // the run moved on after the file was written
+    for (to, cause) in [
+        (RunState::Review, Cause::Worker),
+        (RunState::Running, Cause::ChangesAsked),
+    ] {
+        fx.store.transition(run.id, to, cause, None).await.unwrap();
+    }
+
+    fx.pass(&none()).await;
+    fx.run_for(3 * TICK, &none()).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    assert!(refusals(&fx).await.is_empty());
+}
+
+#[tokio::test]
+async fn status_file_never_leaves_a_terminal_state() {
+    let fx = Fx::new().await;
+    let run = running(&fx).await;
+    fx.store
+        .transition(run.id, RunState::Failed, Cause::Daemon, None)
+        .await
+        .unwrap();
+    fx.clock.advance(Duration::from_secs(TICK));
+    status_file(&fx, "T-1", "working");
+
+    fx.pass(&none()).await;
+    fx.run_for(3 * TICK, &none()).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Failed);
+    assert!(refusals(&fx).await.is_empty());
+}
+
+#[tokio::test]
+async fn answering_a_blocked_run_does_not_trigger_the_status_file() {
+    let fx = Fx::new().await;
+    let run = running(&fx).await;
+    status_file(&fx, "T-1", "blocked");
+    fx.store
+        .transition(run.id, RunState::Blocked, Cause::Worker, None)
+        .await
+        .unwrap();
+    fx.clock.advance(Duration::from_secs(TICK));
+    ops::say(&fx.ctx, &fx.rref("T-1"), "go on").await.unwrap();
+
+    fx.pass(&none()).await;
+    fx.run_for(3 * TICK, &none()).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    assert!(refusals(&fx).await.is_empty());
+}

@@ -512,6 +512,26 @@ pub fn run_checks(paths: &Paths, env: &dyn Fn(&str) -> Option<String>) -> Vec<Ch
     }
 }
 
+/// Inside a run, a `fleet` ahead of `$FLEET_BIN` on PATH may be an old one that never reaches
+/// fleetd.
+pub fn fleet_on_path_check(env: &dyn Fn(&str) -> Option<String>) -> Option<Check> {
+    env("FLEET_RUN").filter(|r| !r.is_empty())?;
+    let want = PathBuf::from(env("FLEET_BIN").filter(|b| !b.is_empty())?);
+    let first = find_bin(Path::new("fleet"), env)?;
+    let same = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    (same(&first) != same(&want)).then(|| {
+        mk(
+            Status::Warn,
+            "fleet on PATH",
+            format!(
+                "{} comes before $FLEET_BIN ({}); run \"$FLEET_BIN\" or fix PATH",
+                first.display(),
+                want.display()
+            ),
+        )
+    })
+}
+
 /// All environment checks, in print order.
 pub fn checks(paths: &Paths, cfg: &Config, env: &dyn Fn(&str) -> Option<String>) -> Vec<Check> {
     let loaded = crate::config::check(paths, None, &toml::Table::new()).map_err(|e| e.to_string());
@@ -528,6 +548,7 @@ pub fn checks_loaded(
     use crate::palette::rex::{self, RexStatus};
     let mut out = Vec::new();
     let version = env!("CARGO_PKG_VERSION");
+    out.extend(fleet_on_path_check(env));
 
     // fleetd
     let hello = Client::connect_raw(paths).ok().and_then(|mut c| {
