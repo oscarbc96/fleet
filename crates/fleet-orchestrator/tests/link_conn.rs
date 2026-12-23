@@ -428,6 +428,50 @@ async fn worker_rejects_fake_hub() {
     }
 }
 
+#[tokio::test]
+async fn a_refusal_is_reported_as_one() {
+    for second in [r#"{"error":"refused"}"#, r#"{"error":"peer text"}"#] {
+        let (dialled, _) = fake_hub(second.into()).await;
+        let err = dialled.expect_err("refused").to_string();
+        assert!(err.contains("refused by the coordinator"), "{err}");
+        assert!(!err.contains("peer text"), "{err}");
+    }
+    // and at line 2
+    seam();
+    let (l, addr) = bind().await;
+    tokio::spawn(async move {
+        let (sock, _) = l.accept().await.unwrap();
+        let mut sock = BufReader::new(sock);
+        let mut line = String::new();
+        sock.read_line(&mut line).await.unwrap();
+        sock.write_all(b"{\"error\":\"refused\"}\n").await.unwrap();
+        sock.read_to_end(&mut Vec::new()).await.ok();
+    });
+    let err = connect(addr, "vm", KEY)
+        .await
+        .expect_err("refused")
+        .to_string();
+    assert!(err.contains("refused by the coordinator"), "{err}");
+}
+
+/// What a hub call resolves to when the worker answers it with `rest` next to the id.
+async fn answered(rest: &str) -> Result<Value> {
+    let (mut client, h) = raw_peer().await;
+    let call = tokio::spawn(async move { h.request("host.peek", json!({}), T).await });
+    let sent: Value = serde_json::from_str(&client.next().await.unwrap().unwrap()).unwrap();
+    let id = &sent["id"];
+    client.send(format!("{{\"id\":{id}{rest}}}")).await.unwrap();
+    call.await.unwrap()
+}
+
+#[tokio::test]
+async fn a_reply_needs_a_result_or_an_error() {
+    let err = answered("").await.expect_err("neither");
+    assert!(err.to_string().contains("without result"), "{err}");
+    assert_eq!(answered(r#","result":null"#).await.unwrap(), Value::Null);
+    assert_eq!(answered(r#","result":1"#).await.unwrap(), json!(1));
+}
+
 /// Send raw lines as a worker; returns the hub's answers.
 async fn raw(lines: &[String]) -> (Vec<String>, Result<(String, Framed)>) {
     let (addr, task) = hub(vec![KEY], net()).await;
@@ -479,7 +523,7 @@ async fn handshake_line_cap() {
     let long = format!("{{\"hub\":1,\"host\":\"{}\"", "a".repeat(5 * 1024));
     let (_, done) = raw(&[long]).await;
     let err = done.expect_err("refused").to_string();
-    assert!(err.contains("line"), "{err}");
+    assert!(err.contains("line too long"), "{err}");
 }
 
 #[tokio::test]

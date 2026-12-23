@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::codec::{FramedParts, LinesCodec, LinesCodecError};
 
 use crate::config::link_host_name;
@@ -94,6 +94,19 @@ async fn read<T: serde::de::DeserializeOwned>(framed: &mut Framed) -> std::resul
     let line = read_line(framed).await?;
     // the serde error would quote the line
     serde_json::from_str(&line).map_err(|_| "bad line")
+}
+
+/// [`read`] for the worker, which tells a refusal from garbage.
+async fn read_from_hub<T: serde::de::DeserializeOwned>(
+    framed: &mut Framed,
+) -> std::result::Result<T, Why> {
+    let line = read_line(framed).await?;
+    serde_json::from_str(&line).map_err(|_| {
+        match serde_json::from_str::<Value>(&line).is_ok_and(|v| v.get("error").is_some()) {
+            true => "refused by the coordinator",
+            false => "bad line",
+        }
+    })
 }
 
 async fn write(framed: &mut Framed, line: String) -> std::result::Result<(), Why> {
@@ -236,11 +249,11 @@ async fn introduce(framed: &mut Framed, host: &str, key: &LinkKey) -> std::resul
     let worker = fresh_nonce()?;
     let hello = json!({"hub": 1, "host": host, "nonce": hex::encode(worker)});
     write(framed, hello.to_string()).await?;
-    let line: NonceLine = read(framed).await?;
+    let line: NonceLine = read_from_hub(framed).await?;
     let hub = bytes32(&line.nonce)?;
     let ours = proof(key, Role::Worker, host, &worker, &hub);
     write(framed, json!({"proof": hex::encode(ours)}).to_string()).await?;
-    let line: ProofLine = read(framed).await?;
+    let line: ProofLine = read_from_hub(framed).await?;
     let got = bytes32(&line.proof)?;
     let keys = std::slice::from_ref(key);
     verify(keys, Role::Coordinator, host, &worker, &hub, &got)
@@ -254,21 +267,54 @@ pub async fn dial(addr: &str, host: &str, key: &LinkKey, _net: &dyn Tailnet) -> 
     if !link_host_name(host) {
         return Err(fail("bad host name"));
     }
-    timeout(HANDSHAKE_TIMEOUT, async {
-        let target = lookup_host(addr)
-            .await
-            .map_err(|_| fail("cannot resolve"))?
-            .find(|a| in_tailscale_range(&a.ip()) || test_loopback(a.ip()))
-            .ok_or_else(|| fail("not a tailnet address"))?;
-        let sock = TcpStream::connect(target)
-            .await
-            .map_err(|e| fail(&format!("cannot connect: {}", e.kind())))?;
-        let mut framed = handshake_framed(sock);
-        introduce(&mut framed, host, key).await.map_err(fail)?;
-        Ok(authenticated(framed))
-    })
-    .await
-    .map_err(|_| fail("handshake timed out"))?
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let resolved = timeout_at(deadline, lookup_host(addr))
+        .await
+        .map_err(|_| fail("handshake timed out"))?
+        .map_err(|_| fail("cannot resolve"))?;
+    dial_each(resolved, deadline, host, key)
+        .await
+        .map_err(|why| fail(&why))
+}
+
+/// Try the allowed addresses in turn, each with an equal share of the time that is left, so a
+/// silent one cannot use it all up. The error is that of the first address that connected, else
+/// of the last one.
+async fn dial_each(
+    resolved: impl Iterator<Item = SocketAddr>,
+    deadline: Instant,
+    host: &str,
+    key: &LinkKey,
+) -> std::result::Result<Framed, String> {
+    let allowed: Vec<SocketAddr> = resolved
+        .filter(|a| in_tailscale_range(&a.ip()) || test_loopback(a.ip()))
+        .collect();
+    let mut answered = None;
+    let mut last = String::from("not a tailnet address");
+    for (tried, target) in allowed.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let share = left / u32::try_from(allowed.len() - tried).unwrap_or(u32::MAX);
+        let mut connected = false;
+        let attempt = timeout(share, async {
+            let sock = TcpStream::connect(target)
+                .await
+                .map_err(|e| format!("cannot connect: {}", e.kind()))?;
+            connected = true;
+            let mut framed = handshake_framed(sock);
+            introduce(&mut framed, host, key).await?;
+            Ok::<_, String>(authenticated(framed))
+        })
+        .await;
+        last = match attempt {
+            Ok(Ok(framed)) => return Ok(framed),
+            Ok(Err(why)) => why,
+            Err(_) => "handshake timed out".into(),
+        };
+        if connected {
+            answered.get_or_insert_with(|| last.clone());
+        }
+    }
+    Err(answered.unwrap_or(last))
 }
 
 /// The coordinator's listener, on one of this machine's tailnet addresses only.
@@ -373,6 +419,20 @@ impl Shared {
     }
 }
 
+/// Forgets a call when its caller stops waiting, answered or not.
+struct Forget<'a> {
+    shared: &'a Shared,
+    id: u64,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        if let Some(pending) = self.shared.pending().as_mut() {
+            pending.remove(&self.id);
+        }
+    }
+}
+
 /// A handle to one authenticated connection.
 #[derive(Clone)]
 pub struct Peer {
@@ -394,6 +454,10 @@ impl Peer {
             .as_mut()
             .ok_or_else(|| fail("link closed"))?
             .insert(id, tx);
+        let _forget = Forget {
+            shared: &self.shared,
+            id,
+        };
         let exchange = async {
             self.shared.out.send(line).await.ok()?;
             rx.await.ok()
@@ -407,12 +471,7 @@ impl Peer {
                 printable(&e.message, 500)
             ))),
             Ok(None) => Err(fail("link closed")),
-            Err(_) => {
-                if let Some(pending) = self.shared.pending().as_mut() {
-                    pending.remove(&id);
-                }
-                Err(fail("timed out"))
-            }
+            Err(_) => Err(fail("timed out")),
         }
     }
 
@@ -503,8 +562,14 @@ struct Frame {
     method: Option<String>,
     #[serde(default)]
     params: Value,
+    /// `Some(Null)` for a `"result": null`, `None` for no result at all.
+    #[serde(default, deserialize_with = "present")]
     result: Option<Value>,
     error: Option<RpcError>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 /// A response as a line the peer will take.
@@ -566,9 +631,10 @@ impl Reader {
             let id = frame.id.ok_or("malformed frame")?;
             let waiting = self.shared.pending().as_mut().and_then(|p| p.remove(&id));
             if let Some(tx) = waiting {
-                let answer = match frame.error {
-                    Some(e) => Err(e),
-                    None => Ok(frame.result.unwrap_or(Value::Null)),
+                let answer = match (frame.error, frame.result) {
+                    (Some(e), _) => Err(e),
+                    (None, Some(v)) => Ok(v),
+                    (None, None) => Err(RpcError::new(ERR_FAILED, "reply without result or error")),
                 };
                 let _ = tx.send(answer);
             }
@@ -658,5 +724,141 @@ impl Backoff {
         if up >= BACKOFF_RESET_AFTER {
             self.next = BACKOFF_FIRST;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    struct Node;
+
+    #[async_trait]
+    impl Tailnet for Node {
+        async fn ips(&self) -> Result<Vec<IpAddr>> {
+            Ok(Vec::new())
+        }
+        async fn whois(&self, _peer: SocketAddr) -> Result<String> {
+            Ok("vm.example.ts.net.".into())
+        }
+    }
+
+    struct Keys;
+
+    #[async_trait]
+    impl HostKeys for Keys {
+        async fn get(&self, _host: &str) -> Result<Option<KnownHost>> {
+            Ok(Some(KnownHost {
+                name: "vm".into(),
+                tailnet: "vm.example.ts.net".into(),
+                keys: vec![key()],
+            }))
+        }
+    }
+
+    struct Nothing;
+
+    #[async_trait]
+    impl Inbound for Nothing {
+        async fn on(&self, _host: &str, _method: &str, _params: Value) -> Result<Value> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn key() -> LinkKey {
+        LinkKey::from_secret(KEY).unwrap()
+    }
+
+    fn seam() {
+        // SAFETY: nextest runs each test in its own process, before any other thread reads env.
+        unsafe { std::env::set_var("FLEET_TEST_LINK_LOOPBACK", "1") };
+    }
+
+    async fn listener() -> (TcpListener, SocketAddr) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        (l, a)
+    }
+
+    /// A coordinator that authenticates one worker.
+    async fn coordinator() -> SocketAddr {
+        let (l, addr) = listener().await;
+        tokio::spawn(async move {
+            let (sock, _) = l.accept().await.unwrap();
+            accept(sock, &Keys, &Node).await.unwrap();
+        });
+        addr
+    }
+
+    async fn each(addrs: &[SocketAddr]) -> std::result::Result<Framed, String> {
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        dial_each(addrs.iter().copied(), deadline, "vm", &key()).await
+    }
+
+    #[tokio::test]
+    async fn dial_moves_on_from_an_address_that_refuses() {
+        seam();
+        let closed = listener().await.1;
+        let good = coordinator().await;
+        each(&[closed, good]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dial_moves_on_from_an_address_that_does_not_answer() {
+        seam();
+        // the kernel takes the connection, nobody ever answers
+        let (_silent, silent) = listener().await;
+        let good = coordinator().await;
+        let start = Instant::now();
+        each(&[silent, good]).await.unwrap();
+        assert!(start.elapsed() < HANDSHAKE_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn dial_shares_one_budget() {
+        seam();
+        let (_a, a) = listener().await;
+        let (_b, b) = listener().await;
+        let start = Instant::now();
+        let err = each(&[a, b]).await.expect_err("no answer");
+        assert!(err.contains("timed out"), "{err}");
+        let took = start.elapsed();
+        assert!(
+            took < HANDSHAKE_TIMEOUT + Duration::from_millis(500),
+            "{took:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_skips_addresses_outside_the_ranges() {
+        seam();
+        let (l, _) = listener().await;
+        let port = l.local_addr().unwrap().port();
+        let outside = SocketAddr::from(([127, 0, 0, 2], port));
+        let err = each(&[outside]).await.expect_err("refused");
+        assert_eq!(err, "not a tailnet address");
+        let good = coordinator().await;
+        each(&[outside, good]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_leaves_nothing_pending() {
+        let (l, addr) = listener().await;
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (_server, _) = l.accept().await.unwrap();
+        let peer = run_conn(
+            handshake_framed(client),
+            "vm".into(),
+            Role::Coordinator,
+            Arc::new(Nothing),
+            Caps::default(),
+        );
+        let waiting = || peer.shared.pending().as_ref().map(HashMap::len);
+        let call = peer.request("host.peek", Value::Null, Duration::from_secs(60));
+        // long enough to send, then dropped
+        assert!(timeout(Duration::from_millis(50), call).await.is_err());
+        assert_eq!(waiting(), Some(0));
     }
 }
