@@ -966,6 +966,7 @@ async fn a_crash_between_open_and_store_leads_to_one_worker() {
             runtime: Some("claude".into()),
             model: None,
             claude_home: None,
+            host: None,
         })
         .await
         .unwrap();
