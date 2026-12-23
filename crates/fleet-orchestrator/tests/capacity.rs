@@ -250,7 +250,6 @@ mod support;
 
 /// `fleet capacity` against a fleetd whose host `vm` is a fake-rex directory.
 fn capacity_with_host(down: bool) -> String {
-    use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
     let env = support::TestEnv::new();
     let t = env.temp.path();
@@ -278,13 +277,7 @@ fn capacity_with_host(down: bool) -> String {
     for (k, v) in extra {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn fleetd");
-    let socket = env.socket_path();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while UnixStream::connect(&socket).is_err() {
-        assert!(std::time::Instant::now() < deadline, "fleetd did not start");
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    let daemon = support::start_daemon(cmd, env.socket_path(), std::time::Duration::from_secs(20));
     // The daemon's sampler fills the cache in the background: ask until the host is sampled.
     let mut text = String::new();
     let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -309,8 +302,7 @@ fn capacity_with_host(down: bool) -> String {
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(daemon);
     text
 }
 

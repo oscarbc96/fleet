@@ -873,3 +873,12 @@ async fn hung_or_failed_clone_is_killed_and_cleared() {
     assert_eq!(left(), 0);
     fx.spawn(spec(7, 1)).await.unwrap();
 }
+
+/// The session a worker host stores is its own Rex's id for the configured label.
+#[tokio::test]
+async fn spawn_resolves_the_configured_session_label_on_this_host() {
+    let fx = Fx::with(&["work-app"], |c| c.rex_session = Some("test".into())).await;
+    let s = fx.spawn(spec(7, 1)).await.unwrap();
+    assert_eq!(s.session, "S-test");
+    assert_eq!(fx.runs().await[0].rex_session.as_deref(), Some("S-test"));
+}

@@ -40,6 +40,44 @@ pub struct OpenWindow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: String,
+    pub label: String,
+}
+
+/// The session id for what a caller gave: an id (`session:...`, or one Rex lists) or a label.
+/// An unknown label, or one that several sessions carry, is refused naming the candidates.
+pub async fn resolve_session(term: &dyn Terminal, given: &str) -> crate::Result<String> {
+    if given.starts_with("session:") {
+        return Ok(given.to_owned());
+    }
+    let all = term
+        .sessions()
+        .await
+        .map_err(|e| crate::Error::Terminal(e.to_string()))?;
+    if all.iter().any(|s| s.id == given) {
+        return Ok(given.to_owned());
+    }
+    let hits: Vec<&SessionInfo> = all.iter().filter(|s| s.label == given).collect();
+    if let [one] = hits[..] {
+        return Ok(one.id.clone());
+    }
+    let (what, candidates) = if hits.is_empty() {
+        ("no Rex session", all.iter().collect())
+    } else {
+        ("more than one Rex session", hits)
+    };
+    let names: Vec<String> = candidates
+        .iter()
+        .map(|s| format!("{} ({})", s.label, s.id))
+        .collect();
+    Err(crate::Error::Other(format!(
+        "{what} is labelled \"{given}\": pass a session id; candidates: {}",
+        names.join(", ")
+    )))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowRef {
     pub window_id: String,
     pub block_id: String,
@@ -172,6 +210,7 @@ pub enum RexEvent {
 pub trait Terminal: Send + Sync {
     /// Session id of the calling shell.
     async fn whoami(&self) -> Result<String>;
+    async fn sessions(&self) -> Result<Vec<SessionInfo>>;
     async fn open_window(&self, w: OpenWindow) -> Result<WindowRef>;
     async fn set_label(&self, session: &str, window_id: &str, label: &str) -> Result<()>;
     async fn close_window(&self, session: &str, window_id: &str) -> Result<()>;

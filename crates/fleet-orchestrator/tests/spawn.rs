@@ -135,6 +135,17 @@ impl Fx {
 
     async fn spawn(&self, ticket: &str) -> RunRow {
         let run = self.prepare(&self.params(ticket)).await.unwrap();
+        self.start(run).await
+    }
+
+    /// Queued while Rex answers, started once it has gone.
+    async fn spawn_with_rex_down(&self, ticket: &str) -> RunRow {
+        let run = self.prepare(&self.params(ticket)).await.unwrap();
+        fs::write(self.rex().join("down"), "").unwrap();
+        self.start(run).await
+    }
+
+    async fn start(&self, run: RunRow) -> RunRow {
         if let Some(t) = spawn::start(&self.ctx, run.id).await.unwrap() {
             t.await.unwrap();
         }
@@ -259,8 +270,7 @@ async fn force_is_not_double_start() {
 #[tokio::test]
 async fn window_error_fails_run() {
     let fx = Fx::new().await;
-    fs::write(fx.rex().join("down"), "").unwrap();
-    let run = fx.spawn("T-1").await;
+    let run = fx.spawn_with_rex_down("T-1").await;
     assert_eq!(run.state, RunState::Failed);
     let ev = fake_store::events(&fx.store).await;
     assert_eq!(ev.len(), 1);
@@ -508,8 +518,7 @@ async fn failure_after_claim_fails_run_and_raises_needs_owner() {
 #[tokio::test]
 async fn window_failure_ends_the_launch() {
     let fx = Fx::new().await;
-    fs::write(fx.rex().join("down"), "").unwrap();
-    let run = fx.spawn("T-1").await;
+    let run = fx.spawn_with_rex_down("T-1").await;
     assert_eq!(run.state, RunState::Failed);
     let l = fake_store::launches(&fx.store).await;
     assert_eq!(l.len(), 1);
@@ -635,8 +644,7 @@ async fn live_launch_on_a_spawning_run_is_adopted() {
 #[tokio::test]
 async fn relaunch_from_failed_uses_relaunch_cause() {
     let fx = Fx::new().await;
-    fs::write(fx.rex().join("down"), "").unwrap();
-    let run = fx.spawn("T-1").await;
+    let run = fx.spawn_with_rex_down("T-1").await;
     assert_eq!(run.state, RunState::Failed);
     fs::remove_file(fx.rex().join("down")).unwrap();
     let t = spawn::launch(&fx.ctx, run.id, Cause::Relaunch)
@@ -729,6 +737,11 @@ struct Echo {
 
 #[async_trait::async_trait]
 impl fleet_orchestrator::rex::Terminal for Echo {
+    async fn sessions(
+        &self,
+    ) -> fleet_orchestrator::rex::Result<Vec<fleet_orchestrator::rex::SessionInfo>> {
+        self.inner.sessions().await
+    }
     async fn whoami(&self) -> fleet_orchestrator::rex::Result<String> {
         self.inner.whoami().await
     }

@@ -106,13 +106,7 @@ fn rpc_answers_while_a_slow_queue_pass_runs() {
     for (k, v) in extra(format!("{}:/usr/bin:/bin", shim.display())) {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn fleetd");
-    let socket = env.socket_path();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while UnixStream::connect(&socket).is_err() {
-        assert!(Instant::now() < deadline, "fleetd did not start");
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    let daemon = support::start_daemon(cmd, env.socket_path(), Duration::from_secs(20));
 
     let cli = |args: &[&str]| {
         let mut c = Std::new(env!("CARGO_BIN_EXE_fleet"));
@@ -146,11 +140,10 @@ fn rpc_answers_while_a_slow_queue_pass_runs() {
     // the slow step is running now: every answer must still be quick
     let mut worst = Duration::ZERO;
     for _ in 0..10 {
-        worst = worst.max(hello(&socket));
+        worst = worst.max(hello(&daemon.socket));
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(daemon);
     // the slow git takes 4 s: an RPC stuck behind it waits that long; half of it leaves room
     // for a loaded machine
     assert!(

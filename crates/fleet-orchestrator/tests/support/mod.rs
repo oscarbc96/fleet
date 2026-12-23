@@ -140,15 +140,29 @@ impl TestEnv {
 
     /// Spawn fleetd and wait until its socket answers.
     pub fn start_fleetd(&self) -> Fleetd {
-        let child = self.fleetd_command().spawn().expect("spawn fleetd");
-        let socket = self.socket_path();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while UnixStream::connect(&socket).is_err() {
-            assert!(Instant::now() < deadline, "fleetd did not start");
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        Fleetd { child, socket }
+        start_daemon(
+            self.fleetd_command(),
+            self.socket_path(),
+            Duration::from_secs(10),
+        )
     }
+}
+
+/// Spawn a daemon and wait for its socket.
+pub fn start_daemon(
+    mut cmd: std::process::Command,
+    socket: std::path::PathBuf,
+    wait: Duration,
+) -> Fleetd {
+    let child = cmd.spawn().expect("spawn fleetd");
+    // guarded before the wait: a panic from here on kills the daemon
+    let daemon = Fleetd { child, socket };
+    let deadline = Instant::now() + wait;
+    while UnixStream::connect(&daemon.socket).is_err() {
+        assert!(Instant::now() < deadline, "fleetd did not start");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    daemon
 }
 
 impl Fleetd {

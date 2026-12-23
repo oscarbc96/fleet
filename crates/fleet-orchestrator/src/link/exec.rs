@@ -218,9 +218,12 @@ impl Executor {
                         tracing::debug!(error = %e, "closing the tab of a closed run");
                     }
                 }
-                (Some(v), _) => ops::close(&self.ctx, &r, v, note).await?,
+                // a tab left open is this host's own: `close` has logged it
+                (Some(v), _) => {
+                    ops::close(&self.ctx, &r, v, note).await?;
+                }
                 (None, RunState::Queued | RunState::Failed) => {
-                    ops::close(&self.ctx, &r, Verdict::Stopped, note).await?
+                    ops::close(&self.ctx, &r, Verdict::Stopped, note).await?;
                 }
                 (None, RunState::Closed) => {}
                 (None, _) => ops::stop(&self.ctx, &r).await?,
@@ -576,7 +579,7 @@ impl Executor {
                     model,
                     effort: spec.effort.clone(),
                     cwd: cwd.map(PathBuf::from),
-                    rex_session: Some(cfg.rex_session.clone().unwrap_or_else(|| "fleet".into())),
+                    rex_session: Some(own_session(ctx, &cfg).await),
                     run_dir: ctx
                         .paths
                         .run_dir(&spec.project, &spec.ticket, spec.kind, attempt),
@@ -633,6 +636,15 @@ impl Executor {
         }
         Ok(run)
     }
+}
+
+/// This host's session for a hub's run: the configured label (else `fleet`) as this Rex's id,
+/// or the label itself when it cannot be resolved.
+async fn own_session(ctx: &SpawnCtx, cfg: &crate::config::Config) -> String {
+    let label = cfg.rex_session.clone().unwrap_or_else(|| "fleet".into());
+    crate::rex::resolve_session(&*ctx.term, &label)
+        .await
+        .unwrap_or(label)
 }
 
 /// Where a worker host keeps the clones of the hub's projects.

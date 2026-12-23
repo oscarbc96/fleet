@@ -2565,7 +2565,9 @@ fn hub_fleetd(sock: &Path, focus: serde_json::Value) {
                         .append(true)
                         .open(&calls)
                         .unwrap();
-                    writeln!(log, "{method} {}", req["params"]).unwrap();
+                    // one write: two connections log at once
+                    let entry = format!("{method} {}\n", req["params"]);
+                    log.write_all(entry.as_bytes()).unwrap();
                     if matches!(method.as_str(), "focus" | "peek")
                         && calls.with_extension("hang").exists()
                     {
