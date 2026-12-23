@@ -1593,7 +1593,7 @@ fn validate_m6a(cfg: &Config) -> Result<()> {
 }
 
 /// `^[a-z0-9][a-z0-9-]{0,62}$`, and not `local`, which means this machine.
-fn link_host_name(name: &str) -> bool {
+pub(crate) fn link_host_name(name: &str) -> bool {
     let lower_or_digit = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
     name != "local"
         && name.len() <= 63

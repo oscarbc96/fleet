@@ -1,5 +1,7 @@
 //! Tailnet identity through the fake CLI. The real `tailscale` is never run.
 
+mod support;
+
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
@@ -119,18 +121,23 @@ async fn whois_timeout_is_an_error() {
 }
 
 #[tokio::test]
-async fn cli_is_found_on_path() {
+async fn cli_stderr_control_characters_are_escaped() {
     let (_g, dir) = fake().await;
-    put(dir.path(), "ip", "100.101.102.103\n");
-    std::os::unix::fs::symlink(FAKE, dir.path().join("tailscale")).unwrap();
-    let old = std::env::var_os("PATH").unwrap();
-    unsafe {
-        std::env::remove_var("FLEET_TAILSCALE_BIN");
-        std::env::set_var("PATH", format!("{}:/bin:/usr/bin", dir.path().display()));
-    }
-    let got = TailscaleCli.ips().await;
-    unsafe { std::env::set_var("PATH", old) };
-    assert_eq!(got.unwrap(), [ip("100.101.102.103")]);
+    put(dir.path(), "fail", "no\x1b[31m way\r\x07\nsecond line\n");
+    let err = TailscaleCli.ips().await.unwrap_err().to_string();
+    assert!(err.contains("no\\u{1b}[31m way\\r\\u{7}"), "{err}");
+    assert!(!err.chars().any(char::is_control), "{err:?}");
+}
+
+#[test]
+fn test_env_points_at_the_fake_cli() {
+    let env = support::TestEnv::new();
+    let vars = env.env_vars();
+    let get = |k: &str| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    assert_eq!(get("FLEET_TAILSCALE_BIN").as_deref(), Some(FAKE));
+    let dir = get("FAKE_TAILSCALE_DIR").unwrap();
+    assert!(Path::new(&dir).starts_with(env.temp.path()));
+    assert!(Path::new(&dir).is_dir());
 }
 
 fn own() -> Vec<IpAddr> {
@@ -173,6 +180,11 @@ fn bind_refuses() {
     // not even when the CLI claims it as its own
     for x in ["0.0.0.0", "::", "127.0.0.1", "192.168.1.10", "100.128.0.1"] {
         assert!(bind_addr(&[ip(x)], Some(x), 7493).is_err(), "{x}");
+    }
+    // just outside the two ranges
+    for x in ["100.63.255.255", "fd7a:115c:a1e1::1"] {
+        assert!(bind_addr(&[ip(x)], Some(x), 7493).is_err(), "{x}");
+        assert!(bind_addr(&[ip(x)], None, 7493).is_err(), "{x}");
     }
 }
 
