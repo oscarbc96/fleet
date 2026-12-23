@@ -1,23 +1,23 @@
-//! Standalone parity with v0.5.2 and the upgrade of a v8 database (M6a Task 14).
+//! Standalone parity with v0.5.3 and the upgrade of a v8 database (M6a Task 14).
 //!
 //! `standalone_parity` compares `tests/golden/standalone_parity.txt` with what this build does.
-//! The golden was recorded from a real v0.5.2 build (commit 174babf) with this same file. Never
+//! The golden was recorded from a real v0.5.3 build (commit 4d1e1eb) with this same file. Never
 //! record it from newer code. An intended change of behaviour is edited into the golden by hand, in
 //! the same commit that causes it, with the reason in the commit message. To record it again from
-//! 174babf, run from the repo root (`$VM` is the script that runs a command on a copy of a worktree):
+//! 4d1e1eb, run from the repo root (`$VM` is the script that runs a command on a copy of a worktree):
 //!
 //! ```sh
-//! git worktree add --detach ../fleet-parity-174babf 174babf
+//! git worktree add --detach ../fleet-parity-4d1e1eb 4d1e1eb
 //! cp crates/fleet-orchestrator/tests/parity_standalone.rs \
-//!    ../fleet-parity-174babf/crates/fleet-orchestrator/tests/
-//! mkdir -p ../fleet-parity-174babf/crates/fleet-orchestrator/tests/fixtures
+//!    ../fleet-parity-4d1e1eb/crates/fleet-orchestrator/tests/
+//! mkdir -p ../fleet-parity-4d1e1eb/crates/fleet-orchestrator/tests/fixtures
 //! cp crates/fleet-orchestrator/tests/fixtures/v8.sql \
-//!    ../fleet-parity-174babf/crates/fleet-orchestrator/tests/fixtures/
-//! $VM ../fleet-parity-174babf 'FLEET_RECORD_GOLDEN=1 cargo test -p fleet-orchestrator \
+//!    ../fleet-parity-4d1e1eb/crates/fleet-orchestrator/tests/fixtures/
+//! $VM ../fleet-parity-4d1e1eb 'FLEET_RECORD_GOLDEN=1 cargo test -p fleet-orchestrator \
 //!    --test parity_standalone standalone_parity -- --nocapture' > record.log
 //! sed -n '/^-----BEGIN GOLDEN-----$/,/^-----END GOLDEN-----$/p' record.log | sed '1d;$d' \
 //!    > crates/fleet-orchestrator/tests/golden/standalone_parity.txt
-//! git worktree remove --force ../fleet-parity-174babf
+//! git worktree remove --force ../fleet-parity-4d1e1eb
 //! ```
 //!
 //! The `events` part is the daemon's `events` table (`kind`, `ticket`, `judgment`, `payload`, in
@@ -381,7 +381,7 @@ fn standalone_parity() {
     let (g, w): (Vec<&str>, Vec<&str>) = (got.lines().collect(), want.lines().collect());
     if let Some(i) = (0..g.len().max(w.len())).find(|&i| g.get(i) != w.get(i)) {
         panic!(
-            "differs from v0.5.2 at line {}:\n v0.5.2: {:?}\n now:    {:?}\n--- all of now ---\n{got}",
+            "differs from v0.5.3 at line {}:\n v0.5.3: {:?}\n now:    {:?}\n--- all of now ---\n{got}",
             i + 1,
             w.get(i),
             g.get(i)
