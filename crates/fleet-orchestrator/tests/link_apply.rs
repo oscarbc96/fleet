@@ -12,7 +12,9 @@ use async_trait::async_trait;
 use fake_store::RecordingNotifier;
 use fleet_orchestrator::clock::{Clock, FakeClock};
 use fleet_orchestrator::config::{self, ExecLevel};
-use fleet_orchestrator::link::apply::{Fence, REPORT_MAX, apply_batch, apply_report, fence};
+use fleet_orchestrator::link::apply::{
+    Fence, REPORT_MAX, apply_batch, apply_report, fence, sweep_kept,
+};
 use fleet_orchestrator::link::wire::{
     GitFacts, LaunchRef, ReportParams, Signal, SignalBody, SignalEnvelope, SignalReply, Spawned,
 };
@@ -1134,4 +1136,150 @@ async fn adoption_books_old_launch_once() {
     assert_eq!(outcomes[0].launch_id, L1);
     assert_eq!(outcomes[0].tokens, Some(tokens(7)));
     assert_eq!(fx.store.meta_get(&key).await.unwrap(), None);
+}
+
+// --- stored signals (hub-side `kept_signal`)
+
+/// A second run of the same host, running with launch [`L2`].
+async fn second_run(fx: &Fx) -> LaunchRef {
+    let run = placed_run(&fx.dir, &fx.store, "T-2", Some("vm"), L2).await;
+    LaunchRef {
+        run: run.id,
+        launch_id: L2.into(),
+        launch_n: 1,
+    }
+}
+
+fn ask(at: LaunchRef, question: &str) -> SignalEnvelope {
+    let op = SpoolOp::Ask(AskParams {
+        run_dir: "/host/run".into(),
+        launch_id: "host-launch".into(),
+        question: question.into(),
+        entry: uuid::Uuid::new_v4().to_string(),
+    });
+    signal(at, SignalBody::Spool { op, git: None })
+}
+
+impl Fx {
+    async fn state_of(&self, run: i64) -> RunState {
+        self.store.get_run(run).await.unwrap().state
+    }
+
+    async fn stored(&self, launch: &str) -> bool {
+        let key = format!("kept_signal:{launch}");
+        self.store.meta_get(&key).await.unwrap().is_some()
+    }
+
+    async fn to(&self, run: i64, state: RunState, why: Cause) {
+        self.store.transition(run, state, why, None).await.unwrap();
+    }
+
+    async fn sweep(&self) {
+        sweep_kept(&self.ctx, Some(&self.hook), Some(&self.ctx))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_signal_waiting_for_the_run_lock_is_stored_not_lost() {
+    let fx = Fx::new().await;
+    let one = fx.at(L1, 1);
+    let two = second_run(&fx).await;
+    let ids = [one.run, two.run];
+    let mut held = Vec::new();
+    for id in ids {
+        held.push(fx.ctx.run_locks.lock_for(id).lock_owned().await);
+    }
+    let (reply, ()) = tokio::join!(
+        fx.send(vec![
+            ask(one, "which way?"),
+            set(two, WorkerState::Blocked, "why?"),
+        ]),
+        async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // the relaunch that holds the locks claims both runs
+            for id in ids {
+                fx.to(id, RunState::Spawning, Cause::RelaunchReplace).await;
+            }
+            held.clear();
+        }
+    );
+    assert_eq!(reply.acked.len(), 2);
+    assert!(fx.stored(L1).await && fx.stored(L2).await);
+    for id in ids {
+        assert_eq!(fx.state_of(id).await, RunState::Spawning);
+    }
+    let alerts = fake_store::events(&fx.store).await;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    // the launch is refused: the workers that stayed get what they said
+    for id in ids {
+        fx.to(id, RunState::Running, Cause::SpawnOk).await;
+    }
+    fx.sweep().await;
+    for id in ids {
+        assert_eq!(fx.state_of(id).await, RunState::Blocked);
+    }
+    assert!(!fx.stored(L1).await && !fx.stored(L2).await);
+}
+
+#[tokio::test]
+async fn a_stored_review_is_applied_by_the_sweep_after_a_restart() {
+    let fx = Fx::new().await;
+    let at = spawning_run(&fx).await;
+    let id = at.run;
+    fx.report("vm", at.clone(), REPORT).await;
+    fx.send(vec![set(at, WorkerState::Review, "done")]).await;
+    assert!(fx.stored(L3).await);
+    spawn_reply(&fx, id).await;
+    let fx = fx.restart().await;
+    fx.sweep().await;
+    assert_eq!(fx.state_of(id).await, RunState::Review);
+    assert_eq!(fx.hooked(), 1);
+    assert!(!fx.stored(L3).await);
+}
+
+#[tokio::test]
+async fn a_stored_signal_that_failed_to_apply_is_healed_by_the_next_pass() {
+    let fx = Fx::new().await;
+    let at = spawning_run(&fx).await;
+    let id = at.run;
+    fx.report("vm", at.clone(), REPORT).await;
+    fx.send(vec![set(at, WorkerState::Review, "done")]).await;
+    spawn_reply(&fx, id).await;
+    fx.hook.1.store(true, Ordering::SeqCst);
+    fx.sweep().await;
+    assert!(fx.stored(L3).await, "a hook that did not finish is retried");
+    fx.sweep().await;
+    assert_eq!(fx.hooked(), 2);
+    assert_eq!(fx.state_of(id).await, RunState::Review);
+    assert!(!fx.stored(L3).await);
+}
+
+#[tokio::test]
+async fn the_sweep_drops_values_of_closed_runs_and_of_launches_taken_over() {
+    let fx = Fx::new().await;
+    let closed = spawning_run(&fx).await;
+    let taken = second_run(&fx).await;
+    let (cid, tid) = (closed.run, taken.run);
+    fx.to(tid, RunState::Spawning, Cause::RelaunchReplace).await;
+    fx.send(vec![
+        set(closed, WorkerState::Blocked, "old"),
+        set(taken, WorkerState::Blocked, "old"),
+    ])
+    .await;
+    assert!(fx.stored(L3).await && fx.stored(L2).await);
+    fx.to(cid, RunState::Closed, Cause::Stop).await;
+    fx.store
+        .insert_launch(NewLaunch {
+            id: "44444444-4444-4444-8444-444444444444".into(),
+            run_id: tid,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    fx.to(tid, RunState::Running, Cause::SpawnOk).await;
+    fx.sweep().await;
+    assert!(!fx.stored(L3).await && !fx.stored(L2).await);
+    assert_eq!(fx.state_of(tid).await, RunState::Running);
 }

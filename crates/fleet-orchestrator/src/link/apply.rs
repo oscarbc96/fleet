@@ -5,11 +5,13 @@
 //! before they reach the store. A refused or stale signal is logged and acked, so it cannot
 //! wedge the host's outbox; a store error is not acked and stops the batch.
 
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::daemon::ReviewHook;
 use crate::events::raise_needs_owner;
@@ -150,7 +152,7 @@ async fn hold(
     ctx: &SpawnCtx,
     gate: Option<&dyn ApplyGate>,
     run: RunId,
-) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+) -> Result<Option<OwnedMutexGuard<()>>> {
     Ok(match (gate, find(ctx, run).await?) {
         (Some(g), Some(r)) => g.try_enter(&r.run_dir).await?,
         _ => None,
@@ -197,8 +199,36 @@ struct Kept {
     op: SpoolOp,
 }
 
+const KEPT: &str = "kept_signal:";
+
 fn kept_key(launch: &str) -> String {
-    format!("kept_signal:{launch}")
+    format!("{KEPT}{launch}")
+}
+
+/// A run's lock already held, handed to the store apply of one `set` or `ask`: it takes it
+/// through the gate and lets it go before the hook, which takes the lock itself. So what was
+/// read under it still holds when the op is applied.
+struct Held(Mutex<Option<OwnedMutexGuard<()>>>);
+
+impl Held {
+    async fn take(ctx: &SpawnCtx, gate: Option<&dyn ApplyGate>, run: RunId) -> Result<Held> {
+        Ok(Held(Mutex::new(hold(ctx, gate, run).await?)))
+    }
+
+    fn guard(&self) -> Option<OwnedMutexGuard<()>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+#[async_trait::async_trait]
+impl ApplyGate for Held {
+    async fn enter(&self, _run_dir: &str) -> Option<OwnedMutexGuard<()>> {
+        self.guard()
+    }
+
+    async fn try_enter(&self, _run_dir: &str) -> Result<Option<OwnedMutexGuard<()>>> {
+        Ok(self.guard())
+    }
 }
 
 /// Store a `set` or `ask` of a `spawning` or `queued` run, replacing the launch's last one. An
@@ -223,45 +253,86 @@ pub(crate) fn settle_kept(ctx: &SpawnCtx, run: RunId) {
     let ctx = ctx.clone();
     tokio::spawn(async move {
         let _one = APPLYING.lock_for(run).lock_owned().await;
-        let hook = ReviewHook {
-            ctx: Arc::new(ctx.clone()),
-            worker: false,
-        };
+        let hook = review_hook(&ctx);
         if let Err(e) = flush_kept(&ctx, run, Some(&hook), Some(&ctx)).await {
             tracing::warn!(run, error = %e, "a stored signal was not applied");
         }
     });
 }
 
-/// The caller holds the run's [`APPLYING`] lock. A launch that has ended lost the run to
-/// another: what it said is dropped. The current one's is applied once the run is live again.
+fn review_hook(ctx: &SpawnCtx) -> ReviewHook {
+    ReviewHook {
+        ctx: Arc::new(ctx.clone()),
+        worker: false,
+    }
+}
+
+/// [`sweep_kept`] as the hub's periodic pass runs it, the first time at its start.
+pub(crate) async fn periodic_sweep(ctx: &SpawnCtx) -> Result<()> {
+    sweep_kept(ctx, Some(&review_hook(ctx)), Some(ctx)).await
+}
+
+/// Apply or drop every stored signal: what a restart or a failed [`settle_kept`] left behind.
+/// A run that cannot be settled is logged and waits for the next pass.
+pub async fn sweep_kept(
+    ctx: &SpawnCtx,
+    hook: Option<&dyn SetHook>,
+    gate: Option<&dyn ApplyGate>,
+) -> Result<()> {
+    let mut runs = BTreeSet::new();
+    for key in ctx.store.meta_keys(KEPT).await? {
+        match ctx.store.launch_run(&key[KEPT.len()..]).await? {
+            Some(run) => {
+                runs.insert(run);
+            }
+            None => ctx.store.meta_delete(&key).await?,
+        }
+    }
+    for run in runs {
+        let _one = APPLYING.lock_for(run).lock_owned().await;
+        if let Err(e) = flush_kept(ctx, run, hook, gate).await {
+            tracing::warn!(run, error = %e, "a stored signal was not applied");
+        }
+    }
+    Ok(())
+}
+
+/// The caller holds the run's [`APPLYING`] lock. A launch that has ended or lost the run to
+/// another, or a closed run: what it said is dropped. The current one's is applied once the run
+/// is live again.
 async fn flush_kept(
     ctx: &SpawnCtx,
     run: RunId,
     hook: Option<&dyn SetHook>,
     gate: Option<&dyn ApplyGate>,
 ) -> Result<()> {
-    let Some(run) = find(ctx, run).await? else {
-        return Ok(());
-    };
-    let launches = ctx.store.list_launches(run.id).await?;
-    let current = current_launch(&launches).map(|l| l.id.as_str());
-    let live = matches!(
-        run.state,
-        RunState::Running | RunState::Blocked | RunState::Review
-    );
-    for l in launches.iter().filter(|l| l.host.is_some()) {
-        let key = kept_key(&l.id);
+    for launch in ctx.store.list_launches(run).await? {
+        let key = kept_key(&launch.id);
         let Some(value) = ctx.store.meta_get(&key).await? else {
             continue;
         };
-        if l.ended_at.is_none() {
-            if !live || current != Some(l.id.as_str()) {
+        // decided under the run's lock: a relaunch cannot claim the run before the apply
+        let held = Held::take(ctx, gate, run).await?;
+        let Some(row) = find(ctx, run).await? else {
+            return Ok(());
+        };
+        let launches = ctx.store.list_launches(run).await?;
+        let current = current_launch(&launches).is_some_and(|l| l.id == launch.id);
+        let kept_beside = kept_beside(&launches).is_some_and(|l| l.id == launch.id);
+        let ended = launches
+            .iter()
+            .any(|l| l.id == launch.id && l.ended_at.is_some());
+        if row.state != RunState::Closed && !ended && (current || kept_beside) {
+            let live = matches!(
+                row.state,
+                RunState::Running | RunState::Blocked | RunState::Review
+            );
+            if !(live && current) {
                 continue;
             }
             let kept: Kept =
                 serde_json::from_str(&value).map_err(|e| Error::Other(e.to_string()))?;
-            apply_spool(ctx, &kept.uuid, kept.op, hook, gate).await?;
+            apply_spool(ctx, &kept.uuid, kept.op, hook, Some(&held)).await?;
         }
         ctx.store.meta_delete(&key).await?;
     }
@@ -346,11 +417,20 @@ async fn apply_one(
                 store_git(ctx, &run, host, ts_ms, git).await?;
             }
             let op = rebind(op, &run.run_dir, &at.launch_id);
-            let waits = moves && matches!(run.state, RunState::Spawning | RunState::Queued);
-            if !waits {
+            if !moves {
                 apply_spool(ctx, &uuid, op, hook, gate).await?;
-            } else if !seen {
-                keep(ctx, &run, &at.launch_id, Kept { uuid, op }).await?;
+            } else {
+                // whether it is stored or applied is decided under the run's lock
+                let held = Held::take(ctx, gate, run.id).await?;
+                let run = match current(ctx, host, &at).await? {
+                    Ok(run) => run,
+                    Err(why) => return Ok(refused(host, &at, why)),
+                };
+                if !matches!(run.state, RunState::Spawning | RunState::Queued) {
+                    apply_spool(ctx, &uuid, op, hook, Some(&held)).await?;
+                } else if !seen {
+                    keep(ctx, &run, &at.launch_id, Kept { uuid, op }).await?;
+                }
             }
             ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
             Ok(None)

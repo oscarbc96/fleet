@@ -2524,6 +2524,19 @@ impl Store for TursoStore {
         finish(&c, r).await
     }
 
+    async fn meta_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            "SELECT key FROM meta WHERE substr(key, 1, length(?1))=?1 ORDER BY key",
+            vec![Value::Text(prefix.into())],
+        )
+        .await?
+        .iter()
+        .map(|r| r.s(0))
+        .collect()
+    }
+
     async fn list_consumers(&self) -> Result<Vec<String>> {
         let c = self.lock().await?;
         all(&c, "SELECT name FROM consumers ORDER BY name", vec![])

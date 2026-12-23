@@ -1516,6 +1516,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                 _ = stop.changed() => return,
             }
             let prune_gate = Arc::new(tokio::sync::Mutex::new(()));
+            let sweep_gate = Arc::new(tokio::sync::Mutex::new(()));
             let mut interval = tokio::time::interval(tick_every);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -1550,6 +1551,19 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                 sched.pass().await;
                 // checks, tracker sync and automation belong to the hub
                 if !worker {
+                    {
+                        // signals stored for a run that could not take them; the hook may open a
+                        // tab: its own task, never the tick
+                        let (c, gate) = (ctx.clone(), sweep_gate.clone());
+                        tokio::spawn(async move {
+                            let Ok(_one) = gate.try_lock_owned() else {
+                                return;
+                            };
+                            if let Err(e) = crate::link::apply::periodic_sweep(&c).await {
+                                tracing::warn!(error = %e, "stored signal pass failed");
+                            }
+                        });
+                    }
                     {
                         let (r, c) = (checks_runner.clone(), ctx.clone());
                         tokio::spawn(async move { r.run_once(&c).await });
