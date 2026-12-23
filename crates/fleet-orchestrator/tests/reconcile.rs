@@ -72,6 +72,9 @@ struct Wrap {
 
 #[async_trait]
 impl Terminal for Wrap {
+    async fn sessions(&self) -> RexResult<Vec<SessionInfo>> {
+        self.inner.sessions().await
+    }
     async fn whoami(&self) -> RexResult<String> {
         self.inner.whoami().await
     }
@@ -662,6 +665,9 @@ async fn unreachable_mid_reconcile_changes_nothing() {
     struct DownOnProcess(RexCli);
     #[async_trait]
     impl Terminal for DownOnProcess {
+        async fn sessions(&self) -> RexResult<Vec<SessionInfo>> {
+            self.0.sessions().await
+        }
         async fn whoami(&self) -> RexResult<String> {
             self.0.whoami().await
         }

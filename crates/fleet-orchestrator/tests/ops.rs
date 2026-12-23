@@ -418,6 +418,8 @@ async fn say_busy_goes_to_inbox() {
 async fn say_queued_saved() {
     let fx = Fx::new().await;
     let run = fx.queue("T-1").await;
+    // queueing looked the session up
+    fs::remove_file(fx.rex().join("calls.log")).unwrap();
     let out = ops::say(&fx.ctx, &fx.r("T-1"), "read the spec")
         .await
         .unwrap();
@@ -924,6 +926,143 @@ fn git_project(env: &TestEnv) -> PathBuf {
     root
 }
 
+const DUP_SESSIONS: &str = r#"{"sessions":[{"session_id":"S-test","label":"test"},{"session_id":"S-a","label":"dup"},{"session_id":"S-b","label":"dup"}]}"#;
+
+async fn prepare_with_session(
+    fx: &Fx,
+    ticket: &str,
+    session: &str,
+) -> fleet_orchestrator::Result<RunRow> {
+    fs::write(fx.rex().join("sessions.json"), DUP_SESSIONS).unwrap();
+    let mut p = fx.params("T-1");
+    p.ticket = ticket.into();
+    p.rex_session = Some(session.into());
+    p.brief_path = Some(
+        fx.project
+            .root
+            .join(".fleet/tickets/T-1.md")
+            .display()
+            .to_string(),
+    );
+    spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p).await
+}
+
+#[tokio::test]
+async fn spawn_with_label_stores_the_session_id() {
+    let fx = Fx::new().await;
+    let run = prepare_with_session(&fx, "T-1", "test").await.unwrap();
+    assert_eq!(run.rex_session.as_deref(), Some("S-test"));
+    let stored = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(stored.rex_session.as_deref(), Some("S-test"));
+}
+
+#[tokio::test]
+async fn spawn_refuses_an_ambiguous_or_unknown_label() {
+    let fx = Fx::new().await;
+    let e = prepare_with_session(&fx, "T-1", "dup")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("\"dup\"") && e.contains("S-a") && e.contains("S-b"),
+        "{e}"
+    );
+    let e = prepare_with_session(&fx, "T-1", "nope")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("\"nope\"") && e.contains("test (S-test)"), "{e}");
+    let runs = fx.store.list_runs(Default::default()).await.unwrap();
+    assert!(runs.is_empty(), "{runs:?}");
+}
+
+#[tokio::test]
+async fn spawn_resolves_a_configured_label_before_storing() {
+    let fx = Fx::with(|c| c.rex_session = Some("test".into())).await;
+    let mut p = fx.params("T-1");
+    p.rex_session = None;
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+        .await
+        .unwrap();
+    assert_eq!(run.rex_session.as_deref(), Some("S-test"));
+}
+
+#[tokio::test]
+async fn startup_resolves_stored_labels_and_leaves_the_unknown_ones() {
+    let fx = Fx::new().await;
+    let known = fx.queue("T-1").await;
+    let unknown = prepare_with_session(&fx, "T-2", "S-test").await.unwrap();
+    fx.store
+        .set_run_rex_session(known.id, "test")
+        .await
+        .unwrap();
+    fx.store
+        .set_run_rex_session(unknown.id, "gone")
+        .await
+        .unwrap();
+    fleet_orchestrator::reconcile::resolve_sessions(&*fx.store, &*fx.ctx.term)
+        .await
+        .unwrap();
+    let get = async |id| fx.store.get_run(id).await.unwrap().rex_session;
+    assert_eq!(get(known.id).await.as_deref(), Some("S-test"));
+    assert_eq!(get(unknown.id).await.as_deref(), Some("gone"));
+}
+
+#[tokio::test]
+async fn close_reports_a_tab_it_could_not_close() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fs::write(fx.rex().join("fail"), "1").unwrap();
+    let left = ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Pass, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        left.as_deref().map(|t| t.starts_with("w1")),
+        Some(true),
+        "{left:?}"
+    );
+    assert_eq!(fx.state(&run).await, RunState::Closed);
+}
+
+#[test]
+fn cli_close_says_when_the_tab_stays_open() {
+    let env = TestEnv::new();
+    let rexdir = env.temp.path().join("rex");
+    fs::create_dir_all(&rexdir).unwrap();
+    // the host's real disk, memory and load must not hold the run
+    fs::create_dir_all(env.temp.path().join("config")).unwrap();
+    fs::write(
+        env.temp.path().join("config/config.toml"),
+        "[capacity]\nmin_disk_gb = 0\nreserve_gb = 0\nper_worker_gb = 0\nmax_load_ratio = 1000\n",
+    )
+    .unwrap();
+    let root = git_project(&env);
+    let _d = start_fleetd(&env, &rexdir);
+    let fleet = |args: &[&str]| {
+        let mut c = env.fleet(args);
+        c.current_dir(&root)
+            .env("PATH", std::env::var("PATH").unwrap());
+        c
+    };
+    fleet(&["spawn", "T-1", "--session", "test"])
+        .assert()
+        .success();
+    let wait = Instant::now() + Duration::from_secs(10);
+    while fleet(&["state", "T-1"]).output().unwrap().stdout != b"running\n" {
+        assert!(Instant::now() < wait, "not running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fs::write(rexdir.join("fail"), "1").unwrap();
+    fleet(&["close", "T-1", "--verdict", "pass"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("closed T-1").and(predicates::str::contains("w1")));
+    fleet(&["state", "T-1"])
+        .assert()
+        .success()
+        .stdout("closed\n");
+}
+
 #[test]
 fn cli_close_say_state_round_trip() {
     let env = TestEnv::new();
@@ -1135,6 +1274,11 @@ struct CaptureLog {
 
 #[async_trait::async_trait]
 impl fleet_orchestrator::rex::Terminal for CaptureLog {
+    async fn sessions(
+        &self,
+    ) -> fleet_orchestrator::rex::Result<Vec<fleet_orchestrator::rex::SessionInfo>> {
+        self.inner.sessions().await
+    }
     async fn whoami(&self) -> fleet_orchestrator::rex::Result<String> {
         self.inner.whoami().await
     }

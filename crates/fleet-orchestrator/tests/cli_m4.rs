@@ -395,7 +395,7 @@ mod cli_gaps {
             "7",
             "--heavy",
             "--session",
-            "S-test",
+            "session:S-test",
         ])
         .current_dir(&root)
         .env("PATH", std::env::var("PATH").unwrap())

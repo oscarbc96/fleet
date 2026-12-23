@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use super::{
     BlockInfo, MAX_LABEL, OpenWindow, ProcState, ProgStatus, ProgramStatus, Result, ResumeRecord,
-    RexError, RexEvent, Terminal, WindowRef,
+    RexError, RexEvent, SessionInfo, Terminal, WindowRef,
 };
 
 /// `Terminal` backed by the `rex` command line.
@@ -169,6 +169,21 @@ impl Terminal for RexCli {
             .run_json("whoami", &["whoami".into(), "--json".into()])
             .await?;
         str_field(&v, "session_id").ok_or_else(|| bad("whoami", "no session_id"))
+    }
+
+    async fn sessions(&self) -> Result<Vec<SessionInfo>> {
+        let v = self.api(None, "session.list", json!({})).await?;
+        Ok(v.get("sessions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                Some(SessionInfo {
+                    id: str_field(s, "session_id")?,
+                    label: str_field(s, "label").unwrap_or_default(),
+                })
+            })
+            .collect())
     }
 
     async fn open_window(&self, w: OpenWindow) -> Result<WindowRef> {

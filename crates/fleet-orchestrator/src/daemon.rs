@@ -421,10 +421,13 @@ impl Handler for DaemonHandler {
                 {
                     return Ok(json!({ "already_closed": true }));
                 }
-                ops::close(&self.spawn, &p.run, p.verdict, p.note.as_deref())
+                let left = ops::close(&self.spawn, &p.run, p.verdict, p.note.as_deref())
                     .await
                     .map_err(op_err)?;
-                Ok(json!({}))
+                Ok(match left {
+                    Some(tab) => json!({ "tab_open": tab }),
+                    None => json!({}),
+                })
             }
             "outcomes" => {
                 let p: OutcomesParams = serde_json::from_value(params).map_err(bad)?;
@@ -1238,6 +1241,9 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         let reconciled = reconciled.clone();
         let reconciled_once = reconciled_once.clone();
         tokio::spawn(async move {
+            if let Err(e) = crate::reconcile::resolve_sessions(&*ctx.store, &*ctx.term).await {
+                tracing::warn!(error = %e, "resolving session labels failed");
+            }
             match crate::reconcile::startup(&ctx.hub, &*ctx.notifier, &*ctx.term, &*ctx.clock).await
             {
                 Ok(r) if r.deferred => {

@@ -144,6 +144,7 @@ case "$cmd" in
         if [ -e "$d/clients.json" ]; then cat "$d/clients.json"; else echo '{"clients":[{"client_id":"client:fake","info":{"kind":"app"},"principal":{"kind":"peer","transport":"unix","display":"uid 1"},"connected_at":"2026-01-01T00:00:00Z","connection_state":"connected","session_ids":["S-test"]}]}'; fi
         ;;
       session.list)
+        if [ -e "$d/sessions.json" ]; then cat "$d/sessions.json"; exit 0; fi
         echo '{"sessions":[{"session_id":"S-test","label":"test"}]}'
         ;;
       session.list_blocks)

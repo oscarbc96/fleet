@@ -978,6 +978,7 @@ fn main() -> anyhow::Result<()> {
                     note,
                 },
             );
+            tab_still_open(&v, &ticket);
             if v["already_closed"] == true {
                 println!("already closed: outcome not recorded again");
             } else {
@@ -1310,6 +1311,15 @@ fn main() -> anyhow::Result<()> {
         None => {}
     }
     Ok(())
+}
+
+/// The run closed but Rex would not close its tab: say which, and exit 1.
+fn tab_still_open(reply: &serde_json::Value, ticket: &str) {
+    if let Some(tab) = reply["tab_open"].as_str() {
+        fail(&format!(
+            "closed {ticket}, but its tab could not be closed: {tab}"
+        ));
+    }
 }
 
 /// The Rex session to open a tab in: the config's, else this one.
@@ -3239,7 +3249,7 @@ fn palette(
                 usage("verdict must be pass, fail, abandoned or unverified");
             };
             let mut c = connect_long(paths);
-            let _: serde_json::Value = call_or_exit(
+            let v: serde_json::Value = call_or_exit(
                 &mut c,
                 "close",
                 &CloseParams {
@@ -3248,6 +3258,7 @@ fn palette(
                     note: text,
                 },
             );
+            tab_still_open(&v, &target);
             println!("closed {target}");
         }
         "review-done" => palette_review_set(paths, &target, "done", None),

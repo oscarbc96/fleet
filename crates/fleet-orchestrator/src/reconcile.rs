@@ -75,6 +75,28 @@ async fn try_transition(hub: &Hub, run: &RunRow, to: RunState, cause: Cause, not
     }
 }
 
+/// Open runs stored with a session label (before fleet resolved it at spawn) get the id. One
+/// that cannot be resolved is left as it is, with one warning.
+pub async fn resolve_sessions(store: &dyn crate::store::Store, term: &dyn Terminal) -> Result<()> {
+    let open = RunFilter {
+        open_only: true,
+        ..Default::default()
+    };
+    for run in store.list_runs(open).await? {
+        let Some(given) = run.rex_session.as_deref() else {
+            continue;
+        };
+        match crate::rex::resolve_session(term, given).await {
+            Ok(id) if id != given => store.set_run_rex_session(run.id, &id).await?,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(ticket = %run.ticket, error = %e, "run keeps its session label")
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reconcile the store with the blocks Rex has right now. All Rex reads happen
 /// first; the store is only touched when every read succeeded.
 pub async fn startup(

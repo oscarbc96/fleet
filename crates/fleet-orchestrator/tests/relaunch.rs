@@ -16,7 +16,7 @@ use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::{RunRef, SpawnOverrides, SpawnParams};
 use fleet_orchestrator::rex::{
     BlockInfo, OpenWindow, ProcState, ProgramStatus, Result as RexResult, ResumeRecord, RexCli,
-    RexError, RexEvent, Terminal, WindowRef,
+    RexError, RexEvent, SessionInfo, Terminal, WindowRef,
 };
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::store::turso::TursoStore;
@@ -44,6 +44,9 @@ struct FailClose {
 
 #[async_trait]
 impl Terminal for FailClose {
+    async fn sessions(&self) -> RexResult<Vec<SessionInfo>> {
+        self.inner.sessions().await
+    }
     async fn whoami(&self) -> RexResult<String> {
         self.inner.whoami().await
     }

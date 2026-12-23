@@ -2581,6 +2581,11 @@ impl Store for TursoStore {
         .collect()
     }
 
+    async fn set_run_rex_session(&self, id: RunId, session: &str) -> Result<()> {
+        self.set_run_col(id, "rex_session", Value::Text(session.into()))
+            .await
+    }
+
     async fn set_run_account(&self, run: RunId, account: Option<&str>) -> Result<()> {
         let v = account.map_or(Value::Null, |a| Value::Text(a.into()));
         self.set_run_col(run, "account", v).await

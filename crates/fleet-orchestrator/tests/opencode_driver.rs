@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use fleet_orchestrator::rex::{
     BlockInfo, OpenWindow, ProcState, ProgramStatus, Result as RexResult, ResumeRecord, RexError,
-    RexEvent, Terminal, WindowRef,
+    RexEvent, SessionInfo, Terminal, WindowRef,
 };
 use std::fs;
 use std::sync::Arc;
@@ -267,6 +267,9 @@ struct FailPaste {
 
 #[async_trait]
 impl Terminal for FailPaste {
+    async fn sessions(&self) -> RexResult<Vec<SessionInfo>> {
+        self.inner.sessions().await
+    }
     async fn whoami(&self) -> RexResult<String> {
         self.inner.whoami().await
     }

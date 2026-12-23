@@ -400,6 +400,15 @@ pub async fn prepare_run_warned(
     spec.secrets_allow = applied.guard_allow.clone();
     spec.block = applied.guard_block.get(&exec).cloned().unwrap_or_default();
     ctx.store.upsert_project(project).await?;
+    // a label is resolved to its id once, before the run is stored
+    let rex_session = match (&p.rex_session, &cfg.rex_session) {
+        (Some(s), _) => Some(crate::rex::resolve_session(&*ctx.term, s).await?),
+        (None, Some(c)) => {
+            let id = crate::rex::resolve_session(&*ctx.term, c).await?;
+            (id != *c).then_some(id)
+        }
+        (None, None) => None,
+    };
     let new = NewRun {
         requires: gates,
         project: project.name.clone(),
@@ -419,7 +428,7 @@ pub async fn prepare_run_warned(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| project.root.clone()),
         ),
-        rex_session: p.rex_session.clone(),
+        rex_session,
         run_dir: run_dir.clone(),
         priority: 0,
         review_sha: None,
