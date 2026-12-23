@@ -1,7 +1,13 @@
 #!/bin/sh
 # Fake GitHub CLI. `gh repo clone <owner/name> <dest>` clones the bare repository
 # <dest>/../../remotes/<owner/name>.git and appends the argv to <dest>/../../gh.log.
+# The clone's origin is the github.com URL, rewritten to the bare repository.
 top=$(dirname "$(dirname "$4")")
 echo "$*" >> "$top/gh.log"
 [ "$1 $2" = "repo clone" ] || exit 2
-GIT_CONFIG_GLOBAL=/dev/null exec git clone -q "$top/remotes/$3.git" "$4"
+export GIT_CONFIG_GLOBAL=/dev/null
+git clone -q "$top/remotes/$3.git" "$4" || exit 1
+# the origin of a real clone, while every fetch of it stays on this disk
+url="https://github.com/$3.git"
+git -C "$4" config "url.$top/remotes/$3.git.insteadOf" "$url"
+git -C "$4" remote set-url origin "$url"

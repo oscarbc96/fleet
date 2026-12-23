@@ -45,6 +45,10 @@ fn is_bare(clone: &Path) -> bool {
 /// Same as bash `wt-new`: drop the first path segment, squeeze runs of characters outside
 /// `[A-Za-z0-9._-]` to one `-`, at most 40 characters.
 pub fn slug(branch: &str) -> String {
+    full_slug(branch).chars().take(40).collect()
+}
+
+fn full_slug(branch: &str) -> String {
     let rest = match branch.split_once('/') {
         Some((head, rest)) if !head.is_empty() => rest,
         _ => branch,
@@ -60,7 +64,17 @@ pub fn slug(branch: &str) -> String {
             in_run = true;
         }
     }
-    out.chars().take(40).collect()
+    out
+}
+
+/// The slug of a long `review/<ticket>-<sha8>` branch: cut before the sha, not through it.
+fn review_slug(branch: &str) -> Option<String> {
+    let (_, sha) = branch.strip_prefix("review/")?.rsplit_once('-')?;
+    if sha.len() != 8 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let full = full_slug(branch);
+    (full.len() > 40).then(|| format!("{}-{sha}", full.chars().take(31).collect::<String>()))
 }
 
 /// Name of a `vm sync` mirror: the worktree slug plus eight hex digits of a hash of the full
@@ -81,7 +95,17 @@ pub fn sibling(clone: &Path, branch: &str) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    clone.with_file_name(format!("{name}-wt-{}", slug(branch)))
+    let named = |slug: &str| clone.with_file_name(format!("{name}-wt-{slug}"));
+    let plain = named(&slug(branch));
+    match review_slug(branch) {
+        // a worktree made under the plain name keeps it
+        Some(s) if !on_branch(&plain, branch) => named(&s),
+        _ => plain,
+    }
+}
+
+fn on_branch(dir: &Path, branch: &str) -> bool {
+    dir.is_dir() && git_text(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).is_ok_and(|h| h == branch)
 }
 
 fn main_dir(clone: &Path) -> Result<PathBuf> {

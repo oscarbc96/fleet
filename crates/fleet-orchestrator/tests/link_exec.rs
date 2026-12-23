@@ -357,6 +357,18 @@ async fn spawn_refuses_foreign_clone() {
     );
     let e = fx.err(spec(7, 1)).await;
     assert!(e.contains("origin"), "{e}");
+    // the right owner and name on another host
+    git(
+        &dir,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.com/acme/work-app.git",
+        ],
+    );
+    let e = fx.err(spec(7, 1)).await;
+    assert!(e.contains("origin"), "{e}");
     assert_eq!(fx.tabs(), 0);
     assert!(fx.runs().await.is_empty());
 }
@@ -475,6 +487,8 @@ async fn stop_twice_is_ok() {
     let a = fx.call(stop(1)).await.unwrap();
     let b = fx.call(stop(1)).await.unwrap();
     assert_eq!(a, b);
+    let e = fx.err(spec(7, 1)).await;
+    assert_eq!(e, "refused: launch was stopped");
     // closing afterwards takes the tab down
     fx.call(HostCall::Stop {
         at: at(7, 1),
@@ -666,4 +680,176 @@ async fn worker_role_does_not_schedule() {
     let clock = Arc::new(FakeClock::new("2026-12-23T10:00:00Z".parse().unwrap()));
     let store = fake_store::open(&paths.state_dir, clock).await;
     assert_eq!(store.get_run(id).await.unwrap().state, RunState::Queued);
+}
+
+#[tokio::test]
+async fn stop_releases_a_launch_that_never_opened() {
+    let fx = Fx::new().await;
+    let mut s = spec(7, 1);
+    s.worktree.as_mut().unwrap().base = Some("nope".into());
+    let e = fx.err(s).await;
+    assert!(e.contains("nope"), "{e}");
+    assert_eq!(fx.tabs(), 0);
+    assert_ne!(fx.runs().await[0].state, RunState::Closed);
+    let stopped = HostReply::Stopped { tokens: None };
+    assert_eq!(fx.call(stop(1)).await.unwrap(), stopped);
+    assert_eq!(fx.call(stop(1)).await.unwrap(), stopped);
+    assert_eq!(fx.runs().await[0].state, RunState::Closed);
+    let link = fx.store.link_launch(&at(7, 1).launch_id).await.unwrap();
+    assert!(link.unwrap().stopped_at.is_some());
+    assert_eq!(fx.err(spec(7, 1)).await, "refused: launch was stopped");
+    // a later hub run of the ticket is not blocked
+    fx.spawn(spec(8, 1)).await.unwrap();
+    assert_eq!(fx.tabs(), 1);
+}
+
+#[tokio::test]
+async fn spawn_without_worktree_starts_in_the_clone() {
+    let fx = Fx::new().await;
+    let root = fx.t().join("work/work-app").display().to_string();
+    let mut s = spec(7, 1);
+    s.worktree = None;
+    let got = fx.spawn(s).await.unwrap();
+    assert_eq!(got.cwd, root);
+    assert_eq!(got.branch.as_deref(), Some("main"));
+    assert_eq!(fx.runs().await[0].cwd.as_deref(), Some(root.as_str()));
+    assert!(
+        fx.read("rex/calls.log").contains(&format!(" -c {root} ")),
+        "{}",
+        fx.read("rex/calls.log")
+    );
+    // also when the open run had a worktree before
+    fx.spawn(spec(8, 1).with_ticket("T-2")).await.unwrap();
+    let mut s = spec(8, 2).with_ticket("T-2");
+    s.worktree = None;
+    assert_eq!(fx.spawn(s).await.unwrap().cwd, root);
+}
+
+trait WithTicket {
+    fn with_ticket(self, t: &str) -> Self;
+}
+
+impl WithTicket for SpawnSpec {
+    fn with_ticket(mut self, t: &str) -> Self {
+        self.ticket = t.into();
+        self.worktree.as_mut().unwrap().branch = format!("feat/{}", t.to_lowercase());
+        self
+    }
+}
+
+#[tokio::test]
+async fn review_passes_once_the_push_lands() {
+    let fx = Fx::new().await;
+    let src = fx.t().join("src/acme/work-app");
+    git(&src, &["checkout", "-q", "pr"]);
+    git(&src, &["commit", "-q", "--allow-empty", "-m", "late"]);
+    let sha = git(&src, &["rev-parse", "HEAD"]);
+    let branch = format!("review/T-1-{}", &sha[..8]);
+    let dir = fx.t().join(format!("work/work-app-wt-T-1-{}", &sha[..8]));
+    let clone = fx.t().join("work/work-app");
+
+    let e = fx.err(review(9, &sha)).await;
+    assert!(e.contains("HEAD"), "{e}");
+    assert!(!dir.exists());
+    assert_eq!(git(&clone, &["branch", "--list", &branch]), "");
+
+    let bare = fx.t().join("remotes/acme/work-app.git");
+    git(&src, &["push", "-q", bare.to_str().unwrap(), "pr"]);
+    let s = fx.spawn(review(9, &sha)).await.unwrap();
+    assert_eq!(s.cwd, dir.display().to_string());
+}
+
+#[tokio::test]
+async fn failed_review_keeps_what_existed_before() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let clone = fx.t().join("work/work-app");
+    let sha = "a".repeat(40);
+    let branch = "review/T-1-aaaaaaaa";
+    let dir = fx.t().join("work/work-app-wt-T-1-aaaaaaaa");
+    // a branch of an earlier attempt: it stays, the new worktree goes
+    git(&clone, &["branch", branch]);
+    fx.err(review(9, &sha)).await;
+    assert!(!dir.exists());
+    assert_ne!(git(&clone, &["branch", "--list", branch]), "");
+    // an earlier worktree stays
+    git(
+        &clone,
+        &["worktree", "add", "-q", dir.to_str().unwrap(), branch],
+    );
+    fx.err(review(9, &sha)).await;
+    assert!(dir.is_dir());
+    assert_ne!(git(&clone, &["branch", "--list", branch]), "");
+}
+
+#[tokio::test]
+async fn held_fails_when_rex_does_not_answer() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    fs::write(fx.t().join("rex/down"), "").unwrap();
+    let got = fx.exec.held().await;
+    assert!(got.is_err(), "{got:?}");
+}
+
+#[tokio::test]
+async fn same_launch_number_with_another_id_is_refused() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let mut s = spec(7, 1);
+    s.at.launch_id = uuid(999);
+    let e = fx.err(s).await;
+    assert_eq!(e, "stale launch");
+    assert_eq!(fx.tabs(), 1);
+}
+
+#[tokio::test]
+async fn hung_or_failed_clone_is_killed_and_cleared() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fx = Fx::new().await;
+    let gh = fx.t().join("bin/gh");
+    let good = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/host-fakes/gh");
+    // first call: half a clone, then hangs; second: fails; then the fake
+    fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\nt='{t}'\nif [ ! -e $t/one ]; then mkdir -p \"$4/.git\"; echo $$ > $t/one; exec sleep 60; fi\n\
+             if [ ! -e $t/two ]; then mkdir -p \"$4/.git\"; touch $t/two; exit 1; fi\nexec '{good}' \"$@\"\n",
+            t = fx.t().display(),
+            good = good.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    // macOS checks a new executable on its first run, which may outlast the timeout
+    assert!(Command::new(&gh).arg("warm").status().unwrap().success());
+    fx.exec = fx.exec.with_gh(gh).with_gh_timeout(Duration::from_secs(5));
+    let left = || fs::read_dir(fx.t().join("work")).unwrap().count();
+
+    let started = std::time::Instant::now();
+    let e = fx.err(spec(7, 1)).await;
+    assert!(e.contains("timed out"), "{e}");
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(left(), 0);
+    let pid = fx.read("one");
+    assert!(!pid.trim().is_empty(), "gh never ran");
+    let alive = || {
+        Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    for _ in 0..100 {
+        if !alive() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive(), "gh still runs");
+
+    let e = fx.err(spec(7, 1)).await;
+    assert!(e.contains("gh repo clone failed"), "{e}");
+    assert_eq!(left(), 0);
+    fx.spawn(spec(7, 1)).await.unwrap();
 }

@@ -4,8 +4,11 @@
 //! an argv, and git and gh get each value as its own argument, never through a shell.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::AsyncReadExt;
 
 use crate::config::{self, HubCfg};
 use crate::guard::GuardSpec;
@@ -16,10 +19,11 @@ use crate::project::{self, Project};
 use crate::protocol::{RunRef, SpawnOverrides, WorktreeReq};
 use crate::spawn::{self, RunLocks, SpawnCtx, SpawnFile};
 use crate::state::{Cause, RunState};
-use crate::store::{LinkLaunch, NewRun, RunId, RunParams, RunRow, Tokens, Verdict};
+use crate::store::{LaunchRow, LinkLaunch, NewRun, RunId, RunParams, RunRow, Tokens, Verdict};
 use crate::{Error, Result};
 
 const STALE: &str = "stale launch";
+const GH_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_TITLE: usize = 200;
 
 fn err(m: impl Into<String>) -> Error {
@@ -30,6 +34,9 @@ pub struct Executor {
     ctx: Arc<SpawnCtx>,
     hub: HubCfg,
     gh: PathBuf,
+    gh_timeout: Duration,
+    /// The host of the clone URLs `gh` writes.
+    gh_host: String,
     /// Keyed by the hub's run id.
     spawn_locks: RunLocks,
     /// Two runs of one project must not clone into the same directory at once.
@@ -43,6 +50,8 @@ impl Executor {
             ctx,
             hub,
             gh,
+            gh_timeout: GH_TIMEOUT,
+            gh_host: std::env::var("GH_HOST").unwrap_or_else(|_| "github.com".into()),
             spawn_locks: RunLocks::default(),
             clone_lock: Default::default(),
         }
@@ -51,6 +60,12 @@ impl Executor {
     /// Use `gh` as the GitHub CLI.
     pub fn with_gh(mut self, gh: PathBuf) -> Self {
         self.gh = gh;
+        self
+    }
+
+    /// Longest one `gh repo clone` may take.
+    pub fn with_gh_timeout(mut self, limit: Duration) -> Self {
+        self.gh_timeout = limit;
         self
     }
 
@@ -84,6 +99,7 @@ impl Executor {
     }
 
     /// The hub launches this host still holds: not stopped, and the latest of their local run.
+    /// Fails as a whole when Rex does not answer: a launch is never reported dead on a guess.
     pub async fn held(&self) -> Result<Vec<HeldLaunch>> {
         let mut held = Vec::new();
         for l in self.ctx.store.link_launches().await? {
@@ -95,7 +111,7 @@ impl Executor {
                 continue;
             }
             let run = self.ctx.store.get_run(l.local_run).await?;
-            let alive = spawn::live_launch(&self.ctx, &run).await?.is_some();
+            let alive = self.live(&run).await?.is_some();
             held.push(HeldLaunch {
                 spawned: stored(&l),
                 at: LaunchRef {
@@ -109,9 +125,28 @@ impl Executor {
         Ok(held)
     }
 
+    /// The latest launch of the run when its process runs. An unreachable Rex is an error.
+    async fn live(&self, run: &RunRow) -> Result<Option<LaunchRow>> {
+        let Some((session, l)) = ops::target(&self.ctx, run).await? else {
+            return Ok(None);
+        };
+        let open = l.ended_at.is_none() && l.window_id.is_some();
+        let block = l.block_id.as_deref().unwrap_or("");
+        Ok((open && ops::alive(&self.ctx, &session, block).await?).then_some(l))
+    }
+
     /// The link row and local run of `at`, when it is the newest launch of its hub run and of
     /// its local run.
     async fn current(&self, at: &LaunchRef) -> Result<(LinkLaunch, RunRow)> {
+        match self.linked(at).await? {
+            (link, run, true) => Ok((link, run)),
+            _ => Err(err(STALE)),
+        }
+    }
+
+    /// As `current`, also for a launch that never opened (held, or its worktree failed): the
+    /// flag says whether it did.
+    async fn linked(&self, at: &LaunchRef) -> Result<(LinkLaunch, RunRow, bool)> {
         let link = self.ctx.store.link_launch(&at.launch_id).await?;
         let Some(link) = link.filter(|l| l.hub_run == at.run && l.hub_n == at.launch_n) else {
             return Err(err(STALE));
@@ -119,12 +154,18 @@ impl Executor {
         if self.newer_known(at).await? {
             return Err(err(STALE));
         }
-        let latest = self.ctx.store.latest_launch(link.local_run).await?;
-        if latest.is_none_or(|l| l.id != link.launch_id) {
+        let launches = self.ctx.store.list_launches(link.local_run).await?;
+        let opened = launches.iter().any(|l| l.id == link.launch_id);
+        if opened {
+            let latest = self.ctx.store.latest_launch(link.local_run).await?;
+            if latest.is_none_or(|l| l.id != link.launch_id) {
+                return Err(err(STALE));
+            }
+        } else if link.spawned.is_some() {
             return Err(err(STALE));
         }
         let run = self.ctx.store.get_run(link.local_run).await?;
-        Ok((link, run))
+        Ok((link, run, opened))
     }
 
     async fn newer_known(&self, at: &LaunchRef) -> Result<bool> {
@@ -153,7 +194,7 @@ impl Executor {
     ) -> Result<Option<Tokens>> {
         let lock = self.spawn_locks.lock_for(at.run);
         let _g = lock.lock().await;
-        let (mut link, run) = self.current(at).await?;
+        let (mut link, run, _) = self.linked(at).await?;
         // superseded by a later attempt on this ticket: nothing left to stop
         if ops::find(&self.ctx, &run_ref(&run)).await?.id == run.id {
             let r = run_ref(&run);
@@ -230,6 +271,9 @@ impl Executor {
             if link.hub_run != at.run || link.hub_n != at.launch_n {
                 return Err(err("launch id is already used by another launch"));
             }
+            if link.stopped_at.is_some() {
+                return Err(err("refused: launch was stopped"));
+            }
             if let Some(s) = stored(link) {
                 return Ok(s);
             }
@@ -237,7 +281,8 @@ impl Executor {
             if launches.iter().any(|l| l.id == link.launch_id) {
                 // a tab was opened (or tried) for this id: never open a second one
                 let run = self.ctx.store.get_run(link.local_run).await?;
-                if spawn::live_launch(&self.ctx, &run)
+                if self
+                    .live(&run)
                     .await?
                     .is_none_or(|l| l.id != link.launch_id)
                 {
@@ -246,7 +291,11 @@ impl Executor {
                 return self.record(link.clone(), &spec, &run).await;
             }
         }
-        if self.newer_known(at).await? {
+        let same_number =
+            self.ctx.store.link_launches().await?.iter().any(|l| {
+                l.hub_run == at.run && l.hub_n == at.launch_n && l.launch_id != at.launch_id
+            });
+        if same_number || self.newer_known(at).await? {
             return Err(err(STALE));
         }
 
@@ -259,9 +308,7 @@ impl Executor {
             })
             .await?;
         let run = self.local_run(&spec, &root).await?;
-        if !spec.inbox.is_empty() {
-            append_inbox(Path::new(&run.run_dir), &spec.inbox)?;
-        }
+        // recorded before anything can fail, so that a stop reaches the run
         let link = LinkLaunch {
             launch_id: at.launch_id.clone(),
             local_run: run.id,
@@ -271,6 +318,9 @@ impl Executor {
             stopped_at: None,
         };
         self.ctx.store.insert_link_launch(&link).await?;
+        if !spec.inbox.is_empty() {
+            append_inbox(Path::new(&run.run_dir), &spec.inbox)?;
+        }
         let run = self.launch(&spec, run.id).await?;
         self.record(link, &spec, &run).await
     }
@@ -329,7 +379,7 @@ impl Executor {
             } else {
                 None
             };
-            if !origin.is_some_and(|o| same_repo(&o, &spec.repo)) {
+            if !origin.is_some_and(|o| same_repo(&o, &spec.repo, &self.gh_host)) {
                 return Err(err(format!(
                     "refused: {} exists and its origin is not {}",
                     dir.display(),
@@ -341,14 +391,69 @@ impl Executor {
                 path: root.clone(),
                 source: e,
             })?;
-            let mut cmd = Command::new(&self.gh);
-            cmd.args(["repo", "clone", &spec.repo]).arg(&dir);
-            run(cmd, "gh repo clone").await?;
+            // cloned aside, so that a failed or killed clone never looks like the project
+            let tmp = root.join(format!(".clone-{}", spec.project));
+            let _ = std::fs::remove_dir_all(&tmp);
+            let cloned = match self.gh_clone(&spec.repo, &tmp).await {
+                Ok(()) => std::fs::rename(&tmp, &dir).map_err(|e| Error::Io {
+                    path: dir.clone(),
+                    source: e,
+                }),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = cloned {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
         }
         dir.canonicalize().map_err(|e| Error::Io {
             path: dir,
             source: e,
         })
+    }
+
+    /// `gh repo clone`, its process group killed after `gh_timeout`.
+    async fn gh_clone(&self, repo: &str, dest: &Path) -> Result<()> {
+        let mut child = tokio::process::Command::new(&self.gh)
+            .args(["repo", "clone", repo])
+            .arg(dest)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| err(format!("gh repo clone: {e}")))?;
+        let pid = child.id();
+        let mut pipe = child.stderr.take();
+        let done = tokio::time::timeout(self.gh_timeout, async {
+            let mut stderr = Vec::new();
+            if let Some(p) = pipe.as_mut() {
+                p.read_to_end(&mut stderr).await?;
+            }
+            Ok::<_, std::io::Error>((child.wait().await?, stderr))
+        })
+        .await;
+        let Ok(done) = done else {
+            // git runs under gh: take the whole group down
+            if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()) {
+                // SAFETY: signal to the process group we created for this child.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+            let _ = child.kill().await;
+            return Err(err(format!(
+                "gh repo clone timed out after {}s",
+                self.gh_timeout.as_secs()
+            )));
+        };
+        let (status, stderr) = done.map_err(|e| err(format!("gh repo clone: {e}")))?;
+        if !status.success() {
+            return Err(err(format!(
+                "gh repo clone failed: {}",
+                String::from_utf8_lossy(&stderr).trim()
+            )));
+        }
+        Ok(())
     }
 
     /// The local run of the hub run: the open one is reused with the new brief and settings,
@@ -396,6 +501,12 @@ impl Executor {
                 spec.worktree.clone()
             },
         };
+        // without a worktree the run starts in the clone, as a local spawn does
+        let cwd = match &reused {
+            Some(r) => r.cwd.clone(),
+            None if spec.worktree.is_none() => Some(root.display().to_string()),
+            None => None,
+        };
         let model = spec.model.clone().or_else(|| cfg.defaults.model.clone());
         let exec_host = guard.host.clone();
 
@@ -410,6 +521,9 @@ impl Executor {
                     return Err(err("the hub run changed its project, ticket or kind"));
                 }
                 spawn::write_run_dir(ctx, Path::new(&run.run_dir), &spec.brief, &guard, &sf)?;
+                if let Some(cwd) = &cwd {
+                    ctx.store.set_run_cwd(run.id, cwd).await?;
+                }
                 ctx.store
                     .update_run_params(
                         run.id,
@@ -450,10 +564,7 @@ impl Executor {
                     persona: spec.persona.clone(),
                     model,
                     effort: spec.effort.clone(),
-                    cwd: reused
-                        .as_ref()
-                        .and_then(|r| r.cwd.as_ref())
-                        .map(PathBuf::from),
+                    cwd: cwd.map(PathBuf::from),
                     rex_session: Some(cfg.rex_session.clone().unwrap_or_else(|| "fleet".into())),
                     run_dir: ctx
                         .paths
@@ -658,15 +769,24 @@ async fn validate(s: &SpawnSpec) -> Result<()> {
     Ok(())
 }
 
-/// Whether the clone URL names `repo` (`owner/name`).
-fn same_repo(url: &str, repo: &str) -> bool {
+/// Whether the clone URL names `repo` (`owner/name`) on `host`.
+fn same_repo(url: &str, repo: &str, host: &str) -> bool {
     let url = url.trim_end_matches('/');
     let url = url.strip_suffix(".git").unwrap_or(url);
-    let mut parts = url.rsplit(['/', ':']);
-    let (Some(name), Some(owner)) = (parts.next(), parts.next()) else {
-        return false;
+    let (authority, path) = match url.split_once("://") {
+        Some((_, rest)) => match rest.split_once('/') {
+            Some(parts) => parts,
+            None => return false,
+        },
+        // `[user@]host:owner/name`; a slash before the colon makes it a local path
+        None => match url.split_once(':') {
+            Some((a, p)) if !a.contains('/') => (a, p),
+            _ => return false,
+        },
     };
-    repo.eq_ignore_ascii_case(&format!("{owner}/{name}"))
+    let at = authority.rsplit('@').next().unwrap_or(authority);
+    let at = at.split(':').next().unwrap_or(at);
+    at.eq_ignore_ascii_case(host) && path.eq_ignore_ascii_case(repo)
 }
 
 async fn run(mut cmd: Command, what: &'static str) -> Result<String> {
@@ -689,29 +809,144 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     run(cmd, "git").await
 }
 
+/// The review worktree must sit on the reviewed commit. When it does not, what this call
+/// created goes again, so that a retry after the push checks out the branch anew.
 async fn check_head(root: &Path, w: &WorktreeReq, sha: &str) -> Result<()> {
-    let (root, branch, base) = (root.to_owned(), w.branch.clone(), w.base.clone());
+    let local = format!("refs/heads/{}", w.branch);
+    let had_dir = crate::worktree::sibling(root, &w.branch).exists();
+    let had_branch = git(root, &["show-ref", "--verify", "--quiet", &local])
+        .await
+        .is_ok();
+    let (clone, branch, base) = (root.to_owned(), w.branch.clone(), w.base.clone());
     let dir = tokio::task::spawn_blocking(move || {
-        crate::worktree::ensure(&root, &branch, base.as_deref())
+        crate::worktree::ensure(&clone, &branch, base.as_deref())
     })
     .await
     .map_err(|e| err(e.to_string()))??;
     let head = git(&dir, &["rev-parse", "HEAD"]).await?;
-    if !head.eq_ignore_ascii_case(sha) {
-        return Err(err(format!("HEAD of {} is {head}, not {sha}", w.branch)));
+    if head.eq_ignore_ascii_case(sha) {
+        return Ok(());
     }
-    Ok(())
+    if !had_dir {
+        let dir = dir.to_string_lossy();
+        let args = ["worktree", "remove", "--force", "--end-of-options", &dir];
+        if let Err(e) = git(root, &args).await {
+            tracing::warn!(error = %e, "removing the review worktree failed");
+        }
+    }
+    if !had_branch {
+        let args = ["branch", "-q", "-D", "--end-of-options", &w.branch];
+        if let Err(e) = git(root, &args).await {
+            tracing::warn!(error = %e, "removing the review branch failed");
+        }
+    }
+    Err(err(format!("HEAD of {} is {head}, not {sha}", w.branch)))
 }
 
+/// The inbox entries of `text`: one per `## ` header, else the whole text.
+fn entries(text: &str) -> impl Iterator<Item = &str> {
+    let mut starts = vec![0];
+    starts.extend(text.match_indices("\n## ").map(|(i, _)| i + 1));
+    starts.push(text.len());
+    let parts: Vec<&str> = starts
+        .windows(2)
+        .map(|w| text[w[0]..w[1]].trim_matches('\n'))
+        .filter(|e| !e.is_empty())
+        .collect();
+    parts.into_iter()
+}
+
+/// Whether `entry` is in `all` as a whole entry, not only as part of a longer one.
+fn holds(all: &str, entry: &str) -> bool {
+    all.match_indices(entry).any(|(i, _)| {
+        let (before, after) = (&all[..i], &all[i + entry.len()..]);
+        let starts = before.is_empty()
+            || before.ends_with("\n\n")
+            || (entry.starts_with("## ") && before.ends_with('\n'));
+        let ends = after.trim_start_matches('\n').is_empty()
+            || after.starts_with("\n\n")
+            || after.starts_with("\n## ");
+        starts && ends
+    })
+}
+
+/// Add the entries of `text` the inbox does not hold yet.
 fn append_inbox(run_dir: &Path, text: &str) -> Result<()> {
     let path = run_dir.join("inbox.md");
     let mut all = std::fs::read_to_string(&path).unwrap_or_default();
-    if all.contains(text) {
+    let mut changed = false;
+    for entry in entries(text) {
+        if holds(&all, entry) {
+            continue;
+        }
+        if !all.is_empty() && !all.ends_with('\n') {
+            all.push('\n');
+        }
+        // a blank line before every entry, as `say` writes them
+        if !all.is_empty() || entry.starts_with("## ") {
+            all.push('\n');
+        }
+        all.push_str(entry);
+        all.push('\n');
+        changed = true;
+    }
+    if !changed {
         return Ok(());
     }
-    if !all.is_empty() && !all.ends_with('\n') {
-        all.push('\n');
-    }
-    all.push_str(text);
     std::fs::write(&path, all).map_err(|e| Error::Io { path, source: e })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbox_compares_whole_entries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let read = || std::fs::read_to_string(dir.path().join("inbox.md")).unwrap();
+        let older = "\n## 10:00 manager\nplease do not wait\n";
+        let newer = "\n## 10:05 manager\nwait\n";
+        append_inbox(dir.path(), older).unwrap();
+        append_inbox(dir.path(), newer).unwrap();
+        assert!(read().contains("## 10:05 manager\nwait"), "{}", read());
+        // a resend, also of both at once, adds nothing
+        let all = read();
+        for again in [
+            older.to_owned(),
+            newer.to_owned(),
+            format!("{older}{newer}"),
+        ] {
+            append_inbox(dir.path(), &again).unwrap();
+            assert_eq!(read(), all);
+        }
+        // text without a header is compared whole too
+        append_inbox(dir.path(), "not").unwrap();
+        assert!(read().ends_with("\n\nnot\n"), "{}", read());
+        let all = read();
+        append_inbox(dir.path(), "not").unwrap();
+        assert_eq!(read(), all);
+    }
+
+    #[test]
+    fn same_repo_needs_the_host() {
+        for url in [
+            "https://github.com/acme/work-app.git",
+            "https://user@GitHub.com/acme/Work-App/",
+            "ssh://git@github.com:22/acme/work-app",
+            "git@github.com:acme/work-app.git",
+        ] {
+            assert!(same_repo(url, "acme/work-app", "github.com"), "{url}");
+        }
+        for url in [
+            "https://example.com/acme/work-app.git",
+            "git@example.com:acme/work-app.git",
+            "https://github.com.example.com/acme/work-app",
+            "https://example.com/github.com/acme/work-app",
+            "https://github.com/x/acme/work-app",
+            "/srv/remotes/acme/work-app.git",
+            "file:///srv/acme/work-app.git",
+        ] {
+            assert!(!same_repo(url, "acme/work-app", "github.com"), "{url}");
+        }
+    }
 }

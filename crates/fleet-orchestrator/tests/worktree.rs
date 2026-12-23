@@ -202,3 +202,37 @@ fn option_like_base_runs_no_command() {
         assert!(!c.with_file_name("proj-wt-evil").exists(), "{base}");
     }
 }
+
+/// Two review worktrees of a long ticket differ only past the 40 characters of a slug.
+#[test]
+fn long_review_branches_keep_the_sha() {
+    let t = TempDir::new().unwrap();
+    let o = origin(t.path());
+    let c = clone(t.path(), &o, "proj");
+    let ticket = "x".repeat(40);
+    let (a, b) = (
+        format!("review/{ticket}-aaaaaaaa"),
+        format!("review/{ticket}-bbbbbbbb"),
+    );
+    let da = worktree::ensure(&c, &a, None).unwrap();
+    let db = worktree::ensure(&c, &b, None).unwrap();
+    assert_eq!(
+        da,
+        c.with_file_name(format!("proj-wt-{}-aaaaaaaa", "x".repeat(31)))
+    );
+    assert_ne!(da, db);
+    // a worktree made under the old name is still found under it
+    let old = format!("review/{ticket}-cccccccc");
+    let dir = c.with_file_name(format!("proj-wt-{}", "x".repeat(40)));
+    git(
+        &c,
+        &["worktree", "add", "-q", "-b", &old, dir.to_str().unwrap()],
+    );
+    assert_eq!(worktree::sibling(&c, &old), dir);
+    assert_eq!(worktree::ensure(&c, &old, None).unwrap(), dir);
+    // other long branches keep their names
+    assert_eq!(
+        worktree::sibling(&c, &format!("feat/{ticket}-aaaaaaaa")),
+        dir
+    );
+}

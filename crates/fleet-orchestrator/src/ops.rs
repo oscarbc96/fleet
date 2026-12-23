@@ -205,7 +205,7 @@ pub(crate) async fn target(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(Strin
 
 /// Is the launch's process running? A missing block or an exited process is dead; an
 /// unreachable Rex is an error (never read as dead, so nothing is relaunched on a guess).
-async fn alive(ctx: &SpawnCtx, session: &str, block: &str) -> Result<bool> {
+pub(crate) async fn alive(ctx: &SpawnCtx, session: &str, block: &str) -> Result<bool> {
     match ctx.term.process(session, block).await {
         Ok(ProcState::Running { .. }) => Ok(true),
         Ok(ProcState::Exited { .. }) | Err(RexError::NotFound { .. }) => Ok(false),
