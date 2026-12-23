@@ -91,8 +91,9 @@ changed: bootstrap names the directory to add when a tool is not reachable throu
 names `op`, `gh`, `git` or `rex` when the login shell does not find it.
 
 A tool that you install later in a new directory is not on that `PATH`, also after a new
-bootstrap. Run `fleet hosts bootstrap vm` to see the directory, add it to `PATH` under
-`[bootstrap.services.fleetd]` in the host's mise config, and run these on the host:
+bootstrap. Run `fleet hosts bootstrap vm` to see the directory, add it to `environment.PATH` in
+`[bootstrap.services.fleetd]` in the host's mise config (not to a `PATH` key of the service
+itself), and run these on the host:
 
 ```sh
 mise bootstrap services apply --yes
@@ -119,6 +120,10 @@ that is not set, with `hub.port`. `accept` is copied from the `[[hosts]]` entry.
 `bootstrap` refuses to touch it.
 
 `machine.name` on the worker must be the same as the `name` of its `[[hosts]]` entry on the hub.
+
+On a worker host, `rex_session` is read only from the host's own global config; a value in the
+project's `.fleet.toml` or `projects/<name>.toml` is ignored there and logged once. Without one,
+runs open in the session labelled `fleet`.
 
 Check the host:
 

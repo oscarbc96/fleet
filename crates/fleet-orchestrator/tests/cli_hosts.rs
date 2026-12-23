@@ -111,12 +111,10 @@ impl Fx {
         c.envs(self.rex_env());
         let child = c.spawn().unwrap();
         let socket = self.env.socket_path();
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-            assert!(std::time::Instant::now() < end, "fleetd did not start");
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        support::Fleetd { child, socket }
+        let mut daemon = support::Fleetd { child, socket };
+        let wait = std::time::Duration::from_secs(10);
+        support::wait_ready(&mut daemon.child, &daemon.socket, wait);
+        daemon
     }
 
     /// The Rex state of one host of the fake.

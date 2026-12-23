@@ -388,7 +388,8 @@ fn tool_notes(host: &str, mise: &str, home: &str, found: &[(&str, String)]) -> V
         }
     }
     // where to write the directories, and what makes fleetd read them
-    const WHERE: &str = "PATH in [bootstrap.services.fleetd] in ~/.config/mise/config.toml";
+    const WHERE: &str =
+        "environment.PATH in [bootstrap.services.fleetd] in ~/.config/mise/config.toml";
     const THEN: &str = "then run `mise bootstrap services apply --yes` and \
                         `fleet daemon restart` on the host";
     let mut notes = Vec::new();

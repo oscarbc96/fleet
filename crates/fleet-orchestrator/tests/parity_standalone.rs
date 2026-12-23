@@ -58,10 +58,8 @@ fn start(rig: &Rig) -> support::Fleetd {
     let child = cmd.spawn().expect("spawn fleetd");
     let socket = rig.env.socket_path();
     // the guard first: a fleetd that never answers is still killed
-    let d = support::Fleetd { child, socket };
-    wait_for("fleetd socket", || {
-        std::os::unix::net::UnixStream::connect(&d.socket).is_ok()
-    });
+    let mut d = support::Fleetd { child, socket };
+    support::wait_ready(&mut d.child, &d.socket, std::time::Duration::from_secs(20));
     d
 }
 

@@ -822,7 +822,7 @@ async fn an_environment_of_the_user_is_kept_and_the_missing_directory_named() {
     assert!(
         notes[0].contains("does not reach op:")
             && notes[0].ends_with(
-                "add /usr/local/bin to PATH in [bootstrap.services.fleetd] in \
+                "add /usr/local/bin to environment.PATH in [bootstrap.services.fleetd] in \
                  ~/.config/mise/config.toml, then run `mise bootstrap services apply --yes` \
                  and `fleet daemon restart` on the host"
             ),

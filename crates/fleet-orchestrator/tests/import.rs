@@ -14,7 +14,8 @@ use fleet_orchestrator::import::{self, ApplyOpts};
 use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::reconcile;
-use fleet_orchestrator::state::RunState;
+use fleet_orchestrator::spawn;
+use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::{ReviewState, Store};
 
 #[tokio::test]
@@ -611,4 +612,38 @@ async fn import_empty_secrets_allow_notes() {
     fs::write(&pj, j.to_string()).unwrap();
     let lines = fx.plan().await.render();
     assert!(!lines.contains(&note("demo")), "{lines:?}");
+}
+
+#[tokio::test]
+async fn imported_queued_run_resolves_its_session_label_at_first_launch() {
+    let fx = Fx::new().await;
+    let queued = fx.bash.join("runs/side/GH-7/queued.json");
+    let text = fs::read_to_string(&queued).unwrap();
+    assert!(text.contains("session:side-1"));
+    let mut q: serde_json::Value =
+        serde_json::from_str(&text.replace("session:side-1", "side-label")).unwrap();
+    // claude: the fixture has no opencode seed db
+    q["args"] = serde_json::json!(["GH-7"]);
+    fs::write(&queued, q.to_string()).unwrap();
+    let rex = fx.dir.path().join("rex");
+    fs::write(
+        rex.join("sessions.json"),
+        r#"{"sessions":[{"session_id":"S-side","label":"side-label"}]}"#,
+    )
+    .unwrap();
+    fs::write(rex.join("strict_ids"), "").unwrap();
+    fx.import().await;
+    let q = fx.run("side", "GH-7", RunKind::Work).await.unwrap();
+    assert_eq!(q.rex_session.as_deref(), Some("side-label"));
+    spawn::launch(&fx.ctx, q.id, Cause::Scheduler)
+        .await
+        .unwrap();
+    let run = fx.run("side", "GH-7", RunKind::Work).await.unwrap();
+    assert_eq!(run.rex_session.as_deref(), Some("S-side"));
+    let calls = fs::read_to_string(rex.join("calls.log")).unwrap();
+    let opened = calls
+        .lines()
+        .any(|l| l.contains("window new") && l.contains("-s S-side"));
+    let status = fs::read_to_string(PathBuf::from(&run.run_dir).join("status")).unwrap_or_default();
+    assert!(opened, "{status}\n{calls}");
 }
