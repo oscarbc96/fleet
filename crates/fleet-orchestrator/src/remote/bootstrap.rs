@@ -387,10 +387,14 @@ fn tool_notes(host: &str, mise: &str, home: &str, found: &[(&str, String)]) -> V
             dirs.push(dir);
         }
     }
+    // where to write the directories, and what makes fleetd read them
+    const WHERE: &str = "PATH in [bootstrap.services.fleetd] in ~/.config/mise/config.toml";
+    const THEN: &str = "then run `mise bootstrap services apply --yes` and \
+                        `fleet daemon restart` on the host";
     let mut notes = Vec::new();
     if !tools.is_empty() {
         notes.push(format!(
-            "{host}: the PATH of fleetd in the mise config does not reach {}: add {}",
+            "{host}: the PATH of fleetd does not reach {}: add {} to {WHERE}, {THEN}",
             tools.join(", "),
             dirs.join(":")
         ));
@@ -402,7 +406,7 @@ fn tool_notes(host: &str, mise: &str, home: &str, found: &[(&str, String)]) -> V
     if !missing.is_empty() {
         notes.push(format!(
             "{host}: not found by the login shell there: {}. Install them, then add their \
-             directories to the PATH of fleetd in the mise config",
+             directories to {WHERE}, {THEN}",
             missing.join(", ")
         ));
     }

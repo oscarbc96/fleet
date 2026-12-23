@@ -586,6 +586,9 @@ impl Service {
             // the source's error can name the reference, so it is not passed on
             *secret = match read {
                 Ok(Ok(s)) => Some(s),
+                Ok(Err(e @ crate::secrets::SecretError::OpMissing)) => {
+                    return Err(Error::Other(format!("the link key cannot be read: {e}")));
+                }
                 _ => return Err(Error::Other("the link key cannot be read".into())),
             };
         }

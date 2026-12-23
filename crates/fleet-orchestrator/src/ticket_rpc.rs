@@ -59,7 +59,8 @@ fn tracker_err(e: TrackerError) -> RpcError {
         TrackerError::NotFound(m) => RpcError::new(ERR_NOT_FOUND, m),
         TrackerError::Locked => RpcError::new(ERR_TRACKER_LOCKED, "1Password locked"),
         TrackerError::Auth(m) => RpcError::new(ERR_TRACKER_AUTH, format!("auth failed: {m}")),
-        e @ (TrackerError::Network(_)
+        e @ (TrackerError::OpMissing
+        | TrackerError::Network(_)
         | TrackerError::Http { .. }
         | TrackerError::RateLimited { .. }) => {
             RpcError::new(ERR_TRACKER_UNAVAILABLE, e.to_string())
@@ -117,6 +118,7 @@ async fn guard_within<T>(
             match &e {
                 TrackerError::Auth(_) => ctx.opener.invalidate(root),
                 TrackerError::Locked => ctx.runner.note_locked(),
+                TrackerError::OpMissing => ctx.runner.note_op_missing(),
                 _ => {}
             }
             Err(tracker_err(e))

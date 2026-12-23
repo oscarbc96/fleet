@@ -756,6 +756,22 @@ async fn the_login_shell_is_asked_where_the_tools_are() {
 }
 
 #[tokio::test]
+async fn a_directory_with_markup_characters_survives_the_toml_file() {
+    let fake = Fake::new();
+    fake.put_home(
+        "vm",
+        "tool-lines",
+        "fleet-tool-op=/opt/a&b <c>/op\n\
+         fleet-tool-gh=/usr/bin/gh\n\
+         fleet-tool-git=/usr/bin/git\n\
+         fleet-tool-rex=/usr/bin/rex\n",
+    );
+    let (path, notes) = fake.service_path().await;
+    assert_eq!(path, format!("{}:/opt/a&b <c>:{SYSTEM}", fake.shims()));
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[tokio::test]
 async fn hostile_or_relative_tool_lines_are_ignored() {
     let fake = Fake::new();
     let mise = format!(
@@ -804,7 +820,12 @@ async fn an_environment_of_the_user_is_kept_and_the_missing_directory_named() {
     assert_eq!(path, "/opt/mine:/usr/bin");
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(
-        notes[0].contains("op") && notes[0].ends_with("add /usr/local/bin"),
+        notes[0].contains("does not reach op:")
+            && notes[0].ends_with(
+                "add /usr/local/bin to PATH in [bootstrap.services.fleetd] in \
+                 ~/.config/mise/config.toml, then run `mise bootstrap services apply --yes` \
+                 and `fleet daemon restart` on the host"
+            ),
         "{notes:?}"
     );
     assert!(!notes[0].contains("Rex.app"), "{notes:?}");

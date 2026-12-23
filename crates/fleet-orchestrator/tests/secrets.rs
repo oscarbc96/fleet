@@ -164,7 +164,8 @@ fn github_token_env_then_ref_then_gh() {
 #[test]
 fn missing_op_binary_is_not_a_lock() {
     let e = OpCli::new("/nonexistent/op").read(REF).unwrap_err();
-    assert_eq!(e, SecretError::Io("`op` is not on fleetd's PATH".into()));
+    assert_eq!(e, SecretError::OpMissing);
+    assert_eq!(e.to_string(), "`op` is not on fleetd's PATH");
 }
 
 #[test]

@@ -665,8 +665,12 @@ enum ForgeState {
 #[derive(Debug, PartialEq, Eq)]
 pub enum TokenStep {
     Found(String),
-    /// 1Password is locked (or `op` is missing): ask again at `retry_at`.
+    /// 1Password is locked: ask again at `retry_at`.
     Locked {
+        retry_at: i64,
+    },
+    /// There is no `op` to run: ask again at `retry_at`.
+    OpMissing {
         retry_at: i64,
     },
     /// A transient failure: ask again at `retry_at`.
@@ -763,6 +767,12 @@ impl Runner {
                     sink.op_locked();
                 }
                 TokenStep::Locked { retry_at }
+            }
+            Ok(Err(SecretError::OpMissing)) => {
+                if let Some(sink) = &self.lock_sink {
+                    sink.op_missing();
+                }
+                TokenStep::OpMissing { retry_at }
             }
             Ok(Err(e @ (SecretError::NotARef(_) | SecretError::Missing(_)))) => {
                 if configured {
@@ -921,6 +931,28 @@ impl Runner {
                     .await
                 {
                     tracing::warn!(error = %e, "could not raise the 1Password alert");
+                }
+                None
+            }
+            TokenStep::OpMissing { retry_at } => {
+                *g = ForgeState::Unresolved { retry_at };
+                if self.lock_sink.is_none()
+                    && let Some(first) = first
+                    && !ctx
+                        .store
+                        .was_notified(first.id, "op_missing")
+                        .await
+                        .unwrap_or(true)
+                    && let Err(e) = raise_needs_owner(
+                        &ctx.hub,
+                        ctx.notifier.as_ref(),
+                        first,
+                        "op_missing",
+                        secrets::OP_NOT_FOUND,
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %e, "could not raise the missing `op` alert");
                 }
                 None
             }
