@@ -1,0 +1,495 @@
+== rex calls
+--timeout 10s --autostart=false api call session.list {}
+--timeout 10s --autostart=false api call -s S-test session.list_blocks {"session_id":"S-test"}
+--autostart=false events --all --json
+--timeout 10s --autostart=false window new -s S-test T-1 spawning T-1 -c $TMP/demo --env FLEET_RUN=$TMP/state/runs/demo/T-1/work-1 --env FLEET_TICKET=T-1 --env FLEET_LAUNCH=$ID1 --env FLEET_EXEC=local --env FLEET_BIN=$BIN/fleet --env FLEET_STATE_DIR=$TMP/state --env FLEET_CONFIG_DIR=$TMP/config --env FLEET_LOG_DIR=$TMP/logs --env FLEET_BUILDLOCK_DIR=$TMP/buildlock --focus=false --json -- claude --agent coder --permission-mode bypassPermissions -n demo-T-1 --session-id $ID1 --settings $TMP/state/runs/demo/T-1/work-1/settings.json /goal Ticket T-1 is finished as the brief $TMP/state/runs/demo/T-1/work-1/brief.md defines: every acceptance check in it passes with evidence in $TMP/state/runs/demo/T-1/work-1/report.md and $TMP/state/runs/demo/T-1/work-1/status line 1 is review or done. Also met if $TMP/state/runs/demo/T-1/work-1/status line 1 is blocked with a question for the manager. Start by loading the fleet-worker skill, then read the brief.
+--timeout 10s --autostart=false api call -s S-test session.set_window_label {"label":"T-1 running T-1","session_id":"S-test","window_id":"w1"}
+--timeout 10s --autostart=false capture -s S-test -b b1 --trim
+--timeout 10s --autostart=false window new -s S-test T-1 spawning review: T-1 -c $TMP/demo --env FLEET_RUN=$TMP/state/runs/demo/T-1/review-1 --env FLEET_TICKET=T-1 --env FLEET_LAUNCH=$ID2 --env FLEET_EXEC=light --env FLEET_BIN=$BIN/fleet --env FLEET_STATE_DIR=$TMP/state --env FLEET_CONFIG_DIR=$TMP/config --env FLEET_LOG_DIR=$TMP/logs --env FLEET_BUILDLOCK_DIR=$TMP/buildlock --focus=false --json -- claude --agent reviewer --permission-mode bypassPermissions -n demo-T-1 --session-id $ID2 --settings $TMP/state/runs/demo/T-1/review-1/settings.json --model opus /goal $TMP/state/runs/demo/T-1/review-1/report.md holds your review and $TMP/state/runs/demo/T-1/review-1/status line 1 is done with a pass or fail verdict. Start by loading the fleet-worker skill, then read the brief.
+--timeout 10s --autostart=false api call -s S-test session.set_window_label {"label":"T-1 running review: T-1","session_id":"S-test","window_id":"w2"}
+--timeout 10s --autostart=false capture -s S-test -b b2 --trim
+--timeout 10s --autostart=false api call -s S-test session.close_window {"session_id":"S-test","window_id":"w2"}
+--timeout 10s --autostart=false api call -s S-test session.close_window {"session_id":"S-test","window_id":"w1"}
+--timeout 10s --autostart=false window new -s S-test T-2 spawning T-2 -c $TMP/demo --env FLEET_RUN=$TMP/state/runs/demo/T-2/work-1 --env FLEET_TICKET=T-2 --env FLEET_LAUNCH=$ID3 --env FLEET_EXEC=local --env FLEET_BIN=$BIN/fleet --env FLEET_STATE_DIR=$TMP/state --env FLEET_CONFIG_DIR=$TMP/config --env FLEET_LOG_DIR=$TMP/logs --env FLEET_BUILDLOCK_DIR=$TMP/buildlock --focus=false --json -- claude --agent coder --permission-mode bypassPermissions -n demo-T-2 --session-id $ID3 --settings $TMP/state/runs/demo/T-2/work-1/settings.json /goal Ticket T-2 is finished as the brief $TMP/state/runs/demo/T-2/work-1/brief.md defines: every acceptance check in it passes with evidence in $TMP/state/runs/demo/T-2/work-1/report.md and $TMP/state/runs/demo/T-2/work-1/status line 1 is review or done. Also met if $TMP/state/runs/demo/T-2/work-1/status line 1 is blocked with a question for the manager. Start by loading the fleet-worker skill, then read the brief.
+--timeout 10s --autostart=false api call -s S-test session.set_window_label {"label":"T-2 running T-2","session_id":"S-test","window_id":"w3"}
+--timeout 10s --autostart=false capture -s S-test -b b3 --trim
+--timeout 10s --autostart=false api call -s S-test session.close_window {"session_id":"S-test","window_id":"w3"}
+== notifications
+osascript -e display notification "T-2 worker_failed: cannot build" with title "fleet: T-2 needs you"
+== op calls
+== review ls
+#1  pending  demo  T-1  pr  https://example.com/side-app/pull/1  a change
+== ls --all --json: spawned
+[
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b1",
+    "checks": null,
+    "exec": "local",
+    "fail_kind": null,
+    "host": null,
+    "id": 1,
+    "kind": "work",
+    "launch_n": 1,
+    "merged": false,
+    "model": null,
+    "persona": "coder",
+    "pr": null,
+    "project": "demo",
+    "question": null,
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-1/work-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "running",
+    "ticket": "T-1",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": null,
+    "waiting_reason": null,
+    "window_id": "w1"
+  }
+]
+== ls --all --json: asked
+[
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b1",
+    "checks": null,
+    "exec": "local",
+    "fail_kind": null,
+    "host": null,
+    "id": 1,
+    "kind": "work",
+    "launch_n": 1,
+    "merged": false,
+    "model": null,
+    "persona": "coder",
+    "pr": null,
+    "project": "demo",
+    "question": "which port?",
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-1/work-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "blocked",
+    "ticket": "T-1",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": null,
+    "waiting_reason": null,
+    "window_id": "w1"
+  }
+]
+== ls --all --json: in review
+[
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b1",
+    "checks": null,
+    "exec": "local",
+    "fail_kind": null,
+    "host": null,
+    "id": 1,
+    "kind": "work",
+    "launch_n": 1,
+    "merged": false,
+    "model": null,
+    "persona": "coder",
+    "pr": null,
+    "project": "demo",
+    "question": null,
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-1/work-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "review",
+    "ticket": "T-1",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": null,
+    "waiting_reason": "which port?",
+    "window_id": "w1"
+  },
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b2",
+    "checks": null,
+    "exec": "light",
+    "fail_kind": null,
+    "host": null,
+    "id": 2,
+    "kind": "review",
+    "launch_n": 1,
+    "merged": false,
+    "model": "opus",
+    "persona": "reviewer",
+    "pr": null,
+    "project": "demo",
+    "question": null,
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-1/review-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "running",
+    "ticket": "T-1",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": null,
+    "waiting_reason": null,
+    "window_id": "w2"
+  }
+]
+== ls --all --json: reviewed
+[
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b1",
+    "checks": null,
+    "exec": "local",
+    "fail_kind": null,
+    "host": null,
+    "id": 1,
+    "kind": "work",
+    "launch_n": 1,
+    "merged": false,
+    "model": null,
+    "persona": "coder",
+    "pr": null,
+    "project": "demo",
+    "question": null,
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-1/work-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "review",
+    "ticket": "T-1",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": "pass",
+    "waiting_reason": "which port?",
+    "window_id": "w1"
+  },
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b2",
+    "checks": null,
+    "exec": "light",
+    "fail_kind": null,
+    "host": null,
+    "id": 2,
+    "kind": "review",
+    "launch_n": 1,
+    "merged": false,
+    "model": "opus",
+    "persona": "reviewer",
+    "pr": null,
+    "project": "demo",
+    "question": null,
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-1/review-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "closed",
+    "ticket": "T-1",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": "pass",
+    "waiting_reason": null,
+    "window_id": "w2"
+  }
+]
+== ls --all --json: closed
+[
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b1",
+    "checks": null,
+    "exec": "local",
+    "fail_kind": null,
+    "host": null,
+    "id": 1,
+    "kind": "work",
+    "launch_n": 1,
+    "merged": false,
+    "model": null,
+    "persona": "coder",
+    "pr": null,
+    "project": "demo",
+    "question": null,
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-1/work-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "closed",
+    "ticket": "T-1",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": "pass",
+    "waiting_reason": "which port?",
+    "window_id": "w1"
+  },
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b2",
+    "checks": null,
+    "exec": "light",
+    "fail_kind": null,
+    "host": null,
+    "id": 2,
+    "kind": "review",
+    "launch_n": 1,
+    "merged": false,
+    "model": "opus",
+    "persona": "reviewer",
+    "pr": null,
+    "project": "demo",
+    "question": null,
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-1/review-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "closed",
+    "ticket": "T-1",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": "pass",
+    "waiting_reason": null,
+    "window_id": "w2"
+  }
+]
+== ls --all --json: gave up
+[
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b1",
+    "checks": null,
+    "exec": "local",
+    "fail_kind": null,
+    "host": null,
+    "id": 1,
+    "kind": "work",
+    "launch_n": 1,
+    "merged": false,
+    "model": null,
+    "persona": "coder",
+    "pr": null,
+    "project": "demo",
+    "question": null,
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-1/work-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "closed",
+    "ticket": "T-1",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": "pass",
+    "waiting_reason": "which port?",
+    "window_id": "w1"
+  },
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b2",
+    "checks": null,
+    "exec": "light",
+    "fail_kind": null,
+    "host": null,
+    "id": 2,
+    "kind": "review",
+    "launch_n": 1,
+    "merged": false,
+    "model": "opus",
+    "persona": "reviewer",
+    "pr": null,
+    "project": "demo",
+    "question": null,
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-1/review-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "closed",
+    "ticket": "T-1",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": "pass",
+    "waiting_reason": null,
+    "window_id": "w2"
+  },
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b3",
+    "checks": null,
+    "exec": "local",
+    "fail_kind": "worker_failed",
+    "host": null,
+    "id": 3,
+    "kind": "work",
+    "launch_n": 1,
+    "merged": false,
+    "model": null,
+    "persona": "coder",
+    "pr": null,
+    "project": "demo",
+    "question": null,
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-2/work-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "failed",
+    "ticket": "T-2",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": null,
+    "waiting_reason": null,
+    "window_id": "w3"
+  }
+]
+== ls --all --json: end
+[
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b1",
+    "checks": null,
+    "exec": "local",
+    "fail_kind": null,
+    "host": null,
+    "id": 1,
+    "kind": "work",
+    "launch_n": 1,
+    "merged": false,
+    "model": null,
+    "persona": "coder",
+    "pr": null,
+    "project": "demo",
+    "question": null,
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-1/work-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "closed",
+    "ticket": "T-1",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": "pass",
+    "waiting_reason": "which port?",
+    "window_id": "w1"
+  },
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b2",
+    "checks": null,
+    "exec": "light",
+    "fail_kind": null,
+    "host": null,
+    "id": 2,
+    "kind": "review",
+    "launch_n": 1,
+    "merged": false,
+    "model": "opus",
+    "persona": "reviewer",
+    "pr": null,
+    "project": "demo",
+    "question": null,
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-1/review-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "closed",
+    "ticket": "T-1",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": "pass",
+    "waiting_reason": null,
+    "window_id": "w2"
+  },
+  {
+    "attempt": 1,
+    "badge": null,
+    "block_id": "b3",
+    "checks": null,
+    "exec": "local",
+    "fail_kind": "worker_failed",
+    "host": null,
+    "id": 3,
+    "kind": "work",
+    "launch_n": 1,
+    "merged": false,
+    "model": null,
+    "persona": "coder",
+    "pr": null,
+    "project": "demo",
+    "question": null,
+    "review_auto": true,
+    "rex_session": "S-test",
+    "run_dir": "$TMP/state/runs/demo/T-2/work-1",
+    "runtime": "claude",
+    "stalled": false,
+    "state": "closed",
+    "ticket": "T-2",
+    "tokens": null,
+    "updated_at": $TIME,
+    "verdict": "abandoned",
+    "waiting_reason": null,
+    "window_id": "w3"
+  }
+]
+== events table
+run_created T-1 0 -
+state_changed T-1 0 {"cause":"scheduler","from":"queued","note":null,"to":"spawning"}
+state_changed T-1 0 {"cause":"spawn_ok","from":"spawning","ms":$TIME,"note":null,"to":"running"}
+state_changed T-1 0 {"cause":"worker","from":"running","ms":$TIME,"note":"which port?","to":"blocked"}
+BLOCKED T-1 1 {"detail":"which port?"}
+state_changed T-1 0 {"cause":"worker","from":"blocked","ms":$TIME,"note":"answered","to":"running"}
+report T-1 0 {"detail":""}
+state_changed T-1 0 {"cause":"worker","from":"running","ms":$TIME,"note":"ready","to":"review"}
+run_created T-1 0 -
+state_changed T-1 0 {"cause":"scheduler","from":"queued","note":null,"to":"spawning"}
+state_changed T-1 0 {"cause":"spawn_ok","from":"spawning","ms":$TIME,"note":null,"to":"running"}
+report T-1 0 {"detail":""}
+state_changed T-1 0 {"cause":"worker","from":"running","ms":$TIME,"note":"ok","to":"closing"}
+REVIEW_DONE T-1 1 {"detail":"pass ok"}
+state_changed T-1 0 {"cause":"close","from":"closing","ms":$TIME,"note":null,"to":"closed"}
+review_added T-1 0 {"detail":"#1 T-1 pr","id":1,"kind":"pr","reason":"","state":"pending","title":"a change","url":"https://example.com/side-app/pull/1"}
+review_changed - 0 {"detail":"review queue changed"}
+review_changed - 0 {"detail":"review queue changed"}
+state_changed T-1 0 {"cause":"close","from":"review","ms":$TIME,"note":null,"to":"closing"}
+launch_ended T-1 0 {"detail":"launch 1 pass"}
+state_changed T-1 0 {"cause":"close","from":"closing","ms":$TIME,"note":null,"to":"closed"}
+review_changed - 0 {"detail":"review queue changed"}
+run_created T-2 0 -
+state_changed T-2 0 {"cause":"scheduler","from":"queued","note":null,"to":"spawning"}
+state_changed T-2 0 {"cause":"spawn_ok","from":"spawning","ms":$TIME,"note":null,"to":"running"}
+state_changed T-2 0 {"cause":"worker","from":"running","ms":$TIME,"note":"cannot build","to":"failed"}
+NEEDS_OWNER T-2 1 {"detail":"worker_failed: cannot build"}
+review_added T-2 0 {"detail":"#3 T-2 decision","id":3,"kind":"decision","reason":"worker_failed","state":"pending","title":"worker_failed","url":"file://$TMP/state/runs/demo/T-2/work-1/report.md"}
+review_changed - 0 {"detail":"review queue changed"}
+state_changed T-2 0 {"cause":"close","from":"failed","ms":$TIME,"note":null,"to":"closing"}
+launch_ended T-2 0 {"detail":"launch 1 abandoned"}
+state_changed T-2 0 {"cause":"close","from":"closing","ms":$TIME,"note":null,"to":"closed"}

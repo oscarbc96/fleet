@@ -41,6 +41,9 @@ pub struct RemoteHost {
     root: String,
     /// When set, every `rex` child that is still running at this instant is killed.
     deadline: Option<Instant>,
+    /// When set, the host is only looked at: nothing is installed, and a missing session is an
+    /// error that ends with these words instead of being opened.
+    session_fix: Option<String>,
 }
 
 /// A `rex` command that honours the host's deadline: a child still running at the deadline is
@@ -75,15 +78,11 @@ impl TimedCmd {
         let mut child = self.cmd.spawn()?;
         wait_deadline(&mut child, self.deadline)
     }
-    /// stdout is read after exit: only used for the short `ls` listing.
+    /// Only used for the short `ls` listing. The deadline bounds the reading of stdout too.
     fn output(mut self) -> std::io::Result<Output> {
         self.cmd.stdout(Stdio::piped());
         let mut child = self.cmd.spawn()?;
-        let status = wait_deadline(&mut child, self.deadline)?;
-        let mut stdout = Vec::new();
-        if let Some(mut o) = child.stdout.take() {
-            std::io::Read::read_to_end(&mut o, &mut stdout)?;
-        }
+        let (status, stdout) = crate::doctor::wait_reading(&mut child, self.deadline)?;
         Ok(Output {
             status,
             stdout,
@@ -145,7 +144,22 @@ impl RemoteHost {
             rex_bin: rex_bin.to_path_buf(),
             root: h.root.clone(),
             deadline: None,
+            session_fix: None,
         }
+    }
+
+    /// This host, looked at without being changed: a missing session is not opened, and the
+    /// error ends with `fix`, the words that say how to open it.
+    pub fn reporting_only(self, fix: String) -> RemoteHost {
+        RemoteHost {
+            session_fix: Some(fix),
+            ..self
+        }
+    }
+
+    /// Whether the time given by [`within`](Self::within) is over.
+    pub(crate) fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     fn rex(&self) -> TimedCmd {
@@ -157,17 +171,41 @@ impl RemoteHost {
         }
     }
 
-    fn has_session(&self) -> bool {
-        let out = self.rex().arg("ls").stderr(Stdio::null()).output();
-        let Ok(out) = out else { return false };
-        String::from_utf8_lossy(&out.stdout)
+    /// The `rex ls` of the host; `None` when `rex` did not run to the end.
+    fn list(&self) -> Option<Output> {
+        self.rex().arg("ls").stderr(Stdio::null()).output().ok()
+    }
+
+    fn listed(&self, ls: &Output) -> bool {
+        String::from_utf8_lossy(&ls.stdout)
             .lines()
             .skip(1)
             .any(|l| l.split_whitespace().next() == Some(self.session.as_str()))
     }
 
+    fn has_session(&self) -> bool {
+        self.list().is_some_and(|ls| self.listed(&ls))
+    }
+
     /// The remote session dies with its last window; keep one alive with a sleep window.
     pub fn ensure_session(&self) -> Result<(), RemoteError> {
+        if let Some(fix) = &self.session_fix {
+            // a listing that failed says nothing about the session
+            let Some(ls) = self.list().filter(|ls| ls.status.success()) else {
+                return Err(RemoteError::Unreachable(format!(
+                    "cannot list the sessions on {}",
+                    self.rex
+                )));
+            };
+            return if self.listed(&ls) {
+                Ok(())
+            } else {
+                Err(RemoteError::Unreachable(format!(
+                    "no session {} on {}; {fix}",
+                    self.session, self.rex
+                )))
+            };
+        }
         if self.has_session() {
             return Ok(());
         }
@@ -190,7 +228,12 @@ impl RemoteHost {
     /// Runs `argv` in `dir` on the host; output goes to `out`, the remote exit code is returned.
     pub fn run(&self, dir: &str, argv: &[String], out: &mut dyn Write) -> Result<i32, RemoteError> {
         // a command on the host must not pick up the `fleet` of the synced tree
-        self.run_with(dir, argv, "MISE_DISABLE_TOOLS=github:oscarbc96/fleet", out)
+        let mut env = "MISE_DISABLE_TOOLS=github:oscarbc96/fleet".to_owned();
+        // a host that is only looked at gets no tools installed on the way in
+        if self.session_fix.is_some() {
+            env.push_str(" MISE_EXEC_AUTO_INSTALL=0");
+        }
+        self.run_with(dir, argv, &env, out)
     }
 
     /// Runs `argv` in the home directory of the host with the host's own tools, its installed
@@ -212,7 +255,7 @@ impl RemoteHost {
     }
 
     /// This host with every `rex` child killed `timeout` from now.
-    pub(crate) fn within(&self, timeout: Duration) -> RemoteHost {
+    pub fn within(&self, timeout: Duration) -> RemoteHost {
         RemoteHost {
             deadline: Some(Instant::now() + timeout),
             ..self.clone()

@@ -14,8 +14,13 @@ if [ "${1:-}" = "-S" ]; then
   [ -e "$h/down" ] && { echo "Error: cannot reach $rex" >&2; exit 4; }
   hcmd="${1:-}"
   shift || true
+  # `stall` hangs every call, `stallrun` only the commands
+  [ -e "$h/stall" ] && exec sleep 20
+  [ "$hcmd" = run ] && [ -e "$h/stallrun" ] && exec sleep 20
   case "$hcmd" in
     ls)
+      # `lshold` leaves a helper behind that keeps stdout open
+      [ -e "$h/lshold" ] && { sleep 30 2>/dev/null & }
       echo "NAME WINDOWS"
       for f in "$h"/sessions/*; do [ -e "$f" ] && echo "$(basename "$f") 1"; done
       exit 0

@@ -1,8 +1,10 @@
 //! `fleet doctor`: the environment checks. Every external lookup goes through the `env`
 //! closure (PATH, `FLEET_OP_BIN`, `REX_BLOCK`), so tests inject fakes.
 
+use std::io::{ErrorKind, Read};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
@@ -67,6 +69,7 @@ pub(crate) fn find_bin(name: &Path, env: &dyn Fn(&str) -> Option<String>) -> Opt
 }
 
 /// Run `bin args` with PATH from `env`, stdin closed; `None` on spawn failure or after 8 s.
+/// A child the command leaves behind may hold stdout open: reading stops at the same 8 s.
 pub(crate) fn run(
     bin: &Path,
     args: &[&str],
@@ -92,22 +95,52 @@ fn run_within(
     }
     let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + limit;
+    let (status, out) = wait_reading(&mut child, Some(deadline)).ok()?;
+    let out = String::from_utf8(out).unwrap_or_default();
+    Some((status.success(), out.trim().to_string()))
+}
+
+/// Waits for `child` while reading its piped stdout. A child still running at the deadline is
+/// killed and the result is `TimedOut`. A helper it leaves behind may hold stdout open: reading
+/// stops at the deadline too, and what arrived is returned.
+pub(crate) fn wait_reading(
+    child: &mut Child,
+    deadline: Option<Instant>,
+) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+    let mut pipe = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+    // SAFETY: fcntl on a descriptor that `pipe` owns and keeps open
+    let nonblocking = unsafe {
+        let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
+        flags >= 0 && libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    };
+    let (mut out, mut chunk) = (Vec::new(), [0; 4096]);
+    let (mut status, mut eof) = (None, !nonblocking);
     loop {
-        match child.try_wait().ok()? {
-            Some(st) => {
-                let mut out = String::new();
-                if let Some(mut so) = child.stdout.take() {
-                    use std::io::Read;
-                    let _ = so.read_to_string(&mut out);
+        if status.is_none() {
+            status = child.try_wait()?;
+        }
+        let mut more = false;
+        if !eof {
+            match pipe.read(&mut chunk) {
+                Ok(0) => eof = true,
+                Ok(n) => {
+                    out.extend_from_slice(&chunk[..n]);
+                    more = true;
                 }
-                return Some((st.success(), out.trim().to_string()));
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(_) => eof = true,
             }
-            None if Instant::now() >= deadline => {
+        }
+        let late = deadline.is_some_and(|d| Instant::now() >= d);
+        match status {
+            Some(st) if eof || late => return Ok((st, out)),
+            None if late => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(ErrorKind::TimedOut.into());
             }
-            None => std::thread::sleep(Duration::from_millis(10)),
+            _ if !more => std::thread::sleep(Duration::from_millis(10)),
+            _ => {}
         }
     }
 }

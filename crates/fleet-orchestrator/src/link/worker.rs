@@ -28,7 +28,7 @@ use crate::link::tailnet::TailscaleCli;
 pub use crate::link::wire::REPORT_MAX;
 use crate::link::wire::{
     AccountSeen, Ack, Beat, GitFacts, HelloParams, HelloReply, HostCall, LaunchRef, OpState,
-    ReportParams, SignalBody, SignalEnvelope, SignalReply, is_beat_account,
+    ReportParams, SignalBody, SignalEnvelope, SignalReply, is_beat_name,
 };
 use crate::probe::{MacSampler, Sampler, SystemSample};
 use crate::redact::redact;
@@ -380,7 +380,7 @@ pub fn beat(
         accounts: cfg
             .accounts
             .iter()
-            .filter(|(name, _)| is_beat_account(name))
+            .filter(|(name, _)| is_beat_name(name))
             .take(BEAT_ACCOUNTS)
             .map(|(name, a)| AccountSeen {
                 name: name.clone(),
@@ -389,7 +389,7 @@ pub fn beat(
             .collect(),
         runtimes: runtimes
             .into_iter()
-            .filter(|r| is_beat_account(r))
+            .filter(|r| is_beat_name(r))
             .take(BEAT_RUNTIMES)
             .collect(),
         version: env!("CARGO_PKG_VERSION").into(),
