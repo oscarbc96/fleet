@@ -64,7 +64,9 @@ pub use error::{Error, Result};
 pub const BIN_NAME: &str = "fleet";
 /// Former names the CLI still answers to (a symlink next to `fleet`): hooks written into runs
 /// by v0.3.0 call `fleet-next`. fleetd moves open runs off it at startup
-/// ([`guard::migrate_hook_alias`]); keep the alias until that migration has shipped in a release.
+/// ([`guard::migrate_hook_alias`]). v0.3.0 also exported `FLEET_BIN=<alias path>` into worker
+/// envs, which rewriting settings cannot change: drop the alias only once that migration has
+/// shipped in a release and no v0.3.0 era worker is live.
 pub const ALIAS_NAMES: [&str; 1] = ["fleet-next"];
 pub mod daemon;
 pub mod hints;

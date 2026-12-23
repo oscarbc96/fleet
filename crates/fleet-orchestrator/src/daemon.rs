@@ -1105,6 +1105,10 @@ impl Sched {
 /// Runs started while the CLI had another name call that path from their hooks: repoint the
 /// open ones at `fleet_bin`. A file that cannot be migrated is logged and skipped.
 async fn migrate_hook_aliases(store: &dyn Store, fleet_bin: &Path) {
+    if !fleet_bin.exists() {
+        tracing::warn!(path = %fleet_bin.display(), "hook migration skipped: no CLI there");
+        return;
+    }
     let filter = RunFilter {
         open_only: true,
         ..Default::default()
@@ -1572,5 +1576,55 @@ mod drain_tests {
         assert!(err.unwrap_err().to_string().contains("store gone"));
         let ok = drain_reply(&store, None, Ok(queue::PassReport::default())).await;
         assert!(ok.unwrap().queued.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hook_migration_tests {
+    use super::*;
+    use crate::config::ExecLevel;
+    use crate::paths::RunKind;
+    use crate::store::NewRun;
+
+    // never trade a hook that may work for one that names a missing binary
+    #[tokio::test]
+    async fn missing_cli_leaves_the_alias_hooks() {
+        let t = tempfile::tempdir().unwrap();
+        let store = TursoStore::open(&t.path().join("fleet.db"), Arc::new(SystemClock))
+            .await
+            .unwrap();
+        let run_dir = t.path().join("work-1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let settings = crate::hooks::settings_hooks(Path::new("/old/fleet-next"), &run_dir);
+        let text = json!({"hooks": settings}).to_string();
+        std::fs::write(run_dir.join("settings.json"), &text).unwrap();
+        store
+            .insert_run(NewRun {
+                project: "demo".into(),
+                ticket: "T-1".into(),
+                kind: RunKind::Work,
+                parent_run: None,
+                exec: ExecLevel::Local,
+                exec_host: None,
+                runtime: None,
+                persona: None,
+                model: None,
+                effort: None,
+                cwd: None,
+                run_dir: run_dir.clone(),
+                rex_session: None,
+                priority: 0,
+                review_sha: None,
+                rounds: None,
+                oc_session: None,
+                requires: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        migrate_hook_aliases(&store, &t.path().join("gone/fleet")).await;
+
+        let now = std::fs::read_to_string(run_dir.join("settings.json")).unwrap();
+        assert_eq!(now, text);
     }
 }
