@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
-use crate::config::{self, HostCfg, HostRole, HubCfg, valid_account_name};
+use crate::config::{self, HostCfg, HostRole, HubCfg};
 use crate::events::{EventKind, Hub};
 use crate::hosts::{self, Timers, next_state, scaled};
 use crate::link::HostLink;
@@ -25,6 +25,7 @@ use crate::link::conn::{self, Caps, HostKeys, Inbound, KnownHost, Peer};
 use crate::link::tailnet::{Tailnet, TailscaleCli};
 use crate::link::wire::{
     Ack, Beat, Compat, HelloParams, HelloReply, HostCall, HostReply, LINK_VERSION, compat,
+    is_beat_account,
 };
 use crate::notify::Notifier;
 use crate::placement::{HostState, WorkerHost};
@@ -183,10 +184,6 @@ fn is_id(s: &str) -> bool {
     validate_ticket(s).is_ok()
 }
 
-fn is_account(s: &str) -> bool {
-    s.len() <= 64 && valid_account_name(s)
-}
-
 fn is_version(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.chars()
@@ -203,7 +200,7 @@ fn check_beat(b: &Beat) -> Result<()> {
         && b.accounts.len() <= 64
         && b.accounts
             .iter()
-            .all(|a| is_account(&a.name) && is_id(&a.runtime));
+            .all(|a| is_beat_account(&a.name) && is_id(&a.runtime));
     ok.then_some(()).ok_or_else(bad_params)
 }
 
