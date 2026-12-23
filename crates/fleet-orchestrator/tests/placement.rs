@@ -202,6 +202,14 @@ fn locked_op_blocks_only_needs_op() {
     let lock = |h: &mut WorkerHost| h.beat.as_mut().unwrap().op = OpState::Locked;
     assert_eq!(one(lock, |_| {}), wait("waiting: vm op locked"));
     assert_eq!(one(lock, |q| q.needs_op = false), on("vm"));
+    for (op, why) in [
+        (OpState::Missing, "waiting: vm op missing"),
+        (OpState::Unknown, "waiting: vm op state unknown"),
+    ] {
+        let set = |h: &mut WorkerHost| h.beat.as_mut().unwrap().op = op;
+        assert_eq!(one(set, |_| {}), wait(why));
+        assert_eq!(one(set, |q| q.needs_op = false), on("vm"));
+    }
     let locked = |h: &mut WorkerHost| h.state = HostState::Locked;
     assert_eq!(one(locked, |_| {}), wait("waiting: vm op locked"));
     assert_eq!(one(locked, |q| q.needs_op = false), on("vm"));

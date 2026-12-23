@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use fake_store::RecordingNotifier;
 use fleet_orchestrator::clock::Clock;
-use fleet_orchestrator::config::{Config, ExecLevel, HostRole, MaxWorkers};
+use fleet_orchestrator::config::{AccountCfg, Config, ExecLevel, HostRole, MaxWorkers};
 use fleet_orchestrator::link::wire::{Beat, OpState};
 use fleet_orchestrator::paths::Paths;
 use fleet_orchestrator::placement::{HostState as WorkerState, WorkerHost};
@@ -22,8 +22,8 @@ use fleet_orchestrator::queue::{
 use fleet_orchestrator::remote::hostcache::{HostState, NoHosts};
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
-use fleet_orchestrator::state::RunState;
-use fleet_orchestrator::store::{RunFilter, Store};
+use fleet_orchestrator::state::{Cause, RunState};
+use fleet_orchestrator::store::{NewLaunch, RunFilter, Store};
 use queue_fx::*;
 use support::mem_store::MemStore;
 
@@ -218,6 +218,192 @@ async fn m2_exec_unchanged() {
         );
         assert_eq!(store.get(id).await.host, None);
     }
+}
+
+/// One pass over `remote:builder` runs, with a configured build host of one run that is up.
+async fn builder_pass(store: &MemStore, sp: &FakeSpawner, workers: &[WorkerHost]) -> PassReport {
+    let f = listing(&["builder"]);
+    pass_placed(
+        &store.s,
+        &FakeSampler(roomy()),
+        &f,
+        &clock(),
+        sp,
+        &cfg().capacity,
+        &RecentSpawns::default(),
+        &FakeHostProbe(host_up(30.0, 100.0)),
+        &|n| (n == "builder").then(|| vm_cfg(Some(1))),
+        workers,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn m2_exec_starts_on_the_hub() {
+    for workers in [vec![], vec![vm()]] {
+        let store = MemStore::new().await;
+        let id = store
+            .add_remote("side-app", "T-1", RunState::Queued, "builder")
+            .await;
+        let sp = FakeSpawner::default();
+        let rep = builder_pass(&store, &sp, &workers).await;
+        assert_eq!(rep.started, vec![id]);
+        assert_eq!(store.get(id).await.host, None);
+    }
+}
+
+#[tokio::test]
+async fn m2_exec_waits_for_a_full_build_host() {
+    for workers in [vec![], vec![vm()]] {
+        let store = MemStore::new().await;
+        store
+            .add_remote("side-app", "T-0", RunState::Running, "builder")
+            .await;
+        let id = store
+            .add_remote("side-app", "T-1", RunState::Queued, "builder")
+            .await;
+        let sp = FakeSpawner::default();
+        let rep = builder_pass(&store, &sp, &workers).await;
+        assert!(sp.started().is_empty());
+        let (run, why) = &rep.waiting[0];
+        assert_eq!(*run, id);
+        assert!(why.starts_with("waiting: host builder "), "{why}");
+        assert_eq!(store.get(id).await.host, None);
+    }
+}
+
+fn down(mut h: WorkerHost) -> WorkerHost {
+    h.state = WorkerState::Down;
+    h
+}
+
+/// The first launch of a claimed run, which then dies and is requeued.
+async fn launch_and_requeue(store: &MemStore, id: i64) {
+    store
+        .s
+        .insert_launch(NewLaunch {
+            id: format!("launch-{id}"),
+            run_id: id,
+            account: None,
+            runtime: None,
+            model: None,
+            claude_home: None,
+        })
+        .await
+        .unwrap();
+    for (to, cause) in [
+        (RunState::Running, Cause::SpawnOk),
+        (RunState::Failed, Cause::Daemon),
+    ] {
+        store.s.transition(id, to, cause, None).await.unwrap();
+    }
+    assert!(store.s.requeue_with_params(id, "{}", 0).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_relaunched_hub_run_stays_on_the_hub() {
+    for (listed, machine) in [
+        ("local", None),
+        ("local", Some("mac")),
+        ("mac", Some("mac")),
+    ] {
+        let store = MemStore::new().await;
+        let id = queued(&store, "side-app", "T-1").await;
+        let sp = FakeSpawner::default();
+        let f = cfg_with(move |c| {
+            c.requires.hosts = Some(vec!["vm".into(), listed.into()]);
+            c.machine.name = machine.map(str::to_owned);
+        });
+        placed(&store, roomy(), &sp, &f, &[down(vm())]).await;
+        assert_eq!(store.get(id).await.host, None);
+        launch_and_requeue(&store, id).await;
+        placed(&store, roomy(), &sp, &f, &[vm()]).await;
+        assert_eq!(sp.started(), vec![id, id]);
+        assert_eq!(store.get(id).await.host, None, "its worktree is on the hub");
+    }
+}
+
+/// `requires.hosts` with a CPU ceiling the workers may break.
+fn cpu_capped(hosts: &'static [&'static str]) -> impl Fn(&str) -> Config + Sync {
+    cfg_with(move |c| {
+        c.requires.hosts = Some(hosts.iter().map(|h| h.to_string()).collect());
+        c.requires.cpu_max_pct = Some(60.0);
+        c.machine.name = Some("mac".into());
+    })
+}
+
+/// `vm` under another name, at `pct` percent CPU (under the load limit of capacity, 85%).
+fn loaded(name: &str, pct: f64) -> WorkerHost {
+    let mut h = vm();
+    h.cfg.name = name.into();
+    let s = &mut h.beat.as_mut().unwrap().sample;
+    s.load1 = f64::from(s.ncpu) * pct / 100.0;
+    h
+}
+
+#[tokio::test]
+async fn a_worker_refused_by_requires_falls_back_to_the_hub() {
+    let store = MemStore::new().await;
+    let id = queued(&store, "side-app", "T-1").await;
+    let sp = FakeSpawner::default();
+    let f = cpu_capped(&["vm", "local"]);
+    placed(&store, roomy(), &sp, &f, &[loaded("vm", 80.0)]).await;
+    assert_eq!(sp.started(), vec![id]);
+    assert_eq!(store.get(id).await.host, None);
+}
+
+#[tokio::test]
+async fn a_worker_refused_by_requires_falls_back_to_a_second_worker() {
+    let store = MemStore::new().await;
+    let id = queued(&store, "side-app", "T-1").await;
+    let sp = FakeSpawner::default();
+    let f = cpu_capped(&["vm", "vm2"]);
+    let workers = [loaded("vm", 80.0), loaded("vm2", 10.0)];
+    placed(&store, roomy(), &sp, &f, &workers).await;
+    assert_eq!(sp.started(), vec![id]);
+    assert_eq!(store.get(id).await.host.as_deref(), Some("vm2"));
+}
+
+#[tokio::test]
+async fn every_worker_refused_keeps_the_best_ranked_reason() {
+    let store = MemStore::new().await;
+    let id = queued(&store, "side-app", "T-1").await;
+    let sp = FakeSpawner::default();
+    let f = cpu_capped(&["vm2", "vm"]);
+    let workers = [loaded("vm", 70.0), loaded("vm2", 80.0)];
+    placed(&store, roomy(), &sp, &f, &workers).await;
+    assert!(sp.started().is_empty());
+    assert_eq!(
+        store.get(id).await.waiting_reason.as_deref(),
+        Some("waiting: vm2 cpu 80% > 60%")
+    );
+}
+
+#[tokio::test]
+async fn an_account_of_another_runtime_does_not_block_a_placed_run() {
+    let store = MemStore::new().await;
+    let id = queued(&store, "side-app", "T-1").await;
+    store.s.set_run_account(id, Some("oc")).await.unwrap();
+    let sp = FakeSpawner::default();
+    let f = cfg_with(|c| {
+        c.requires.hosts = Some(vec!["vm".into()]);
+        c.accounts.insert(
+            "oc".into(),
+            AccountCfg {
+                runtime: "opencode".into(),
+                config_dir: None,
+                cswap: None,
+                integration: None,
+                credential: None,
+                priority: 0,
+                projects: vec![],
+                budget_daily: None,
+            },
+        );
+    });
+    placed(&store, roomy(), &sp, &f, &[vm()]).await;
+    assert_eq!(sp.started(), vec![id]);
 }
 
 /// One pass over a mixed queue: the report and every run's reason.

@@ -137,6 +137,18 @@ pub fn narrow_to(cfg: &Config, host: &str) -> Result<Requires, String> {
 /// Choose a machine for a run. Worker hosts are candidates when the project's
 /// `requires.hosts` names them; with none named the run is local.
 pub fn place(ask: &Ask, hosts: &[WorkerHost], local: &LocalRoom, cap: &CapacityCfg) -> Place {
+    place_gated(ask, hosts, local, cap, &|_| None)
+}
+
+/// [`place`] with one more filter, after capacity: `gate` gives the reason a worker host
+/// refuses the run.
+pub fn place_gated(
+    ask: &Ask,
+    hosts: &[WorkerHost],
+    local: &LocalRoom,
+    cap: &CapacityCfg,
+    gate: &dyn Fn(&WorkerHost) -> Option<String>,
+) -> Place {
     let Some(list) = ask.layers.first().and_then(|r| r.hosts.as_ref()) else {
         return Place::Local;
     };
@@ -159,7 +171,7 @@ pub fn place(ask: &Ask, hosts: &[WorkerHost], local: &LocalRoom, cap: &CapacityC
                 "waiting: {}",
                 why.strip_prefix("host ").unwrap_or(why)
             )),
-            None => room(ask, h, cap),
+            None => room(ask, h, cap).and_then(|free| gate(h).map_or(Ok(free), Err)),
         };
         let free = *room.as_ref().unwrap_or(&0);
         let key = (
@@ -232,8 +244,14 @@ fn room(ask: &Ask, h: &WorkerHost, cap: &CapacityCfg) -> Result<u32, String> {
     {
         return no(&format!("lacks account {a}"));
     }
-    if ask.needs_op && (h.state == HostState::Locked || beat.op != OpState::Unlocked) {
-        return no("op locked");
+    if ask.needs_op {
+        match beat.op {
+            _ if h.state == HostState::Locked => return no("op locked"),
+            OpState::Unlocked => {}
+            OpState::Locked => return no("op locked"),
+            OpState::Missing => return no("op missing"),
+            OpState::Unknown => return no("op state unknown"),
+        }
     }
 
     let mut m = cap.clone();

@@ -561,14 +561,20 @@ pub async fn pass_placed(
         } else {
             let mut layers = vec![&cfg.requires];
             layers.extend(run.requires.iter().map(|g| &g.requires));
+            let runtime = run.runtime.as_deref().unwrap_or(&cfg.defaults.runtime);
+            // a launched run with no `host` last ran here, where its worktree is
+            let ran_here = run.host.is_none() && store.latest_launch(run.id).await?.is_some();
             let ask = Ask {
                 project: &run.project,
                 layers,
-                runtime: run.runtime.as_deref().unwrap_or(&cfg.defaults.runtime),
-                account: run.account.as_deref(),
+                runtime,
+                account: crate::spawn::sticky_account(&cfg, runtime, run.account.as_deref()),
                 needs_op: run.kind == RunKind::Work || !cfg.guards.secrets_allow.is_empty(),
                 light: run.kind == RunKind::Review || class == SlotClass::Light,
-                prefer: run.host.as_deref(),
+                prefer: run
+                    .host
+                    .as_deref()
+                    .or_else(|| ran_here.then(|| cfg.machine.name.as_deref().unwrap_or("local"))),
             };
             let room = LocalRoom {
                 name: cfg.machine.name.as_deref(),
@@ -578,7 +584,10 @@ pub async fn pass_placed(
                     0
                 },
             };
-            placement::place(&ask, &workers, &room, machine)
+            let live_in_project = per_project.get(&run.project).copied().unwrap_or(0);
+            placement::place_gated(&ask, &workers, &room, machine, &|w| {
+                placed_gate(&run, &cfg, &probes, w, &zoned, live_in_project)
+            })
         };
         let (on, reason) = match target {
             Place::Local => (
@@ -588,19 +597,10 @@ pub async fn pass_placed(
             Place::Wait(r) => (None, Some(r)),
             Place::On(name) => {
                 let at = workers.iter().position(|w| w.cfg.name == name);
-                let live_in_project = per_project.get(&run.project).copied().unwrap_or(0);
-                let why = at
-                    .and_then(|i| {
-                        placed_gate(&run, &cfg, &probes, &workers[i], &zoned, live_in_project)
-                    })
-                    .or_else(|| {
-                        // the build host of a `remote:` run is still this machine's to judge
-                        (run.exec == ExecLevel::Remote)
-                            .then(|| {
-                                host_gate(&run, hosts, host_cfg, machine, &live_hosts, recent, now)
-                            })
-                            .flatten()
-                    });
+                // the build host of a `remote:` run is still this machine's to judge
+                let why = (run.exec == ExecLevel::Remote)
+                    .then(|| host_gate(&run, hosts, host_cfg, machine, &live_hosts, recent, now))
+                    .flatten();
                 (at.map(|i| (i, name)), why)
             }
         };
