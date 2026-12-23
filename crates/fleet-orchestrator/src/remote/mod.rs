@@ -1,5 +1,6 @@
 //! Remote host transport over `rex -S <host>`: run, cp and sample.
 
+pub mod bootstrap;
 pub mod doctor;
 pub mod sync;
 

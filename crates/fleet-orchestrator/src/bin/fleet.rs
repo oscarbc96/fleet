@@ -371,6 +371,11 @@ enum Cmd {
     },
     /// Check that fleetd runs and the Rex palette actions are installed and current.
     Doctor,
+    /// Remote hosts: list, check, drain, set up and upgrade.
+    Hosts {
+        #[command(subcommand)]
+        cmd: HostsCmd,
+    },
     /// Tickets of the current project's tracker (any backend).
     Ticket {
         #[command(subcommand)]
@@ -613,6 +618,35 @@ enum VmCmd {
     Doctor {
         #[arg(long)]
         host: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostsCmd {
+    /// Worker hosts (from fleetd) and exec hosts.
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check a host over Rex and, when linked, as its fleetd sees it.
+    Doctor { name: String },
+    /// Place no new runs on a worker host.
+    Drain { name: String },
+    /// Place runs on a worker host again.
+    Undrain { name: String },
+    /// Install fleet on a worker host and point it at this hub.
+    Bootstrap {
+        name: String,
+        /// Write the files without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Upgrade worker hosts one at a time (default: all).
+    Upgrade {
+        names: Vec<String>,
+        /// Version to install (default: this CLI's).
+        #[arg(long, value_name = "VERSION")]
+        to: Option<String>,
     },
 }
 
@@ -1306,6 +1340,7 @@ fn main() -> anyhow::Result<()> {
             },
         )?,
         Some(Cmd::Doctor) => doctor(&paths),
+        Some(Cmd::Hosts { cmd }) => hosts(&paths, cmd)?,
         Some(Cmd::Seed { rebuild }) => seed(&paths, rebuild)?,
         Some(Cmd::Dash) => {
             let paths = paths_from_env();
@@ -1702,6 +1737,248 @@ fn doctor(paths: &Paths) {
     }
     if fleet_orchestrator::doctor::any_miss(&list) {
         std::process::exit(1);
+    }
+}
+
+fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
+    use fleet_orchestrator::config::{self, HostCfg, HostRole, HubRole};
+    use fleet_orchestrator::hosts::{HostName, HostView};
+    use fleet_orchestrator::remote::{self, RemoteHost, bootstrap};
+
+    let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
+    let coordinator = cfg.link_role() == Some(HubRole::Coordinator);
+    let workers: Vec<&HostCfg> = cfg
+        .hosts
+        .iter()
+        .filter(|h| h.role == HostRole::Worker)
+        .collect();
+    let remote = |h: &HostCfg| RemoteHost::new(h, &paths.rex_bin);
+    let worker = |name: &str| -> &HostCfg {
+        workers
+            .iter()
+            .copied()
+            .find(|h| h.name == name)
+            .unwrap_or_else(|| fail(&unknown_host(name, "worker host", &workers)))
+    };
+    let need_hub = || {
+        if !coordinator {
+            fail("this needs machine.mode = \"hub\" and hub.role = \"coordinator\"");
+        }
+    };
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
+    match cmd {
+        HostsCmd::Ls { json } => {
+            let mut views: Vec<HostView> = if coordinator {
+                call_or_exit(
+                    &mut connect_or_exit(paths),
+                    "hosts.ls",
+                    &serde_json::json!({}),
+                )
+            } else {
+                Vec::new()
+            };
+            views.extend(
+                cfg.hosts
+                    .iter()
+                    .filter(|h| h.role == HostRole::Exec)
+                    .map(exec_view),
+            );
+            if json {
+                println!("{}", serde_json::to_string(&views)?);
+            } else {
+                print_hosts(&views);
+            }
+        }
+        HostsCmd::Drain { ref name } | HostsCmd::Undrain { ref name } => {
+            need_hub();
+            let name = worker(name).name.clone();
+            let method = match cmd {
+                HostsCmd::Drain { .. } => "hosts.drain",
+                _ => "hosts.undrain",
+            };
+            let _: serde_json::Value = call_or_exit(
+                &mut connect_or_exit(paths),
+                method,
+                &HostName { name: name.clone() },
+            );
+            println!("{name}: {}", &method["hosts.".len()..]);
+        }
+        HostsCmd::Doctor { name } => {
+            let all: Vec<&HostCfg> = cfg.hosts.iter().collect();
+            let h = cfg
+                .host(&name)
+                .unwrap_or_else(|| fail(&unknown_host(&name, "host", &all)));
+            let repo = fleet_orchestrator::vm::current_project().map(|p| p.root);
+            let checks =
+                remote::doctor::doctor(&remote(h), h, repo.as_deref(), cfg.capacity.min_disk_gb);
+            let mut bad = false;
+            for c in &checks {
+                println!("{c}");
+                bad |= !c.ok;
+            }
+            if coordinator && h.role == HostRole::Worker {
+                println!("as fleetd on {name} sees it:");
+                let reply = connect_long(paths).call::<_, Vec<remote::doctor::Check>>(
+                    "hosts.doctor",
+                    &HostName { name: name.clone() },
+                );
+                match reply {
+                    Ok(checks) => {
+                        for c in &checks {
+                            // text from the host
+                            println!("{}", printable(&c.to_string()));
+                            bad |= !c.ok;
+                        }
+                    }
+                    Err(e) => {
+                        println!("FAIL link {}", printable(&e.to_string()));
+                        bad = true;
+                    }
+                }
+            }
+            if bad {
+                std::process::exit(1);
+            }
+        }
+        HostsCmd::Bootstrap { name, yes } => {
+            need_hub();
+            let h = worker(&name);
+            let host = remote(h);
+            runtime()?.block_on(async {
+                let addr =
+                    bootstrap::hub_addr(&cfg, &fleet_orchestrator::link::tailnet::TailscaleCli)
+                        .await?;
+                let plan = bootstrap::plan(&host, h, &addr, env!("CARGO_PKG_VERSION")).await?;
+                let diff = plan.diff();
+                if diff.is_empty() {
+                    println!("{name}: no changes to the config files");
+                } else {
+                    print!("{diff}");
+                    if !yes && !confirmed(&name)? {
+                        fail("nothing written");
+                    }
+                }
+                bootstrap::apply(&host, &plan, &mut std::io::stdout()).await?;
+                anyhow::Ok(())
+            })?;
+            println!(
+                "{name}: make the 1Password item {} readable by `op` on that host",
+                h.key_ref.as_deref().unwrap_or_default()
+            );
+        }
+        HostsCmd::Upgrade { names, to } => {
+            let version = to.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+            bootstrap::check_version(&version)?;
+            need_hub();
+            let chosen: Vec<RemoteHost> = if names.is_empty() {
+                workers.iter().map(|h| remote(h)).collect()
+            } else {
+                names.iter().map(|n| remote(worker(n))).collect()
+            };
+            let mut client = connect_or_exit(paths);
+            let view = |name: &str| {
+                let views: Vec<HostView> = client
+                    .call("hosts.ls", &serde_json::json!({}))
+                    .map_err(|e| fleet_orchestrator::Error::Other(e.to_string()))?;
+                Ok(views.into_iter().find(|v| v.name == name))
+            };
+            let scaled =
+                |secs| fleet_orchestrator::hosts::scaled(std::time::Duration::from_secs(secs));
+            runtime()?.block_on(bootstrap::upgrade(
+                &chosen,
+                &version,
+                scaled(180),
+                scaled(2),
+                view,
+                &mut std::io::stdout(),
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+fn unknown_host(name: &str, what: &str, known: &[&fleet_orchestrator::config::HostCfg]) -> String {
+    let names: Vec<&str> = known.iter().map(|h| h.name.as_str()).collect();
+    let names = if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    };
+    format!("unknown {what} {name} (known: {names})")
+}
+
+/// Ask on the terminal; without one, refuse.
+fn confirmed(name: &str) -> anyhow::Result<bool> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        fail("not a terminal: nothing written; pass --yes to write these changes");
+    }
+    print!("write these changes to {name}? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+}
+
+fn exec_view(h: &fleet_orchestrator::config::HostCfg) -> fleet_orchestrator::hosts::HostView {
+    fleet_orchestrator::hosts::HostView {
+        name: h.name.clone(),
+        role: "exec".into(),
+        state: "-".into(),
+        draining: false,
+        detail: None,
+        runs: 0,
+        max_runs: h.max_runs.unwrap_or(h.slots),
+        free_gb: None,
+        disk_free_gb: None,
+        op: None,
+        accounts: Vec::new(),
+        runtimes: Vec::new(),
+        version: None,
+        link: None,
+        last_beat_age_s: None,
+    }
+}
+
+/// Text a host sent, safe to print.
+fn printable(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn print_hosts(views: &[fleet_orchestrator::hosts::HostView]) {
+    let dash = || "-".to_owned();
+    let mut rows = vec![
+        [
+            "NAME", "ROLE", "STATE", "RUNS", "FREE", "OP", "VERSION", "BEAT",
+        ]
+        .map(str::to_owned),
+    ];
+    for v in views {
+        let draining = if v.draining { " (draining)" } else { "" };
+        rows.push([
+            v.name.clone(),
+            v.role.clone(),
+            format!("{}{draining}", v.state),
+            format!("{}/{}", v.runs, v.max_runs),
+            v.free_gb.map_or_else(dash, |g| format!("{g:.1}G")),
+            v.op.clone().unwrap_or_else(dash),
+            v.version.as_deref().map_or_else(dash, printable),
+            v.last_beat_age_s.map_or_else(dash, |s| format!("{s}s")),
+        ]);
+    }
+    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..8).map(width).collect();
+    for r in &rows {
+        let line: String = r
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| format!("{c:<w$}  "))
+            .collect();
+        println!("{}", line.trim_end());
     }
 }
 

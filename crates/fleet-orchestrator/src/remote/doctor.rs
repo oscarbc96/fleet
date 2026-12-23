@@ -1,6 +1,6 @@
 //! Health checks of a remote host: rex, mise, tools, gh and disk.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{RemoteHost, quote_path};
 use crate::config::HostCfg;
@@ -151,4 +151,96 @@ pub fn doctor(
         get("clone").unwrap_or_else(|| "no".into()),
     ));
     out
+}
+
+/// What [`local_checks`] runs: a worker host looking at itself.
+#[derive(Debug, Clone)]
+pub struct LocalBins {
+    pub op: PathBuf,
+    pub gh: PathBuf,
+    pub git: PathBuf,
+    pub tailscale: PathBuf,
+    pub home: PathBuf,
+}
+
+impl LocalBins {
+    pub fn from_env() -> LocalBins {
+        let var = |key: &str, or: &str| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| PathBuf::from(or), PathBuf::from)
+        };
+        LocalBins {
+            op: var("FLEET_OP_BIN", "op"),
+            gh: "gh".into(),
+            git: "git".into(),
+            tailscale: crate::link::tailnet::binary(),
+            home: var("HOME", "/"),
+        }
+    }
+}
+
+/// The answer to `host.doctor`: what fleetd itself can reach. The details are fixed texts, so
+/// no command output, path or account name leaves the host. Blocks while the commands run.
+pub fn local_checks(bins: &LocalBins, min_disk_gb: f64) -> Vec<Check> {
+    let env = |key: &str| std::env::var(key).ok();
+    let run = |bin: &Path, args: &[&str]| crate::doctor::run(bin, args, &env);
+    let check = |name: &str, ok: bool, good: &str, bad: &str| {
+        Check::new(name, ok, if ok { good } else { bad })
+    };
+    let passes = |bin: &Path, args: &[&str]| run(bin, args).is_some_and(|(ok, _)| ok);
+    let disk = run(Path::new("df"), &["-k", &bins.home.to_string_lossy()])
+        .filter(|(ok, _)| *ok)
+        .and_then(|(_, out)| {
+            let kb: f64 = out
+                .lines()
+                .nth(1)?
+                .split_whitespace()
+                .nth(3)?
+                .parse()
+                .ok()?;
+            Some(kb / 1_048_576.0)
+        });
+    vec![
+        check(
+            "op",
+            passes(&bins.op, &["whoami"]),
+            "signed in",
+            "not signed in",
+        ),
+        check(
+            "gh",
+            passes(&bins.gh, &["auth", "status"]),
+            "authenticated",
+            "not authenticated",
+        ),
+        check(
+            "git",
+            passes(&bins.git, &["--version"]),
+            "installed",
+            "not working",
+        ),
+        check(
+            "signing",
+            run(
+                &bins.git,
+                &["config", "--global", "--get", "user.signingkey"],
+            )
+            .is_some_and(|(ok, key)| ok && !key.is_empty()),
+            "signing key configured",
+            "no signing key configured",
+        ),
+        check(
+            "tailscale",
+            passes(&bins.tailscale, &["ip"]),
+            "connected",
+            "not connected",
+        ),
+        check(
+            "disk",
+            disk.is_some_and(|gb| gb >= min_disk_gb),
+            "enough free space",
+            "low or unknown free space",
+        ),
+    ]
 }
