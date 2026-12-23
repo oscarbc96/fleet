@@ -68,6 +68,16 @@ fn find_bin(name: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf
 
 /// Run `bin args` with PATH from `env`, stdin closed; `None` on spawn failure or after 8 s.
 fn run(bin: &Path, args: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Option<(bool, String)> {
+    run_within(bin, args, env, Duration::from_secs(8))
+}
+
+/// [`run`] with its own time limit.
+fn run_within(
+    bin: &Path,
+    args: &[&str],
+    env: &dyn Fn(&str) -> Option<String>,
+    limit: Duration,
+) -> Option<(bool, String)> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -77,7 +87,7 @@ fn run(bin: &Path, args: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Optio
         cmd.env("PATH", p);
     }
     let mut child = cmd.spawn().ok()?;
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + limit;
     loop {
         match child.try_wait().ok()? {
             Some(st) => {
@@ -518,8 +528,7 @@ pub fn fleet_on_path_check(env: &dyn Fn(&str) -> Option<String>) -> Option<Check
     env("FLEET_RUN").filter(|r| !r.is_empty())?;
     let want = PathBuf::from(env("FLEET_BIN").filter(|b| !b.is_empty())?);
     let first = find_bin(Path::new("fleet"), env)?;
-    let same = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    (same(&first) != same(&want)).then(|| {
+    (!same_fleet(&first, &want, env)).then(|| {
         mk(
             Status::Warn,
             "fleet on PATH",
@@ -530,6 +539,32 @@ pub fn fleet_on_path_check(env: &dyn Fn(&str) -> Option<String>) -> Option<Check
             ),
         )
     })
+}
+
+/// How long `fleet --version` may take before the program counts as another one.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// One installation under two paths, or two programs of the same version. A mise shim is a
+/// link to `mise` itself, which runs one of mise's installs.
+fn same_fleet(a: &Path, b: &Path, env: &dyn Fn(&str) -> Option<String>) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let (ra, rb) = (real(a), real(b));
+    if ra == rb {
+        return true;
+    }
+    let shim = |p: &Path| p.file_name().is_some_and(|n| n == "mise");
+    let installed = |p: &Path| {
+        p.components().any(|c| c.as_os_str() == "installs") && p.to_string_lossy().contains("mise")
+    };
+    if (shim(&ra) && installed(&rb)) || (shim(&rb) && installed(&ra)) {
+        return true;
+    }
+    let version = |p: &Path| {
+        run_within(p, &["--version"], env, VERSION_TIMEOUT)
+            .filter(|(ok, out)| *ok && !out.is_empty())
+            .map(|(_, out)| out)
+    };
+    version(a).is_some_and(|v| version(b) == Some(v))
 }
 
 /// All environment checks, in print order.
