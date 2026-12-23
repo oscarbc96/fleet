@@ -14,6 +14,8 @@ use tokio::io::{
 use tokio::sync::{mpsc, watch};
 
 use crate::clock::Clock;
+use crate::link::wire::SignalBody;
+use crate::link::worker;
 use crate::notify::{Handoff, Notifier};
 use crate::paths::Paths;
 use crate::protocol::SubscribeParams;
@@ -670,6 +672,22 @@ pub async fn raise_needs_owner(
         .await
     {
         tracing::warn!(error = %e, reason, "filing the decision item failed");
+    }
+    // A run of the hub tells the hub, which notifies; the relaunch cap has its own signal.
+    if reason != crate::reviewq::Reason::RelaunchCap.as_str()
+        && let Some(link) = worker::linked_launch(&*hub.store, run.id).await?
+    {
+        if hub.store.notify_once_on(run.id, reason, "link").await? {
+            let body = SignalBody::NeedsOwner {
+                reason: reason.into(),
+                text: worker::signal_text(text),
+            };
+            if let Err(e) = worker::push_signal(&*hub.store, &link, body).await {
+                hub.store.clear_notified(run.id, reason).await?;
+                return Err(e);
+            }
+        }
+        return Ok(());
     }
     // The slot is consumed only after the notifier handed the alert off, so a failure retries.
     if hub.store.was_notified(run.id, reason).await? {

@@ -2284,7 +2284,8 @@ impl Store for TursoStore {
         let c = self.begin().await?;
         let r = exec(
             &c,
-            "DELETE FROM notified WHERE run_id=?1 AND reason=?2 AND channel IN ('rex','ntfy')",
+            "DELETE FROM notified WHERE run_id=?1 AND reason=?2 \
+             AND channel IN ('rex','ntfy','link')",
             vec![Value::Integer(run), Value::Text(reason.into())],
         )
         .await

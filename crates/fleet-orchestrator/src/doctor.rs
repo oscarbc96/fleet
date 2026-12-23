@@ -56,7 +56,7 @@ fn is_exec(p: &Path) -> bool {
 }
 
 /// `name` as a path (when it has a slash) or found on PATH.
-fn find_bin(name: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+pub(crate) fn find_bin(name: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     if name.components().count() > 1 {
         return is_exec(name).then(|| name.to_path_buf());
     }

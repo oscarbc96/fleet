@@ -147,6 +147,7 @@ impl AlertInner {
 /// The trait is not async: the edge is queued and one task applies them in order.
 impl LockSink for Arc<OpLockAlert> {
     fn op_locked(&self) {
+        crate::link::worker::op_lock_seen();
         let _ = self.edges.send(Edge::Locked);
     }
 

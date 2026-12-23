@@ -175,12 +175,7 @@ impl SecretSource for OpCli {
         }
         let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
         let has = |ns: &[&str]| ns.iter().any(|n| stderr.contains(n));
-        if has(&[
-            "not currently signed in",
-            "locked",
-            "authorization prompt dismissed",
-            "connecting to desktop app",
-        ]) {
+        if lock_message(&stderr) {
             return Err(SecretError::Locked);
         }
         self.responded();
@@ -194,6 +189,19 @@ impl SecretSource for OpCli {
             .to_string();
         Err(SecretError::Io(scrub(&first)))
     }
+}
+
+/// Whether `op`'s stderr says the vault is locked.
+pub(crate) fn lock_message(stderr: &str) -> bool {
+    let stderr = stderr.to_lowercase();
+    [
+        "not currently signed in",
+        "locked",
+        "authorization prompt dismissed",
+        "connecting to desktop app",
+    ]
+    .iter()
+    .any(|n| stderr.contains(n))
 }
 
 enum Entry {
