@@ -1,18 +1,22 @@
 //! Hub-side state of worker hosts.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{HostCfg, HostRole};
-use crate::link::wire::{AccountSeen, Beat, Compat, LINK_VERSION, OpState, compat};
+use crate::link::wire::{
+    AccountSeen, Beat, Compat, HeldLaunch, LINK_VERSION, LaunchRef, OpState, compat,
+};
 use crate::paths::RunKind;
 use crate::placement::{HostState, WorkerHost};
 use crate::protocol::RunView;
 use crate::queue::{SlotClass, holds_slot, slot_class};
+use crate::redact::redact;
 use crate::state::RunState;
-use crate::store::{HostRow, RunId, RunRow};
+use crate::store::{HostRow, LaunchId, RunId, RunRow};
 
 /// `FLEET_TEST_LINK_TIMERS=<factor>` multiplies the link timers, so tests need not wait for
 /// minutes.
@@ -259,4 +263,189 @@ pub fn op_name(op: OpState) -> &'static str {
         OpState::Missing => "missing",
         OpState::Unknown => "unknown",
     }
+}
+
+/// One of the hub's launches of a run on the host that reconnected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchOnHost {
+    pub id: LaunchId,
+    pub n: u32,
+    /// A tab was opened for it.
+    pub opened: bool,
+    pub ended: bool,
+}
+
+/// A hub run with what it has on the host that reconnected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOnHost {
+    pub run: RunId,
+    pub state: RunState,
+    /// The run's current launch (the highest `n` of `launches`) lives on this host.
+    pub current_here: bool,
+    pub launches: Vec<LaunchOnHost>,
+}
+
+/// What the hub does about a host's launches. A launch id is in at most one list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Resync {
+    /// Held by the host and the run's from now on; at most one per run.
+    pub adopt: Vec<LaunchRef>,
+    /// Send the same launch again.
+    pub resend: Vec<LaunchRef>,
+    /// Held by the host and not wanted.
+    pub stop: Vec<LaunchRef>,
+    /// Opened on the host, which no longer knows it.
+    pub lost: Vec<LaunchRef>,
+}
+
+impl RunOnHost {
+    /// The current launch, when it lives on this host.
+    fn current(&self) -> Option<&LaunchOnHost> {
+        self.launches
+            .iter()
+            .max_by_key(|l| l.n)
+            .filter(|_| self.current_here)
+    }
+}
+
+enum Verdict {
+    Adopt,
+    Stop,
+    Leave,
+}
+
+/// What a held launch is to its run, before the run's other held launches are counted.
+fn judge(run: Option<&RunOnHost>, at: &LaunchRef) -> Verdict {
+    let Some(current) = run
+        .filter(|r| r.state != RunState::Closed)
+        .and_then(RunOnHost::current)
+    else {
+        return Verdict::Stop;
+    };
+    if at.launch_id == current.id || at.launch_n > current.n {
+        return Verdict::Adopt;
+    }
+    if at.launch_n == current.n {
+        // the hub refused its own launch with that number
+        let refused = !current.opened && current.ended;
+        return if refused {
+            Verdict::Adopt
+        } else {
+            Verdict::Stop
+        };
+    }
+    // an unanswered relaunch: the host's older worker may be all the run has
+    let unanswered = !current.opened && !current.ended;
+    if unanswered {
+        Verdict::Leave
+    } else {
+        Verdict::Stop
+    }
+}
+
+/// Compare the hub's runs with the launches a host says it holds. No I/O. The lists are sorted
+/// by run, launch number and id.
+pub fn resync(hub: &[RunOnHost], held: &[HeldLaunch]) -> Resync {
+    let runs: HashMap<RunId, &RunOnHost> = hub.iter().map(|r| (r.run, r)).collect();
+    let owners: HashMap<&str, RunId> = hub
+        .iter()
+        .flat_map(|r| r.launches.iter().map(|l| (l.id.as_str(), r.run)))
+        .collect();
+    let mut by_id: BTreeMap<&str, Vec<&LaunchRef>> = BTreeMap::new();
+    for h in held {
+        by_id.entry(&h.at.launch_id).or_default().push(&h.at);
+    }
+
+    let mut out = Resync::default();
+    let mut adoptable: BTreeMap<RunId, Vec<&LaunchRef>> = BTreeMap::new();
+    for (id, refs) in &mut by_id {
+        refs.sort_by_key(|at| (at.run, at.launch_n));
+        // a known launch under another run id: the hub database was rebuilt
+        let foreign = owners
+            .get(id)
+            .and_then(|owner| refs.iter().find(|at| at.run != *owner));
+        if let Some(&at) = foreign {
+            out.stop.push(at.clone());
+            continue;
+        }
+        let at = refs[0];
+        match judge(runs.get(&at.run).copied(), at) {
+            Verdict::Adopt => adoptable.entry(at.run).or_default().push(at),
+            Verdict::Stop => out.stop.push(at.clone()),
+            Verdict::Leave => {}
+        }
+    }
+    // one worker per run: the highest number, the hub's own id before another
+    for (&run, refs) in &mut adoptable {
+        let current = runs.get(&run).and_then(|r| r.current()).map(|l| &l.id);
+        refs.sort_by_key(|at| (Reverse(at.launch_n), Some(&at.launch_id) != current));
+        out.adopt.push(refs[0].clone());
+        out.stop.extend(refs[1..].iter().map(|&at| at.clone()));
+    }
+
+    for run in hub {
+        let Some(current) = run.current() else {
+            continue;
+        };
+        if by_id.contains_key(current.id.as_str()) || adoptable.contains_key(&run.run) {
+            continue;
+        }
+        let at = LaunchRef {
+            run: run.run,
+            launch_id: current.id.clone(),
+            launch_n: current.n,
+        };
+        match run.state {
+            RunState::Spawning if !current.ended => out.resend.push(at),
+            RunState::Running | RunState::Blocked | RunState::Review | RunState::Closing
+                if current.opened =>
+            {
+                out.lost.push(at)
+            }
+            _ => {}
+        }
+    }
+
+    for list in [
+        &mut out.adopt,
+        &mut out.resend,
+        &mut out.stop,
+        &mut out.lost,
+    ] {
+        list.sort_by(|a, b| {
+            (a.run, a.launch_n, &a.launch_id).cmp(&(b.run, b.launch_n, &b.launch_id))
+        });
+    }
+    out
+}
+
+/// Runs named in a strand alert.
+const STRAND_NAMED: usize = 10;
+/// Characters of a host or label name in a strand alert.
+const STRAND_NAME_MAX: usize = 64;
+
+/// Text of a host made safe to show: no control characters, secrets redacted, cut.
+fn shown(s: &str) -> String {
+    let plain: String = s.chars().filter(|c| !c.is_control()).collect();
+    redact(&plain).chars().take(STRAND_NAME_MAX).collect()
+}
+
+/// The needs-owner text for a host that has been down for `down` with `runs` (id and label)
+/// open on it.
+pub fn strand_text(host: &str, down: Duration, runs: &[(RunId, String)]) -> String {
+    let named: Vec<String> = runs
+        .iter()
+        .take(STRAND_NAMED)
+        .map(|(id, label)| format!("#{id} {}", shown(label)))
+        .collect();
+    let mut list = named.join(", ");
+    if runs.len() > STRAND_NAMED {
+        list = format!("{list} and {} more", runs.len() - STRAND_NAMED);
+    }
+    format!(
+        "host_stranded: host {} down for {} min with open runs: {list}. Wait for it to come back, \
+         or move a run with `fleet relaunch RUN --host local`",
+        shown(host),
+        down.as_secs() / 60
+    )
 }
