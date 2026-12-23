@@ -253,7 +253,6 @@ fn unreadable(host: &str) -> Error {
     Error::HostUnclear(format!("host {host} sent a reply the hub cannot read"))
 }
 
-/// The launch of a placed run that has a tab on its host, ended or not.
 /// The run's latest launch, but for one its host refused and never opened.
 async fn latest(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<LaunchRow>> {
     let launches = ctx.store.list_launches(run.id).await?;
@@ -267,6 +266,7 @@ async fn open_host_tab(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(String, L
         .filter(|(_, l)| l.ended_at.is_none()))
 }
 
+/// The launch of a placed run that has a tab on its host, ended or not.
 async fn host_tab(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(String, LaunchRow)>> {
     let launches = ctx.store.list_launches(run.id).await?;
     Ok(crate::link::apply::current_launch(&launches)
@@ -561,14 +561,18 @@ async fn say_placed(ctx: &SpawnCtx, run: RunRow, text: &str) -> Result<SayResult
                 if let Some(host) = routed(&run) {
                     ready(ctx, &run, host).await?;
                 }
-                let before = std::fs::read_to_string(&inbox).unwrap_or_default();
+                let before = std::fs::read_to_string(&inbox).ok();
                 append(&inbox, &entry(ctx, text))?;
                 let o = SpawnOverrides::default();
                 if let Err(e) = spawn::launch_locked(ctx, run.id, Cause::Relaunch, false, &o).await
                 {
                     // the link dropped since `ready`: then nothing is written
                     if matches!(e, Error::HostAway(_)) {
-                        std::fs::write(&inbox, before).map_err(|e| io(&inbox, e))?;
+                        match before {
+                            Some(t) => std::fs::write(&inbox, t),
+                            None => std::fs::remove_file(&inbox),
+                        }
+                        .map_err(|e| io(&inbox, e))?;
                     }
                     return Err(e);
                 }
@@ -644,6 +648,11 @@ async fn book_said(ctx: &SpawnCtx, run: &RunRow, launch: &LaunchRow, text: &str)
     ctx.store
         .set_program_status(run.id, Some("working"), None, None)
         .await?;
+    if let Some(mut row) = crate::placed::row(&*ctx.store, run).await? {
+        row.program_status = Some("working".into());
+        row.updated_at = ctx.clock.now().as_second();
+        ctx.store.upsert_placed(&row).await?;
+    }
     append(
         &Path::new(&run.run_dir).join("inbox.delivered.md"),
         &entry(ctx, text),
@@ -1160,10 +1169,7 @@ async fn relaunch_inner(
         RunState::Queued => Cause::Scheduler,
         RunState::Failed => Cause::Relaunch,
         RunState::Running | RunState::Blocked if replace => Cause::RelaunchReplace,
-        RunState::Review if replace => {
-            resume_from_review(ctx, &run).await?;
-            Cause::RelaunchReplace
-        }
+        RunState::Review if replace => Cause::RelaunchReplace,
         RunState::Running | RunState::Blocked | RunState::Review => {
             return Err(err(format!(
                 "{} is {}: pass --replace to close its tab and start a new launch",
@@ -1260,6 +1266,10 @@ async fn relaunch_inner(
     }
     if let Some(spec) = &new_guard {
         crate::guard::write_run_files(Path::new(&run.run_dir), spec, &ctx.paths.fleet_bin)?;
+    }
+    // only now: a refused override leaves the review as it was
+    if run.state == RunState::Review {
+        resume_from_review(ctx, &run).await?;
     }
     // A manual relaunch retires a stale failure kind (`relaunch_cap`, `process_exited`).
     ctx.store.set_fail_kind(run.id, None).await?;

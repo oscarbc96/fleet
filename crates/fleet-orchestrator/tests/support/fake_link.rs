@@ -19,6 +19,7 @@ enum Queued {
 struct State {
     replies: HashMap<String, VecDeque<Queued>>,
     away: HashMap<String, String>,
+    away_next: HashMap<String, String>,
     calls: Vec<(String, HostCall)>,
 }
 
@@ -70,6 +71,12 @@ impl FakeLink {
         s.away.insert(host.to_owned(), text.to_owned());
     }
 
+    /// `host` answers one more `ready`, then nothing reaches it.
+    pub fn away_after_ready(&self, host: &str, text: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.away_next.insert(host.to_owned(), text.to_owned());
+    }
+
     /// The calls that reached a host, in order.
     pub fn calls(&self) -> Vec<(String, HostCall)> {
         self.state.lock().unwrap().calls.clone()
@@ -96,10 +103,14 @@ impl HostLink for FakeLink {
     }
 
     async fn ready(&self, host: &str) -> Result<()> {
-        match self.state.lock().unwrap().away.get(host) {
-            Some(text) => Err(Error::HostAway(text.clone())),
-            None => Ok(()),
+        let mut s = self.state.lock().unwrap();
+        if let Some(text) = s.away.get(host) {
+            return Err(Error::HostAway(text.clone()));
         }
+        if let Some(text) = s.away_next.remove(host) {
+            s.away.insert(host.to_owned(), text);
+        }
+        Ok(())
     }
 
     fn hosts(&self) -> Vec<WorkerHost> {

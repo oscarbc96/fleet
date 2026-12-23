@@ -1533,3 +1533,51 @@ async fn close_stops_every_open_launch_on_every_host() {
     assert_eq!(fx.stops(1), want);
     assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn say_sets_the_placed_program_status() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    fx.link.answer("say", said(ops::SayOutcome::Typed));
+    fx.say(&run, "go on").await.unwrap();
+    let row = fx.store.placed(run.id).await.unwrap().unwrap();
+    assert_eq!(row.program_status.as_deref(), Some("working"));
+}
+
+#[tokio::test]
+async fn relaunch_with_a_bad_override_leaves_the_review() {
+    let fx = Fx::new().await;
+    let run = fx.running().await;
+    fx.store
+        .transition(run.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    let o = fleet_orchestrator::protocol::SpawnOverrides {
+        runtime: Some("nope".into()),
+        ..Default::default()
+    };
+    ops::relaunch(&fx.ctx, &run_ref(&run), true, false, &o)
+        .await
+        .unwrap_err();
+    assert_eq!(fx.run(run.id).await.state, RunState::Review);
+}
+
+#[tokio::test]
+async fn failed_say_creates_no_empty_inbox() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.store
+        .transition(run.id, RunState::Spawning, Cause::Scheduler, None)
+        .await
+        .unwrap();
+    let run = fx
+        .store
+        .transition(run.id, RunState::Failed, Cause::SpawnFailed, None)
+        .await
+        .unwrap();
+    let inbox = Path::new(&run.run_dir).join("inbox.md");
+    let _ = fs::remove_file(&inbox);
+    fx.link.away_after_ready("vm", "host vm down");
+    fx.say(&run, "hello").await.unwrap_err();
+    assert!(!inbox.exists());
+}
