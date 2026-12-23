@@ -16,7 +16,7 @@ use fleet_orchestrator::prloop;
 use fleet_orchestrator::protocol::PrCommentParams;
 use fleet_orchestrator::review;
 use fleet_orchestrator::reviewq;
-use fleet_orchestrator::state::RunState;
+use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::{
     NewLaunch, PrComment, ReviewFilter, RunGate, RunRow, Store, Tokens, Verdict,
 };
@@ -692,4 +692,193 @@ async fn a_lasting_say_error_is_not_called_a_refusal() {
     let owner = owner_events(&fx).await.join("\n");
     assert!(owner.contains("a retry cannot help: too long"), "{owner}");
     assert_eq!(said(&fx).len(), 2);
+}
+
+/// A round said to nobody (a relaunch was pending), so its note waits in the inbox, then
+/// marked as one the host refused.
+async fn refused_round(fx: &Fx) -> (RunRow, PrComment) {
+    let (run, c) = commented(fx).await;
+    pending_relaunch(fx, &run).await;
+    round(fx, &run, std::slice::from_ref(&c)).await;
+    let retry = ops::relaunch_retry_key(run.id);
+    fx.store.meta_delete(&retry).await.unwrap();
+    let mut f = flight(fx, &run).await.expect("a flight");
+    f["refused"] = true.into();
+    fx.store
+        .meta_set(&format!("pr_flight:{}", run.id), &f.to_string())
+        .await
+        .unwrap();
+    (run, c)
+}
+
+async fn flight(fx: &Fx, run: &RunRow) -> Option<serde_json::Value> {
+    let key = format!("pr_flight:{}", run.id);
+    let v = fx.store.meta_get(&key).await.unwrap();
+    v.map(|v| serde_json::from_str(&v).unwrap())
+}
+
+async fn block(fx: &Fx, run: &RunRow) {
+    fx.store
+        .transition(run.id, RunState::Blocked, Cause::Worker, None)
+        .await
+        .unwrap();
+}
+
+/// A relaunch takes the inbox of a blocked run.
+async fn relaunched(fx: &Fx, run: &RunRow) {
+    let dir = fx.run_dir(run);
+    fs::rename(dir.join("inbox.md"), dir.join("inbox.now.md")).unwrap();
+    fx.store
+        .insert_launch(NewLaunch {
+            id: "l-again".into(),
+            run_id: run.id,
+            host: Some("vm".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+}
+
+fn params(id: &str) -> PrCommentParams {
+    PrCommentParams {
+        project: Some("demo".into()),
+        run: "T-1".into(),
+        comment_id: id.into(),
+    }
+}
+
+#[tokio::test]
+async fn a_comment_joining_while_the_run_is_down_is_in_the_note() {
+    let fx = Fx::new().await;
+    let (run, _) = refused_round(&fx).await;
+    block(&fx, &run).await;
+    second_comment(&fx, &run).await;
+    prloop::follow(&fx.ctx, &params("ic:2")).await.unwrap();
+    let text = inbox(&fx, &run);
+    assert_eq!(text.matches("rename the thing").count(), 1, "{text}");
+    assert_eq!(text.matches("add the other thing").count(), 1, "{text}");
+    relaunched(&fx, &run).await;
+    round(&fx, &run, &[]).await;
+    let rows = fx.store.pr_comments(run.id, None).await.unwrap();
+    assert!(rows.iter().all(|c| c.state == "followed"), "{rows:?}");
+}
+
+#[tokio::test]
+async fn a_dismissed_round_leaves_nothing_for_the_worker() {
+    let fx = Fx::new().await;
+    let (run, _) = refused_round(&fx).await;
+    prloop::dismiss(&fx.ctx, &params("ic:1")).await.unwrap();
+    let text = inbox(&fx, &run);
+    assert!(!text.contains("rename the thing"), "{text}");
+    assert_eq!(flight(&fx, &run).await, None);
+}
+
+#[tokio::test]
+async fn a_dismissed_comment_leaves_the_rest_of_its_round() {
+    let fx = Fx::new().await;
+    let (run, _) = refused_round(&fx).await;
+    let more = second_comment(&fx, &run).await;
+    round(&fx, &run, std::slice::from_ref(&more)).await;
+    // in every state of the run
+    block(&fx, &run).await;
+    prloop::dismiss(&fx.ctx, &params("ic:1")).await.unwrap();
+    let text = inbox(&fx, &run);
+    assert!(!text.contains("rename the thing"), "{text}");
+    assert_eq!(text.matches("add the other thing").count(), 1, "{text}");
+    let f = flight(&fx, &run).await.expect("a flight");
+    assert_eq!(f["ids"], serde_json::json!(["ic:2"]));
+    let file = fs::read_to_string(fx.run_dir(&run).join("pr-feedback-1.md")).unwrap();
+    assert!(!file.contains("rename the thing"), "{file}");
+}
+
+#[tokio::test]
+async fn a_note_of_another_round_does_not_settle_this_one() {
+    let fx = Fx::new().await;
+    let (run, _) = commented(&fx).await;
+    let new = serde_json::json!({
+        "file": "pr-feedback-1.md", "ids": ["ic:1"], "launch": format!("l-{}", run.id),
+        "uncounted": true, "refused": true, "note": "this round's note\n",
+    });
+    fx.store
+        .meta_set(&format!("pr_flight:{}", run.id), &new.to_string())
+        .await
+        .unwrap();
+    fs::write(
+        fx.run_dir(&run).join("inbox.md"),
+        "read pr-feedback-1.md: old\n",
+    )
+    .unwrap();
+    block(&fx, &run).await;
+    relaunched(&fx, &run).await;
+    round(&fx, &run, &[]).await;
+    assert_eq!(comment_state(&fx, &run).await, "pending");
+}
+
+#[tokio::test]
+async fn dismissing_waits_for_the_run_lock_to_rewrite_the_inbox() {
+    let fx = Fx::new().await;
+    let (run, _) = refused_round(&fx).await;
+    let lock = fx.ctx.run_locks.lock_for(run.id);
+    let guard = lock.lock().await;
+    let p = params("ic:1");
+    let dismiss = prloop::dismiss(&fx.ctx, &p);
+    let early = tokio::time::timeout(std::time::Duration::from_millis(200), dismiss).await;
+    assert!(early.is_err(), "the inbox was rewritten without the lock");
+    assert!(inbox(&fx, &run).contains("rename the thing"));
+    drop(guard);
+}
+
+/// A run in `review` whose pending comment is from somebody the policy does not trust.
+async fn untrusted_in_review(fx: &Fx) -> RunRow {
+    let (run, _) = commented(fx).await;
+    let mut c = comment(run.id, "ic:9");
+    c.author_class = "untrusted".into();
+    c.state = "discuss".into();
+    c.body = "from outside".into();
+    fx.store.pr_comment_insert(&c).await.unwrap();
+    fx.to_review(&run).await
+}
+
+async fn state_of(fx: &Fx, run: &RunRow, id: &str) -> String {
+    let rows = fx.store.pr_comments(run.id, None).await.unwrap();
+    rows.into_iter()
+        .find(|c| c.comment_id == id)
+        .expect("comment")
+        .state
+}
+
+#[tokio::test]
+async fn owner_follow_says_the_host_of_a_review_run_is_away() {
+    let fx = Fx::new().await;
+    let run = untrusted_in_review(&fx).await;
+    fx.link.away("vm", "vm is asleep");
+    let e = prloop::follow(&fx.ctx, &params("ic:9")).await.unwrap_err();
+    assert!(matches!(e, Error::HostAway(_)), "{e}");
+    assert_eq!(state_of(&fx, &run, "ic:9").await, "discuss");
+    assert_eq!(flight(&fx, &run).await, None);
+    assert_eq!(inbox(&fx, &run), "");
+    assert_eq!(fx.run(run.id).await.state, RunState::Review);
+}
+
+#[tokio::test]
+#[ignore = "needs 10b"]
+async fn a_second_follow_sends_once_the_host_is_back() {
+    let fx = Fx::new().await;
+    let run = untrusted_in_review(&fx).await;
+    fx.link.away("vm", "vm is asleep");
+    prloop::follow(&fx.ctx, &params("ic:9")).await.unwrap_err();
+    fx.link.back("vm");
+    fx.spawnable(&run);
+    for method in ["relaunch", "spawn"] {
+        fx.link
+            .answer(method, Err(Error::HostAway("asleep again".into())));
+    }
+    // the relaunch may fail here: the text is on its way either way
+    let _ = prloop::follow(&fx.ctx, &params("ic:9")).await;
+    let dir = fx.run_dir(&run);
+    let sent = ["inbox.md", "inbox.now.md"]
+        .iter()
+        .filter_map(|f| fs::read_to_string(dir.join(f)).ok())
+        .collect::<String>();
+    assert!(sent.contains("from outside"), "{sent}");
 }

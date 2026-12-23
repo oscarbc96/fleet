@@ -482,7 +482,7 @@ async fn red(
     }
     let placed = run.host.is_some();
     // before anything is written: a host away costs nothing and the next poll retries
-    if run.state == RunState::Review && host_away(ctx, run).await {
+    if run.state == RunState::Review && host_away(ctx, run).await.is_some() {
         return Ok(());
     }
     // logs first: a forge error here changes nothing
@@ -595,14 +595,13 @@ async fn red(
     Ok(())
 }
 
-/// The run is placed and nothing can be sent to its host now.
-pub(crate) async fn host_away(ctx: &SpawnCtx, run: &RunRow) -> bool {
-    match (run.host.as_deref(), ctx.link.get()) {
-        (Some(host), Some(link)) => {
-            matches!(link.ready(host).await, Err(crate::Error::HostAway(_)))
-        }
-        _ => false,
-    }
+/// The error of a placed run whose host nothing can be sent to now.
+pub(crate) async fn host_away(ctx: &SpawnCtx, run: &RunRow) -> Option<crate::Error> {
+    let (host, link) = (run.host.as_deref()?, ctx.link.get()?);
+    link.ready(host)
+        .await
+        .err()
+        .filter(|e| matches!(e, crate::Error::HostAway(_)))
 }
 
 /// The owner's text for a message to a worker host that is not sent again.
