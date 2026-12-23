@@ -10,13 +10,16 @@ use std::time::Duration;
 use fleet_orchestrator::checks;
 use fleet_orchestrator::forge::{CheckRun, CheckState, PrInfo};
 use fleet_orchestrator::link::wire::{HostCall, HostReply};
-use fleet_orchestrator::ops::{SayOutcome, SayResult};
+use fleet_orchestrator::ops::{self, SayOutcome, SayResult};
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::prloop;
+use fleet_orchestrator::protocol::PrCommentParams;
 use fleet_orchestrator::review;
 use fleet_orchestrator::reviewq;
 use fleet_orchestrator::state::RunState;
-use fleet_orchestrator::store::{PrComment, RunGate, Store, Tokens, Verdict};
+use fleet_orchestrator::store::{
+    NewLaunch, PrComment, ReviewFilter, RunGate, RunRow, Store, Tokens, Verdict,
+};
 use fleet_orchestrator::{Error, events};
 use placed_fx::{Fx, HEAD, git};
 
@@ -77,14 +80,29 @@ async fn row_of_another_host_is_not_used() {
 #[tokio::test]
 async fn placed_review_never_carries_over() {
     let fx = Fx::new().await;
-    let work = fx.placed("T-1").await;
+    // a hub directory that would carry the verdict over, if it were read
+    let root = fx.project.root.clone();
+    git(&root, &["init", "-q"]);
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let sha = git(&root, &["rev-parse", "HEAD"]);
+    let new = fx.insert("T-1", RunKind::Work, None).await;
+    let work = fx.launched(new, Some("vm"), "b1").await;
+    fx.store
+        .set_run_cwd(work.id, root.to_str().unwrap())
+        .await
+        .unwrap();
+    fx.row(&work, "vm", Some(HEAD)).await;
     fx.store
         .set_run_verdict(work.id, Some(Verdict::Pass))
         .await
         .unwrap();
-    fx.store.set_review_sha(work.id, Some("abc")).await.unwrap();
+    fx.store.set_review_sha(work.id, Some(&sha)).await.unwrap();
     review::mark_ci_fix(&fx.ctx, work.id).await.unwrap();
-    let work = fx.to_review(&work).await;
+    fx.to_review(&work).await;
+    let work = fx.run(work.id).await;
+    assert_eq!(work.review_sha.as_deref(), Some(sha.as_str()));
+    assert_eq!(work.verdict.as_deref(), Some("pass"));
+    assert!(work.cwd.is_some() && work.host.is_some());
     let c = review::try_carry_over(&fx.ctx, &fx.cfg, &work, Some(true))
         .await
         .unwrap();
@@ -92,7 +110,7 @@ async fn placed_review_never_carries_over() {
 }
 
 /// A hub work run on branch `fleet/T-1` with one commit; `pushed` puts it at the origin ref.
-async fn hub_work(fx: &Fx, pushed: bool) -> fleet_orchestrator::store::RunRow {
+async fn hub_work(fx: &Fx, pushed: bool) -> RunRow {
     let root = &fx.project.root;
     git(root, &["init", "-q", "-b", "fleet/T-1"]);
     fs::write(root.join("f.txt"), "x\n").unwrap();
@@ -194,8 +212,15 @@ fn pr(sha: &str) -> PrInfo {
 #[tokio::test]
 async fn checks_find_pr_of_placed_run() {
     let fx = Fx::new().await;
-    fx.placed("T-1").await;
+    // a session of its own, as a run that started on the hub has: only the host guard keeps
+    // the label off the hub's window `w1`
+    let mut new = fx.insert("T-1", RunKind::Work, None).await;
+    new.rex_session = Some("S-test".into());
+    let run = fx.launched(new, Some("vm"), "b1").await;
+    fx.row(&run, "vm", Some(HEAD)).await;
+    fx.forge.set_pr(Some(pr(HEAD)));
     checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert_eq!(fx.run(run.id).await.pr, Some(7));
     let calls = fx.forge.calls();
     assert!(
         calls
@@ -222,7 +247,7 @@ async fn placed_pr_url_uses_placed_repo() {
 }
 
 /// A placed run with an open PR whose check failed with a log of `log`.
-async fn red_ci(fx: &Fx, log: &str) -> fleet_orchestrator::store::RunRow {
+async fn red_ci(fx: &Fx, log: &str) -> RunRow {
     let run = fx.placed("T-1").await;
     fx.forge.set_pr(Some(pr(HEAD)));
     let c = CheckRun {
@@ -369,4 +394,302 @@ async fn placed_pr_feedback_travels_and_waits_for_the_host() {
     assert!(text.contains("rename the thing"), "{text}");
     assert!(!text.contains(&run.run_dir), "{text}");
     assert_eq!(fx.run(run.id).await.state, RunState::Running);
+}
+
+/// A placed reviewer run of a placed work run, about to report.
+async fn placed_reviewer(fx: &Fx) -> (i64, i64) {
+    let work = fx.placed("T-1").await;
+    let new = fx.insert("T-1", RunKind::Review, Some(work.id)).await;
+    (work.id, fx.launched(new, Some("vm"), "b2").await.id)
+}
+
+#[tokio::test]
+async fn a_failed_booking_still_stops_the_reviewer_on_its_host() {
+    let fx = Fx::new().await;
+    let (work, rv) = placed_reviewer(&fx).await;
+    // one launch per verdict: booking the reviewer's `pass` fails
+    fx.store
+        .raw_connection()
+        .unwrap()
+        .execute("CREATE UNIQUE INDEX one_verdict ON launches(verdict)", ())
+        .await
+        .unwrap();
+    fx.store
+        .end_launch(&format!("l-{work}"), Verdict::Pass, None)
+        .await
+        .unwrap();
+    fx.link
+        .answer("stop", Ok(HostReply::Stopped { tokens: None }));
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, Some("ok"))
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if !fx.link.calls().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let open = fx.store.latest_launch(rv).await.unwrap().unwrap();
+    assert_eq!(open.ended_at, None, "the booking was meant to fail");
+    assert_eq!(fx.link.calls().len(), 1);
+}
+
+fn inbox(fx: &Fx, run: &RunRow) -> String {
+    fs::read_to_string(fx.run_dir(run).join("inbox.md")).unwrap_or_default()
+}
+
+async fn pending_relaunch(fx: &Fx, run: &RunRow) {
+    fx.store
+        .meta_set(&ops::relaunch_retry_key(run.id), "1:9999999999")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn red_ci_waits_in_the_inbox_while_a_relaunch_is_pending() {
+    let fx = Fx::new().await;
+    let run = red_ci(&fx, "boom in the log\n").await;
+    pending_relaunch(&fx, &run).await;
+    ticks(&fx, 3).await;
+    assert!(said(&fx).is_empty(), "said to the worker that is replaced");
+    assert_eq!(inbox(&fx, &run).matches("boom in the log").count(), 1);
+    assert_eq!(fx.run(run.id).await.fix_rounds, 1);
+}
+
+/// A placed run with PR 7 and one pending trusted comment.
+async fn commented(fx: &Fx) -> (RunRow, PrComment) {
+    let run = fx.placed("T-1").await;
+    fx.store
+        .set_checks(run.id, Some(7), None, Some(HEAD))
+        .await
+        .unwrap();
+    let c = comment(run.id, "ic:1");
+    fx.store.pr_comment_insert(&c).await.unwrap();
+    (fx.run(run.id).await, c)
+}
+
+async fn round(fx: &Fx, run: &RunRow, comments: &[PrComment]) {
+    let row = fx.run(run.id).await;
+    let _ = prloop::fix_round(&fx.ctx, &row, comments, &fx.cfg).await;
+}
+
+async fn comment_state(fx: &Fx, run: &RunRow) -> String {
+    let rows = fx.store.pr_comments(run.id, None).await.unwrap();
+    rows[0].state.clone()
+}
+
+/// A second comment, `add the other thing`.
+async fn second_comment(fx: &Fx, run: &RunRow) -> PrComment {
+    let mut c = comment(run.id, "ic:2");
+    c.body = "add the other thing".into();
+    fx.store.pr_comment_insert(&c).await.unwrap();
+    c
+}
+
+#[tokio::test]
+async fn pr_round_waits_in_the_inbox_while_a_relaunch_is_pending() {
+    let fx = Fx::new().await;
+    let (run, c) = commented(&fx).await;
+    pending_relaunch(&fx, &run).await;
+    round(&fx, &run, std::slice::from_ref(&c)).await;
+    round(&fx, &run, std::slice::from_ref(&c)).await;
+    assert!(said(&fx).is_empty(), "said to the worker that is replaced");
+    assert_eq!(inbox(&fx, &run).matches("rename the thing").count(), 1);
+    assert_eq!(comment_state(&fx, &run).await, "pending");
+    // a comment that joins the round travels with it
+    let more = second_comment(&fx, &run).await;
+    round(&fx, &run, std::slice::from_ref(&more)).await;
+    let text = inbox(&fx, &run);
+    assert!(said(&fx).is_empty());
+    assert_eq!(text.matches("rename the thing").count(), 1, "{text}");
+    assert_eq!(text.matches("add the other thing").count(), 1, "{text}");
+}
+
+#[tokio::test]
+async fn a_joined_comment_does_not_resend_what_the_host_refused() {
+    let fx = Fx::new().await;
+    let (run, _) = commented(&fx).await;
+    let flight = serde_json::json!({
+        "file": "pr-feedback-1.md", "ids": ["ic:1"], "launch": format!("l-{}", run.id),
+        "uncounted": true, "refused": true,
+    });
+    fx.store
+        .meta_set(&format!("pr_flight:{}", run.id), &flight.to_string())
+        .await
+        .unwrap();
+    let more = second_comment(&fx, &run).await;
+    round(&fx, &run, std::slice::from_ref(&more)).await;
+    assert!(fx.link.calls().is_empty());
+    assert!(inbox(&fx, &run).contains("add the other thing"));
+    assert_eq!(comment_state(&fx, &run).await, "pending");
+}
+
+#[tokio::test]
+async fn red_ci_of_a_review_run_waits_for_its_host() {
+    let fx = Fx::new().await;
+    let run = red_ci(&fx, "boom\n").await;
+    fx.to_review(&run).await;
+    fx.link.away("vm", "asleep");
+    ticks(&fx, 2).await;
+    let now = fx.run(run.id).await;
+    assert_eq!((now.state, now.fix_rounds), (RunState::Review, 0));
+    assert_eq!(inbox(&fx, &run), "");
+    assert!(owner_events(&fx).await.is_empty());
+    let items = fx
+        .store
+        .list_review_items(ReviewFilter::default())
+        .await
+        .unwrap();
+    assert!(items.is_empty(), "{items:?}");
+}
+
+#[tokio::test]
+async fn pr_round_of_a_review_run_waits_for_its_host() {
+    let fx = Fx::new().await;
+    let (run, c) = commented(&fx).await;
+    fx.to_review(&run).await;
+    fx.link.away("vm", "asleep");
+    round(&fx, &run, std::slice::from_ref(&c)).await;
+    let now = fx.run(run.id).await;
+    assert_eq!((now.state, now.pr_rounds), (RunState::Review, 0));
+    assert_eq!(comment_state(&fx, &run).await, "pending");
+    assert_eq!(inbox(&fx, &run), "");
+    let key = format!("pr_flight:{}", run.id);
+    assert_eq!(fx.store.meta_get(&key).await.unwrap(), None);
+}
+
+/// A round the host was away for, so it is in flight, then the worker set `review`.
+async fn flight_in_review(fx: &Fx) -> RunRow {
+    let (run, c) = commented(fx).await;
+    fx.link.answer("say", Err(Error::HostAway("asleep".into())));
+    round(fx, &run, std::slice::from_ref(&c)).await;
+    fx.to_review(&run).await
+}
+
+#[tokio::test]
+#[ignore = "needs 10b"]
+async fn a_round_in_flight_in_review_is_said_once() {
+    let replies: [Result<HostReply, Error>; 3] = [
+        Ok(said_as(SayOutcome::Inboxed)),
+        Err(Error::HostRefused("half done".into())),
+        Err(Error::HostUnclear("timed out".into())),
+    ];
+    for reply in replies {
+        let fx = Fx::new().await;
+        let run = flight_in_review(&fx).await;
+        let took = reply.is_ok();
+        fx.link.answer("say", reply);
+        // more replies than a fixed hub needs
+        for _ in 0..3 {
+            fx.link.answer("say", Ok(said_as(SayOutcome::Inboxed)));
+        }
+        for _ in 0..3 {
+            round(&fx, &run, &[]).await;
+        }
+        assert_eq!(said(&fx).len(), 2, "one while away, one after");
+        let want = if took { "followed" } else { "pending" };
+        assert_eq!(comment_state(&fx, &run).await, want);
+        assert_eq!(owner_events(&fx).await.len(), usize::from(!took));
+    }
+}
+
+async fn follow(fx: &Fx) {
+    let p = PrCommentParams {
+        project: Some("demo".into()),
+        run: "T-1".into(),
+        comment_id: "ic:1".into(),
+    };
+    prloop::follow(&fx.ctx, &p).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs 10b"]
+async fn owner_follow_sends_a_refused_round_once_more() {
+    let fx = Fx::new().await;
+    let (run, c) = commented(&fx).await;
+    let refuse = || Err(Error::HostRefused("half done".into()));
+    fx.link.answer("say", refuse());
+    round(&fx, &run, std::slice::from_ref(&c)).await;
+    round(&fx, &run, std::slice::from_ref(&c)).await;
+    assert_eq!(said(&fx).len(), 1);
+    assert_eq!(inbox(&fx, &run).matches("rename the thing").count(), 1);
+    fx.link.answer("say", refuse());
+    follow(&fx).await;
+    round(&fx, &run, std::slice::from_ref(&c)).await;
+    assert_eq!(said(&fx).len(), 2);
+    assert_eq!(inbox(&fx, &run).matches("rename the thing").count(), 1);
+    fx.link.answer("say", Ok(said_as(SayOutcome::Typed)));
+    follow(&fx).await;
+    assert_eq!(said(&fx).len(), 3);
+    assert_eq!(comment_state(&fx, &run).await, "followed");
+    assert!(!inbox(&fx, &run).contains("rename the thing"), "twice");
+}
+
+#[tokio::test]
+#[ignore = "needs 10b"]
+async fn an_unclear_round_settles_only_on_a_relaunch() {
+    let fx = Fx::new().await;
+    let (run, c) = commented(&fx).await;
+    fx.link
+        .answer("say", Err(Error::HostUnclear("timed out".into())));
+    round(&fx, &run, std::slice::from_ref(&c)).await;
+    let owner = owner_events(&fx).await.join("\n");
+    assert!(
+        owner.contains("may have arrived, look at the tab first"),
+        "{owner}"
+    );
+    assert!(!owner.contains("not sent"), "{owner}");
+    fx.to_review(&run).await;
+    round(&fx, &run, &[]).await;
+    assert_eq!(comment_state(&fx, &run).await, "pending");
+    // the relaunch takes the inbox
+    let dir = fx.run_dir(&run);
+    fs::rename(dir.join("inbox.md"), dir.join("inbox.now.md")).unwrap();
+    fx.store
+        .insert_launch(NewLaunch {
+            id: "l-again".into(),
+            run_id: run.id,
+            host: Some("vm".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    round(&fx, &run, &[]).await;
+    assert_eq!(comment_state(&fx, &run).await, "followed");
+    assert_eq!(said(&fx).len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs 10b"]
+async fn each_refused_ci_fix_notifies_the_owner() {
+    let fx = Fx::new().await;
+    red_ci(&fx, "boom\n").await;
+    let refuse = || Err(Error::HostRefused("half done".into()));
+    fx.link.answer("say", refuse());
+    ticks(&fx, 1).await;
+    fx.forge.set_pr(Some(pr(&"f".repeat(40))));
+    fx.link.answer("say", refuse());
+    ticks(&fx, 1).await;
+    let sent = fx.notifier.0.lock().unwrap().clone();
+    let n = sent
+        .iter()
+        .filter(|m| m.contains("CI fix not sent"))
+        .count();
+    assert_eq!(n, 2, "{sent:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs 10b"]
+async fn a_lasting_say_error_is_not_called_a_refusal() {
+    let fx = Fx::new().await;
+    let run = red_ci(&fx, "boom\n").await;
+    fx.link.answer("say", Err(Error::Busy("locked".into())));
+    ticks(&fx, 1).await;
+    assert_eq!(fx.run(run.id).await.fix_rounds, 0);
+    assert!(owner_events(&fx).await.is_empty());
+    fx.link.answer("say", Err(Error::Other("too long".into())));
+    ticks(&fx, 2).await;
+    let owner = owner_events(&fx).await.join("\n");
+    assert!(owner.contains("a retry cannot help: too long"), "{owner}");
+    assert_eq!(said(&fx).len(), 2);
 }

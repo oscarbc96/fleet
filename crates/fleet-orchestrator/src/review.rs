@@ -191,7 +191,7 @@ pub async fn try_carry_over(
 }
 
 /// Where the reviewer of a placed pair gets the work run's code.
-#[allow(dead_code)] // the review routing uses it (M6a Task 10c)
+#[allow(dead_code)] // the placed launch uses it (M6a Task 10b)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReviewSource {
     /// The work run's worktree on the hub.
@@ -202,7 +202,7 @@ pub(crate) enum ReviewSource {
     Worktree(WorktreeReq),
 }
 
-#[allow(dead_code)] // the review routing uses it (M6a Task 10c)
+#[allow(dead_code)] // the placed launch uses it (M6a Task 10b)
 pub(crate) async fn source(ctx: &SpawnCtx, run: &RunRow) -> Result<ReviewSource> {
     let ticket = &run.ticket;
     let gone = || err(format!("{ticket}: the work run of this review is gone"));
@@ -452,6 +452,17 @@ async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Optio
     {
         let _ = ctx.term.close_window(&session, w).await;
     }
+    // sent before the booking: a launch that cannot be ended must not leave the tab open
+    if let Some(host) = l.host.clone()
+        && l.block_id.is_some()
+    {
+        let at = LaunchRef {
+            run: run.id,
+            launch_id: l.id.clone(),
+            launch_n: l.n,
+        };
+        stop_on_host(ctx.clone(), host, at, verdict);
+    }
     if let Err(e) = ctx.store.end_launch(&l.id, verdict, l.tokens).await {
         tracing::warn!(error = %e, run = run.id, "could not end the review launch");
         return;
@@ -482,16 +493,6 @@ async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Optio
     };
     if let Err(e) = ctx.store.insert_outcome(outcome).await {
         tracing::warn!(error = %e, run = run.id, "could not record the review outcome");
-    }
-    if let Some(host) = l.host.clone()
-        && l.block_id.is_some()
-    {
-        let at = LaunchRef {
-            run: run.id,
-            launch_id: l.id.clone(),
-            launch_n: l.n,
-        };
-        stop_on_host(ctx.clone(), host, at, verdict);
     }
 }
 

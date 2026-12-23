@@ -11,9 +11,10 @@ use fleet_orchestrator::janitor;
 use fleet_orchestrator::link::apply::apply_batch;
 use fleet_orchestrator::link::wire::{HostCall, LaunchRef, Signal, SignalBody, SignalEnvelope};
 use fleet_orchestrator::liveness::Liveness;
+use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::protocol::HookStatusParams;
 use fleet_orchestrator::rex::RexEvent;
-use fleet_orchestrator::state::RunState;
+use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::{ReviewFilter, RunRow, Store};
 use fleet_orchestrator::{failover, health, ops, reconcile};
 use placed_fx::Fx;
@@ -117,26 +118,113 @@ async fn hub_supervision_skips_placed_runs() {
 }
 
 #[tokio::test]
+async fn placed_block_does_not_own_a_hub_tab() {
+    let fx = Fx::new().await;
+    let new = fx.insert("T-1", RunKind::Work, None).await;
+    fx.launched(new, Some("vm"), "b9").await;
+    let new = fx.insert("T-2", RunKind::Work, None).await;
+    let hub = fx.launched(new, None, "b2").await;
+    fx.store
+        .transition(hub.id, RunState::Spawning, Cause::RelaunchReplace, None)
+        .await
+        .unwrap();
+    // a tab of the hub named after T-2, with the block id of the placed launch
+    fx.rex_alive("b9");
+    let labels = fx.dir.path().join("rex/labels");
+    std::fs::create_dir_all(&labels).unwrap();
+    std::fs::write(labels.join("w9"), "T-2 working").unwrap();
+    fx.clock.advance(Duration::from_secs(3600));
+    pass(&fx).await;
+    // it may be T-2's worker: never requeued
+    assert_eq!(fx.run(hub.id).await.state, RunState::Failed);
+}
+
+#[tokio::test]
+async fn stalled_mark_of_a_placed_run_is_cleared() {
+    let fx = Fx::new().await;
+    let run = fx.placed("T-1").await;
+    fx.store
+        .set_stalled(run.id, Some(fx.clock_s()))
+        .await
+        .unwrap();
+    pass(&fx).await;
+    assert_eq!(fx.run(run.id).await.stalled_at, None);
+}
+
+#[tokio::test]
+async fn network_back_does_not_nudge_a_placed_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new().await;
+    let run = fx.placed("T-1").await;
+    let down = fx.dir.path().join("net-down");
+    let route = fx.dir.path().join("route");
+    let script = format!("#!/bin/sh\n[ ! -e '{}' ]\n", down.display());
+    std::fs::write(&route, script).unwrap();
+    std::fs::set_permissions(&route, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let live = Liveness::with_ps_bin(fx.dir.path().join("no-ps")).with_route_bin(route);
+    // the outage starts long after the run's files were written, so the run was quiet through it
+    fx.clock.advance(Duration::from_secs(40 * 365 * 86400));
+    std::fs::write(&down, "").unwrap();
+    live.pass(&fx.ctx, &HashSet::new()).await.unwrap();
+    fx.clock.advance(Duration::from_secs(3600));
+    std::fs::remove_file(&down).unwrap();
+    live.pass(&fx.ctx, &HashSet::new()).await.unwrap();
+    untouched(&fx, &run).await;
+    assert!(fx.link.calls().is_empty(), "{:?}", fx.link.calls());
+    assert!(!fx.run_dir(&run).join("inbox.md").exists());
+}
+
+#[tokio::test]
+async fn idle_of_a_placed_opencode_run_is_ignored() {
+    let fx = Fx::new().await;
+    let mut new = fx.insert("T-1", RunKind::Work, None).await;
+    new.runtime = Some("opencode".into());
+    let run = fx.launched(new, Some("vm"), "b1").await;
+    let id = format!("l-{}", run.id);
+    // out of rounds: a hub run would be failed here
+    fx.store.set_launch_round(&id, 1000).await.unwrap();
+    let p = HookStatusParams {
+        run_dir: run.run_dir.clone(),
+        launch_id: id,
+        state: "idle".into(),
+        kind: None,
+        msg: None,
+        entry: uuid::Uuid::new_v4().to_string(),
+    };
+    fleet_orchestrator::opencode::driver::on_idle(&fx.ctx, &p).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+}
+
+#[tokio::test]
 #[ignore = "needs 10b"]
 async fn placed_relaunch_retry_still_runs() {
     let fx = Fx::new().await;
     let run = fx.placed("T-1").await;
+    fx.spawnable(&run);
     fx.store
         .meta_set(&ops::relaunch_retry_key(run.id), "1:0")
         .await
         .unwrap();
-    fx.link.answer(
-        "relaunch",
-        Err(fleet_orchestrator::Error::HostAway("x".into())),
-    );
+    for method in ["relaunch", "spawn"] {
+        let away = fleet_orchestrator::Error::HostAway("x".into());
+        fx.link.answer(method, Err(away));
+    }
     pass(&fx).await;
-    let n = fx
-        .link
-        .calls()
-        .iter()
-        .filter(|(_, c)| matches!(c, HostCall::Relaunch { .. } | HostCall::Spawn(_)))
-        .count();
-    assert_eq!(n, 1);
+    let launches = || {
+        fx.link
+            .calls()
+            .iter()
+            .filter(|(_, c)| matches!(c, HostCall::Relaunch { .. } | HostCall::Spawn(_)))
+            .count()
+    };
+    // the call may go out from a task of its own
+    for _ in 0..200 {
+        if launches() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(launches(), 1);
 }
 
 #[tokio::test]

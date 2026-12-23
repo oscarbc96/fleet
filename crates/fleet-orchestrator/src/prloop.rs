@@ -694,9 +694,13 @@ struct Flight {
     /// A round said to a worker host: counted once the host has it.
     #[serde(default)]
     uncounted: bool,
-    /// The host refused it: not said again unless a comment joins the round.
+    /// The host did not take it (refused, unclear or a lasting error): not said again without
+    /// an owner follow or a relaunch.
     #[serde(default)]
     refused: bool,
+    /// The entry this round left in the hub's inbox for the next relaunch of a placed run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 fn flight_key(run: i64) -> String {
@@ -796,21 +800,60 @@ async fn write_feedback(ctx: &SpawnCtx, run: &RunRow, f: &Flight) -> Result<Stri
     Ok(text)
 }
 
+/// Take the round's entry out of the hub's inbox, if a launch has not already.
+fn drop_note(run: &RunRow, f: &mut Flight) -> Result<()> {
+    let Some(note) = f.note.take() else {
+        return Ok(());
+    };
+    let path = Path::new(&run.run_dir).join("inbox.md");
+    match std::fs::read_to_string(&path) {
+        Ok(t) if t.contains(&note) => std::fs::write(&path, t.replacen(&note, "", 1))
+            .map_err(|e| Error::Io { path, source: e }),
+        _ => Ok(()),
+    }
+}
+
+/// Keep `text` in the hub's inbox, once, so the next relaunch of the placed run carries it.
+fn note_flight(ctx: &SpawnCtx, run: &RunRow, f: &mut Flight, text: &str) -> Result<()> {
+    let dir = Path::new(&run.run_dir);
+    let inbox = || std::fs::read_to_string(dir.join("inbox.md")).unwrap_or_default();
+    let now = inbox();
+    if f.note
+        .as_deref()
+        .is_some_and(|n| n.contains(text) && now.contains(n))
+    {
+        return Ok(());
+    }
+    drop_note(run, f)?;
+    let start = inbox().len();
+    ops::inbox_note(ctx, dir, text)?;
+    f.note = inbox().get(start..).map(str::to_owned);
+    Ok(())
+}
+
 /// Say the round to a placed run's host, where an inboxed message is a delivered one.
 async fn say_placed(ctx: &SpawnCtx, run: &RunRow, mut f: Flight, text: &str) -> Result<()> {
     match ops::say(ctx, &run_ref(run), text).await {
-        Ok(_) => delivered(ctx, run, &f).await,
+        Ok(_) => {
+            drop_note(run, &mut f)?;
+            delivered(ctx, run, &f).await
+        }
         // certainly not sent: the next poll tries again
         Err(Error::HostAway(_)) => Ok(()),
+        Err(e) if e.is_transient() => Err(e),
         Err(e) => {
             f.refused = true;
+            note_flight(ctx, run, &mut f, text)?;
             store_flight(ctx, run.id, &f).await?;
             raise_needs_owner(
                 &ctx.hub,
                 ctx.notifier.as_ref(),
                 run,
-                "pr_feedback_refused",
-                &format!("{} PR feedback not sent: {e}", run.ticket),
+                &format!(
+                    "pr_feedback_refused/{}",
+                    f.ids.first().map(String::as_str).unwrap_or_default()
+                ),
+                &checks::undelivered_text(&run.ticket, "PR feedback", &e),
             )
             .await
         }
@@ -843,25 +886,25 @@ pub async fn fix_round(
         for c in &comments {
             if !f.ids.contains(&c.comment_id) {
                 f.ids.push(c.comment_id.clone());
-                f.refused = false;
             }
         }
         store_flight(ctx, run.id, &f).await?;
-        if f.refused {
-            return Ok(());
-        }
         let text = write_feedback(ctx, run, &f).await?;
         // a blocked run waits for the owner; a failed or queued one reads the inbox at launch
-        if !matches!(run.state, RunState::Running | RunState::Review)
-            || ctx
-                .store
-                .meta_get(&ops::relaunch_retry_key(run.id))
-                .await?
-                .is_some()
-        {
+        let live = matches!(run.state, RunState::Running | RunState::Review);
+        let relaunching = ctx
+            .store
+            .meta_get(&ops::relaunch_retry_key(run.id))
+            .await?
+            .is_some();
+        if run.host.is_some() && live && (f.refused || relaunching) {
+            note_flight(ctx, run, &mut f, &text)?;
+            return store_flight(ctx, run.id, &f).await;
+        }
+        if f.refused || !live || relaunching {
             return Ok(());
         }
-        if run.host.is_some() && run.state == RunState::Running {
+        if run.host.is_some() {
             return say_placed(ctx, run, f, &text).await;
         }
         let r = ops::say_retry(ctx, &run_ref(run), &text).await?;
@@ -895,10 +938,15 @@ pub async fn fix_round(
         }
         return Ok(());
     }
+    // before anything is written: a host away costs nothing and the next poll retries
+    if run.state == RunState::Review && checks::host_away(ctx, run).await {
+        return Ok(());
+    }
     let placed_running = run.host.is_some() && run.state == RunState::Running;
-    let f = Flight {
+    let mut f = Flight {
         uncounted: placed_running,
         refused: false,
+        note: None,
         file: format!("pr-feedback-{}.md", run.pr_rounds + 1),
         ids: comments.iter().map(|c| c.comment_id.clone()).collect(),
         launch: ctx
@@ -911,9 +959,24 @@ pub async fn fix_round(
     let text = write_feedback(ctx, run, &f).await?;
     store_flight(ctx, run.id, &f).await?;
     if placed_running {
+        // the pending relaunch replaces the worker: the text waits in the inbox for it
+        if ctx
+            .store
+            .meta_get(&ops::relaunch_retry_key(run.id))
+            .await?
+            .is_some()
+        {
+            note_flight(ctx, run, &mut f, &text)?;
+            return store_flight(ctx, run.id, &f).await;
+        }
         return say_placed(ctx, run, f, &text).await;
     }
-    ops::inbox_note(ctx, Path::new(&run.run_dir), &text)?;
+    if run.host.is_some() {
+        note_flight(ctx, run, &mut f, &text)?;
+        store_flight(ctx, run.id, &f).await?;
+    } else {
+        ops::inbox_note(ctx, Path::new(&run.run_dir), &text)?;
+    }
     ctx.store.bump_pr_round(run.id).await?;
     let typed = if run.state == RunState::Running {
         // the note is in the inbox already
@@ -1112,8 +1175,9 @@ async fn follow_one(ctx: &SpawnCtx, run: &RunRow, c: PrComment) -> Result<()> {
     if matches!(fresh.state, RunState::Closing | RunState::Closed) {
         return Err(Error::Other(format!("{} is closed", fresh.ticket)));
     }
-    let in_flight = load_flight(ctx, run.id)
-        .await?
+    let flight = load_flight(ctx, run.id).await?;
+    let in_flight = flight
+        .as_ref()
         .is_some_and(|f| f.ids.contains(&c.comment_id));
     if !in_flight && fresh.pr_rounds >= cfg.pr.fix_max {
         return Err(Error::Other(format!(
@@ -1127,6 +1191,13 @@ async fn follow_one(ctx: &SpawnCtx, run: &RunRow, c: PrComment) -> Result<()> {
         ctx.store
             .pr_comment_set(run.id, &c.comment_id, "pending", now)
             .await?;
+    }
+    // the owner asks again: what the host did not take is said once more
+    if let Some(mut f) = flight
+        && f.refused
+    {
+        f.refused = false;
+        store_flight(ctx, run.id, &f).await?;
     }
     fix_round(ctx, &fresh, std::slice::from_ref(&c), &cfg).await
 }

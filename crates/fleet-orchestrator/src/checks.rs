@@ -480,6 +480,11 @@ async fn red(
         }
         return Ok(());
     }
+    let placed = run.host.is_some();
+    // before anything is written: a host away costs nothing and the next poll retries
+    if run.state == RunState::Review && host_away(ctx, run).await {
+        return Ok(());
+    }
     // logs first: a forge error here changes nothing
     let mut doc = String::new();
     for c in &failing {
@@ -495,7 +500,6 @@ async fn red(
     let dir = Path::new(&run.run_dir);
     let file = dir.join("ci-failure.md");
     // the worker of a placed run cannot read the hub's file: the message carries it
-    let placed = run.host.is_some();
     let message = match placed {
         true => with_content(&text, &doc),
         false => text,
@@ -504,14 +508,26 @@ async fn red(
         path: file.clone(),
         source: e,
     })?;
+    // the pending relaunch replaces the worker: the text waits in the inbox for it
+    let relaunching = placed
+        && run.state == RunState::Running
+        && ctx
+            .store
+            .meta_get(&ops::relaunch_retry_key(run.id))
+            .await?
+            .is_some();
     // said before the round is counted: a host away costs nothing and the next poll retries
-    let mut refused = None;
-    if placed && run.state == RunState::Running {
+    let mut undelivered = None;
+    if placed && run.state == RunState::Running && !relaunching {
         match ops::say(ctx, &run_ref(run), &message).await {
             Ok(_) => {}
             Err(crate::Error::HostAway(_)) => return Ok(()),
-            Err(e) => refused = Some(e),
+            Err(e) if e.is_transient() => return Err(e),
+            Err(e) => undelivered = Some(e),
         }
+    }
+    if relaunching {
+        ops::inbox_note(ctx, dir, &message)?;
     }
     if !placed {
         ops::inbox_note(
@@ -537,13 +553,13 @@ async fn red(
         ))
         .await?;
     // the host may have done part of it: never sent again on our own
-    if let Some(e) = refused {
+    if let Some(e) = undelivered {
         raise_needs_owner(
             &ctx.hub,
             ctx.notifier.as_ref(),
             run,
-            "ci_say_refused",
-            &format!("{} CI fix not sent: {e}", run.ticket),
+            &format!("ci_say_refused/{}", sha7(&pr.head_sha)),
+            &undelivered_text(&run.ticket, "CI fix", &e),
         )
         .await?;
     }
@@ -577,6 +593,27 @@ async fn red(
         _ => {}
     }
     Ok(())
+}
+
+/// The run is placed and nothing can be sent to its host now.
+pub(crate) async fn host_away(ctx: &SpawnCtx, run: &RunRow) -> bool {
+    match (run.host.as_deref(), ctx.link.get()) {
+        (Some(host), Some(link)) => {
+            matches!(link.ready(host).await, Err(crate::Error::HostAway(_)))
+        }
+        _ => false,
+    }
+}
+
+/// The owner's text for a message to a worker host that is not sent again.
+pub(crate) fn undelivered_text(ticket: &str, what: &str, e: &crate::Error) -> String {
+    match e {
+        crate::Error::HostUnclear(_) => {
+            format!("{ticket} {what} may have arrived, look at the tab first: {e}")
+        }
+        crate::Error::HostRefused(_) => format!("{ticket} {what} not sent: {e}"),
+        _ => format!("{ticket} {what} could not be sent, a retry cannot help: {e}"),
+    }
 }
 
 /// The most of a file sent in a message to a worker host.

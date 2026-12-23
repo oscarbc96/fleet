@@ -183,6 +183,24 @@ impl Fx {
             .unwrap()
     }
 
+    /// What the hub needs to launch `run` on its host again: its spawn file and a project
+    /// with a GitHub origin.
+    pub fn spawnable(&self, run: &RunRow) {
+        let root = &self.project.root;
+        git(root, &["init", "-q"]);
+        git(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/demo/side.git",
+            ],
+        );
+        let sf = serde_json::json!({"title": "t", "project_root": root});
+        fs::write(self.run_dir(run).join("spawn.json"), sf.to_string()).unwrap();
+    }
+
     pub async fn row(&self, run: &RunRow, host: &str, head: Option<&str>) {
         self.store
             .upsert_placed(&PlacedRow {
