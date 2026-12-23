@@ -567,7 +567,11 @@ pub fn run_run_call(paths: &Paths, call: &RunCall) -> Result<Option<String>, Str
                     note: None,
                 },
             )
-            .map(|_| None),
+            .map(|v| {
+                v["tab_open"]
+                    .as_str()
+                    .map(|t| format!("closed, but its tab could not be closed: {t}"))
+            }),
         RunCall::Drain { name, on } => c
             .call::<_, serde_json::Value>(
                 if *on { "hosts.drain" } else { "hosts.undrain" },

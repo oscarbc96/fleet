@@ -27,6 +27,10 @@ fleet config show --ticket T-1 --explain exec
 
 Personas are agent definitions written once under `[persona.<name>]` and rendered for Claude and opencode with `fleet setup personas` ([docs/personas.md](docs/personas.md)). Accounts under `[accounts.<name>]` let fleet spread launches over several logins and wait or move on at their limits; `[switch] claude` chooses how a Claude worker moves between them ([docs/accounts.md](docs/accounts.md)). The skills ship as a Claude plugin ([docs/plugin.md](docs/plugin.md)).
 
+### Upgrading to 0.5.3
+
+- Bug fixes only: no database migration and no config change. A configured Rex session label is now resolved to its id, also for open runs, and `fleet doctor` warns when a different fleet comes first on `PATH`.
+
 ### Upgrading to 0.5.2
 
 - Claude accounts can be backed by the cswap multi-account tool: `fleet account import cswap` adds one per cswap account, and they are picked by live usage ([docs/accounts.md](docs/accounts.md#cswap-accounts)). Nothing changes for other accounts, and there is no database migration.

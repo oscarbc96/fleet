@@ -2,6 +2,7 @@
 --timeout 10s --autostart=false api call session.list {}
 --timeout 10s --autostart=false api call -s S-test session.list_blocks {"session_id":"S-test"}
 --autostart=false events --all --json
+--timeout 10s --autostart=false api call session.list {}
 --timeout 10s --autostart=false window new -s S-test T-1 spawning T-1 -c $TMP/demo --env FLEET_RUN=$TMP/state/runs/demo/T-1/work-1 --env FLEET_TICKET=T-1 --env FLEET_LAUNCH=$ID1 --env FLEET_EXEC=local --env FLEET_BIN=$BIN/fleet --env FLEET_STATE_DIR=$TMP/state --env FLEET_CONFIG_DIR=$TMP/config --env FLEET_LOG_DIR=$TMP/logs --env FLEET_BUILDLOCK_DIR=$TMP/buildlock --focus=false --json -- claude --agent coder --permission-mode bypassPermissions -n demo-T-1 --session-id $ID1 --settings $TMP/state/runs/demo/T-1/work-1/settings.json /goal Ticket T-1 is finished as the brief $TMP/state/runs/demo/T-1/work-1/brief.md defines: every acceptance check in it passes with evidence in $TMP/state/runs/demo/T-1/work-1/report.md and $TMP/state/runs/demo/T-1/work-1/status line 1 is review or done. Also met if $TMP/state/runs/demo/T-1/work-1/status line 1 is blocked with a question for the manager. Start by loading the fleet-worker skill, then read the brief.
 --timeout 10s --autostart=false api call -s S-test session.set_window_label {"label":"T-1 running T-1","session_id":"S-test","window_id":"w1"}
 --timeout 10s --autostart=false capture -s S-test -b b1 --trim
@@ -10,6 +11,7 @@
 --timeout 10s --autostart=false capture -s S-test -b b2 --trim
 --timeout 10s --autostart=false api call -s S-test session.close_window {"session_id":"S-test","window_id":"w2"}
 --timeout 10s --autostart=false api call -s S-test session.close_window {"session_id":"S-test","window_id":"w1"}
+--timeout 10s --autostart=false api call session.list {}
 --timeout 10s --autostart=false window new -s S-test T-2 spawning T-2 -c $TMP/demo --env FLEET_RUN=$TMP/state/runs/demo/T-2/work-1 --env FLEET_TICKET=T-2 --env FLEET_LAUNCH=$ID3 --env FLEET_EXEC=local --env FLEET_BIN=$BIN/fleet --env FLEET_STATE_DIR=$TMP/state --env FLEET_CONFIG_DIR=$TMP/config --env FLEET_LOG_DIR=$TMP/logs --env FLEET_BUILDLOCK_DIR=$TMP/buildlock --focus=false --json -- claude --agent coder --permission-mode bypassPermissions -n demo-T-2 --session-id $ID3 --settings $TMP/state/runs/demo/T-2/work-1/settings.json /goal Ticket T-2 is finished as the brief $TMP/state/runs/demo/T-2/work-1/brief.md defines: every acceptance check in it passes with evidence in $TMP/state/runs/demo/T-2/work-1/report.md and $TMP/state/runs/demo/T-2/work-1/status line 1 is review or done. Also met if $TMP/state/runs/demo/T-2/work-1/status line 1 is blocked with a question for the manager. Start by loading the fleet-worker skill, then read the brief.
 --timeout 10s --autostart=false api call -s S-test session.set_window_label {"label":"T-2 running T-2","session_id":"S-test","window_id":"w3"}
 --timeout 10s --autostart=false capture -s S-test -b b3 --trim

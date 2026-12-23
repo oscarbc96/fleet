@@ -631,3 +631,29 @@ fn account_rpc_roundtrip() {
     let e = c.call::<_, Value>("switch", &p).unwrap_err();
     assert!(e.to_string().contains("no open run T-9"), "{e}");
 }
+
+#[test]
+fn a_daemon_that_never_answers_is_not_left_running() {
+    let env = TestEnv::new();
+    let pid_file = env.temp.path().join("pid");
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args(["-c", "echo $$ > \"$1\"; exec sleep 30", "sh"])
+        .arg(&pid_file);
+    let socket = env.temp.path().join("no.sock");
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        support::start_daemon(cmd, socket, std::time::Duration::from_secs(1));
+    }));
+    assert!(failed.is_err());
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 only asks whether the process exists.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    if alive {
+        // SAFETY: the process this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(!alive, "pid {pid} outlived the failed start");
+}

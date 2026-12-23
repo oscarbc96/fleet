@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use fleet_orchestrator::rex::{
     BlockInfo, OpenWindow, ProcState, ProgramStatus, Result as RexResult, ResumeRecord, RexError,
-    RexEvent, Terminal, WindowRef,
+    RexEvent, SessionInfo, Terminal, WindowRef,
 };
 use std::fs;
 use std::sync::Arc;
@@ -113,9 +113,28 @@ async fn idle_after_terminal_status_types_nothing() {
 
 #[tokio::test]
 async fn say_races_set_review_never_reverts() {
-    for i in 0..50 {
-        let fx = Arc::new(Fx::new().await);
-        let run = fx.spawn(None).await;
+    // one fixture, one run per interleaving; 35 covers every pair of the two yield counts
+    let fx = Arc::new(Fx::new().await);
+    for i in 0..35 {
+        let ticket = format!("T-{}", 100 + i);
+        fs::write(
+            fx.project.root.join(format!(".fleet/tickets/{ticket}.md")),
+            format!("---\nid: {ticket}\ntitle: Fix the thing\nstate: ready\n---\n\nDo it.\n"),
+        )
+        .unwrap();
+        let mut params = fx.params(None);
+        params.ticket = ticket.clone();
+        let run = fleet_orchestrator::spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &params)
+            .await
+            .unwrap();
+        if let Some(t) = fleet_orchestrator::spawn::start(&fx.ctx, run.id)
+            .await
+            .unwrap()
+        {
+            t.await.unwrap();
+        }
+        let run_dir = std::path::PathBuf::from(&run.run_dir);
+        let r = fleet_orchestrator::protocol::RunRef { ticket, ..fx.r() };
         fx.store
             .transition(run.id, RunState::Blocked, Cause::Worker, Some("q".into()))
             .await
@@ -124,9 +143,9 @@ async fn say_races_set_review_never_reverts() {
             .set_program_status(run.id, Some("idle"), None, None)
             .await
             .unwrap();
-        fs::write(fx.run_dir().join("status"), "blocked\nq\n").unwrap();
+        fs::write(run_dir.join("status"), "blocked\nq\n").unwrap();
         fs::write(
-            fx.run_dir().join("report.md"),
+            run_dir.join("report.md"),
             "# Report\n\nChecked with `cargo test`.\n",
         )
         .unwrap();
@@ -144,12 +163,12 @@ async fn say_races_set_review_never_reverts() {
             for _ in 0..(i % 5) {
                 tokio::task::yield_now().await;
             }
-            ops::say(&f1.ctx, &f1.r(), "use b").await.unwrap()
+            ops::say(&f1.ctx, &r, "use b").await.unwrap()
         });
         let f2 = fx.clone();
+        let status = run_dir.join("status");
         let setter = tokio::spawn(async move {
             // the worker answers as soon as it sees the status word flip, like the real one
-            let status = f2.run_dir().join("status");
             for _ in 0..100_000 {
                 if fs::read_to_string(&status).is_ok_and(|t| t.starts_with("working")) {
                     break;
@@ -267,6 +286,9 @@ struct FailPaste {
 
 #[async_trait]
 impl Terminal for FailPaste {
+    async fn sessions(&self) -> RexResult<Vec<SessionInfo>> {
+        self.inner.sessions().await
+    }
     async fn whoami(&self) -> RexResult<String> {
         self.inner.whoami().await
     }

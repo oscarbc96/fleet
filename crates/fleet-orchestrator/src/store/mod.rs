@@ -830,6 +830,7 @@ pub trait Store: Send + Sync {
     async fn set_waiting_reason(&self, id: RunId, reason: Option<String>) -> Result<()>;
     /// Records the directory the run's worker works in (a created worktree).
     async fn set_run_cwd(&self, id: RunId, cwd: &str) -> Result<()>;
+    async fn set_run_rex_session(&self, id: RunId, session: &str) -> Result<()>;
     /// Small key/value settings (`None` when unset).
     async fn meta_get(&self, key: &str) -> Result<Option<String>>;
     async fn meta_set(&self, key: &str, value: &str) -> Result<()>;

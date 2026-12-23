@@ -491,3 +491,86 @@ fn janitor_and_vm_reject_unknown_flags_before_any_side_effect() {
     }
     assert!(!env.temp.path().join("host-calls.log").exists());
 }
+
+#[test]
+fn spawn_outside_a_rex_pane_says_to_pass_a_session() {
+    let env = TestEnv::new();
+    let repo = git_repo(&env, "demo");
+    let rex = env.temp.path().join("fakerex");
+    std::fs::create_dir_all(&rex).unwrap();
+    std::fs::write(rex.join("no_pane"), "").unwrap();
+    let _d = env.start_fleetd();
+    env.fleet(&["spawn", "T-1"])
+        .current_dir(&repo)
+        .env(
+            "FLEET_REX_BIN",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-rex"),
+        )
+        .env("FAKE_REX_DIR", &rex)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "no Rex session here: pass --session NAME",
+        ));
+}
+
+/// The session of a worker host is its own: none of the hub's is looked up or accepted.
+#[test]
+fn spawn_on_a_worker_host_takes_no_session_of_the_hub() {
+    let env = TestEnv::new();
+    let repo = git_repo(&env, "demo");
+    std::fs::write(repo.join("brief.md"), "# b\n").unwrap();
+    std::fs::create_dir_all(env.temp.path().join("config")).unwrap();
+    std::fs::write(
+        env.temp.path().join("config/config.toml"),
+        "[machine]\nname = \"mac\"\nmode = \"hub\"\n[hub]\nrole = \"coordinator\"\n\
+         [[hosts]]\nname = \"vm\"\nrex = \"vm\"\nrole = \"worker\"\n\
+         key_ref = \"op://vault/vm/key\"\ntailnet = \"vm.example.ts.net\"\naccept = [\"demo\"]\n[requires]\nhosts = [\"vm\"]\n",
+    )
+    .unwrap();
+    let rex = env.temp.path().join("fakerex");
+    std::fs::create_dir_all(&rex).unwrap();
+    std::fs::write(rex.join("no_pane"), "").unwrap();
+    let _d = env.start_fleetd();
+    let spawn = |args: &[&str]| {
+        let mut c = env.fleet(&["spawn", "T-1", "--host", "vm", "--brief", "brief.md"]);
+        c.args(args)
+            .current_dir(&repo)
+            .env(
+                "FLEET_REX_BIN",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-rex"),
+            )
+            .env("FAKE_REX_DIR", &rex);
+        c.assert()
+    };
+    spawn(&["--session", "work"])
+        .code(1)
+        .stderr(predicate::str::contains(
+            "host vm uses its own session: drop --session",
+        ));
+    spawn(&[])
+        .success()
+        .stdout(predicate::str::contains("\"rex_session\":null"));
+}
+
+#[test]
+fn account_add_outside_a_rex_pane_gives_advice_it_accepts() {
+    let env = TestEnv::new();
+    let repo = git_repo(&env, "demo");
+    let rex = env.temp.path().join("fakerex");
+    std::fs::create_dir_all(&rex).unwrap();
+    std::fs::write(rex.join("no_pane"), "").unwrap();
+    env.fleet(&["account", "add", "work", "--runtime", "claude"])
+        .current_dir(&repo)
+        .env(
+            "FLEET_REX_BIN",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-rex"),
+        )
+        .env("FAKE_REX_DIR", &rex)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "no Rex session here: run it in a Rex tab, or set REX_SESSION to a session id",
+        ))
+        .stderr(predicate::str::contains("--session").not());
+}

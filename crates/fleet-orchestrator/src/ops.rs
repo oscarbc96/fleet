@@ -1019,8 +1019,13 @@ async fn relaunch_inner(
 /// Close a run: the worker's `done` (closing) or any open state goes to closed through
 /// closing; a queued run is cancelled (nothing to book). Every unbooked launch gets its outcome
 /// once; `*.log` files in the run dir are redacted; the tab closes; `brief.md` and `report.md`
-/// stay.
-pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&str>) -> Result<()> {
+/// stay. Returns the tab that could not be closed (id and why); the run is closed all the same.
+pub async fn close(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    verdict: Verdict,
+    note: Option<&str>,
+) -> Result<Option<String>> {
     let run = find(ctx, r).await?;
     let final_state = run.state.as_str();
     match run.state {
@@ -1040,7 +1045,7 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
             write_status(&run, "closed\ncancelled\n");
             if !has_launches {
                 enqueue_close_state(ctx, &run, verdict).await;
-                return Ok(());
+                return Ok(None);
             }
         }
         RunState::Closing => {}
@@ -1064,11 +1069,15 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
     ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
     cancel_review(ctx, &run).await?;
     redact_logs(Path::new(&run.run_dir));
+    let mut tab_open = None;
     if let Some((session, l)) = target(ctx, &run).await?
         && let Some(w) = &l.window_id
         && let Err(e) = ctx.term.close_window(&session, w).await
+        // a tab that is already gone is closed
+        && !matches!(e, RexError::NotFound { .. })
     {
         tracing::warn!(error = %e, ticket = %run.ticket, "closing the tab failed");
+        tab_open = Some(format!("{w}: {e}"));
     }
     // only after the tab is gone: the live opencode keeps its db and shim until then
     if run.runtime.as_deref() == Some("opencode") {
@@ -1102,7 +1111,8 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
             "closed\n"
         },
     );
-    spawn::close_left_tabs(ctx, &closed_run).await
+    spawn::close_left_tabs(ctx, &closed_run).await?;
+    Ok(tab_open)
 }
 
 /// The tracker state a closed work run leaves behind: a pass with no PR, or with a merged one,

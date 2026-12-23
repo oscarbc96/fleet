@@ -6,15 +6,16 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use jiff::Timestamp;
+use uuid::Uuid;
 
 use crate::Result;
 use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
 use crate::link::worker;
-use crate::protocol::RunRef;
+use crate::protocol::{RunRef, SetParams};
 use crate::rex::{ProcState, RexError};
 use crate::spawn::{SpawnCtx, adopt_live};
-use crate::state::{Cause, RunState};
-use crate::store::{LaunchRow, RunFilter, RunRow};
+use crate::state::{Cause, RunState, WorkerState};
+use crate::store::{ApplyResult, LaunchRow, RunFilter, RunRow, SpoolOp};
 use crate::supervise::{holder, mtime, nudge, signals};
 
 /// What one pass did.
@@ -44,6 +45,15 @@ pub struct Liveness {
     net: NetProbe,
     /// When the network went down; set while liveness is paused for the outage.
     down_since: Mutex<Option<i64>>,
+    /// A status file that disagrees with its run, as last seen.
+    status_seen: Mutex<std::collections::HashMap<i64, StatusSeen>>,
+}
+
+/// One version of a status file (its mtime) and whether it was already acted on.
+#[derive(Debug, Clone, Copy)]
+struct StatusSeen {
+    mtime_ms: i64,
+    done: bool,
 }
 
 /// Where the network state comes from.
@@ -64,6 +74,27 @@ struct Observed {
     cpu_busy: bool,
     /// Last second CPU or a live wait child was seen; never clamped by a nudge.
     busy: Option<Timestamp>,
+}
+
+/// The review flow of an applied set, as the daemon runs it for a live one.
+struct StatusFollowUp<'a>(&'a SpawnCtx);
+
+#[async_trait::async_trait]
+impl crate::spool::SetHook for StatusFollowUp<'_> {
+    async fn after_set(&self, p: &SetParams, was: RunState) -> bool {
+        let Ok(Some(run)) = self.0.store.run_by_dir(&p.run_dir).await else {
+            return false;
+        };
+        let cfg = (self.0.cfg_for)(&run.project);
+        // as for a live set, a worker host runs no review flow: the hub does
+        if cfg.link_role() == Some(crate::config::HubRole::Worker) {
+            return true;
+        }
+        if let Err(e) = crate::review::after_set(self.0, &cfg, p, was).await {
+            tracing::warn!(error = %e, run_dir = %p.run_dir, "review flow failed after set");
+        }
+        true
+    }
 }
 
 /// How much further the wall clock may move than the monotonic clock between two passes
@@ -253,6 +284,122 @@ impl Liveness {
         self
     }
 
+    /// A worker whose `fleet` only writes `<run>/status` never reaches fleetd. A word of the
+    /// current launch that still disagrees with the run on the next pass goes through the normal
+    /// `set` path, report gate included. A file older than the last state change is refused by
+    /// the store and ignored. Returns whether the run changed.
+    async fn status_file(&self, ctx: &SpawnCtx, run: &RunRow) -> Result<bool> {
+        // a placed run's files are its host's to apply
+        if run.host.is_some()
+            || !matches!(
+                run.state,
+                RunState::Running | RunState::Blocked | RunState::Review
+            )
+        {
+            return Ok(false);
+        }
+        let path = Path::new(&run.run_dir).join("status");
+        let found = std::fs::read_to_string(&path).ok().and_then(|body| {
+            let mut lines = body.lines();
+            let word = lines.next()?.trim();
+            let state: WorkerState = serde_json::from_value(word.into()).ok()?;
+            // `YYYY-MM-DD HH:MM:SS note`
+            let note = lines.next().and_then(|l| l.get(20..)).map(str::to_owned);
+            Some((state, note, mtime(&path)?))
+        });
+        let Some((state, note, at)) = found.filter(|(s, ..)| s.run_state() != run.state) else {
+            self.status_seen
+                .lock()
+                .expect("status_seen lock")
+                .remove(&run.id);
+            return Ok(false);
+        };
+        let Some(launch) = ctx.store.latest_launch(run.id).await? else {
+            return Ok(false);
+        };
+        if !launch.on_hub()
+            || launch.started_at.is_none_or(|s| at.as_second() < s)
+            || crate::spool::pending_for_launch(&ctx.paths, &launch.id)
+        {
+            return Ok(false);
+        }
+        let mtime_ms = at.as_millisecond();
+        {
+            let mut seen = self.status_seen.lock().expect("status_seen lock");
+            match seen.get_mut(&run.id) {
+                Some(s) if s.mtime_ms == mtime_ms => {
+                    if s.done {
+                        return Ok(false);
+                    }
+                }
+                _ => {
+                    let first = StatusSeen {
+                        mtime_ms,
+                        done: false,
+                    };
+                    seen.insert(run.id, first);
+                    return Ok(false);
+                }
+            }
+        }
+        let word = crate::worker::worker_word(state);
+        // one op per version of the file, so a restarted daemon never applies it twice
+        // a real uuid: the hub drops a signal of a worker host with any other id
+        let name = format!("status-file/{}/{mtime_ms}", launch.id);
+        let uuid = Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()).to_string();
+        let op = SpoolOp::Set(SetParams {
+            run_dir: run.run_dir.clone(),
+            launch_id: launch.id.clone(),
+            state,
+            note,
+            verdict: None,
+            entry: uuid.clone(),
+        });
+        let hook = StatusFollowUp(ctx);
+        // the store refuses an op older than the last state change; a millisecond off makes the
+        // file have to be strictly newer
+        let written = Timestamp::from_millisecond(mtime_ms - 1).unwrap_or(at);
+        let res = crate::spool::apply_op_gated(
+            &*ctx.store,
+            &uuid,
+            op,
+            Some(written),
+            Some(&hook),
+            Some(ctx),
+        )
+        .await?;
+        // only now: a store error leaves this version of the file to the next pass
+        if let Some(s) = self
+            .status_seen
+            .lock()
+            .expect("status_seen lock")
+            .get_mut(&run.id)
+        {
+            s.done = true;
+        }
+        match res {
+            ApplyResult::Refused(why)
+                if !why.starts_with("stale op") && !why.starts_with("stale launch") =>
+            {
+                let text = format!(
+                    "the status file says {word} but the run is {}: {why}",
+                    run.state.as_str()
+                );
+                raise_needs_owner(
+                    &ctx.hub,
+                    ctx.notifier.as_ref(),
+                    run,
+                    "status_refused",
+                    &text,
+                )
+                .await?;
+                Ok(false)
+            }
+            ApplyResult::Applied => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
     /// Forget the per-run state of runs that are no longer open, so a long-lived daemon does
     /// not keep a screen hash, a busy mark, a failed-continue count or a holder window for
     /// every run it ever judged.
@@ -270,6 +417,10 @@ impl Liveness {
             .expect("say_fails lock")
             .retain(|run, _| open.contains(run));
         self.holders.retain_open(open);
+        self.status_seen
+            .lock()
+            .expect("status_seen lock")
+            .retain(|run, _| open.contains(run));
     }
 
     /// How much per-run state is held: screens, busy marks, failed-continue counts, holder
@@ -632,6 +783,13 @@ impl Liveness {
                         tracing::warn!(error = %e, ticket = %run.ticket, "relaunch retry failed");
                     }
                     continue;
+                }
+            }
+            match self.status_file(ctx, &run).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, ticket = %run.ticket, "status file check failed")
                 }
             }
             match run.state {

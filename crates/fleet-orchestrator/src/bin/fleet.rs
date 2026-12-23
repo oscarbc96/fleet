@@ -1022,6 +1022,7 @@ fn main() -> anyhow::Result<()> {
                     note,
                 },
             );
+            tab_still_open(&v, &ticket);
             if v["already_closed"] == true {
                 println!("already closed: outcome not recorded again");
             } else {
@@ -1268,10 +1269,24 @@ fn main() -> anyhow::Result<()> {
             let paths = paths_from_env();
             // the caller resolves the Rex session; fleetd never runs `whoami`
             let mut params = params;
-            if params.rex_session.is_none() {
+            // a worker host uses its own session, so none of this machine's is looked up
+            if params.rex_session.is_none() || params.host.is_some() {
                 let (cfg, _) =
                     fleet_orchestrator::config::load(&paths, Some(&project), &toml::Table::new())?;
-                params.rex_session = Some(rex_session(&paths, cfg.rex_session)?);
+                let worker = params.host.as_deref().filter(|h| {
+                    cfg.host(h)
+                        .is_some_and(|h| h.role == fleet_orchestrator::config::HostRole::Worker)
+                });
+                match (worker, &params.rex_session) {
+                    (Some(h), Some(_)) => {
+                        fail(&format!("host {h} uses its own session: drop --session"))
+                    }
+                    (None, None) => {
+                        params.rex_session =
+                            Some(rex_session(&paths, cfg.rex_session, "pass --session NAME")?);
+                    }
+                    _ => {}
+                }
             }
             let run: serde_json::Value = client
                 .call("spawn", &params)
@@ -1359,8 +1374,18 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The Rex session to open a tab in: the config's, else this one.
-fn rex_session(paths: &Paths, configured: Option<String>) -> anyhow::Result<String> {
+/// The run closed but Rex would not close its tab: say which, and exit 1.
+fn tab_still_open(reply: &serde_json::Value, ticket: &str) {
+    if let Some(tab) = reply["tab_open"].as_str() {
+        fail(&format!(
+            "closed {ticket}, but its tab could not be closed: {tab}"
+        ));
+    }
+}
+
+/// The Rex session to open a tab in: the config's, else this one. `advice` says what the
+/// caller's command accepts when there is neither.
+fn rex_session(paths: &Paths, configured: Option<String>, advice: &str) -> anyhow::Result<String> {
     use fleet_orchestrator::rex::Terminal;
     if let Some(s) =
         configured.or_else(|| std::env::var("REX_SESSION").ok().filter(|s| !s.is_empty()))
@@ -1371,8 +1396,14 @@ fn rex_session(paths: &Paths, configured: Option<String>) -> anyhow::Result<Stri
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(rex.whoami())
-        .map_err(|e| anyhow::anyhow!("rex whoami: {e}"))
+    use fleet_orchestrator::rex::RexError;
+    rt.block_on(rex.whoami()).map_err(|e| match e {
+        // no fallback: the project's session is not the caller's
+        RexError::Call { msg, .. } if msg == "no session_id" => {
+            anyhow::anyhow!("no Rex session here: {advice}")
+        }
+        e => anyhow::anyhow!("rex whoami: {e}"),
+    })
 }
 
 fn account(paths: &Paths, cmd: AccountCmd) -> anyhow::Result<()> {
@@ -1583,7 +1614,11 @@ fn open_login(paths: &Paths, name: &str, home: Option<&std::path::Path>) -> anyh
     }
     argv.extend(["claude", "/login"].map(str::to_owned));
     let window = OpenWindow {
-        session: rex_session(paths, cfg.rex_session)?,
+        session: rex_session(
+            paths,
+            cfg.rex_session,
+            "run it in a Rex tab, or set REX_SESSION to a session id",
+        )?,
         label: format!("login {name}"),
         cwd: paths.home.display().to_string(),
         env: Vec::new(),
@@ -3561,7 +3596,7 @@ fn palette(
                 usage("verdict must be pass, fail, abandoned or unverified");
             };
             let mut c = connect_long(paths);
-            let _: serde_json::Value = call_or_exit(
+            let v: serde_json::Value = call_or_exit(
                 &mut c,
                 "close",
                 &CloseParams {
@@ -3570,6 +3605,7 @@ fn palette(
                     note: text,
                 },
             );
+            tab_still_open(&v, &target);
             println!("closed {target}");
         }
         "review-done" => palette_review_set(paths, &target, "done", None),

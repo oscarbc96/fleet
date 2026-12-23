@@ -107,6 +107,8 @@ case "$cmd" in
     echo "S-$1"
     ;;
   whoami)
+    # a caller outside any pane gets an answer without a session
+    [ -e "$d/no_pane" ] && { echo '{}'; exit 0; }
     echo '{"session_id":"S-test"}'
     ;;
   window)
@@ -137,11 +139,19 @@ case "$cmd" in
   api)
     [ "${1:-}" = call ] || { echo "unsupported api cmd" >&2; exit 2; }
     shift
+    sess=""
     while [ $# -gt 0 ]; do
-      case "$1" in -s) shift 2 ;; *) break ;; esac
+      case "$1" in -s) sess="$2"; shift 2 ;; *) break ;; esac
     done
     method="$1"
     args="${2:-{\}}"
+    # `strict_ids`: as Rex, a session is named by its id, never by its label
+    [ -e "$d/strict_ids" ] && for s in "$sess" "$(field session_id "$args")"; do
+      case "$s" in
+        ""|S-*|session:*) ;;
+        *) echo 'Error: invalid session_id (status=400 code=bad_request)' >&2; exit 1 ;;
+      esac
+    done
     hold "$method"
     case "$method" in
       session.set_window_label)
@@ -171,6 +181,7 @@ case "$cmd" in
         if [ -e "$d/clients.json" ]; then cat "$d/clients.json"; else echo '{"clients":[{"client_id":"client:fake","info":{"kind":"app"},"principal":{"kind":"peer","transport":"unix","display":"uid 1"},"connected_at":"2026-01-01T00:00:00Z","connection_state":"connected","session_ids":["S-test"]}]}'; fi
         ;;
       session.list)
+        if [ -e "$d/sessions.json" ]; then cat "$d/sessions.json"; exit 0; fi
         out='{"session_id":"S-test","label":"test"}'
         for f in "$d"/sessions/*; do
           [ -e "$f" ] || continue

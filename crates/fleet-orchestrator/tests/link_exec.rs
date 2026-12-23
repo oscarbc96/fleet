@@ -35,7 +35,7 @@ async fn spawn_clones_then_launches() {
     assert_eq!(s.branch.as_deref(), Some("feat/t-1"));
     assert_eq!(s.window_id, "w1");
     assert_eq!(s.block_id.as_deref(), Some("b1"));
-    assert_eq!(s.session, "fleet");
+    assert_eq!(s.session, "S-fleet");
     assert_eq!(s.label, "T-1 running Fix the thing");
     assert_eq!(
         git(Path::new(&s.cwd), &["rev-parse", "--abbrev-ref", "HEAD"]),
@@ -70,9 +70,9 @@ async fn spawn_twice_same_launch_opens_one_tab() {
 #[tokio::test]
 async fn failed_launch_is_never_reopened() {
     let fx = Fx::new().await;
-    fs::write(fx.t().join("rex/fail"), "1").unwrap();
+    fs::write(fx.t().join("rex/fail_new"), "").unwrap();
     fx.err(spec(7, 1)).await;
-    fs::remove_file(fx.t().join("rex/fail")).unwrap();
+    fs::remove_file(fx.t().join("rex/fail_new")).unwrap();
     let e = fx.err(spec(7, 1)).await;
     assert!(e.contains("no live tab"), "{e}");
     assert_eq!(fx.tabs(), 1);
@@ -388,7 +388,7 @@ async fn focus_returns_label_even_when_select_fails() {
     assert_eq!(
         got,
         HostReply::Focused {
-            session: "fleet".into(),
+            session: "S-fleet".into(),
             label: "T-1 running Fix the thing".into()
         }
     );
@@ -688,4 +688,67 @@ async fn hung_or_failed_clone_is_killed_and_cleared() {
     assert!(e.contains("gh repo clone failed"), "{e}");
     assert_eq!(left(), 0);
     fx.spawn(spec(7, 1)).await.unwrap();
+}
+
+/// The session a worker host stores is its own Rex's id for the configured label.
+#[tokio::test]
+async fn spawn_resolves_the_configured_session_label_on_this_host() {
+    let fx = Fx::with(&["work-app"], |c| c.rex_session = Some("test".into())).await;
+    let s = fx.spawn(spec(7, 1)).await.unwrap();
+    assert_eq!(s.session, "S-test");
+    assert_eq!(fx.runs().await[0].rex_session.as_deref(), Some("S-test"));
+}
+
+/// `session.list` answers exactly these, whatever was created.
+fn sessions(fx: &Fx, ids: &[&str]) {
+    let all: Vec<String> = ids
+        .iter()
+        .map(|id| format!("{{\"session_id\":\"{id}\",\"label\":\"fleet\"}}"))
+        .collect();
+    fs::write(
+        fx.t().join("rex/sessions.json"),
+        format!("{{\"sessions\":[{}]}}", all.join(",")),
+    )
+    .unwrap();
+}
+
+async fn refused_without_a_run(fx: &Fx) -> String {
+    let e = fx.err(spec(7, 1)).await;
+    assert_eq!(fx.tabs(), 0, "{e}");
+    assert!(fx.runs().await.is_empty(), "{e}");
+    e
+}
+
+#[tokio::test]
+async fn a_session_label_of_two_sessions_is_refused() {
+    let fx = Fx::new().await;
+    sessions(&fx, &["S-a", "S-b"]);
+    let e = refused_without_a_run(&fx).await;
+    assert!(e.contains("refused: ") && e.contains("\"fleet\""), "{e}");
+}
+
+#[tokio::test]
+async fn a_session_label_rex_does_not_know_is_refused() {
+    let fx = Fx::new().await;
+    sessions(&fx, &[]);
+    let e = refused_without_a_run(&fx).await;
+    assert!(e.contains("refused: ") && e.contains("\"fleet\""), "{e}");
+}
+
+#[tokio::test]
+async fn rex_down_stores_no_run() {
+    let fx = Fx::new().await;
+    fs::write(fx.t().join("rex/down"), "").unwrap();
+    let e = refused_without_a_run(&fx).await;
+    assert!(!e.contains("refused: "), "{e}");
+}
+
+#[tokio::test]
+async fn a_stored_session_label_is_resolved_on_reuse() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let run = fx.runs().await.remove(0);
+    fx.store.set_run_rex_session(run.id, "fleet").await.unwrap();
+    let s = fx.spawn(spec(7, 2)).await.unwrap();
+    assert_eq!(s.session, "S-fleet");
 }

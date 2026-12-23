@@ -269,9 +269,12 @@ impl Executor {
                         tracing::debug!(error = %e, "closing the tab of a closed run");
                     }
                 }
-                (Some(v), _) => ops::close(&self.ctx, &r, v, note).await?,
+                // a tab left open is this host's own: `close` has logged it
+                (Some(v), _) => {
+                    ops::close(&self.ctx, &r, v, note).await?;
+                }
                 (None, RunState::Queued | RunState::Failed) => {
-                    ops::close(&self.ctx, &r, Verdict::Stopped, note).await?
+                    ops::close(&self.ctx, &r, Verdict::Stopped, note).await?;
                 }
                 (None, RunState::Closed) => {}
                 (None, _) => ops::stop(&self.ctx, &r).await?,
@@ -674,6 +677,14 @@ impl Executor {
                 {
                     return Err(err("the hub run changed its project, ticket or kind"));
                 }
+                if let Some(s) = run.rex_session.as_deref()
+                    && !s.starts_with("session:")
+                {
+                    let id = own_session(ctx, s).await?;
+                    if id != s {
+                        ctx.store.set_run_rex_session(run.id, &id).await?;
+                    }
+                }
                 spawn::write_run_dir(ctx, Path::new(&run.run_dir), &spec.brief, &guard, &sf)?;
                 if let Some(cwd) = &cwd {
                     ctx.store.set_run_cwd(run.id, cwd).await?;
@@ -705,7 +716,9 @@ impl Executor {
                     model,
                     effort: spec.effort.clone(),
                     cwd: cwd.map(PathBuf::from),
-                    rex_session: Some(cfg.rex_session.clone().unwrap_or_else(|| "fleet".into())),
+                    rex_session: Some(
+                        own_session(ctx, cfg.rex_session.as_deref().unwrap_or("fleet")).await?,
+                    ),
                     run_dir: ctx
                         .paths
                         .run_dir(&spec.project, &spec.ticket, spec.kind, attempt),
@@ -776,6 +789,23 @@ impl Executor {
         }
         Ok(run)
     }
+}
+
+/// This host's session for a hub's run, `label`, as this Rex's id. A missing one is created; a
+/// label that still names no single session is refused, and an unreachable Rex is retried later.
+async fn own_session(ctx: &SpawnCtx, label: &str) -> Result<String> {
+    if !label.starts_with("session:")
+        && let Err(e) = ctx.term.ensure_session(label).await
+    {
+        // the resolution below says whether the launch can go on
+        tracing::warn!(error = %e, session = %label, "creating the Rex session failed");
+    }
+    crate::rex::resolve_session(&*ctx.term, label)
+        .await
+        .map_err(|e| match e {
+            Error::Other(m) => err(format!("refused: {m}")),
+            e => e,
+        })
 }
 
 /// Where a worker host keeps the clones of the hub's projects.
