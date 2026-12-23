@@ -1177,6 +1177,19 @@ fn host_names_are_strict() {
 }
 
 #[test]
+fn worker_host_must_not_use_machine_name() {
+    let e = load_err(&format!(
+        "{COORDINATOR}[[hosts]]\nname = \"mac\"\nrex = \"vm.example.com\"\nrole = \"worker\"\nkey_ref = \"op://v/i/f\"\ntailnet = \"vm.example.ts.net\"\n"
+    ));
+    assert!(e.contains("hosts.mac") && e.contains("machine.name"), "{e}");
+    // an exec host is not a link peer
+    load_global(&format!(
+        "{COORDINATOR}[[hosts]]\nname = \"mac\"\nrex = \"vm.example.com\"\n"
+    ))
+    .unwrap();
+}
+
+#[test]
 fn accept_globs_are_checked() {
     let e = load_err("[hub]\naccept = [\"side-[\"]\n");
     assert!(e.contains("hub.accept"), "{e}");

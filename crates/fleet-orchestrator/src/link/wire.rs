@@ -42,6 +42,19 @@ pub const HUB_TO_HOST: [&str; 7] = [
 /// The only methods the hub accepts from a worker host.
 pub const HOST_TO_HUB: [&str; 4] = ["host.hello", "host.beat", "host.signal", "host.report"];
 
+// Method         Params                      Reply
+// host.spawn     SpawnSpec                   HostReply::Spawned
+// host.stop      HostCall::Stop fields       HostReply::Stopped
+// host.say       HostCall::Say fields        HostReply::Said
+// host.peek      HostCall::Peek fields       HostReply::Screen
+// host.relaunch  HostCall::Relaunch fields   HostReply::Spawned
+// host.focus     HostCall::Focus fields      HostReply::Focused
+// host.doctor    none                        HostReply::Checks
+// host.hello     HelloParams                 HelloReply
+// host.beat      Beat                        Ack
+// host.signal    SignalParams                SignalReply
+// host.report    ReportParams                Ack
+
 /// One launch of a run, named by the hub's run id and launch number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchRef {
@@ -111,8 +124,13 @@ pub enum HostCall {
     },
     #[serde(rename = "host.focus")]
     Focus { at: LaunchRef },
-    #[serde(rename = "host.doctor")]
+    #[serde(rename = "host.doctor", deserialize_with = "no_params")]
     Doctor,
+}
+
+/// `params` of a method that takes none: missing, `null` or `{}`.
+fn no_params<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    Option::<Ack>::deserialize(d).map(drop)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,6 +151,8 @@ pub enum OpState {
     Unlocked,
     Locked,
     Missing,
+    /// Also any state a newer host reports.
+    #[serde(other)]
     Unknown,
 }
 
@@ -178,11 +198,14 @@ pub struct HelloReply {
     pub stop: Vec<LaunchId>,
 }
 
-/// Git facts of a run's worktree on the host.
+/// Git facts of a run's worktree on the host. A sender that knows nothing sends `git: None`,
+/// never an all-`None` struct.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitFacts {
+    /// `owner/name`.
     pub repo: Option<String>,
     pub branch: Option<String>,
+    /// The full commit sha.
     pub head: Option<String>,
 }
 
@@ -217,6 +240,68 @@ pub struct Signal {
     pub body: SignalBody,
 }
 
+/// A [`Signal`] as it travels: the body stays raw so that one this side cannot decode fails
+/// alone, not with its whole batch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalEnvelope {
+    pub uuid: Uuid,
+    pub at: LaunchRef,
+    pub ts_ms: i64,
+    pub body: serde_json::Value,
+}
+
+impl SignalEnvelope {
+    /// The error carries the uuid, so the signal can still be acked, and a short reason that
+    /// never quotes a value of the body.
+    pub fn decode(self) -> Result<Signal, (Uuid, String)> {
+        match serde_json::from_value(self.body) {
+            Ok(body) => Ok(Signal {
+                uuid: self.uuid,
+                at: self.at,
+                ts_ms: self.ts_ms,
+                body,
+            }),
+            Err(e) => Err((self.uuid, decode_reason(&e.to_string()))),
+        }
+    }
+}
+
+impl TryFrom<Signal> for SignalEnvelope {
+    type Error = serde_json::Error;
+
+    fn try_from(s: Signal) -> serde_json::Result<Self> {
+        Ok(SignalEnvelope {
+            uuid: s.uuid,
+            at: s.at,
+            ts_ms: s.ts_ms,
+            body: serde_json::to_value(s.body)?,
+        })
+    }
+}
+
+/// A serde error cut to 200 characters. "invalid type/value" errors quote what they got, so
+/// only what they expected is kept.
+fn decode_reason(e: &str) -> String {
+    let reason = match e.rsplit_once(", expected ") {
+        Some((head, want)) if head.starts_with("invalid ") => {
+            format!("invalid data, expected {want}")
+        }
+        _ => e.to_string(),
+    };
+    reason.chars().take(200).collect()
+}
+
+/// Params of `host.signal`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalParams {
+    pub signals: Vec<SignalEnvelope>,
+}
+
+/// The empty reply `{}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ack {}
+
+/// Reply of `host.signal`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalReply {
     pub acked: Vec<Uuid>,

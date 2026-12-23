@@ -1560,6 +1560,11 @@ fn validate_m6a(cfg: &Config) -> Result<()> {
     if let Some(h) = workers().find(|h| !link_host_name(&h.name)) {
         return bad(format!("hosts.{:?}: {NAME_RULE}", h.name));
     }
+    if workers().any(|h| &h.name == name) {
+        return bad(format!(
+            "hosts.{name}: a worker host must not use the name in machine.name"
+        ));
+    }
     match role {
         HubRole::Worker => {
             for (key, v) in [
