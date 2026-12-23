@@ -584,8 +584,10 @@ fn is_repo(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
+/// A branch or base name, checked as `worktree::ensure` will use it: without `origin/`.
 async fn is_branch(b: &str) -> bool {
-    if b.starts_with('-') || b == "HEAD" {
+    let b = b.trim_start_matches("origin/");
+    if b.split('/').any(|part| part.starts_with('-')) || b == "HEAD" {
         return false;
     }
     let mut cmd = Command::new("git");

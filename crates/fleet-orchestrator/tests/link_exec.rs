@@ -306,7 +306,7 @@ async fn spawn_refuses_unaccepted_project() {
 async fn spawn_rejects_bad_names() {
     let fx = Fx::with(&["*"], |_| {}).await;
     type Edit = fn(&mut SpawnSpec);
-    let cases: [Edit; 13] = [
+    let cases: [Edit; 17] = [
         |s| s.project = "../x".into(),
         |s| s.ticket = "a/b".into(),
         |s| s.repo = "a/b;c".into(),
@@ -315,6 +315,13 @@ async fn spawn_rejects_bad_names() {
         |s| s.worktree.as_mut().unwrap().branch = "-x".into(),
         |s| s.worktree.as_mut().unwrap().branch = "a..b".into(),
         |s| s.worktree.as_mut().unwrap().base = Some("--upload-pack=x".into()),
+        |s| {
+            s.worktree.as_mut().unwrap().base =
+                Some("origin/--upload-pack=x;git-upload-pack".into())
+        },
+        |s| s.worktree.as_mut().unwrap().base = Some("origin/origin/-x".into()),
+        |s| s.worktree.as_mut().unwrap().base = Some("feat/-x".into()),
+        |s| s.worktree.as_mut().unwrap().branch = "origin/-x".into(),
         |s| s.at.launch_id = "not-a-uuid".into(),
         |s| s.guard.secrets_closed = false,
         |s| s.persona = Some("../../x".into()),

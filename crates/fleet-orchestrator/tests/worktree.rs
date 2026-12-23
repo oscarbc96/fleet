@@ -183,3 +183,22 @@ fn dash_branch_rejected() {
     assert!(worktree::ensure(&c, "--detach", None).is_err());
     assert!(worktree::ensure(&c, "-x", None).is_err());
 }
+
+/// A base that turns into a git option once `origin/` is stripped runs nothing.
+#[test]
+fn option_like_base_runs_no_command() {
+    let t = TempDir::new().unwrap();
+    let o = origin(t.path());
+    let c = clone(t.path(), &o, "proj");
+    // no spaces or dot components: `git check-ref-format` accepts the whole ref
+    for base in [
+        "origin/--upload-pack=touch${IFS}pwned;git-upload-pack",
+        "origin/origin/--upload-pack=touch${IFS}pwned;git-upload-pack",
+        "--upload-pack=touch${IFS}pwned;git-upload-pack",
+    ] {
+        let r = worktree::ensure(&c, "feat/evil", Some(base));
+        assert!(!c.join("pwned").exists(), "{base} ran a command");
+        assert!(r.is_err(), "{base}");
+        assert!(!c.with_file_name("proj-wt-evil").exists(), "{base}");
+    }
+}
