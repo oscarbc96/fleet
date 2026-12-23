@@ -1240,8 +1240,17 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         let ctx = spawn_ctx.clone();
         let reconciled = reconciled.clone();
         let reconciled_once = reconciled_once.clone();
+        let roots = roots.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::reconcile::resolve_sessions(&*ctx.store, &*ctx.term).await {
+            // `cfg_for` reads a project's own config through its root
+            match ctx.store.list_projects().await {
+                Ok(all) => roots
+                    .lock()
+                    .expect("roots lock")
+                    .extend(all.into_iter().map(|p| (p.name, p.root))),
+                Err(e) => tracing::warn!(error = %e, "listing projects failed"),
+            }
+            if let Err(e) = crate::reconcile::resolve_sessions(&ctx).await {
                 tracing::warn!(error = %e, "resolving session labels failed");
             }
             match crate::reconcile::startup(&ctx.hub, &*ctx.notifier, &*ctx.term, &*ctx.clock).await

@@ -5,18 +5,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fleet_orchestrator::clock::FakeClock;
-use fleet_orchestrator::config::{self, Config};
+use fleet_orchestrator::rpc::client::Client;
+use fleet_orchestrator::clock::{FakeClock, SystemClock};
+use fleet_orchestrator::config::{self, Config, ExecLevel};
 use fleet_orchestrator::dash::Model;
 use fleet_orchestrator::ops::{self, SayOutcome};
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::Project;
-use fleet_orchestrator::protocol::{ListParams, RunRef, SpawnOverrides, SpawnParams};
+use fleet_orchestrator::protocol::{ListParams, RunRef, RunView, SpawnOverrides, SpawnParams};
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{RunRow, Store, Verdict};
+use fleet_orchestrator::store::{NewRun, RunRow, Store, Verdict};
 use tempfile::TempDir;
 
 const LAUNCH_SID_TOKENS: (u64, u64) = (7, 11);
@@ -992,12 +993,121 @@ async fn startup_resolves_stored_labels_and_leaves_the_unknown_ones() {
         .set_run_rex_session(unknown.id, "gone")
         .await
         .unwrap();
-    fleet_orchestrator::reconcile::resolve_sessions(&*fx.store, &*fx.ctx.term)
+    fleet_orchestrator::reconcile::resolve_sessions(&fx.ctx)
         .await
         .unwrap();
     let get = async |id| fx.store.get_run(id).await.unwrap().rex_session;
     assert_eq!(get(known.id).await.as_deref(), Some("S-test"));
     assert_eq!(get(unknown.id).await.as_deref(), Some("gone"));
+}
+
+/// An open run stored without a session, as 0.5.2 stored auto-started and review runs.
+async fn without_session(fx: &Fx, ticket: &str) -> i64 {
+    let mut p = fx.params("T-1");
+    p.ticket = ticket.into();
+    p.rex_session = None;
+    p.brief_path = Some(
+        fx.project
+            .root
+            .join(".fleet/tickets/T-1.md")
+            .display()
+            .to_string(),
+    );
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+        .await
+        .unwrap();
+    assert_eq!(run.rex_session, None);
+    run.id
+}
+
+#[tokio::test]
+async fn startup_resolves_the_configured_label_for_runs_without_a_session() {
+    let mut fx = Fx::new().await;
+    fs::write(fx.rex().join("sessions.json"), DUP_SESSIONS).unwrap();
+    let id = without_session(&fx, "T-1").await;
+    for (label, want) in [
+        (None, None),
+        (Some("nope"), None),
+        (Some("dup"), None),
+        (Some("test"), Some("S-test")),
+    ] {
+        let mut cfg = fx.cfg.clone();
+        cfg.rex_session = label.map(str::to_string);
+        fx.ctx.cfg_for = Arc::new(move |_| cfg.clone());
+        fleet_orchestrator::reconcile::resolve_sessions(&fx.ctx)
+            .await
+            .unwrap();
+        let got = fx.store.get_run(id).await.unwrap().rex_session;
+        assert_eq!(got.as_deref(), want, "label {label:?}");
+    }
+}
+
+/// An open run of the project `demo` with no session, written before fleetd starts.
+fn seed_run_without_session(env: &TestEnv, root: &Path) {
+    let db = env.paths().db_path;
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let store = TursoStore::open(&db, Arc::new(SystemClock)).await.unwrap();
+        store
+            .upsert_project(&Project {
+                name: "demo".into(),
+                root: root.to_owned(),
+            })
+            .await
+            .unwrap();
+        store
+            .insert_run(NewRun {
+                project: "demo".into(),
+                ticket: "T-1".into(),
+                kind: RunKind::Work,
+                parent_run: None,
+                exec: ExecLevel::Local,
+                exec_host: None,
+                runtime: None,
+                persona: None,
+                model: None,
+                effort: None,
+                cwd: None,
+                run_dir: env.temp.path().join("seeded"),
+                rex_session: None,
+                priority: 0,
+                review_sha: None,
+                rounds: None,
+                oc_session: None,
+                requires: Vec::new(),
+            })
+            .await
+            .unwrap();
+    });
+}
+
+fn listed_session(env: &TestEnv) -> Option<String> {
+    let mut c = Client::connect(&env.paths()).unwrap();
+    let all = ListParams {
+        project: None,
+        all: false,
+    };
+    let runs: Vec<RunView> = c.call("ls", &all).unwrap();
+    runs.into_iter().next().unwrap().rex_session
+}
+
+fn wait_for_session(env: &TestEnv, want: &str) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while listed_session(env).as_deref() != Some(want) {
+        assert!(Instant::now() < end, "session: {:?}", listed_session(env));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn fleetd_start_reads_the_project_config_for_runs_without_a_session() {
+    let env = TestEnv::new();
+    let root = git_project(&env);
+    fs::write(root.join(".fleet.toml"), "rex_session = \"test\"\n").unwrap();
+    let rexdir = env.temp.path().join("fakerex");
+    fs::create_dir_all(&rexdir).unwrap();
+    seed_run_without_session(&env, &root);
+    let _d = start_fleetd(&env, &rexdir);
+    wait_for_session(&env, "S-test");
 }
 
 #[tokio::test]
