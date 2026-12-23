@@ -952,12 +952,7 @@ async fn refused_late_say_stays_for_the_next_launch() {
 }
 
 /// A late say that has no answer yet: `more` is inside the call.
-async fn held_say(
-    fx: &Fx,
-) -> (
-    RunRow,
-    tokio::sync::oneshot::Sender<fleet_orchestrator::Result<HostReply>>,
-) {
+async fn held_say(fx: &Fx) -> (RunRow, Reply) {
     let run = fx.placed("SIDE-1").await;
     let answer = fx.link.hold("spawn");
     spawn::start(&fx.ctx, run.id).await.unwrap();
@@ -1008,21 +1003,236 @@ async fn a_late_say_holds_its_text_until_the_reply() {
     }
 }
 
+/// [`held_say`], then a relaunch, not answered yet, that took `more` and `newer`.
+async fn held_say_and_relaunch(fx: &Fx) -> (RunRow, Reply, Reply) {
+    let (run, say) = held_say(fx).await;
+    fx.say_later(&run, "newer\n");
+    let launch = fx.link.hold("relaunch");
+    fx.replace(&run).await;
+    fx.calls(3).await;
+    assert_eq!(fx.text(&run, "inbox.now.md"), "more\nnewer\n");
+    (run, say, launch)
+}
+
+type Reply = tokio::sync::oneshot::Sender<fleet_orchestrator::Result<HostReply>>;
+
+/// Time for a reply that must change nothing to be applied.
+async fn applied() {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
 #[tokio::test]
 async fn a_late_say_reply_moves_only_the_text_it_sent() {
-    for (reply, gone) in [(said(), true), (refusal(), false)] {
+    let fx = Fx::new().await;
+    let (run, say, launch) = held_say_and_relaunch(&fx).await;
+    assert!(say.send(said()).is_ok());
+    fx.reads(&run, "inbox.now.md", "newer\n").await;
+    fx.reads(&run, "inbox.carried.md", "more\n").await;
+    assert_eq!(fx.inbox(&run), "");
+    drop(launch);
+}
+
+#[tokio::test]
+async fn a_refused_say_leaves_its_text_to_the_launch_that_took_it() {
+    let all = "more\nnewer\n";
+    for refused in [refusal, || Err(Error::HostAway("asleep".into()))] {
+        for (reply, opens) in [
+            (ok(), true),
+            (refusal(), false),
+            (Err(Error::HostAway("asleep".into())), false),
+        ] {
+            let fx = Fx::new().await;
+            let (run, say, launch) = held_say_and_relaunch(&fx).await;
+            assert!(say.send(refused()).is_ok());
+            applied().await;
+            assert_eq!(fx.text(&run, "inbox.now.md"), all);
+            assert_eq!(fx.inbox(&run), "");
+            assert!(launch.send(reply).is_ok());
+            fx.reads(&run, "inbox.now.md", "").await;
+            let (left, carried) = if opens { ("", all) } else { (all, "") };
+            fx.reads(&run, "inbox.md", left).await;
+            fx.reads(&run, "inbox.carried.md", carried).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_say_reply_leaves_the_text_of_a_later_say() {
+    for reply in [said(), refusal()] {
+        let fx = Fx::new().await;
+        let (run, first, launch) = held_say_and_relaunch(&fx).await;
+        fx.say_later(&run, "last\n");
+        let second = fx.link.hold("say");
+        assert!(launch.send(ok()).is_ok());
+        fx.reads(&run, "inbox.now.md", "last\n").await;
+        fx.calls(4).await;
+        assert!(first.send(reply).is_ok());
+        applied().await;
+        assert_eq!(fx.text(&run, "inbox.now.md"), "last\n");
+        assert_eq!(fx.text(&run, "inbox.carried.md"), "more\nnewer\n");
+        assert!(second.send(refusal()).is_ok());
+        fx.reads(&run, "inbox.now.md", "").await;
+        assert_eq!(fx.inbox(&run), "last\n");
+    }
+}
+
+impl Fx {
+    /// The run waits in the queue again, placed on `host`.
+    async fn requeue_on(&self, run: &RunRow, host: Option<&str>) {
+        for (to, why) in [
+            (RunState::Spawning, Cause::RelaunchReplace),
+            (RunState::Queued, Cause::SpawnAborted),
+        ] {
+            self.store.transition(run.id, to, why, None).await.unwrap();
+        }
+        assert!(self.store.place_run(run.id, host).await.unwrap());
+        self.link.answer("stop", stopped());
+        self.link.answer("stop", stopped());
+    }
+}
+
+#[tokio::test]
+async fn the_text_of_a_late_say_moves_to_the_hub_with_the_run() {
+    for reply in [
+        said(),
+        refusal(),
+        Err(Error::HostUnclear("vm".into())),
+        Err(Error::HostAway("asleep".into())),
+    ] {
         let fx = Fx::new().await;
         let (run, say) = held_say(&fx).await;
-        fx.say_later(&run, "newer\n");
-        let launch = fx.link.hold("relaunch");
-        fx.replace(&run).await;
-        fx.calls(3).await;
-        assert_eq!(fx.text(&run, "inbox.now.md"), "more\nnewer\n");
+        fx.requeue_on(&run, None).await;
+        spawn::start(&fx.ctx, run.id).await.unwrap();
+        assert_eq!(fx.run(run.id).await.state, RunState::Running);
+        assert_eq!(fx.text(&run, "inbox.now.md"), "more\n");
+        // the worker on the hub reads that file: the old host's reply is not about it
         assert!(say.send(reply).is_ok());
-        let (left, carried) = if gone { ("", "more\n") } else { ("more\n", "") };
-        fx.reads(&run, "inbox.now.md", "newer\n").await;
+        applied().await;
+        assert_eq!(fx.text(&run, "inbox.now.md"), "more\n");
+        assert_eq!(fx.inbox(&run), "");
+    }
+}
+
+#[tokio::test]
+async fn the_text_of_a_late_say_moves_to_another_host_with_the_run() {
+    for (reply, opens) in [(ok(), true), (Err(Error::HostAway("vm2".into())), false)] {
+        let fx = Fx::new().await;
+        let (run, say) = held_say(&fx).await;
+        fx.requeue_on(&run, Some("vm2")).await;
+        let launch = fx.link.hold("spawn");
+        spawn::start(&fx.ctx, run.id).await.unwrap();
+        fx.reads(&run, "inbox.now.md", "more\n").await;
+        // said to the worker that is stopped, not to the new one
+        assert!(say.send(said()).is_ok());
+        applied().await;
+        assert_eq!(fx.text(&run, "inbox.now.md"), "more\n");
+        assert!(launch.send(reply).is_ok());
+        fx.reads(&run, "inbox.now.md", "").await;
+        let (left, carried) = if opens {
+            ("", "more\n")
+        } else {
+            ("more\n", "")
+        };
         fx.reads(&run, "inbox.md", left).await;
         fx.reads(&run, "inbox.carried.md", carried).await;
-        drop(launch);
     }
+}
+
+// --- a daemon restart
+
+#[tokio::test]
+async fn a_restart_puts_the_text_of_a_late_say_back() {
+    for moved in [false, true] {
+        let fx = Fx::new().await;
+        let (run, _say) = held_say(&fx).await;
+        if moved {
+            fx.requeue_on(&run, None).await;
+        }
+        fx.say_later(&run, "newer\n");
+        spawn::settle_inboxes(&fx.ctx).await.unwrap();
+        assert_eq!(fx.inbox(&run), "more\nnewer\n");
+        assert!(!fx.file(&run, "inbox.now.md").exists());
+        assert_eq!(fx.text(&run, "inbox.carried.md"), "");
+    }
+}
+
+#[tokio::test]
+async fn a_restart_leaves_the_text_of_an_unanswered_launch_to_its_host() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.say_later(&run, "hello\n");
+    let _launch = fx.link.hold("spawn");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let at = spec(&fx.calls(1).await[0].1).at.clone();
+    spawn::settle_inboxes(&fx.ctx).await.unwrap();
+    assert_eq!(fx.text(&run, "inbox.now.md"), "hello\n");
+    assert_eq!(fx.inbox(&run), "");
+    // the host had opened it, and says so by the launch that replaced it
+    fx.send("vm", vec![launched(run.id, &at, HOSTS_OWN, 2)])
+        .await;
+    assert_eq!(fx.text(&run, "inbox.now.md"), "");
+    assert_eq!(fx.text(&run, "inbox.carried.md"), "hello\n");
+}
+
+#[tokio::test]
+async fn a_restart_leaves_the_message_file_of_a_hub_launch() {
+    let fx = Fx::new().await;
+    let run = fx.queued_with_hub_tab().await;
+    fs::write(fx.file(&run, "inbox.now.md"), "read me\n").unwrap();
+    spawn::settle_inboxes(&fx.ctx).await.unwrap();
+    assert_eq!(fx.text(&run, "inbox.now.md"), "read me\n");
+    assert_eq!(fx.inbox(&run), "");
+}
+
+#[tokio::test]
+async fn fleetd_settles_the_inboxes_when_it_starts() {
+    let fx = Fx::new().await;
+    let (run, _) = fx.running().await;
+    fs::write(fx.file(&run, "inbox.now.md"), "more\n").unwrap();
+    // the database has one user at a time
+    let Fx {
+        dir, ctx, store, ..
+    } = fx;
+    drop((ctx, store));
+    let env = support::TestEnv::new();
+    let child = env
+        .fleetd_command()
+        .env("PATH", std::env::var("PATH").unwrap())
+        .env("FLEET_STATE_DIR", dir.path().join("state"))
+        .env(
+            "FLEET_REX_BIN",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"),
+        )
+        .env("FAKE_REX_DIR", dir.path().join("rex"))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _fleetd = support::Fleetd {
+        child,
+        socket: dir.path().join("state/fleetd.sock"),
+    };
+    let text =
+        |name: &str| fs::read_to_string(Path::new(&run.run_dir).join(name)).unwrap_or_default();
+    for _ in 0..3000 {
+        if text("inbox.md") == "more\n" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let log = fs::read_to_string(dir.path().join("state/fleetd.log")).unwrap_or_default();
+    assert_eq!(text("inbox.md"), "more\n", "{log}");
+    assert_eq!(text("inbox.now.md"), "");
+}
+
+#[tokio::test]
+async fn text_the_hub_worker_had_is_not_put_back_by_a_failed_move() {
+    let fx = Fx::new().await;
+    let run = fx.queued_with_hub_tab().await;
+    fs::write(fx.file(&run, "inbox.now.md"), "read before\n").unwrap();
+    assert!(fx.store.place_run(run.id, Some("vm")).await.unwrap());
+    fx.say_later(&run, "hello\n");
+    fs::write(fx.dir.path().join("rex/down"), "").unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(fx.run(run.id).await.state, RunState::Queued);
+    assert_eq!(fx.inbox(&run), "hello\n");
 }

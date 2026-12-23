@@ -20,7 +20,9 @@ use fleet_orchestrator::protocol::{PrCommentParams, RunRef, SpawnOverrides};
 use fleet_orchestrator::review;
 use fleet_orchestrator::reviewq;
 use fleet_orchestrator::state::{Cause, RunState};
-use fleet_orchestrator::store::{PrComment, ReviewFilter, RunGate, RunRow, Store, Tokens, Verdict};
+use fleet_orchestrator::store::{
+    LaunchRow, PrComment, ReviewFilter, RunGate, RunRow, Store, Tokens, Verdict,
+};
 use fleet_orchestrator::{Error, events};
 use placed_fx::{Fx, HEAD, git};
 use tokio::sync::oneshot;
@@ -1192,16 +1194,8 @@ async fn a_dismissal_during_a_late_say_that_is_refused_keeps_the_rest() {
     }
 }
 
-#[tokio::test]
-async fn a_round_is_settled_when_the_host_relaunched_with_it() {
-    let fx = Fx::new().await;
-    let (run, answer) = held_round(&fx, false).await;
-    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
-    assert!(
-        answer
-            .send(Err(Error::HostUnclear("timed out".into())))
-            .is_ok()
-    );
+/// The host relaunched the worker of `l` on its own.
+async fn adopted(fx: &Fx, run: &RunRow, l: &LaunchRow, block: Option<&str>) {
     let own = SignalEnvelope::try_from(Signal {
         uuid: uuid::Uuid::new_v4().to_string(),
         at: LaunchRef {
@@ -1217,7 +1211,7 @@ async fn a_round_is_settled_when_the_host_relaunched_with_it() {
                 branch: None,
                 session: "S-host".into(),
                 window_id: "w8".into(),
-                block_id: Some("b8".into()),
+                block_id: block.map(str::to_owned),
                 label: "T-1".into(),
                 account: None,
                 model: None,
@@ -1228,6 +1222,73 @@ async fn a_round_is_settled_when_the_host_relaunched_with_it() {
     apply_batch(&fx.ctx, None, Some(&fx.ctx), "vm", vec![own])
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_late_say_is_settled_after_a_dismissal_and_an_adoption() {
+    for block in [Some("b8"), None] {
+        for taken in [true, false] {
+            let fx = Fx::new().await;
+            let (run, say) = held_say(&fx).await;
+            prloop::dismiss(&fx.ctx, &params("ic:1")).await.unwrap();
+            let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+            adopted(&fx, &run, &l, block).await;
+            let reply = match taken {
+                true => Ok(said_as(SayOutcome::Typed)),
+                false => Err(Error::HostRefused("no".into())),
+            };
+            assert!(say.send(reply).is_ok());
+            say_applied(&fx, &run).await;
+            let (kept, gone) = (
+                file(&fx, &run, "inbox.md"),
+                file(&fx, &run, "inbox.carried.md"),
+            );
+            assert_eq!((times(&kept, A), times(&gone, A)), (0, 0));
+            let want = if taken { (0, 1) } else { (1, 0) };
+            assert_eq!((times(&kept, B), times(&gone, B)), want, "{block:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_restart_during_a_late_say_does_not_stop_the_round() {
+    let fx = Fx::new().await;
+    let (run, _say) = held_say(&fx).await;
+    let mut c = comment(run.id, "ic:9");
+    c.author_class = "untrusted".into();
+    c.state = "discuss".into();
+    c.body = "from outside".into();
+    fx.store.pr_comment_insert(&c).await.unwrap();
+    let e = prloop::follow(&fx.ctx, &params("ic:9")).await.unwrap_err();
+    assert_eq!(e.to_string(), ON_ITS_WAY);
+    fleet_orchestrator::spawn::settle_inboxes(&fx.ctx)
+        .await
+        .unwrap();
+    // no longer on its way: what the owner follows now joins the round
+    pending_relaunch(&fx, &run).await;
+    prloop::follow(&fx.ctx, &params("ic:9")).await.unwrap();
+    fx.link.answer("relaunch", opened());
+    relaunch(&fx, &run).await;
+    left_spawning(&fx, &run).await;
+    round(&fx, &run, &[]).await;
+    assert_eq!(state_of_all(&fx, &run).await, ["followed"; 3]);
+    let last = launches(&fx).pop().unwrap();
+    for text in [A, B, "from outside"] {
+        assert_eq!(times(&last, text), 1, "{last}");
+    }
+}
+
+#[tokio::test]
+async fn a_round_is_settled_when_the_host_relaunched_with_it() {
+    let fx = Fx::new().await;
+    let (run, answer) = held_round(&fx, false).await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert!(
+        answer
+            .send(Err(Error::HostUnclear("timed out".into())))
+            .is_ok()
+    );
+    adopted(&fx, &run, &l, Some("b8")).await;
     assert_eq!(fx.run(run.id).await.state, RunState::Running);
     assert_eq!(file(&fx, &run, "inbox.now.md"), "");
     assert_eq!(times(&file(&fx, &run, "inbox.carried.md"), A), 1);

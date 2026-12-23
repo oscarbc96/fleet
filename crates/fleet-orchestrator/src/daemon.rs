@@ -1683,6 +1683,9 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     // served from its own task and the periodic work from two more. Each of those loops runs
     // its passes one at a time, and a pass that overruns delays its next tick (never bursts).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    if let Err(e) = crate::spawn::settle_inboxes(&spawn_ctx).await {
+        tracing::warn!(error = %e, "placed inboxes not settled");
+    }
     if let Err(e) = crate::link::start(&spawn_ctx, review_hook, stop_rx.clone()).await {
         tracing::warn!(error = %e, "link start failed");
     }
