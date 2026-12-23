@@ -140,6 +140,243 @@ impl crate::spool::SetHook for ReviewHook {
     }
 }
 
+#[cfg(test)]
+mod hook_link_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::Result;
+    use crate::config::ExecLevel;
+    use crate::link::HostLink;
+    use crate::link::wire::{HostCall, HostReply};
+    use crate::paths::RunKind;
+    use crate::protocol::SetParams;
+    use crate::spool::SetHook;
+    use crate::state::{Cause, RunState, WorkerState};
+    use crate::store::{NewLaunch, NewRun, PlacedRow, RunRow};
+
+    struct Quiet;
+
+    impl crate::notify::Notifier for Quiet {
+        fn notify(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn needs_owner(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<crate::notify::Handoff> {
+            Ok(crate::notify::Handoff::Delivered)
+        }
+        fn clear(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A host that never answers.
+    struct Held;
+
+    #[async_trait::async_trait]
+    impl HostLink for Held {
+        async fn call(&self, _: &str, _: HostCall) -> Result<HostReply> {
+            std::future::pending().await
+        }
+        async fn ready(&self, _: &str) -> Result<()> {
+            std::future::pending().await
+        }
+        fn hosts(&self) -> Vec<crate::placement::WorkerHost> {
+            Vec::new()
+        }
+    }
+
+    async fn placed(ctx: &SpawnCtx, dir: &Path, kind: RunKind, parent: Option<i64>) -> RunRow {
+        let run_dir = dir.join(format!("{}-1", kind.as_str()));
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(run_dir.join("guard.json"), r#"{"exec":"local"}"#).unwrap();
+        let run = ctx
+            .store
+            .insert_run(NewRun {
+                requires: Vec::new(),
+                project: "demo".into(),
+                ticket: "T-1".into(),
+                kind,
+                parent_run: parent,
+                exec: ExecLevel::Local,
+                exec_host: None,
+                runtime: Some("claude".into()),
+                persona: None,
+                model: None,
+                effort: None,
+                cwd: None,
+                run_dir,
+                rex_session: None,
+                priority: 0,
+                review_sha: None,
+                rounds: None,
+                oc_session: None,
+            })
+            .await
+            .unwrap();
+        ctx.store.place_run(run.id, Some("vm")).await.unwrap();
+        ctx.store.claim_queued(run.id).await.unwrap();
+        let id = format!("l-{}", run.id);
+        ctx.store
+            .insert_launch(NewLaunch {
+                id: id.clone(),
+                run_id: run.id,
+                host: Some("vm".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        ctx.store
+            .set_launch_rex(&id, Some("w1"), "b1")
+            .await
+            .unwrap();
+        ctx.store
+            .upsert_placed(&PlacedRow {
+                run_id: run.id,
+                host: "vm".into(),
+                repo: Some("demo/side".into()),
+                branch: Some("fleet/T-1".into()),
+                head_sha: Some("0123456789abcdef".into()),
+                host_cwd: None,
+                rex_session: None,
+                label: None,
+                program_status: None,
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+        ctx.store
+            .transition(run.id, RunState::Running, Cause::SpawnOk, None)
+            .await
+            .unwrap()
+    }
+
+    async fn set(hook: &ReviewHook, run: &RunRow, state: WorkerState, was: RunState) {
+        let p = SetParams {
+            run_dir: run.run_dir.clone(),
+            launch_id: format!("l-{}", run.id),
+            state,
+            note: Some("x".into()),
+            verdict: (run.kind == RunKind::Review).then_some(crate::store::Verdict::Pass),
+            entry: uuid::Uuid::new_v4().to_string(),
+        };
+        let done = tokio::time::timeout(Duration::from_secs(1), hook.after_set(&p, was)).await;
+        assert!(done.expect("the hook waited on the link"));
+    }
+
+    async fn fx() -> (tempfile::TempDir, ReviewHook) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().to_path_buf();
+        let paths = Paths::from_lookup(|k| match k {
+            "HOME" => Some(t.join("home").display().to_string()),
+            "FLEET_STATE_DIR" => Some(t.join("state").display().to_string()),
+            _ => None,
+        });
+        let clock: Arc<dyn crate::clock::Clock> = Arc::new(SystemClock);
+        let store: Arc<TursoStore> = Arc::new(
+            TursoStore::open(&t.join("fleet.db"), clock.clone())
+                .await
+                .unwrap(),
+        );
+        let cfg = config::embedded_default().unwrap();
+        let ctx = SpawnCtx {
+            store: store.clone(),
+            term: Arc::new(crate::rex::RexCli::new(t.join("no-rex"))),
+            notifier: Arc::new(Quiet),
+            clock: clock.clone(),
+            paths,
+            cfg_for: Arc::new(move |_| cfg.clone()),
+            hub: crate::events::Hub::new(store.clone(), clock),
+            trust_poll: Duration::from_millis(1),
+            tracker_opener: Default::default(),
+            run_locks: Default::default(),
+            cswap: Default::default(),
+            link: Default::default(),
+        };
+        assert!(ctx.link.set(Arc::new(Held)).is_ok());
+        let hook = ReviewHook {
+            ctx: Arc::new(ctx),
+            worker: false,
+        };
+        (dir, hook)
+    }
+
+    /// A placed work run in `review` with its placed reviewer running.
+    async fn pair(dir: &Path, hook: &ReviewHook) -> (RunRow, RunRow) {
+        let ctx = &hook.ctx;
+        let work = placed(ctx, dir, RunKind::Work, None).await;
+        let work = ctx
+            .store
+            .transition(work.id, RunState::Review, Cause::Worker, None)
+            .await
+            .unwrap();
+        let rv = placed(ctx, dir, RunKind::Review, Some(work.id)).await;
+        (work, rv)
+    }
+
+    #[tokio::test]
+    async fn review_hook_never_waits_on_the_link_for_a_review() {
+        let (dir, hook) = fx().await;
+        let ctx = hook.ctx.clone();
+        let work = placed(&ctx, dir.path(), RunKind::Work, None).await;
+        let work = ctx
+            .store
+            .transition(work.id, RunState::Review, Cause::Worker, None)
+            .await
+            .unwrap();
+        set(&hook, &work, WorkerState::Review, RunState::Running).await;
+        let rv = ctx
+            .store
+            .find_run("demo", "T-1", RunKind::Review)
+            .await
+            .unwrap();
+        assert!(rv.is_some(), "no reviewer queued");
+    }
+
+    #[tokio::test]
+    async fn review_hook_never_waits_on_the_link_when_work_resumes() {
+        let (dir, hook) = fx().await;
+        let (work, rv) = pair(dir.path(), &hook).await;
+        hook.ctx
+            .store
+            .transition(work.id, RunState::Running, Cause::Worker, None)
+            .await
+            .unwrap();
+        set(&hook, &work, WorkerState::Working, RunState::Review).await;
+        let rv = hook.ctx.store.get_run(rv.id).await.unwrap();
+        assert_eq!(rv.state, RunState::Closed);
+    }
+
+    #[tokio::test]
+    async fn review_hook_never_waits_on_the_link_for_a_verdict() {
+        for verdict in [crate::store::Verdict::Pass, crate::store::Verdict::Fail] {
+            let (dir, hook) = fx().await;
+            let (work, rv) = pair(dir.path(), &hook).await;
+            let p = SetParams {
+                run_dir: rv.run_dir.clone(),
+                launch_id: format!("l-{}", rv.id),
+                state: WorkerState::Done,
+                note: Some("x".into()),
+                verdict: Some(verdict),
+                entry: uuid::Uuid::new_v4().to_string(),
+            };
+            let done = tokio::time::timeout(
+                Duration::from_secs(1),
+                hook.after_set(&p, RunState::Running),
+            )
+            .await;
+            assert!(done.expect("the hook waited on the link"));
+            let work = hook.ctx.store.get_run(work.id).await.unwrap();
+            assert_eq!(work.verdict.as_deref(), Some(verdict.as_str()));
+        }
+    }
+}
+
 /// Whether this machine only runs what a hub sends it.
 fn is_worker(cfg: &Config) -> bool {
     cfg.link_role() == Some(config::HubRole::Worker)

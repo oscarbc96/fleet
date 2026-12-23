@@ -406,9 +406,13 @@ pub fn parse_pr_url(url: &str) -> Option<(RepoRef, u64)> {
 }
 
 /// The run's PR URL, derived from the origin of its worktree; `None` without a PR or a GitHub
-/// origin.
-pub async fn run_pr_url(run: &RunRow) -> Option<String> {
+/// origin. A placed run's repo is the one its host reported.
+pub async fn run_pr_url(store: &dyn Store, run: &RunRow) -> Option<String> {
     let n = run.pr?;
+    if run.host.is_some() {
+        let row = crate::placed::row(store, run).await.ok()??;
+        return Some(pr_url(&crate::placed::repo(&row)?, n));
+    }
     let cwd = run.cwd.as_deref()?;
     let out = tokio::process::Command::new("git")
         .arg("-C")
@@ -430,7 +434,7 @@ async fn mirror_url(store: &dyn Store, run: &RunRow) -> Option<String> {
 }
 
 async fn run_url(store: &dyn Store, run: &RunRow) -> String {
-    if let Some(u) = run_pr_url(run).await {
+    if let Some(u) = run_pr_url(store, run).await {
         return u;
     }
     if let Some(u) = mirror_url(store, run).await {
@@ -543,7 +547,7 @@ pub async fn auto_fyi(hub: &Hub, run: &RunRow) -> Result<Option<i64>> {
     if !by_run.is_empty() {
         return Ok(None);
     }
-    let (kind, url) = match run_pr_url(run).await {
+    let (kind, url) = match run_pr_url(store, run).await {
         Some(u) => (ReviewKind::Pr, u),
         None => (ReviewKind::Ticket, run_url(store, run).await),
     };

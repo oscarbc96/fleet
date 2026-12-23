@@ -7,6 +7,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::checks;
 use crate::config::{Config, PrPolicy};
 use crate::events::{EventKind, raise_needs_owner};
 use crate::forge::{Forge, PrInfo, PrNote, RepoRef, Review, ReviewState};
@@ -690,6 +691,12 @@ struct Flight {
     ids: Vec<String>,
     /// The run's latest launch when the round was made.
     launch: String,
+    /// A round said to a worker host: counted once the host has it.
+    #[serde(default)]
+    uncounted: bool,
+    /// The host refused it: not said again unless a comment joins the round.
+    #[serde(default)]
+    refused: bool,
 }
 
 fn flight_key(run: i64) -> String {
@@ -744,6 +751,9 @@ async fn delivered(ctx: &SpawnCtx, run: &RunRow, f: &Flight) -> Result<()> {
             .pr_comment_set(run.id, id, "followed", now)
             .await?;
     }
+    if f.uncounted {
+        ctx.store.bump_pr_round(run.id).await?;
+    }
     ctx.store.meta_delete(&flight_key(run.id)).await?;
     settle_item(ctx, run, "followed").await?;
     Ok(())
@@ -768,15 +778,43 @@ async fn write_feedback(ctx: &SpawnCtx, run: &RunRow, f: &Flight) -> Result<Stri
         .replace("{sha}", &first_chars(&sha, 7))
         .replace("{comments}", list.trim_end());
     let file = Path::new(&run.run_dir).join(&f.file);
+    let message = |path: &str| {
+        format!(
+            "Reviewers commented on PR #{pr}: read {} in your run directory{path}, fix, push, reply on the PR, then set review again",
+            f.file
+        )
+    };
+    // the worker of a placed run cannot read the hub's file: the message carries it
+    let text = match run.host {
+        Some(_) => checks::with_content(&message(""), &doc),
+        None => message(&format!(" ({})", file.display())),
+    };
     std::fs::write(&file, doc).map_err(|e| Error::Io {
         path: file.clone(),
         source: e,
     })?;
-    Ok(format!(
-        "Reviewers commented on PR #{pr}: read {} in your run directory ({}), fix, push, reply on the PR, then set review again",
-        f.file,
-        file.display()
-    ))
+    Ok(text)
+}
+
+/// Say the round to a placed run's host, where an inboxed message is a delivered one.
+async fn say_placed(ctx: &SpawnCtx, run: &RunRow, mut f: Flight, text: &str) -> Result<()> {
+    match ops::say(ctx, &run_ref(run), text).await {
+        Ok(_) => delivered(ctx, run, &f).await,
+        // certainly not sent: the next poll tries again
+        Err(Error::HostAway(_)) => Ok(()),
+        Err(e) => {
+            f.refused = true;
+            store_flight(ctx, run.id, &f).await?;
+            raise_needs_owner(
+                &ctx.hub,
+                ctx.notifier.as_ref(),
+                run,
+                "pr_feedback_refused",
+                &format!("{} PR feedback not sent: {e}", run.ticket),
+            )
+            .await
+        }
+    }
 }
 
 /// One fix round for the pending `comments` (several in one tick make one round), and the
@@ -805,9 +843,13 @@ pub async fn fix_round(
         for c in &comments {
             if !f.ids.contains(&c.comment_id) {
                 f.ids.push(c.comment_id.clone());
+                f.refused = false;
             }
         }
         store_flight(ctx, run.id, &f).await?;
+        if f.refused {
+            return Ok(());
+        }
         let text = write_feedback(ctx, run, &f).await?;
         // a blocked run waits for the owner; a failed or queued one reads the inbox at launch
         if !matches!(run.state, RunState::Running | RunState::Review)
@@ -818,6 +860,9 @@ pub async fn fix_round(
                 .is_some()
         {
             return Ok(());
+        }
+        if run.host.is_some() && run.state == RunState::Running {
+            return say_placed(ctx, run, f, &text).await;
         }
         let r = ops::say_retry(ctx, &run_ref(run), &text).await?;
         if has_received(r.outcome) || launched_with(ctx, run.id, &f).await? {
@@ -850,7 +895,10 @@ pub async fn fix_round(
         }
         return Ok(());
     }
+    let placed_running = run.host.is_some() && run.state == RunState::Running;
     let f = Flight {
+        uncounted: placed_running,
+        refused: false,
         file: format!("pr-feedback-{}.md", run.pr_rounds + 1),
         ids: comments.iter().map(|c| c.comment_id.clone()).collect(),
         launch: ctx
@@ -862,6 +910,9 @@ pub async fn fix_round(
     };
     let text = write_feedback(ctx, run, &f).await?;
     store_flight(ctx, run.id, &f).await?;
+    if placed_running {
+        return say_placed(ctx, run, f, &text).await;
+    }
     ops::inbox_note(ctx, Path::new(&run.run_dir), &text)?;
     ctx.store.bump_pr_round(run.id).await?;
     let typed = if run.state == RunState::Running {

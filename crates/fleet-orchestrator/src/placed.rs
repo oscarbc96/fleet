@@ -13,7 +13,6 @@ pub(crate) async fn row(store: &dyn Store, run: &RunRow) -> Result<Option<Placed
 }
 
 /// The GitHub repo of `owner/name`; anything else is `None`.
-#[allow(dead_code)] // the checks and PR feedback of placed runs use it (M6a Task 10c)
 pub(crate) fn repo(row: &PlacedRow) -> Option<RepoRef> {
     let name = row.repo.as_deref()?;
     if !is_repo(name) {
