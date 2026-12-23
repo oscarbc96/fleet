@@ -20,8 +20,15 @@
 //! git worktree remove --force ../fleet-parity-174babf
 //! ```
 //!
-//! Only versions, ids, times and temp paths (the test's temp dir, the build dir and the source
-//! dir) are normalized.
+//! The `events` part is the daemon's `events` table (`kind`, `ticket`, `judgment`, `payload`, in
+//! id order), read after fleetd stopped: `fleet events` ends on a 300 ms silence, so its output
+//! depends on timing.
+//!
+//! Only what differs between runs or builds is normalized, in the whole golden:
+//! - the crate version: `$VERSION`
+//! - uuids and 40 digit shas: `$IDn`, numbered by first appearance
+//! - instants, dates and unix times (also the `ms` of a `state_changed` payload): `$TIME`
+//! - the test's temp dir: `$TMP`; the build dir: `$BIN`; the source dir: `$SRC`
 
 mod manage_rig;
 mod support;
@@ -337,11 +344,9 @@ fn scenario(rig: &Rig) -> String {
         row(&ls(rig), "T-2", "work")["state"] == "closed"
     });
     shot("end");
-    let events = fleet(rig, &[], &["events", "--all", "--last", "200"]);
 
     format!(
-        "== rex calls\n{}== notifications\n{}== op calls\n{}== review ls\n{queued}{shots}\
-         == events --all --last 200\n{events}",
+        "== rex calls\n{}== notifications\n{}== op calls\n{}== review ls\n{queued}{shots}",
         rex_calls(rig),
         notifications(rig),
         read(&rig.env.temp.path().join("op/calls.log")),
@@ -351,7 +356,7 @@ fn scenario(rig: &Rig) -> String {
 #[test]
 fn standalone_parity() {
     let rig = Rig::new("");
-    let d = start(&rig);
+    let mut d = start(&rig);
 
     // positive control: the probe does see a listener of the process it is asked about
     let own = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -359,8 +364,13 @@ fn standalone_parity() {
     drop(own);
     assert_eq!(tcp_listeners(d.child.id()), "");
 
-    let got = normalize(&rig, &scenario(&rig));
+    let mut got = scenario(&rig);
     assert_eq!(tcp_listeners(d.child.id()), "");
+    d.stop();
+    let table = rt().block_on(events(&rig.state().join("fleet.db")));
+    got.push_str("== events table\n");
+    got.push_str(&table);
+    let got = normalize(&rig, &got);
     assert_eq!(read(&rig.env.temp.path().join("tailscale/calls.log")), "");
 
     if std::env::var_os("FLEET_RECORD_GOLDEN").is_some() {
@@ -405,6 +415,35 @@ async fn number(db: &Path, query: &str) -> i64 {
         .expect("value")
         .as_integer()
         .expect("integer")
+}
+
+/// The `events` table, one `kind ticket judgment payload` line per row in id order. Only for a
+/// stopped fleetd.
+async fn events(db: &Path) -> String {
+    let db = turso::Builder::new_local(db.to_str().expect("utf8"))
+        .build()
+        .await
+        .expect("open db");
+    let c = db.connect().expect("connect");
+    let query = "SELECT kind, ticket, judgment, payload FROM events ORDER BY id";
+    let mut rows = c.query(query, ()).await.expect("query");
+    let mut out = String::new();
+    while let Some(row) = rows.next().await.expect("row") {
+        let cell = |i: usize| match row.get_value(i).expect("value") {
+            turso::Value::Null => "-".to_owned(),
+            turso::Value::Integer(n) => n.to_string(),
+            turso::Value::Text(t) => t,
+            other => panic!("unexpected value in events: {other:?}"),
+        };
+        out.push_str(&format!(
+            "{} {} {} {}\n",
+            cell(0),
+            cell(1),
+            cell(2),
+            cell(3)
+        ));
+    }
+    out
 }
 
 /// How often fleetd asked Rex about the process of the run's tab.
@@ -458,8 +497,6 @@ fn live_v8_db_upgrade_with_running_worker() {
     let check = |rig: &Rig| {
         let r = row(&ls(rig), "T-1", "work");
         assert_eq!(r["state"], "blocked", "{r}");
-        let events = fleet(rig, &[], &["events", "--all", "--last", "100"]);
-        assert_eq!(events.matches("needs a decision").count(), 1, "{events}");
         assert!(rig.windows().is_empty(), "{}", rex_calls(rig));
         assert!(
             !rex_calls(rig).contains("close_window"),
@@ -476,6 +513,17 @@ fn live_v8_db_upgrade_with_running_worker() {
     wait_for("the tab to be probed", || probes(&rig) >= 1);
     check(&rig);
     d.stop();
+    // the events that carry the worker's note, read from the stopped daemon's database
+    let noted = || {
+        let all = rt().block_on(events(&db));
+        all.lines()
+            .filter(|l| l.contains("needs a decision"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let first = noted();
+    let blocked = first.iter().filter(|l| l.starts_with("BLOCKED ")).count();
+    assert_eq!(blocked, 1, "{first:?}");
 
     // a second start that finds the same entry again does not apply it again
     write_spool();
@@ -485,6 +533,7 @@ fn live_v8_db_upgrade_with_running_worker() {
     wait_for("the tab to be probed again", || probes(&rig) > seen);
     check(&rig);
     d.stop();
+    assert_eq!(noted(), first);
 
     rt().block_on(async {
         assert!(number(&db, "PRAGMA user_version").await > 8);
