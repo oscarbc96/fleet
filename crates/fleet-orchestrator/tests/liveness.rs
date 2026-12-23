@@ -10,13 +10,15 @@ use std::time::Duration;
 
 use fleet_orchestrator::config::{self, AccountCfg, ExecLevel};
 use fleet_orchestrator::hooks;
+use fleet_orchestrator::link::apply::{apply_batch, apply_report};
+use fleet_orchestrator::link::wire::{ReportParams, SignalEnvelope};
 use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::ops;
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::protocol::RunRef;
 use fleet_orchestrator::spawn::{self};
 use fleet_orchestrator::state::{Cause, RunState};
-use fleet_orchestrator::store::{NewLaunch, NewRun, RunParams, Store, Verdict};
+use fleet_orchestrator::store::{LinkLaunch, NewLaunch, NewRun, RunParams, Store, Verdict};
 
 #[tokio::test]
 async fn quiet_run_flagged_once() {
@@ -976,17 +978,16 @@ async fn status_file_of_a_run_on_a_worker_host_is_ignored() {
 
         fx.pass(&none()).await;
         fx.run_for(TICK, &none()).await;
-        assert_ne!(
+        assert_eq!(
             fx.row(run.id).await.state,
-            RunState::Review,
+            RunState::Running,
             "{run_host:?} {launch_host:?}"
         );
     }
 }
 
-/// A worker host runs no review flow, for a status file as for a live `set`.
-#[tokio::test]
-async fn status_file_on_a_worker_host_queues_no_reviewer() {
+/// A running run of a worker host, its launch held for run `hub_run` of the hub.
+async fn worker_host_run(hub_run: i64) -> (Fx, fleet_orchestrator::store::RunRow) {
     let mut fx = Fx::new().await;
     git_init(&fx.project.root);
     let mut cfg = fx.cfg.clone();
@@ -994,6 +995,25 @@ async fn status_file_on_a_worker_host_queues_no_reviewer() {
     cfg.hub.role = Some(config::HubRole::Worker);
     fx.ctx.cfg_for = Arc::new(move |_| cfg.clone());
     let run = running(&fx).await;
+    let launch = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    fx.store
+        .insert_link_launch(&LinkLaunch {
+            launch_id: launch.id,
+            local_run: run.id,
+            hub_run,
+            hub_n: 1,
+            spawned: None,
+            stopped_at: None,
+        })
+        .await
+        .unwrap();
+    (fx, run)
+}
+
+/// A worker host runs no review flow, for a status file as for a live `set`.
+#[tokio::test]
+async fn status_file_on_a_worker_host_queues_no_reviewer() {
+    let (fx, run) = worker_host_run(7).await;
     report(&fx, "T-1");
     status_file(&fx, "T-1", "review");
 
@@ -1002,4 +1022,52 @@ async fn status_file_on_a_worker_host_queues_no_reviewer() {
     assert_eq!(fx.row(run.id).await.state, RunState::Review);
     let runs = fx.store.list_runs(Default::default()).await.unwrap();
     assert_eq!(runs.len(), 1, "{runs:?}");
+}
+
+/// The status file of a worker host's run ends up on the hub's run, once.
+#[tokio::test]
+async fn status_file_on_a_worker_host_reaches_the_hub() {
+    let hub = Fx::new().await;
+    let st = &hub.store;
+    let placed = hub.queue("T-1").await;
+    assert!(st.place_run(placed.id, Some("vm")).await.unwrap());
+    assert!(st.claim_queued(placed.id).await.unwrap());
+
+    let (fx, run) = worker_host_run(placed.id).await;
+    let launch = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    st.insert_launch(NewLaunch {
+        id: launch.id.clone(),
+        run_id: placed.id,
+        host: Some("vm".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    st.transition(placed.id, RunState::Running, Cause::SpawnOk, None)
+        .await
+        .unwrap();
+    report(&fx, "T-1");
+    status_file(&fx, "T-1", "review");
+    fx.pass(&none()).await;
+    fx.run_for(TICK, &none()).await;
+
+    let out = fx.store.link_outbox_head(10, 1 << 20).await.unwrap();
+    let kinds: Vec<&str> = out.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["report", "signal"]);
+    let sent: ReportParams = serde_json::from_str(&out[0].body).unwrap();
+    apply_report(&hub.ctx, "vm", sent).await.unwrap();
+    let signal: SignalEnvelope = serde_json::from_str(&out[1].body).unwrap();
+    let reply = apply_batch(&hub.ctx, None, None, "vm", vec![signal])
+        .await
+        .unwrap();
+    assert_eq!(reply.acked, [out[1].uuid.clone()]);
+    assert_eq!(hub.row(placed.id).await.state, RunState::Review);
+
+    // the same file version again, also after a restart that forgot what it saw
+    fx.run_for(2 * TICK, &none()).await;
+    let fresh = Liveness::default();
+    fresh.pass(&fx.ctx, &none()).await.unwrap();
+    fx.clock.advance(Duration::from_secs(TICK));
+    fresh.pass(&fx.ctx, &none()).await.unwrap();
+    assert_eq!(fx.store.link_outbox_head(10, 1 << 20).await.unwrap(), out);
 }

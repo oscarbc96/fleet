@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use jiff::Timestamp;
+use uuid::Uuid;
 
 use crate::Result;
 use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
@@ -343,7 +344,9 @@ impl Liveness {
         }
         let word = crate::worker::worker_word(state);
         // one op per version of the file, so a restarted daemon never applies it twice
-        let uuid = format!("status-file/{}/{mtime_ms}", launch.id);
+        // a real uuid: the hub drops a signal of a worker host with any other id
+        let name = format!("status-file/{}/{mtime_ms}", launch.id);
+        let uuid = Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()).to_string();
         let op = SpoolOp::Set(SetParams {
             run_dir: run.run_dir.clone(),
             launch_id: launch.id.clone(),
