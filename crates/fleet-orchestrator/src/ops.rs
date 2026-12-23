@@ -21,7 +21,7 @@ use crate::review;
 use crate::rex::{ProcState, ProgStatus, RexError};
 use crate::spawn::{self, SpawnCtx, TrustTask};
 use crate::state::{Cause, RunState};
-use crate::store::{LaunchRow, Outcome, RunFilter, RunId, RunParams, RunRow, Tokens, Verdict};
+use crate::store::{LaunchRow, Outcome, RunFilter, RunParams, RunRow, Tokens, Verdict};
 use crate::tracker::TicketState;
 use crate::{Error, Result};
 
@@ -325,6 +325,10 @@ pub struct OwedStop {
 
 const OWED: &str = "stop_owed:";
 
+fn owed_key(launch: &str) -> String {
+    format!("{OWED}{launch}")
+}
+
 impl OwedStop {
     pub(crate) fn new(host: &str, at: &LaunchRef, close: Verdict) -> OwedStop {
         OwedStop {
@@ -347,20 +351,22 @@ impl OwedStop {
 
 pub(crate) async fn owe_stop(ctx: &SpawnCtx, owed: &OwedStop) -> Result<()> {
     let value = serde_json::to_string(owed).map_err(|e| Error::Other(e.to_string()))?;
-    let key = format!("{OWED}{}", owed.launch);
-    ctx.store.meta_set(&key, &value).await
+    ctx.store.meta_set(&owed_key(&owed.launch), &value).await
 }
 
+/// Newest launch first: an older one is only stale once the newer one is confirmed.
 async fn all_owed(ctx: &SpawnCtx) -> Result<Vec<OwedStop>> {
     let rows = ctx.store.meta_prefix(OWED).await?;
-    Ok(rows
+    let mut owed: Vec<OwedStop> = rows
         .into_iter()
         .filter_map(|(k, v)| {
             serde_json::from_str(&v)
                 .inspect_err(|e| tracing::warn!(key = %k, error = %e, "owed stop unreadable"))
                 .ok()
         })
-        .collect())
+        .collect();
+    owed.sort_by_key(|o| std::cmp::Reverse(o.n));
+    Ok(owed)
 }
 
 /// The stops still owed to `host`.
@@ -372,73 +378,134 @@ pub async fn owed_stops(ctx: &SpawnCtx, host: &str) -> Result<Vec<OwedStop>> {
 
 /// The launch is confirmed stopped, or never reached its host.
 pub async fn clear_owed_stop(ctx: &SpawnCtx, launch: &str) -> Result<()> {
-    ctx.store.meta_delete(&format!("{OWED}{launch}")).await
+    ctx.store.meta_delete(&owed_key(launch)).await
 }
 
-/// What to tell when a `host.stop` failed; `None` when the host has nothing to stop. A host
-/// calls a launch stale once it knows a newer one, so that is no answer while the stop of a
-/// newer one is still owed.
-async fn unconfirmed(ctx: &SpawnCtx, run: RunId, host: &str, n: u32, e: &Error) -> Option<String> {
-    let head = format!("launch {n} not confirmed stopped");
-    // one whose call is open gets its stop from the task that waits for the reply
+/// How a `host.stop` that failed counts.
+enum Failed {
+    /// The host has nothing to stop.
+    Stale,
+    /// Stale only next to a newer launch whose call is still open: asked again once that call
+    /// has its reply.
+    Later,
+    /// Not confirmed, and what to tell.
+    Lost(String),
+}
+
+/// A host calls a launch stale once it knows a newer one, so that is no answer while the stop
+/// of a newer one is still owed.
+async fn judge(ctx: &SpawnCtx, owed: &OwedStop, e: &Error) -> Failed {
+    let (host, head) = (
+        &owed.host,
+        format!("launch {} not confirmed stopped", owed.n),
+    );
     if matches!(e, Error::HostRefused(why) if why.ends_with(STALE))
-        && all_owed(ctx).await.is_ok_and(|all| {
-            !all.iter().any(|o| {
-                o.run == run && o.host == host && o.n > n && !ctx.run_locks.call_open(&o.launch)
-            })
-        })
+        && let Ok(all) = all_owed(ctx).await
     {
-        return None;
+        let newer: Vec<_> = all
+            .iter()
+            .filter(|o| o.run == owed.run && o.host == *host && o.n > owed.n)
+            .collect();
+        if newer.is_empty() {
+            return Failed::Stale;
+        }
+        // the task that waits for the reply stops that one, then this one
+        if newer.iter().all(|o| ctx.run_locks.call_open(&o.launch)) {
+            return Failed::Later;
+        }
     }
-    match e {
-        Error::HostAway(why) => Some(format!(
-            "{why}: {head}, tokens not booked, it stops the worker when it is back"
-        )),
-        e => Some(format!("host {host}: {head}, {e}")),
-    }
+    Failed::Lost(match e {
+        Error::HostAway(why) => {
+            format!("{why}: {head}, tokens not booked, it stops the worker when it is back")
+        }
+        e => format!("host {host}: {head}, {e}"),
+    })
 }
 
-/// Send an owed stop: cleared when it is confirmed, otherwise what to tell.
-pub(crate) async fn settle_owed(ctx: &SpawnCtx, run: &RunRow, owed: &OwedStop) -> Option<String> {
+/// Send an owed stop and keep the tokens the host counted. It is cleared when it is confirmed;
+/// otherwise what to tell.
+pub(crate) async fn settle_owed(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    owed: &OwedStop,
+    note: Option<&str>,
+) -> Option<String> {
     let call = HostCall::Stop {
         at: owed.at(),
         close: Some(owed.close),
-        note: None,
+        note: note.map(str::to_owned),
     };
-    let why = match host_call(ctx, run, &owed.host, call).await {
-        Ok(HostReply::Stopped { .. }) => None,
-        Ok(_) => unconfirmed(ctx, run.id, &owed.host, owed.n, &unreadable(&owed.host)).await,
-        Err(e) => unconfirmed(ctx, run.id, &owed.host, owed.n, &e).await,
+    let e = match host_call(ctx, run, &owed.host, call).await {
+        Ok(HostReply::Stopped { tokens }) => {
+            if let Some(t) = tokens
+                && let Err(e) = ctx.store.raise_launch_tokens(&owed.launch, t).await
+            {
+                tracing::warn!(ticket = %run.ticket, error = %e, "tokens not booked");
+            }
+            None
+        }
+        Ok(_) => Some(unreadable(&owed.host)),
+        Err(e) => Some(e),
     };
-    if why.is_none()
-        && let Err(e) = clear_owed_stop(ctx, &owed.launch).await
-    {
+    if let Some(e) = e {
+        tracing::warn!(ticket = %run.ticket, host = %owed.host, error = %e, "the host did not stop the launch");
+        match judge(ctx, owed, &e).await {
+            Failed::Stale => {}
+            Failed::Later => return None,
+            Failed::Lost(why) => return Some(why),
+        }
+    }
+    if let Err(e) = clear_owed_stop(ctx, &owed.launch).await {
         tracing::warn!(ticket = %run.ticket, error = %e, "owed stop not cleared");
     }
-    why
+    None
 }
 
-/// [`settle_owed`], and a stop that is not confirmed goes on the launch's outcome and to the
-/// owner.
+/// The `notified` slot that keeps the owner from hearing of one launch at every start.
+fn told_key(launch: &str) -> String {
+    format!("stop_unconfirmed:{launch}")
+}
+
+/// [`settle_owed`], and a stop that is not confirmed goes on the launch's outcome and, once per
+/// launch, to the owner.
 async fn settle_and_tell(ctx: &SpawnCtx, run: &RunRow, owed: &OwedStop) {
-    let Some(why) = settle_owed(ctx, run, owed).await else {
+    let Some(why) = settle_owed(ctx, run, owed, None).await else {
         return;
     };
-    tracing::warn!(ticket = %run.ticket, %why, "stopping a launch failed");
     if let Err(e) = ctx.store.append_outcome_note(&owed.launch, &why).await {
         tracing::warn!(ticket = %run.ticket, error = %e, "outcome note not written");
     }
-    tell_owner(ctx, run, &why).await;
+    let told = ctx
+        .store
+        .was_notified(run.id, &told_key(&owed.launch))
+        .await;
+    if !told.unwrap_or(false) {
+        tell_owner(ctx, run, &why, &[&owed.launch]).await;
+    }
+}
+
+/// Send the owed stops of the run's launches on `host` before launch `n`: while the call of
+/// launch `n` was open, a stale answer to them said nothing.
+pub(crate) async fn settle_older(ctx: &SpawnCtx, run: &RunRow, host: &str, n: u32) {
+    let owed = match owed_stops(ctx, host).await {
+        Ok(owed) => owed,
+        Err(e) => {
+            tracing::warn!(ticket = %run.ticket, error = %e, "owed stops not read");
+            return;
+        }
+    };
+    for o in owed {
+        if o.run == run.id && o.n < n && !ctx.run_locks.call_open(&o.launch) {
+            settle_and_tell(ctx, run, &o).await;
+        }
+    }
 }
 
 /// At startup, send what a fleetd before this one still owed. Hosts connect after the start:
-/// each gets until `wait` has passed.
+/// each gets until `wait` has passed. One stop that cannot be sent never holds the others.
 pub async fn send_owed_stops(ctx: &SpawnCtx, wait: std::time::Duration) -> Result<()> {
-    let mut owed = all_owed(ctx).await?;
-    // newest first: an older launch is only stale once the newer one is confirmed
-    owed.sort_by_key(|o| std::cmp::Reverse(o.n));
     let until = tokio::time::Instant::now() + wait;
-    for o in owed {
+    for o in all_owed(ctx).await? {
         while tokio::time::Instant::now() < until
             && let Some(link) = ctx.link.get()
             && link.ready(&o.host).await.is_err()
@@ -448,16 +515,36 @@ pub async fn send_owed_stops(ctx: &SpawnCtx, wait: std::time::Duration) -> Resul
         if ctx.run_locks.call_open(&o.launch) {
             continue;
         }
-        let run = ctx.store.get_run(o.run).await?;
-        settle_and_tell(ctx, &run, &o).await;
+        // settled by someone else during the wait
+        match ctx.store.meta_get(&owed_key(&o.launch)).await {
+            Ok(Some(_)) => {}
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(run = o.run, launch = %o.launch, error = %e, "owed stop not read");
+                continue;
+            }
+        }
+        match ctx.store.get_run(o.run).await {
+            Ok(run) => settle_and_tell(ctx, &run, &o).await,
+            Err(e) => {
+                tracing::warn!(run = o.run, launch = %o.launch, error = %e, "owed stop not sent");
+            }
+        }
     }
     Ok(())
 }
 
-async fn tell_owner(ctx: &SpawnCtx, run: &RunRow, text: &str) {
+/// Raise `stop_unconfirmed` for these launches.
+async fn tell_owner(ctx: &SpawnCtx, run: &RunRow, text: &str, launches: &[&str]) {
     let notifier = ctx.notifier.as_ref();
     if let Err(e) = raise_needs_owner(&ctx.hub, notifier, run, "stop_unconfirmed", text).await {
         tracing::warn!(ticket = %run.ticket, error = %e, %text, "the owner was not told");
+        return;
+    }
+    for l in launches {
+        if let Err(e) = ctx.store.notify_once(run.id, &told_key(l)).await {
+            tracing::warn!(ticket = %run.ticket, error = %e, "told launch not recorded");
+        }
     }
 }
 
@@ -478,6 +565,7 @@ pub(crate) fn stop_left_behind(
             tracing::warn!(ticket = %run.ticket, error = %e, "owed stop not recorded");
         }
         settle_and_tell(&ctx, &run, &owed).await;
+        settle_older(&ctx, &run, &owed.host, owed.n).await;
     });
 }
 
@@ -1557,7 +1645,7 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
         run = ctx.store.get_run(run.id).await?;
     }
     let final_state = run.state.as_str();
-    // the launches whose stop was not confirmed
+    // the launches whose stop was not confirmed, and why
     let mut lost = Vec::new();
     match run.state {
         RunState::Closed => return Err(closed(&run.ticket)),
@@ -1578,6 +1666,8 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
         }
         RunState::Closing => {}
         RunState::Spawning => {
+            // recorded first: once the run is closed, nothing else knows of a worker on a host
+            owe_on_hosts(ctx, &run, resolve_verdict(verdict, &run)).await?;
             // no worker yet: stop opening the tab (launch sees the closed state)
             ctx.store
                 .transition(run.id, RunState::Closed, Cause::Stop, None)
@@ -1631,7 +1721,9 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
     }
     if !lost.is_empty() {
         // after the unseen items are closed: this one must stay
-        tell_owner(ctx, &closed_run, &lost.join("; ")).await;
+        let launches: Vec<&str> = lost.iter().map(|(l, _)| l.as_str()).collect();
+        let text = joined(None, &lost).unwrap_or_default();
+        tell_owner(ctx, &closed_run, &text, &launches).await;
     }
     // a cancelled queued run keeps its `cancelled` status
     write_status(
@@ -1663,82 +1755,53 @@ async fn hub_tab(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(String, LaunchR
         .map(|l| (session, l)))
 }
 
+/// Record a stop for every open launch of the run on a host. Returns those launches.
+async fn owe_on_hosts(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict) -> Result<Vec<LaunchRow>> {
+    let mut open = Vec::new();
+    for (host, l) in open_on_hosts(ctx, run).await? {
+        owe_stop(ctx, &OwedStop::new(&host, &launch_ref(run, &l), verdict)).await?;
+        open.push(l);
+    }
+    Ok(open)
+}
+
 /// Ask every host with an open launch of the run, or one still owed a stop, to close it, and
-/// keep the tokens it counted. A close never waits for a host: what is returned says what
-/// could not be confirmed, and that stop stays owed. `opened_only` leaves out a launch whose
-/// call is still open: its stop is owed, and sent by the task that waits for the reply.
+/// keep the tokens it counted. All of them are owed before the first call, so a restart loses
+/// none. A close never waits for a host: what is returned names each launch whose stop could
+/// not be confirmed and says why, and that stop stays owed. `opened_only` leaves out a launch
+/// whose call is still open: its stop is sent by the task that waits for the reply.
 async fn stop_on_hosts(
     ctx: &SpawnCtx,
     run: &RunRow,
     verdict: Verdict,
     note: Option<&str>,
     opened_only: bool,
-) -> Result<Vec<String>> {
-    let open = open_on_hosts(ctx, run).await?;
-    let mut targets = Vec::new();
-    for (host, l) in &open {
-        let owed = OwedStop::new(host, &launch_ref(run, l), verdict);
-        if opened_only && l.block_id.is_none() && !is_unclear(ctx, l) {
-            owe_stop(ctx, &owed).await?;
-        } else {
-            targets.push((owed, note));
-        }
-    }
-    for o in all_owed(ctx).await? {
-        let listed = open.iter().any(|(_, l)| l.id == o.launch);
-        if o.run == run.id && !listed && !ctx.run_locks.call_open(&o.launch) {
-            targets.push((o, None));
-        }
-    }
-    let (mut lost, mut stale) = (Vec::new(), Vec::new());
-    for (owed, note) in targets {
-        let call = HostCall::Stop {
-            at: owed.at(),
-            close: Some(owed.close),
-            note: note.map(str::to_owned),
-        };
-        let e = match host_call(ctx, run, &owed.host, call).await {
-            Ok(HostReply::Stopped { tokens }) => {
-                if let Some(t) = tokens
-                    && let Err(e) = ctx.store.raise_launch_tokens(&owed.launch, t).await
-                {
-                    tracing::warn!(ticket = %run.ticket, error = %e, "tokens not booked");
-                }
-                clear_owed_stop(ctx, &owed.launch).await?;
-                continue;
-            }
-            Ok(_) => unreadable(&owed.host),
-            Err(e) => e,
-        };
-        tracing::warn!(ticket = %run.ticket, host = %owed.host, error = %e, "the host did not stop the launch");
-        if matches!(&e, Error::HostRefused(why) if why.ends_with(STALE)) {
-            // judged once every newer launch had its answer
-            stale.push((owed, e));
+) -> Result<Vec<(String, String)>> {
+    let open = owe_on_hosts(ctx, run, verdict).await?;
+    let mut lost = Vec::new();
+    for owed in all_owed(ctx).await? {
+        if owed.run != run.id {
             continue;
         }
-        if let Some(why) = unconfirmed(ctx, run.id, &owed.host, owed.n, &e).await {
-            owe_stop(ctx, &owed).await?;
-            lost.push(why);
+        let listed = open.iter().find(|l| l.id == owed.launch);
+        let send = match listed {
+            Some(l) => !opened_only || l.block_id.is_some() || is_unclear(ctx, l),
+            None => !ctx.run_locks.call_open(&owed.launch),
+        };
+        if send && let Some(why) = settle_owed(ctx, run, &owed, listed.and(note)).await {
+            lost.push((owed.launch, why));
         }
     }
-    stale.sort_by_key(|(o, _)| std::cmp::Reverse(o.n));
-    for (owed, e) in stale {
-        match unconfirmed(ctx, run.id, &owed.host, owed.n, &e).await {
-            Some(why) => {
-                owe_stop(ctx, &owed).await?;
-                lost.push(why);
-            }
-            None => clear_owed_stop(ctx, &owed.launch).await?,
-        }
-    }
+    // told in the order of the launches
+    lost.reverse();
     Ok(lost)
 }
 
 /// The note given to a close with what it could not confirm.
-fn joined(note: Option<&str>, lost: &[String]) -> Option<String> {
+fn joined(note: Option<&str>, lost: &[(String, String)]) -> Option<String> {
     let all: Vec<&str> = note
         .into_iter()
-        .chain(lost.iter().map(String::as_str))
+        .chain(lost.iter().map(|(_, why)| why.as_str()))
         .collect();
     (!all.is_empty()).then(|| all.join("; "))
 }

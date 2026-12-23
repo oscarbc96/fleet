@@ -1855,7 +1855,7 @@ impl Store for TursoStore {
         let r = exec(
             &c,
             "UPDATE outcomes SET note=CASE WHEN note IS NULL THEN ?1 ELSE note || '; ' || ?1 END \
-             WHERE launch_id=?2",
+             WHERE launch_id=?2 AND (note IS NULL OR instr(note, ?1)=0)",
             vec![Value::Text(text.into()), Value::Text(launch.into())],
         )
         .await
@@ -2175,8 +2175,11 @@ impl Store for TursoStore {
         one(
             &c,
             &format!(
+                // one stopped before it opened loses: the run's tab is an older launch's
                 "SELECT {LINK_LAUNCH_COLS} FROM link_launches WHERE local_run=?1 \
-                 ORDER BY rowid DESC LIMIT 1"
+                 ORDER BY (stopped_at IS NOT NULL AND NOT EXISTS \
+                 (SELECT 1 FROM launches WHERE id=link_launches.launch_id)) ASC, \
+                 rowid DESC LIMIT 1"
             ),
             vec![Value::Integer(run)],
         )

@@ -873,3 +873,79 @@ async fn hung_or_failed_clone_is_killed_and_cleared() {
     assert_eq!(left(), 0);
     fx.spawn(spec(7, 1)).await.unwrap();
 }
+
+/// Launch 1 of hub run 7 is live, launch 2 was recorded and then refused.
+async fn refused_relaunch() -> Fx {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let inbox = Path::new(&fx.runs().await[0].run_dir).join("inbox.md");
+    let _ = fs::remove_file(&inbox);
+    fs::create_dir(&inbox).unwrap();
+    let mut s = spec(7, 2);
+    s.inbox = "hello".into();
+    fx.err(s).await;
+    fs::remove_dir(&inbox).unwrap();
+    let link = fx.store.link_launch(&at(7, 2).launch_id).await.unwrap();
+    assert!(link.unwrap().spawned.is_none());
+    assert_eq!(fx.tabs(), 1);
+    fx
+}
+
+#[tokio::test]
+async fn stop_of_a_refused_launch_keeps_the_open_one() {
+    for close in [None, Some(Verdict::Abandoned)] {
+        let fx = refused_relaunch().await;
+        let tab = fx.t().join("rex/alive/b1");
+        let stop2 = HostCall::Stop {
+            at: at(7, 2),
+            close,
+            note: None,
+        };
+        // the refused launch still hides the open one
+        let e = fx.call(stop(1)).await.unwrap_err().to_string();
+        assert_eq!(e, "stale launch");
+        for _ in 0..2 {
+            let r = fx.call(stop2.clone()).await.unwrap();
+            assert_eq!(r, HostReply::Stopped { tokens: None });
+        }
+        assert!(tab.exists());
+        assert_eq!(fx.runs().await[0].state, RunState::Running);
+        let link = fx.store.link_launch(&at(7, 2).launch_id).await.unwrap();
+        assert!(link.unwrap().stopped_at.is_some());
+        let held = fx.exec.held().await.unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(held[0].at == at(7, 1) && held[0].alive);
+        // what the worker reports is launch 1's
+        let run = fx.runs().await[0].id;
+        let link = fx.store.link_launch_of_run(run).await.unwrap().unwrap();
+        assert_eq!(link.launch_id, at(7, 1).launch_id);
+        // a spawn stays strict about the numbers it has seen
+        let mut again = spec(7, 1);
+        again.at.launch_id = uuid(999);
+        assert_eq!(fx.err(again).await, "stale launch");
+
+        let r = fx
+            .call(HostCall::Stop {
+                at: at(7, 1),
+                close: Some(Verdict::Pass),
+                note: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(r, HostReply::Stopped { .. }), "{r:?}");
+        assert!(!tab.exists());
+        assert_eq!(fx.runs().await[0].state, RunState::Closed);
+    }
+}
+
+#[tokio::test]
+async fn relaunch_after_a_stopped_refusal_reuses_the_run() {
+    let fx = refused_relaunch().await;
+    fx.call(stop(2)).await.unwrap();
+    fx.spawn(spec(7, 3)).await.unwrap();
+    assert_eq!(fx.runs().await.len(), 1);
+    assert!(!fx.t().join("rex/alive/b1").exists());
+    let run = fx.runs().await[0].id;
+    let link = fx.store.link_launch_of_run(run).await.unwrap().unwrap();
+    assert_eq!(link.launch_id, at(7, 3).launch_id);
+}

@@ -152,7 +152,7 @@ impl Executor {
         let Some(link) = link.filter(|l| l.hub_run == at.run && l.hub_n == at.launch_n) else {
             return Err(err(STALE));
         };
-        if self.newer_known(at).await? {
+        if self.superseded(at).await? {
             return Err(err(STALE));
         }
         let launches = self.ctx.store.list_launches(link.local_run).await?;
@@ -167,6 +167,34 @@ impl Executor {
         }
         let run = self.ctx.store.get_run(link.local_run).await?;
         Ok((link, run, opened))
+    }
+
+    /// A newer launch of the hub run took over. One that was stopped before it opened did not.
+    async fn superseded(&self, at: &LaunchRef) -> Result<bool> {
+        let store = &self.ctx.store;
+        for l in store.link_launches().await? {
+            if l.hub_run == at.run
+                && l.hub_n > at.launch_n
+                && (l.stopped_at.is_none() || store.launch_run(&l.launch_id).await?.is_some())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Another launch that opened a tab in the local run of `link` and was not stopped.
+    async fn holds_another(&self, link: &LinkLaunch) -> Result<bool> {
+        let launches = self.ctx.store.list_launches(link.local_run).await?;
+        let links = self.ctx.store.link_launches().await?;
+        Ok(links.iter().any(|x| {
+            x.local_run == link.local_run
+                && x.launch_id != link.launch_id
+                && x.stopped_at.is_none()
+                && launches
+                    .iter()
+                    .any(|l| l.id == x.launch_id && l.window_id.is_some())
+        }))
     }
 
     async fn newer_known(&self, at: &LaunchRef) -> Result<bool> {
@@ -195,9 +223,11 @@ impl Executor {
     ) -> Result<Option<Tokens>> {
         let lock = self.spawn_locks.lock_for(at.run);
         let _g = lock.lock().await;
-        let (mut link, run, _) = self.linked(at).await?;
+        let (mut link, run, opened) = self.linked(at).await?;
+        // refused before it opened: the tab of the run is another launch's and stays
+        let spare = !opened && self.holds_another(&link).await?;
         // superseded by a later attempt on this ticket: nothing left to stop
-        if ops::find(&self.ctx, &run_ref(&run)).await?.id == run.id {
+        if !spare && ops::find(&self.ctx, &run_ref(&run)).await?.id == run.id {
             let r = run_ref(&run);
             match (close, run.state) {
                 (Some(_), RunState::Closed) => {

@@ -2082,7 +2082,7 @@ async fn send_stop(
     crate::ops::owe_stop(ctx, &owed).await?;
     let ctx = ctx.clone();
     tokio::spawn(async move {
-        if let Some(why) = crate::ops::settle_owed(&ctx, &run, &owed).await {
+        if let Some(why) = crate::ops::settle_owed(&ctx, &run, &owed, None).await {
             tracing::warn!(ticket = %run.ticket, %why, "stopping a launch failed");
         }
     });
@@ -2240,11 +2240,18 @@ impl Sent {
                 }
                 Ok(())
             }
-            // the launch never reached the host: nothing to stop there
-            Err(Error::HostAway(_)) => crate::ops::clear_owed_stop(ctx, &self.at.launch_id).await,
             // nothing was sent and a retry cannot help
-            Err(e) if current => self.failed(&run, e.to_string()).await,
-            Ok(_) | Err(_) => Ok(()),
+            Err(e) if current && !matches!(e, Error::HostAway(_)) => {
+                self.failed(&run, e.to_string()).await
+            }
+            // the launch never reached the host: nothing to stop there
+            Err(_) => {
+                crate::ops::clear_owed_stop(ctx, &self.at.launch_id).await?;
+                drop(guard);
+                crate::ops::settle_older(ctx, &run, &self.host, self.at.launch_n).await;
+                Ok(())
+            }
+            Ok(_) => Ok(()),
         }
     }
 
