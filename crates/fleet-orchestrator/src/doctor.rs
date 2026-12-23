@@ -85,6 +85,11 @@ fn run_within(
     env: &dyn Fn(&str) -> Option<String>,
     limit: Duration,
 ) -> Option<(bool, String)> {
+    // Spawn a path, never a bare name: with a bare name and a set PATH std uses fork+exec and
+    // waits on a status pipe. On macOS a command spawned in parallel can inherit that pipe, so
+    // spawn() blocks until that other command exits, before our deadline starts. A path lets
+    // std use posix_spawn.
+    let bin = find_bin(bin, env)?;
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -900,4 +905,24 @@ pub fn checks_loaded(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+
+    fn env(key: &str) -> Option<String> {
+        (key == "PATH").then(|| "/usr/bin:/bin".to_string())
+    }
+
+    #[test]
+    fn a_bare_name_is_found_on_path() {
+        let out = run(Path::new("echo"), &["hi"], &env);
+        assert_eq!(out, Some((true, "hi".to_string())));
+    }
+
+    #[test]
+    fn a_missing_name_gives_none() {
+        assert_eq!(run(Path::new("fleet-no-such-program"), &[], &env), None);
+    }
 }
