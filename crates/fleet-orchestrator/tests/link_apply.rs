@@ -1033,3 +1033,57 @@ async fn malformed_uuid_is_acked_and_applied_nowhere() {
     assert_eq!(reply.acked.len(), 1);
     assert_eq!(fx.state().await, RunState::Running);
 }
+
+/// The worker gives up on a reply after 15 s, so the whole batch waits at most 5 s.
+#[tokio::test(start_paused = true)]
+async fn waiting_for_spawns_is_bounded_per_batch() {
+    let fx = Fx::new().await;
+    let slow = spawning_run(&fx).await;
+    let stuck = placed_run_in(&fx.dir, &fx.store, "T-10", Some("vm"), L2, false).await;
+    let stuck = LaunchRef {
+        run: stuck.id,
+        launch_id: L2.into(),
+        launch_n: 1,
+    };
+    let id = slow.run;
+    let start = tokio::time::Instant::now();
+    let (reply, ()) = tokio::join!(
+        fx.send(vec![
+            set(slow, WorkerState::Blocked, "why?"),
+            set(stuck, WorkerState::Blocked, "why?"),
+        ]),
+        async {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            spawn_reply(&fx, id).await;
+        }
+    );
+    assert_eq!(reply.acked.len(), 1);
+    let waited = start.elapsed();
+    assert!(waited < Duration::from_secs(6), "{waited:?}");
+}
+
+#[tokio::test]
+async fn needs_owner_keeps_a_reason_with_a_launch_id() {
+    let fx = Fx::new().await;
+    let owner = |reason: String| {
+        signal(
+            fx.at(L1, 1),
+            SignalBody::NeedsOwner {
+                reason,
+                text: "boom".into(),
+            },
+        )
+    };
+    let reasons = [format!("program_error/{L1}"), format!("program_error/{L2}")];
+    fx.send(reasons.iter().cloned().map(owner).collect()).await;
+    let events = fake_store::events(&fx.store).await;
+    for reason in &reasons {
+        let found = events.iter().any(|e| {
+            e.payload
+                .as_ref()
+                .is_some_and(|p| p.to_string().contains(&format!("{reason}: boom")))
+        });
+        assert!(found, "{reason}");
+        assert!(fx.store.was_notified(fx.run.id, reason).await.unwrap());
+    }
+}

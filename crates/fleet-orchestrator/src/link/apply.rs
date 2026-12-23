@@ -21,7 +21,6 @@ use crate::state::{Cause, RunState};
 use crate::store::{
     ApplyResult, LaunchId, LaunchRow, NewLaunch, PlacedRow, RunId, RunRow, Tokens, Verdict,
 };
-use crate::worker::SPAWN_WAIT;
 use crate::{Error, Result};
 
 /// Largest report.md the hub stores; a host caps its own below this.
@@ -33,6 +32,9 @@ const STATUS_MAX: usize = 64;
 const TEXT_MAX: usize = 2000;
 /// Largest token count taken from a host.
 const TOKENS_MAX: u64 = 1_000_000_000_000_000;
+/// Longest one batch waits for spawn replies, all signals together. A worker gives up on the
+/// link after 15 s without an answer, and that would drop its pending `host.spawn` reply.
+const SPAWN_BUDGET: Duration = Duration::from_secs(5);
 
 /// One apply per run at a time: a resent batch can run beside the handler of the old link.
 /// Held around the whole signal, set hook included, so it is not the gate's lock, which the
@@ -122,9 +124,10 @@ pub async fn apply_batch(
         acked: Vec::new(),
         stop: Vec::new(),
     };
+    let mut budget = SPAWN_BUDGET;
     for envelope in signals {
         let uuid = envelope.uuid.clone();
-        match apply_one(ctx, hook, gate, host, envelope).await {
+        match apply_one(ctx, hook, gate, host, envelope, &mut budget).await {
             Ok(stop) => {
                 if let Some(id) = stop
                     && !reply.stop.contains(&id)
@@ -149,6 +152,7 @@ async fn apply_one(
     gate: Option<&dyn ApplyGate>,
     host: &str,
     envelope: SignalEnvelope,
+    budget: &mut Duration,
 ) -> Result<Option<LaunchId>> {
     let (at, ts_ms) = (envelope.at.clone(), envelope.ts_ms);
     if !is_uuid(&envelope.uuid) {
@@ -172,7 +176,7 @@ async fn apply_one(
         ..
     } = &signal.body
     {
-        wait_out_spawning(ctx, host, &at).await?;
+        wait_out_spawning(ctx, host, &at, budget).await?;
     }
     let _one = APPLYING.lock_for(at.run).lock_owned().await;
     // set once the signal's effects are in, so a replay cannot roll the run's host facts back
@@ -256,14 +260,21 @@ async fn apply_one(
     }
 }
 
-/// Wait, without any run lock, for the spawn reply of a current launch to land.
-async fn wait_out_spawning(ctx: &SpawnCtx, host: &str, at: &LaunchRef) -> Result<()> {
-    let start = tokio::time::Instant::now();
+/// Wait, without any run lock, for the spawn reply of a current launch to land. The time
+/// waited comes out of the batch's `budget`.
+async fn wait_out_spawning(
+    ctx: &SpawnCtx,
+    host: &str,
+    at: &LaunchRef,
+    budget: &mut Duration,
+) -> Result<()> {
+    let step = Duration::from_millis(25);
     while matches!(current(ctx, host, at).await?, Ok(r) if r.state == RunState::Spawning) {
-        if start.elapsed() >= SPAWN_WAIT {
+        if budget.is_zero() {
             return Err(Error::Other("run is still spawning".into()));
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(step).await;
+        *budget = budget.saturating_sub(step);
     }
     Ok(())
 }
@@ -494,12 +505,13 @@ fn is_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// A NEEDS_OWNER reason is a key (notification slot, review item), not free text.
+/// A NEEDS_OWNER reason is a key (notification slot, review item), not free text. It is never
+/// a path, so `/` is fine: `program_error/<launch id>` keeps one slot per launch.
 fn reason_of(s: &str) -> &str {
     let ok = !s.is_empty()
         && s.len() <= STATUS_MAX
         && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b));
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-/".contains(&b));
     if ok { s } else { "host" }
 }
 
