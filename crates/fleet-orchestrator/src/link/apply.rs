@@ -235,10 +235,9 @@ async fn apply_one(
         op: SpoolOp::Set(_) | SpoolOp::Ask(_),
         ..
     } = &signal.body
+        && !wait_out_spawning(ctx, host, &at, budget).await?
     {
-        if !wait_out_spawning(ctx, host, &at, budget).await? {
-            return Ok(Applied::Held);
-        }
+        return Ok(Applied::Held);
     }
     let _one = APPLYING.lock_for(at.run).lock_owned().await;
     // set once the signal's effects are in, so a replay cannot roll the run's host facts back

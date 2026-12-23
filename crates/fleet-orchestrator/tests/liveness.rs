@@ -631,7 +631,7 @@ async fn stuck_spawning_with_a_live_worker_adopts_it() {
 async fn store_error_reading_the_launch_fails_the_claimed_run() {
     let fx = Fx::new().await;
     let id = claimed(&fx, "T-1").await;
-    fx.store.fail_next_latest_launch();
+    fx.store.fail_next_list_launches();
     spawn::start(&fx.ctx, id).await.unwrap();
     assert_eq!(fx.row(id).await.state, RunState::Failed);
     assert_eq!(*fx.rec.raised.lock().unwrap(), vec!["spawn_failed"]);

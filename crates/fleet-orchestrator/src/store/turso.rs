@@ -68,9 +68,6 @@ pub struct TursoStore {
     /// Test hook: fail the next `update_run_params`.
     #[cfg(feature = "test-hooks")]
     fail_update_params: std::sync::atomic::AtomicBool,
-    /// Test hook: fail the next `latest_launch`.
-    #[cfg(feature = "test-hooks")]
-    fail_latest_launch: std::sync::atomic::AtomicBool,
     /// Test hook: fail the next `list_launches`.
     #[cfg(feature = "test-hooks")]
     fail_list_launches: std::sync::atomic::AtomicBool,
@@ -944,8 +941,6 @@ impl TursoStore {
             #[cfg(feature = "test-hooks")]
             fail_update_params: Default::default(),
             #[cfg(feature = "test-hooks")]
-            fail_latest_launch: Default::default(),
-            #[cfg(feature = "test-hooks")]
             fail_list_launches: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
@@ -976,8 +971,6 @@ impl TursoStore {
             fail_linked: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_update_params: Default::default(),
-            #[cfg(feature = "test-hooks")]
-            fail_latest_launch: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_list_launches: Default::default(),
             #[cfg(feature = "test-hooks")]
@@ -1031,14 +1024,6 @@ impl TursoStore {
     #[cfg(feature = "test-hooks")]
     pub fn fail_next_update_run_params(&self) {
         self.fail_update_params
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Make the next `latest_launch` fail, as a store error would.
-    #[doc(hidden)]
-    #[cfg(feature = "test-hooks")]
-    pub fn fail_next_latest_launch(&self) {
-        self.fail_latest_launch
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -2974,13 +2959,6 @@ impl Store for TursoStore {
     }
 
     async fn latest_launch(&self, run: RunId) -> Result<Option<LaunchRow>> {
-        #[cfg(feature = "test-hooks")]
-        if self
-            .fail_latest_launch
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(Error::Db("injected launch read fault".into()));
-        }
         let c = self.lock().await?;
         let row = one(
             &c,
