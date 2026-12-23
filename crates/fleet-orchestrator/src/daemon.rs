@@ -731,6 +731,21 @@ impl Handler for DaemonHandler {
                     .map_err(internal)?;
                 Ok(json!({}))
             }
+            "hosts.doctor" => {
+                use crate::link::wire::{HostCall, HostReply};
+                let p: crate::hosts::HostName = serde_json::from_value(params).map_err(bad)?;
+                let link = self.spawn.link.get().ok_or_else(|| {
+                    RpcError::new(ERR_NOT_FOUND, "this machine has no link to worker hosts")
+                })?;
+                match link.call(&p.name, HostCall::Doctor).await {
+                    Ok(HostReply::Checks(checks)) => serde_json::to_value(checks).map_err(internal),
+                    Ok(_) => Err(RpcError::new(
+                        ERR_NOT_FOUND,
+                        "unexpected reply from the host",
+                    )),
+                    Err(e) => Err(internal(e)),
+                }
+            }
             "capacity" => {
                 let mut reply = capacity_now(&self.store, &self.paths)
                     .await
