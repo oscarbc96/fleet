@@ -23,7 +23,7 @@ use crate::state::{Cause, RunState};
 use crate::store::{LaunchRow, LinkLaunch, NewRun, RunId, RunParams, RunRow, Tokens, Verdict};
 use crate::{Error, Result};
 
-const STALE: &str = "stale launch";
+pub(crate) const STALE: &str = "stale launch";
 const GH_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_TITLE: usize = 200;
 

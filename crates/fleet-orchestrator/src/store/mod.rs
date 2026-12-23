@@ -734,6 +734,8 @@ pub trait Store: Send + Sync {
     async fn set_cursor(&self, consumer: &str, cursor: EventId) -> Result<()>;
     /// False when the launch already has an outcome.
     async fn insert_outcome(&self, outcome: Outcome) -> Result<bool>;
+    /// Add to the note of a launch's outcome; nothing when it has none yet.
+    async fn append_outcome_note(&self, launch: &str, text: &str) -> Result<()>;
     /// Outcome rows of a run, oldest first.
     async fn list_outcomes(&self, run: RunId) -> Result<Vec<Outcome>>;
     /// Outcome rows of one project (every project for `None`), newest first, at most `limit`.

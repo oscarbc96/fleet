@@ -1850,6 +1850,19 @@ impl Store for TursoStore {
         finish(&c, r).await
     }
 
+    async fn append_outcome_note(&self, launch: &str, text: &str) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "UPDATE outcomes SET note=CASE WHEN note IS NULL THEN ?1 ELSE note || '; ' || ?1 END \
+             WHERE launch_id=?2",
+            vec![Value::Text(text.into()), Value::Text(launch.into())],
+        )
+        .await
+        .map(drop);
+        finish(&c, r).await
+    }
+
     async fn insert_outcome(&self, o: Outcome) -> Result<bool> {
         let c = self.begin().await?;
         let r = async {

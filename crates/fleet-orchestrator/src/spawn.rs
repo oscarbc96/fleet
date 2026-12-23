@@ -2181,12 +2181,7 @@ impl Sent {
                 if !current {
                     // closed, stopped or replaced meanwhile: the worker must not stay
                     drop(guard);
-                    send_stop(
-                        self.link.clone(),
-                        self.host.clone(),
-                        self.at.clone(),
-                        Verdict::Stopped,
-                    );
+                    self.stop_left(&run, Verdict::Stopped);
                     return Ok(());
                 }
                 let facts = crate::link::apply::checked(&s);
@@ -2210,12 +2205,16 @@ impl Sent {
                 };
                 drop(guard);
                 // the host may hold part of it, and could open it later
-                send_stop(
-                    self.link.clone(),
-                    self.host.clone(),
-                    self.at.clone(),
-                    Verdict::Abandoned,
-                );
+                if current {
+                    send_stop(
+                        self.link.clone(),
+                        self.host.clone(),
+                        self.at.clone(),
+                        Verdict::Abandoned,
+                    );
+                } else {
+                    self.stop_left(&run, Verdict::Abandoned);
+                }
                 done
             }
             Err(e @ Error::HostAway(_)) if current => {
@@ -2228,12 +2227,29 @@ impl Sent {
             }
             Err(e @ Error::HostUnclear(_)) => {
                 tracing::warn!(ticket = %run.ticket, error = %e, "launch outcome unknown");
+                // a run that only settled keeps its worker: stop only a launch it left
+                let left = run.state == RunState::Closed
+                    || run.host.as_deref() != Some(self.host.as_str())
+                    || crate::link::apply::current_launch(&launches)
+                        .is_none_or(|l| l.id != self.at.launch_id || l.ended_at.is_some());
+                if left {
+                    drop(guard);
+                    self.stop_left(&run, Verdict::Stopped);
+                } else {
+                    let key = crate::ops::unclear_key(&self.at.launch_id);
+                    ctx.store.meta_set(&key, "1").await?;
+                }
                 Ok(())
             }
             // nothing was sent and a retry cannot help
             Err(e) if current => self.failed(&run, e.to_string()).await,
             Ok(_) | Err(_) => Ok(()),
         }
+    }
+
+    fn stop_left(&self, run: &RunRow, close: Verdict) {
+        let (host, at) = (self.host.clone(), self.at.clone());
+        crate::ops::stop_left_behind(&self.ctx, run.clone(), host, at, close);
     }
 
     async fn failed(&self, run: &RunRow, why: String) -> Result<()> {
