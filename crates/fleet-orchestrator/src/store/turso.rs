@@ -601,7 +601,10 @@ async fn apply_op(
     }
     let current = one(
         c,
-        "SELECT id FROM launches WHERE run_id=?1 ORDER BY n DESC LIMIT 1",
+        // a launch a host refused and never opened does not make the one before it stale
+        "SELECT id FROM launches WHERE run_id=?1 \
+         AND NOT (host IS NOT NULL AND block_id IS NULL AND verdict IS 'abandoned') \
+         ORDER BY n DESC LIMIT 1",
         vec![Value::Integer(run_id)],
     )
     .await?
@@ -1175,6 +1178,53 @@ async fn migrate(c: &Conn, path: &Path) -> Result<()> {
     Ok(())
 }
 
+impl TursoStore {
+    /// Insert a launch with number `at`, else the next one of its run.
+    async fn insert_numbered(&self, l: NewLaunch, at: Option<u32>) -> Result<LaunchRow> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = async {
+            let next = match one(
+                &c,
+                "SELECT coalesce(max(n), 0) FROM launches WHERE run_id=?1",
+                vec![Value::Integer(l.run_id)],
+            )
+            .await?
+            {
+                Some(r) => r.i(0)? + 1,
+                None => 1,
+            };
+            let n = at.map_or(next, i64::from);
+            exec(
+                &c,
+                "INSERT INTO launches(id, run_id, n, started_at, account, runtime, model, claude_home, host) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                vec![
+                    Value::Text(l.id.clone()),
+                    Value::Integer(l.run_id),
+                    Value::Integer(n),
+                    Value::Integer(now),
+                    text(&l.account),
+                    text(&l.runtime),
+                    text(&l.model),
+                    text(&l.claude_home),
+                    text(&l.host),
+                ],
+            )
+            .await?;
+            let row = one(
+                &c,
+                &format!("SELECT {LAUNCH_COLS} FROM launches WHERE id=?1"),
+                vec![Value::Text(l.id)],
+            )
+            .await?
+            .ok_or_else(|| Error::Db("launch vanished".into()))?;
+            launch_row(&row)
+        }
+        .await;
+        finish(&c, r).await
+    }
+}
+
 #[async_trait]
 impl Store for TursoStore {
     fn events_written(&self) -> watch::Receiver<u64> {
@@ -1593,46 +1643,11 @@ impl Store for TursoStore {
     }
 
     async fn insert_launch(&self, l: NewLaunch) -> Result<LaunchRow> {
-        let c = self.begin().await?;
-        let now = self.now();
-        let r = async {
-            let n = match one(
-                &c,
-                "SELECT coalesce(max(n), 0) FROM launches WHERE run_id=?1",
-                vec![Value::Integer(l.run_id)],
-            )
-            .await?
-            {
-                Some(r) => r.i(0)? + 1,
-                None => 1,
-            };
-            exec(
-                &c,
-                "INSERT INTO launches(id, run_id, n, started_at, account, runtime, model, claude_home, host) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                vec![
-                    Value::Text(l.id.clone()),
-                    Value::Integer(l.run_id),
-                    Value::Integer(n),
-                    Value::Integer(now),
-                    text(&l.account),
-                    text(&l.runtime),
-                    text(&l.model),
-                    text(&l.claude_home),
-                    text(&l.host),
-                ],
-            )
-            .await?;
-            let row = one(
-                &c,
-                &format!("SELECT {LAUNCH_COLS} FROM launches WHERE id=?1"),
-                vec![Value::Text(l.id)],
-            )
-            .await?
-            .ok_or_else(|| Error::Db("launch vanished".into()))?;
-            launch_row(&row)
-        }
-        .await;
-        finish(&c, r).await
+        self.insert_numbered(l, None).await
+    }
+
+    async fn insert_adopted_launch(&self, l: NewLaunch, n: u32) -> Result<LaunchRow> {
+        self.insert_numbered(l, Some(n)).await
     }
 
     async fn set_launch_ran(

@@ -70,6 +70,16 @@ pub fn fence(run: &RunRow, latest: Option<&LaunchRow>, host: &str, at: &LaunchRe
     }
 }
 
+/// The launch a host's news is judged against: the latest one, but for a launch the host
+/// refused and never opened. Its own next launch may then carry the same number.
+pub(crate) fn current_launch(launches: &[LaunchRow]) -> Option<&LaunchRow> {
+    launches.iter().rev().find(|l| !never_opened(l))
+}
+
+fn never_opened(l: &LaunchRow) -> bool {
+    l.host.is_some() && l.block_id.is_none() && l.verdict == Some(Verdict::Abandoned)
+}
+
 /// The run, or `None` when the hub has no such run.
 async fn find(ctx: &SpawnCtx, run: RunId) -> Result<Option<RunRow>> {
     match ctx.store.get_run(run).await {
@@ -88,7 +98,11 @@ async fn current(
     let Some(run) = find(ctx, at.run).await? else {
         return Ok(Err(Fence::Foreign));
     };
-    let latest = ctx.store.latest_launch(run.id).await?;
+    let mut latest = ctx.store.latest_launch(run.id).await?;
+    if latest.as_ref().is_some_and(never_opened) {
+        let launches = ctx.store.list_launches(run.id).await?;
+        latest = current_launch(&launches).cloned();
+    }
     Ok(match fence(&run, latest.as_ref(), host, at) {
         Fence::Current => Ok(run),
         other => Err(other),
@@ -389,32 +403,29 @@ async fn adopt(
         tracing::warn!(host = ?host, run = run.id, n = at.launch_n, after = old.n, "wrong launch number");
         return Ok(refused(host, at, Fence::Stale));
     }
-    let latest = ctx.store.latest_launch(run.id).await?;
-    match latest {
+    match current_launch(&launches) {
         // adopted before; finish what a store error may have cut short
         Some(l) if l.id == at.launch_id && l.n == at.launch_n => {}
         Some(l) if l.id == replaces && launches.iter().all(|x| x.id != at.launch_id) => {
-            ctx.store
-                .insert_launch(NewLaunch {
-                    id: at.launch_id.clone(),
-                    run_id: run.id,
-                    account: field(spawned.account.as_deref()),
-                    runtime: old.runtime.clone().or_else(|| run.runtime.clone()),
-                    model: field(spawned.model.as_deref()),
-                    claude_home: None,
-                    host: Some(host.to_string()),
-                })
-                .await?;
+            let launch = NewLaunch {
+                id: at.launch_id.clone(),
+                run_id: run.id,
+                account: field(spawned.account.as_deref()),
+                runtime: old.runtime.clone().or_else(|| run.runtime.clone()),
+                model: field(spawned.model.as_deref()),
+                claude_home: None,
+                host: Some(host.to_string()),
+            };
+            ctx.store.insert_adopted_launch(launch, at.launch_n).await?;
         }
         _ => return Ok(refused(host, at, Fence::Stale)),
     }
     ctx.store
         .set_launch_cause(&at.launch_id, Cause::Scheduler.as_str())
         .await?;
-    if old.ended_at.is_none() {
-        ctx.store
-            .end_launch(&old.id, Verdict::Relaunched, old.tokens)
-            .await?;
+    let booked = ctx.store.list_outcomes(run.id).await?;
+    if booked.iter().all(|o| o.launch_id != old.id) {
+        crate::spawn::book_relaunched(ctx, &run, old).await?;
     }
     if let Some(block) = field(spawned.block_id.as_deref()) {
         let window = field(Some(&spawned.window_id));
@@ -430,6 +441,9 @@ async fn adopt(
         p.program_status = None;
     })
     .await?;
+    ctx.store
+        .meta_delete(&crate::ops::relaunch_retry_key(run.id))
+        .await?;
     Ok(None)
 }
 

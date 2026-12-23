@@ -367,8 +367,8 @@ async fn preferred_host(
 
 /// Why a run placed on `host` must still wait: the project's and the run's `requires`,
 /// judged on the host's own sample. The project cap counts runs on every machine.
-fn placed_gate(
-    run: &crate::store::RunRow,
+pub(crate) fn placed_gate(
+    gates: &[crate::store::RunGate],
     cfg: &Config,
     probes: &[Box<dyn probe::Probe>],
     host: &WorkerHost,
@@ -386,15 +386,9 @@ fn placed_gate(
             });
         }
     }
-    probe::check_gates(
-        probes,
-        sample,
-        &run.requires,
-        zoned.clone(),
-        live_in_project,
-    )
-    .err()
-    .map(|r| format!("waiting: {name} {r}"))
+    probe::check_gates(probes, sample, gates, zoned.clone(), live_in_project)
+        .err()
+        .map(|r| format!("waiting: {name} {r}"))
 }
 
 /// `spawn --host` asked for a machine other than this one, and no candidate is that machine:
@@ -649,7 +643,7 @@ pub async fn pass_placed(
             };
             let live_in_project = per_project.get(&run.project).copied().unwrap_or(0);
             placement::place_gated(&ask, &workers, &room, machine, &|w| {
-                placed_gate(&run, &cfg, &probes, w, &zoned, live_in_project)
+                placed_gate(&run.requires, &cfg, &probes, w, &zoned, live_in_project)
             })
         };
         let (on, reason) = match target {

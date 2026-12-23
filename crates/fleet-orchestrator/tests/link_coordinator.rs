@@ -13,19 +13,28 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 use fleet_orchestrator::clock::FakeClock;
-use fleet_orchestrator::config::{HostCfg, embedded_default};
+use fleet_orchestrator::config::{ExecLevel, HostCfg, embedded_default};
 use fleet_orchestrator::events::Hub;
 use fleet_orchestrator::link::HostLink;
 use fleet_orchestrator::link::auth::{LinkKey, Role};
 use fleet_orchestrator::link::conn::{Caps, Inbound, Peer, accept, dial, run_conn};
 use fleet_orchestrator::link::coordinator::{Coordinator, Deps, Prober};
 use fleet_orchestrator::link::tailnet::Tailnet;
-use fleet_orchestrator::link::wire::HostCall;
+use fleet_orchestrator::link::wire::{
+    HostCall, LaunchRef, ReportParams, Signal, SignalBody, SignalEnvelope,
+};
 use fleet_orchestrator::notify::Notifier;
+use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::placement::{Ask, HostState, LocalRoom, Place, place};
+use fleet_orchestrator::project::Project;
+use fleet_orchestrator::protocol::SetParams;
+use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::secrets::{SecretError, SecretSource};
+use fleet_orchestrator::spawn::SpawnCtx;
+use fleet_orchestrator::spool::SetHook;
+use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{EventFilter, HostRow, Store};
+use fleet_orchestrator::store::{EventFilter, HostRow, NewLaunch, NewRun, RunRow, Store};
 use fleet_orchestrator::{Error, Result};
 
 const KEY: &str = "0123456789abcdef0123456789abcdef";
@@ -151,6 +160,7 @@ fn deps(
         secrets: keys.clone(),
         net: net.clone(),
         probe: probe.clone(),
+        apply: None,
     }
 }
 
@@ -159,6 +169,11 @@ async fn rig() -> Rig {
 }
 
 async fn rig_with(notifier: Option<Arc<dyn Notifier>>) -> Rig {
+    rig_full(notifier, false).await
+}
+
+/// A hub that applies signals and reports when `apply`.
+async fn rig_full(notifier: Option<Arc<dyn Notifier>>, apply: bool) -> Rig {
     seam();
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(FakeClock::new(jiff::Timestamp::from_second(T0).unwrap()));
@@ -174,6 +189,12 @@ async fn rig_with(notifier: Option<Arc<dyn Notifier>>) -> Rig {
     let mut d = deps(&store, &clock, &net, &keys, &probe, &notes);
     if let Some(n) = notifier {
         d.notifier = n;
+    }
+    if apply {
+        d.apply = Some((
+            spawn_ctx(dir.path(), &store, &clock),
+            Arc::new(NoHook) as Arc<dyn SetHook>,
+        ));
     }
     let coord = Coordinator::load(d).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1054,5 +1075,162 @@ mod daemon {
         let _: Value = c.call("hosts.undrain", &json!({"name": "vm"})).unwrap();
         assert!(!hosts(&mut c)[0].draining);
         assert!(d.stop().success());
+    }
+}
+
+struct NoHook;
+
+#[async_trait]
+impl SetHook for NoHook {
+    async fn after_set(&self, _p: &SetParams, _was: RunState) -> bool {
+        true
+    }
+}
+
+fn spawn_ctx(
+    dir: &std::path::Path,
+    store: &Arc<TursoStore>,
+    clock: &Arc<FakeClock>,
+) -> Arc<SpawnCtx> {
+    let paths = Paths::from_lookup(|k| match k {
+        "HOME" => Some(dir.join("home").display().to_string()),
+        "FLEET_STATE_DIR" => Some(dir.join("state").display().to_string()),
+        "FLEET_OPENCODE_BIN" => Some(dir.join("no-opencode").display().to_string()),
+        _ => None,
+    });
+    let cfg = embedded_default().unwrap();
+    Arc::new(SpawnCtx {
+        store: store.clone(),
+        term: Arc::new(RexCli::new(dir.join("no-rex"))),
+        notifier: Arc::new(Notes::default()),
+        clock: clock.clone(),
+        paths,
+        cfg_for: Arc::new(move |_| cfg.clone()),
+        hub: Hub::new(store.clone(), clock.clone()),
+        trust_poll: Duration::from_millis(1),
+        tracker_opener: Default::default(),
+        run_locks: Default::default(),
+        cswap: Default::default(),
+        link: Default::default(),
+    })
+}
+
+const LAUNCH: &str = "11111111-1111-4111-8111-111111111111";
+
+/// A run placed on `vm`, running; its launch and run dir.
+async fn placed(r: &Rig) -> (RunRow, LaunchRef) {
+    r.store
+        .upsert_project(&Project {
+            name: "side-app".into(),
+            root: r._dir.path().join("side-app"),
+        })
+        .await
+        .unwrap();
+    let run_dir = r._dir.path().join("runs/SIDE-1");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let run = r
+        .store
+        .insert_run(NewRun {
+            requires: Vec::new(),
+            project: "side-app".into(),
+            ticket: "SIDE-1".into(),
+            kind: RunKind::Work,
+            parent_run: None,
+            exec: ExecLevel::Local,
+            exec_host: None,
+            runtime: Some("claude".into()),
+            persona: None,
+            model: None,
+            effort: None,
+            cwd: None,
+            run_dir,
+            rex_session: None,
+            priority: 0,
+            review_sha: None,
+            rounds: None,
+            oc_session: None,
+        })
+        .await
+        .unwrap();
+    assert!(r.store.place_run(run.id, Some("vm")).await.unwrap());
+    assert!(r.store.claim_queued(run.id).await.unwrap());
+    r.store
+        .insert_launch(NewLaunch {
+            id: LAUNCH.into(),
+            run_id: run.id,
+            host: Some("vm".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let run = r
+        .store
+        .transition(run.id, RunState::Running, Cause::SpawnOk, None)
+        .await
+        .unwrap();
+    let at = LaunchRef {
+        run: run.id,
+        launch_id: LAUNCH.into(),
+        launch_n: 1,
+    };
+    (run, at)
+}
+
+#[tokio::test]
+async fn signals_reach_the_store_through_the_link() {
+    let r = rig_full(None, true).await;
+    let (run, at) = placed(&r).await;
+    let peer = r.connect().await;
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let signal = SignalEnvelope::try_from(Signal {
+        uuid: uuid.clone(),
+        at: at.clone(),
+        ts_ms: T0 * 1000,
+        body: SignalBody::Program {
+            status: "working".into(),
+        },
+    })
+    .unwrap();
+    let reply = ask(&peer, "host.signal", json!({"signals": [signal]}))
+        .await
+        .unwrap();
+    assert_eq!(reply, json!({"acked": [uuid], "stop": []}));
+    let p = r.store.placed(run.id).await.unwrap().unwrap();
+    assert_eq!(p.program_status.as_deref(), Some("working"));
+    let report = ReportParams {
+        uuid: uuid::Uuid::new_v4().to_string(),
+        at,
+        text: "Result: ok".into(),
+    };
+    let reply = ask(&peer, "host.report", serde_json::to_value(report).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reply, json!({}));
+    assert_eq!(
+        std::fs::read_to_string(run.run_dir.clone() + "/report.md").unwrap(),
+        "Result: ok"
+    );
+}
+
+#[tokio::test]
+async fn apply_errors_are_generic_to_the_peer() {
+    let r = rig_full(None, true).await;
+    let (run, at) = placed(&r).await;
+    let peer = r.connect().await;
+    // the run dir is a file: the report cannot be written
+    std::fs::remove_dir_all(&run.run_dir).unwrap();
+    std::fs::write(&run.run_dir, "x").unwrap();
+    let report = ReportParams {
+        uuid: uuid::Uuid::new_v4().to_string(),
+        at,
+        text: "Result: ok".into(),
+    };
+    for (method, params) in [
+        ("host.report", serde_json::to_value(report).unwrap()),
+        ("host.signal", json!({"signals": 7})),
+    ] {
+        let e = ask(&peer, method, params).await.unwrap_err().to_string();
+        assert!(e.ends_with("not applied, retry later"), "{method}: {e}");
+        assert!(!e.contains("SIDE-1") && !e.contains('/'), "{e}");
     }
 }

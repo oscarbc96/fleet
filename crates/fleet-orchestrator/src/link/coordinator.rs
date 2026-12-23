@@ -20,11 +20,13 @@ use crate::config::{self, HostCfg, HostRole, HubCfg, valid_account_name};
 use crate::events::{EventKind, Hub};
 use crate::hosts::{self, Timers, next_state, scaled};
 use crate::link::HostLink;
+use crate::link::apply::{apply_batch, apply_report};
 use crate::link::auth::{LinkKey, Role};
 use crate::link::conn::{self, Caps, HostKeys, Inbound, KnownHost, Peer};
 use crate::link::tailnet::{Tailnet, TailscaleCli};
 use crate::link::wire::{
-    Ack, Beat, Compat, HelloParams, HelloReply, HostCall, HostReply, LINK_VERSION, compat,
+    Ack, Beat, Compat, HelloParams, HelloReply, HostCall, HostReply, LINK_VERSION, ReportParams,
+    SignalParams, compat,
 };
 use crate::notify::Notifier;
 use crate::placement::{HostState, WorkerHost};
@@ -32,6 +34,7 @@ use crate::project::validate_ticket;
 use crate::remote::RemoteHost;
 use crate::secrets::{Cached, OpCli, SecretError, SecretSource};
 use crate::spawn::SpawnCtx;
+use crate::spool::SetHook;
 use crate::store::{HostRow, Store};
 use crate::{Error, Result};
 
@@ -74,6 +77,8 @@ pub struct Deps {
     pub secrets: Arc<dyn SecretSource>,
     pub net: Arc<dyn Tailnet>,
     pub probe: Arc<dyn Prober>,
+    /// Where `host.signal` and `host.report` are applied; with none the host keeps them.
+    pub apply: Option<(Arc<SpawnCtx>, Arc<dyn SetHook>)>,
 }
 
 struct Conn {
@@ -537,7 +542,7 @@ impl Coordinator {
         match method {
             "host.hello" => self.hello(host, generation, params).await,
             "host.beat" => self.beat(host, generation, params).await,
-            "host.signal" | "host.report" => self.hub_apply(host, method, params),
+            "host.signal" | "host.report" => self.hub_apply(host, method, params).await,
             _ => Err(Error::Other("unknown method".into())),
         }
     }
@@ -613,11 +618,28 @@ impl Coordinator {
         serde_json::to_value(Ack {}).map_err(|e| internal(host, e))
     }
 
-    /// Where the hub will apply `host.signal` and `host.report`. Until then nothing is acked,
-    /// so the host keeps what it sent and sends it again.
-    fn hub_apply(&self, host: &str, method: &str, _params: Value) -> Result<Value> {
-        tracing::debug!(host, method, "link: not applied yet");
-        Err(Error::Other("not applied yet, retry later".into()))
+    /// Apply a host's signals or report. A failure says only that, so the host sends it
+    /// again; the detail stays in the hub's log.
+    async fn hub_apply(&self, host: &str, method: &str, params: Value) -> Result<Value> {
+        let Some((ctx, hook)) = &self.deps.apply else {
+            tracing::debug!(host, method, "link: not applied yet");
+            return Err(Error::Other("not applied yet, retry later".into()));
+        };
+        let done: Result<Value> = async {
+            if method == "host.report" {
+                let p = ReportParams::deserialize(&params).map_err(|_| bad_params())?;
+                apply_report(ctx, host, p).await?;
+                return serde_json::to_value(Ack {}).map_err(|e| internal(host, e));
+            }
+            let p = SignalParams::deserialize(&params).map_err(|_| bad_params())?;
+            let reply = apply_batch(ctx, Some(&**hook), Some(&**ctx), host, p.signals).await?;
+            serde_json::to_value(reply).map_err(|e| internal(host, e))
+        }
+        .await;
+        done.map_err(|e| {
+            tracing::warn!(host, method, error = %e, "link: not applied");
+            Error::Other("not applied, retry later".into())
+        })
     }
 
     fn close_all(&self) {
@@ -794,7 +816,11 @@ impl HostLink for Coordinator {
     }
 }
 
-pub async fn start(ctx: &Arc<SpawnCtx>, stop: watch::Receiver<bool>) -> Result<()> {
+pub async fn start(
+    ctx: &Arc<SpawnCtx>,
+    hook: Arc<dyn SetHook>,
+    stop: watch::Receiver<bool>,
+) -> Result<()> {
     let (cfg, _) = config::load(&ctx.paths, None, &toml::Table::new())?;
     let name = cfg.machine_name();
     let coord = Coordinator::load(Deps {
@@ -808,6 +834,7 @@ pub async fn start(ctx: &Arc<SpawnCtx>, stop: watch::Receiver<bool>) -> Result<(
         probe: Arc::new(RexProbe {
             rex_bin: ctx.paths.rex_bin.clone(),
         }),
+        apply: Some((ctx.clone(), hook)),
     })
     .await?;
     let _ = ctx.link.set(coord.clone());

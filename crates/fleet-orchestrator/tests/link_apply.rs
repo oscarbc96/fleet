@@ -25,7 +25,7 @@ use fleet_orchestrator::spawn::SpawnCtx;
 use fleet_orchestrator::spool::{ApplyGate, SetHook, SpoolOp};
 use fleet_orchestrator::state::{Cause, RunState, WorkerState};
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{NewLaunch, NewRun, ReviewFilter, RunRow, Store, Tokens};
+use fleet_orchestrator::store::{NewLaunch, NewRun, ReviewFilter, RunRow, Store, Tokens, Verdict};
 use fleet_orchestrator::supervise::unseen::Unseen;
 use tempfile::TempDir;
 
@@ -1112,4 +1112,80 @@ async fn needs_owner_keeps_a_reason_with_a_launch_id() {
         assert!(found, "{reason}");
         assert!(fx.store.was_notified(fx.run.id, reason).await.unwrap());
     }
+}
+
+/// What a refused `host.relaunch` leaves: a launch of the host that never opened.
+async fn refused(fx: &Fx) {
+    fx.store
+        .insert_launch(NewLaunch {
+            id: L3.into(),
+            run_id: fx.run.id,
+            host: Some("vm".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    fx.store
+        .end_launch(L3, Verdict::Abandoned, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn adoption_books_old_launch_once() {
+    let fx = Fx::new().await;
+    fx.store.add_launch_tokens(L1, tokens(7)).await.unwrap();
+    let key = fleet_orchestrator::ops::relaunch_retry_key(fx.run.id);
+    fx.store.meta_set(&key, "1:x").await.unwrap();
+    let batch = vec![launched(fx.at(L2, 2))];
+    fx.send(batch.clone()).await;
+    fx.send(batch).await;
+    fx.send(vec![launched(fx.at(L2, 2))]).await;
+    let outcomes = fx.store.list_outcomes(fx.run.id).await.unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].launch_id, L1);
+    assert_eq!(outcomes[0].tokens, Some(tokens(7)));
+    assert_eq!(fx.store.meta_get(&key).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn refused_relaunch_keeps_the_old_launch_current() {
+    let fx = Fx::new().await;
+    refused(&fx).await;
+    let reply = fx
+        .send(vec![
+            signal(
+                fx.at(L1, 1),
+                SignalBody::Program {
+                    status: "working".into(),
+                },
+            ),
+            set(fx.at(L1, 1), WorkerState::Blocked, "why?"),
+        ])
+        .await;
+    assert_eq!(reply.acked.len(), 2);
+    assert!(reply.stop.is_empty());
+    let p = fx.store.placed(fx.run.id).await.unwrap().unwrap();
+    assert_eq!(p.program_status.as_deref(), Some("working"));
+    assert_eq!(fx.state().await, RunState::Blocked);
+    assert!(fx.launches().await[0].ended_at.is_none());
+}
+
+#[tokio::test]
+async fn host_launch_with_the_refused_number_is_adopted() {
+    let fx = Fx::new().await;
+    refused(&fx).await;
+    let reply = fx
+        .send(vec![
+            launched(fx.at(L2, 2)),
+            set(fx.at(L2, 2), WorkerState::Blocked, "why?"),
+        ])
+        .await;
+    assert_eq!(reply.acked.len(), 2);
+    assert!(reply.stop.is_empty(), "{:?}", reply.stop);
+    let launches = fx.launches().await;
+    let adopted = launches.iter().find(|l| l.id == L2).unwrap();
+    assert_eq!(adopted.n, 2);
+    assert!(launches[0].ended_at.is_some());
+    assert_eq!(fx.state().await, RunState::Blocked);
 }

@@ -1804,7 +1804,14 @@ pub(crate) async fn launch_placed(
         .unwrap_or_else(|| cfg.defaults.runtime.clone());
     let run_dir = PathBuf::from(&run.run_dir);
     let launches = ctx.store.list_launches(id).await?;
-    let prev = launches.last().cloned();
+    // a launch that never opened may still hold the text moved aside for it
+    if launches
+        .last()
+        .is_some_and(|l| !l.on_hub() && l.block_id.is_none())
+    {
+        redeliver_inbox(&run_dir)?;
+    }
+    let prev = crate::link::apply::current_launch(&launches).cloned();
     // the dead tab of an earlier launch here goes; another machine's ids are never used here
     if let Some(p) = &prev
         && p.on_hub()

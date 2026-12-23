@@ -1,6 +1,8 @@
 //! Auto start pass: real store in a temp dir, fake clock, fake tracker, no Rex, no network.
 mod autostart_fx;
 mod fake_store;
+mod queue_fx;
+mod support;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,12 +10,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use autostart_fx::{Fx, sample, t};
 use fleet_orchestrator::autostart::{self, AutoOpts, AutoReport};
-use fleet_orchestrator::config::TrackerBackend;
+use fleet_orchestrator::config::{HostRole, TrackerBackend};
 use fleet_orchestrator::events::IdleProbe;
+use fleet_orchestrator::link::HostLink;
+use fleet_orchestrator::link::wire::{Beat, OpState};
 use fleet_orchestrator::paths::RunKind;
+use fleet_orchestrator::placement::{HostState, WorkerHost};
 use fleet_orchestrator::protocol::SubscribeParams;
 use fleet_orchestrator::store::{MirrorTicket, Store};
 use fleet_orchestrator::tracker::{FakeTracker, Ticket, TicketState};
+use support::fake_link::FakeLink;
 
 #[tokio::test]
 async fn starts_oldest_ready_up_to_max() {
@@ -625,4 +631,56 @@ async fn linear_backend_included() {
         rep.started,
         vec!["AUTO-STARTED LIN-9 :: title LIN-9".to_string()]
     );
+}
+
+fn worker() -> WorkerHost {
+    let mut cfg = queue_fx::vm_cfg(Some(4));
+    cfg.name = "vm".into();
+    cfg.role = HostRole::Worker;
+    cfg.accept = vec!["*".into()];
+    let mut s = queue_fx::sample(64.0, 0.0);
+    s.ncpu = 16;
+    WorkerHost {
+        cfg,
+        state: HostState::Up,
+        draining: false,
+        beat: Some(Beat {
+            sample: s,
+            live: vec![],
+            lock_used: 0,
+            lock_total: 2,
+            op: OpState::Unlocked,
+            accounts: vec![],
+            runtimes: vec!["claude".into()],
+            version: "0.6.0".into(),
+            link: (1, 0),
+        }),
+        live: 0,
+        light_live: 0,
+        placed_since_beat: 0,
+    }
+}
+
+#[tokio::test]
+async fn autostart_uses_a_worker_when_the_hub_is_full() {
+    let fx = Fx::with(TrackerBackend::Github, |c| {
+        c.capacity.hard_max = 0;
+        c.requires.hosts = Some(vec!["vm".into()]);
+        c.machine.name = Some("mac".into());
+    })
+    .await;
+    let link = FakeLink::new(vec![worker()]);
+    assert!(fx.ctx.link.set(link as Arc<dyn HostLink>).is_ok());
+    fx.mirror("A-1", "ready", 300).await;
+    fx.mirror("B-2", "ready", 200).await;
+    fx.store
+        .meta_set(
+            fleet_orchestrator::queue::NO_SPAWN_KEY,
+            "battery 19% (no spawn until AC or 25%)",
+        )
+        .await
+        .unwrap();
+    let rep = fx.go().await;
+    assert_eq!(rep.started, ["AUTO-STARTED A-1 :: title A-1"], "{rep:?}");
+    assert_eq!(fx.runs().await, ["A-1"]);
 }

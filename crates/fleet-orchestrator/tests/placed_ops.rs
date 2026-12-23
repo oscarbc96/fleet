@@ -527,9 +527,9 @@ async fn signals_apply_while_spawn_is_open() {
     spawn::start(&fx.ctx, run.id).await.unwrap();
     fx.calls(1).await;
     let lock = fx.ctx.run_locks.lock_for(run.id);
-    tokio::time::timeout(Duration::from_secs(1), lock.lock())
-        .await
-        .expect("the run lock is held while the call is open");
+    let free = tokio::time::timeout(Duration::from_secs(1), lock.lock()).await;
+    assert!(free.is_ok(), "the run lock is held while the call is open");
+    drop(free);
     reply.send(ok()).ok();
     fx.state(run.id, RunState::Running).await;
 }
@@ -831,4 +831,26 @@ async fn move_stops_the_old_host() {
     assert_eq!(l[0].verdict, Some(Verdict::Relaunched));
     assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 1);
     assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn text_of_an_unanswered_launch_reaches_the_next_one() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.say_later(&run, "hello");
+    fx.link
+        .answer("spawn", Err(Error::HostUnclear("vm".into())));
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.calls(1).await;
+    // the run fails later; the host never reported the launch
+    fx.store
+        .transition(run.id, RunState::Failed, Cause::SpawnFailed, None)
+        .await
+        .unwrap();
+    fx.link.answer("spawn", ok());
+    ops::relaunch(&fx.ctx, &run_ref(&run), false, false, &Default::default())
+        .await
+        .unwrap();
+    fx.calls(2).await;
+    assert!(spec(&fx.link.calls()[1].1).inbox.contains("hello"));
 }
