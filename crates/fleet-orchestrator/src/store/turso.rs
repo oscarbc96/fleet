@@ -71,6 +71,9 @@ pub struct TursoStore {
     /// Test hook: fail the next `list_launches`.
     #[cfg(feature = "test-hooks")]
     fail_list_launches: std::sync::atomic::AtomicBool,
+    /// Test hook: fail the next `transition`.
+    #[cfg(feature = "test-hooks")]
+    fail_transition: std::sync::atomic::AtomicBool,
     /// Test hook: fail the next clearing of a waiting reason.
     #[cfg(feature = "test-hooks")]
     fail_clear_waiting: std::sync::atomic::AtomicBool,
@@ -943,6 +946,8 @@ impl TursoStore {
             #[cfg(feature = "test-hooks")]
             fail_list_launches: Default::default(),
             #[cfg(feature = "test-hooks")]
+            fail_transition: Default::default(),
+            #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
         })
     }
@@ -973,6 +978,8 @@ impl TursoStore {
             fail_update_params: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_list_launches: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            fail_transition: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
         })
@@ -1032,6 +1039,14 @@ impl TursoStore {
     #[cfg(feature = "test-hooks")]
     pub fn fail_next_list_launches(&self) {
         self.fail_list_launches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next `transition` fail, as a store error would.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next_transition(&self) {
+        self.fail_transition
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -1533,6 +1548,13 @@ impl Store for TursoStore {
         cause: Cause,
         note: Option<String>,
     ) -> Result<RunRow> {
+        #[cfg(feature = "test-hooks")]
+        if self
+            .fail_transition
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Other("transition failed (test hook)".into()));
+        }
         let c = self.begin().await?;
         let now = self.now();
         let r = transition_on(&c, (now, self.now_ms()), id, to, cause, note, None).await;
@@ -2175,10 +2197,10 @@ impl Store for TursoStore {
         one(
             &c,
             &format!(
-                // one stopped before it opened loses: the run's tab is an older launch's
+                // one that never opened loses: the run's tab is an older launch's
                 "SELECT {LINK_LAUNCH_COLS} FROM link_launches WHERE local_run=?1 \
-                 ORDER BY (stopped_at IS NOT NULL AND NOT EXISTS \
-                 (SELECT 1 FROM launches WHERE id=link_launches.launch_id)) ASC, \
+                 ORDER BY NOT EXISTS \
+                 (SELECT 1 FROM launches WHERE id=link_launches.launch_id) ASC, \
                  rowid DESC LIMIT 1"
             ),
             vec![Value::Integer(run)],

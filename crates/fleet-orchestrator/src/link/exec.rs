@@ -136,46 +136,40 @@ impl Executor {
         Ok((open && ops::alive(&self.ctx, &session, block).await?).then_some(l))
     }
 
-    /// The link row and local run of `at`, when it is the newest launch of its hub run and of
-    /// its local run.
+    /// The link row and local run of `at`, when it opened and no later launch took over.
     async fn current(&self, at: &LaunchRef) -> Result<(LinkLaunch, RunRow)> {
-        match self.linked(at).await? {
-            (link, run, true) => Ok((link, run)),
-            _ => Err(err(STALE)),
+        let (link, opened) = self.linked(at).await?;
+        let latest = self.ctx.store.latest_launch(link.local_run).await?;
+        if !opened || self.superseded(at).await? || latest.is_none_or(|l| l.id != link.launch_id) {
+            return Err(err(STALE));
         }
+        let run = self.ctx.store.get_run(link.local_run).await?;
+        Ok((link, run))
     }
 
-    /// As `current`, also for a launch that never opened (held, or its worktree failed): the
-    /// flag says whether it did.
-    async fn linked(&self, at: &LaunchRef) -> Result<(LinkLaunch, RunRow, bool)> {
+    /// The link row of `at`, and whether the launch opened: a held one, or one whose worktree
+    /// failed, did not.
+    async fn linked(&self, at: &LaunchRef) -> Result<(LinkLaunch, bool)> {
         let link = self.ctx.store.link_launch(&at.launch_id).await?;
         let Some(link) = link.filter(|l| l.hub_run == at.run && l.hub_n == at.launch_n) else {
             return Err(err(STALE));
         };
-        if self.superseded(at).await? {
-            return Err(err(STALE));
-        }
-        let launches = self.ctx.store.list_launches(link.local_run).await?;
-        let opened = launches.iter().any(|l| l.id == link.launch_id);
-        if opened {
-            let latest = self.ctx.store.latest_launch(link.local_run).await?;
-            if latest.is_none_or(|l| l.id != link.launch_id) {
-                return Err(err(STALE));
-            }
-        } else if link.spawned.is_some() {
-            return Err(err(STALE));
-        }
-        let run = self.ctx.store.get_run(link.local_run).await?;
-        Ok((link, run, opened))
+        let opened = self.ctx.store.launch_run(&link.launch_id).await?.is_some();
+        let opened = opened || link.spawned.is_some();
+        Ok((link, opened))
     }
 
-    /// A newer launch of the hub run took over. One that was stopped before it opened did not.
+    /// A newer launch of the hub run took over. Only one that opened does: the tabs of older
+    /// launches are closed before a launch gets its row in `launches`, so without that row an
+    /// older worker may still run, and the hub must be able to reach it. This makes `stale` a
+    /// final answer: nothing older is left to stop. (A stop and a spawn of one run hold the same
+    /// lock, so no launch is seen half opened.)
     async fn superseded(&self, at: &LaunchRef) -> Result<bool> {
         let store = &self.ctx.store;
         for l in store.link_launches().await? {
             if l.hub_run == at.run
                 && l.hub_n > at.launch_n
-                && (l.stopped_at.is_none() || store.launch_run(&l.launch_id).await?.is_some())
+                && store.launch_run(&l.launch_id).await?.is_some()
             {
                 return Ok(true);
             }
@@ -223,9 +217,18 @@ impl Executor {
     ) -> Result<Option<Tokens>> {
         let lock = self.spawn_locks.lock_for(at.run);
         let _g = lock.lock().await;
-        let (mut link, run, opened) = self.linked(at).await?;
-        // refused before it opened: the tab of the run is another launch's and stays
-        let spare = !opened && self.holds_another(&link).await?;
+        let (mut link, opened) = self.linked(at).await?;
+        let run = self.ctx.store.get_run(link.local_run).await?;
+        // A launch that never opened is always marked stopped, so that it never opens later. The
+        // run is closed with it only when no other launch has it: a tab in it is not this one's.
+        let spare = if opened {
+            self.current(at).await?;
+            false
+        } else {
+            run.state == RunState::Closed
+                || self.superseded(at).await?
+                || self.holds_another(&link).await?
+        };
         // superseded by a later attempt on this ticket: nothing left to stop
         if !spare && ops::find(&self.ctx, &run_ref(&run)).await?.id == run.id {
             let r = run_ref(&run);
