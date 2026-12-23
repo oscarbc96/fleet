@@ -1226,7 +1226,8 @@ fn main() -> anyhow::Result<()> {
             if params.rex_session.is_none() {
                 let (cfg, _) =
                     fleet_orchestrator::config::load(&paths, Some(&project), &toml::Table::new())?;
-                params.rex_session = Some(rex_session(&paths, cfg.rex_session)?);
+                params.rex_session =
+                    Some(rex_session(&paths, cfg.rex_session, "pass --session NAME")?);
             }
             let run: serde_json::Value = client
                 .call("spawn", &params)
@@ -1322,8 +1323,9 @@ fn tab_still_open(reply: &serde_json::Value, ticket: &str) {
     }
 }
 
-/// The Rex session to open a tab in: the config's, else this one.
-fn rex_session(paths: &Paths, configured: Option<String>) -> anyhow::Result<String> {
+/// The Rex session to open a tab in: the config's, else this one. `advice` says what the
+/// caller's command accepts when there is neither.
+fn rex_session(paths: &Paths, configured: Option<String>, advice: &str) -> anyhow::Result<String> {
     use fleet_orchestrator::rex::Terminal;
     if let Some(s) =
         configured.or_else(|| std::env::var("REX_SESSION").ok().filter(|s| !s.is_empty()))
@@ -1338,7 +1340,7 @@ fn rex_session(paths: &Paths, configured: Option<String>) -> anyhow::Result<Stri
     rt.block_on(rex.whoami()).map_err(|e| match e {
         // no fallback: the project's session is not the caller's
         RexError::Call { msg, .. } if msg == "no session_id" => {
-            anyhow::anyhow!("no Rex session here: pass --session NAME")
+            anyhow::anyhow!("no Rex session here: {advice}")
         }
         e => anyhow::anyhow!("rex whoami: {e}"),
     })
@@ -1552,7 +1554,11 @@ fn open_login(paths: &Paths, name: &str, home: Option<&std::path::Path>) -> anyh
     }
     argv.extend(["claude", "/login"].map(str::to_owned));
     let window = OpenWindow {
-        session: rex_session(paths, cfg.rex_session)?,
+        session: rex_session(
+            paths,
+            cfg.rex_session,
+            "run it in a Rex tab, or set REX_SESSION to a session id",
+        )?,
         label: format!("login {name}"),
         cwd: paths.home.display().to_string(),
         env: Vec::new(),

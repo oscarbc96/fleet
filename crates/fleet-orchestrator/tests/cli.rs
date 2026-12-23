@@ -511,3 +511,25 @@ fn spawn_outside_a_rex_pane_says_to_pass_a_session() {
             "no Rex session here: pass --session NAME",
         ));
 }
+
+#[test]
+fn account_add_outside_a_rex_pane_gives_advice_it_accepts() {
+    let env = TestEnv::new();
+    let repo = git_repo(&env, "demo");
+    let rex = env.temp.path().join("fakerex");
+    std::fs::create_dir_all(&rex).unwrap();
+    std::fs::write(rex.join("no_pane"), "").unwrap();
+    env.fleet(&["account", "add", "work", "--runtime", "claude"])
+        .current_dir(&repo)
+        .env(
+            "FLEET_REX_BIN",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-rex"),
+        )
+        .env("FAKE_REX_DIR", &rex)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "no Rex session here: run it in a Rex tab, or set REX_SESSION to a session id",
+        ))
+        .stderr(predicate::str::contains("--session").not());
+}
