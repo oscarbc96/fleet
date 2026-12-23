@@ -1,5 +1,5 @@
 //! fleetd main loop. Later tasks register handlers and timers here.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -957,6 +957,10 @@ struct StartSpawner(Arc<SpawnCtx>);
 
 #[async_trait]
 impl Spawner for StartSpawner {
+    async fn live_here(&self, runs: &[RunRow]) -> crate::Result<HashSet<RunId>> {
+        self.0.live_here(runs).await
+    }
+
     async fn start(&self, run: RunId) -> crate::Result<()> {
         // the trust watcher runs detached
         spawn::start(&self.0, run).await.map(|_| ())

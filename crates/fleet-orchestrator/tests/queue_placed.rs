@@ -633,7 +633,11 @@ async fn start_refuses_a_placed_run() {
         .unwrap();
     assert!(fx.store.place_run(run.id, Some("vm")).await.unwrap());
     assert!(fx.store.claim_queued(run.id).await.unwrap());
-    let e = spawn::start(&fx.ctx, run.id).await.unwrap_err();
-    assert!(e.to_string().contains("placed on vm"), "{e}");
+    // no link to worker hosts: it fails, and is never launched here instead
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(
+        fx.store.get_run(run.id).await.unwrap().state,
+        RunState::Failed
+    );
     assert_eq!(fx.store.latest_launch(run.id).await.unwrap(), None);
 }

@@ -1,6 +1,6 @@
 //! Queue drain: start queued runs by fair share while the machine and the project allow it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -37,6 +37,12 @@ pub fn slot_class(exec: ExecLevel) -> SlotClass {
 #[async_trait]
 pub trait Spawner: Send + Sync {
     async fn start(&self, run: RunId) -> Result<()>;
+
+    /// Which of these queued runs still have a live tab of their last launch on this machine;
+    /// asked once per pass, with worker hosts. An error: the tabs cannot be checked.
+    async fn live_here(&self, _runs: &[RunRow]) -> Result<HashSet<RunId>> {
+        Ok(HashSet::new())
+    }
 
     /// Why the accounts hold some of these queued runs; asked once per pass.
     async fn account_holds(&self, _runs: &[RunRow]) -> Result<HashMap<RunId, String>> {
@@ -529,6 +535,30 @@ pub async fn pass_placed(
             .or_insert_with(|| cfg_for(&r.project).weight);
     }
     let holds = spawner.account_holds(&queued).await?;
+    // a run whose tab still runs here is adopted here, never placed on a worker
+    let mut tabbed = Vec::new();
+    if !workers.is_empty() {
+        for r in queued.iter().filter(|r| r.host.is_none()) {
+            let launches = store.list_launches(r.id).await?;
+            if launches
+                .last()
+                .is_some_and(|l| l.on_hub() && l.ended_at.is_none() && l.window_id.is_some())
+            {
+                tabbed.push(r.clone());
+            }
+        }
+    }
+    let live_here = if tabbed.is_empty() {
+        Some(HashSet::new())
+    } else {
+        match spawner.live_here(&tabbed).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                tracing::warn!(error = %e, "tabs of queued runs not checked");
+                None
+            }
+        }
+    };
     let mut remaining = queued;
     while !remaining.is_empty() {
         let share = |r: &crate::store::RunRow| -> f64 {
@@ -589,7 +619,10 @@ pub async fn pass_placed(
             None
         };
 
-        let target = if workers.is_empty() {
+        let adopt = live_here.as_ref().is_some_and(|l| l.contains(&run.id));
+        let target = if live_here.is_none() && tabbed.iter().any(|r| r.id == run.id) {
+            Place::Wait("waiting: the tab of the last launch cannot be checked".into())
+        } else if workers.is_empty() || adopt {
             Place::Local
         } else {
             let mut layers = vec![&cfg.requires];
@@ -620,6 +653,8 @@ pub async fn pass_placed(
             })
         };
         let (on, reason) = match target {
+            // its worker is already running: no slot or gate applies
+            Place::Local if adopt => (None, None),
             Place::Local => (
                 None,
                 asked_elsewhere(&run, cfg.machine.name.as_deref()).or(local_reason),
