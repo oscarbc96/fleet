@@ -40,6 +40,11 @@ pub trait Notifier: Send + Sync {
         self.notify(title, body).map(|()| Handoff::Delivered)
     }
 
+    /// A worker host needs the owner.
+    fn host_notice(&self, host: &str, reason: &str, title: &str, body: &str) -> Result<Handoff> {
+        self.needs_owner(host, reason, title, body)
+    }
+
     /// The run left NEEDS YOU.
     fn clear(&self, _ticket: &str, _reason: &str) -> Result<()> {
         Ok(())
@@ -142,6 +147,24 @@ impl Notifier for Rex {
         self.fallback
             .notify(title, body)
             .map(|()| Handoff::Delivered)
+    }
+
+    /// The dash shows the host from its own list, so the screen is told as well.
+    fn host_notice(&self, host: &str, reason: &str, title: &str, body: &str) -> Result<Handoff> {
+        let dashes = self
+            .dashes
+            .send(&Self::dash_notify(host, reason, "blocked"));
+        if self.macos {
+            return self
+                .fallback
+                .notify(title, body)
+                .map(|()| Handoff::Delivered);
+        }
+        Ok(if dashes > 0 {
+            Handoff::Delivered
+        } else {
+            Handoff::Undelivered
+        })
     }
 
     fn clear(&self, ticket: &str, reason: &str) -> Result<()> {

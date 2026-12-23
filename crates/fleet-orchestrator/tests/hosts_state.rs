@@ -245,6 +245,10 @@ async fn view_lists_every_worker_host() {
     r.state = "up".into();
     r.version = Some("0.6.0".into());
     r.beat = Some(serde_json::to_string(&worker(&[]).beat.unwrap()).unwrap());
+    let mut claimed = r.clone();
+    claimed.strand_notified_at = Some(T0);
+    let seen = hosts::views(&cfgs, &[claimed], &[], T0 + 7);
+    assert_eq!(seen[0].strand_notified_at, Some(T0));
     let views = hosts::views(&cfgs, &[r], &[], T0 + 7);
     assert_eq!(views.len(), 2);
     let vm = &views[0];

@@ -490,7 +490,8 @@ pub struct EventFilter {
     pub run_id: Option<RunId>,
     pub kind: Option<String>,
     pub judgment_only: bool,
-    /// With `project`: also match the machine-wide power events (no project).
+    /// With `project`: also match the machine-wide power events (no project) and the host
+    /// notices whose `projects` (those with open runs there when written) name it.
     pub with_global: bool,
 }
 
@@ -769,8 +770,9 @@ pub trait Store: Send + Sync {
     async fn list_hosts(&self) -> Result<Vec<HostRow>>;
     /// Creates an unknown host in state `never`.
     async fn set_host_drain(&self, name: &str, on: bool) -> Result<()>;
-    /// True once per down period of a `down` host.
-    async fn claim_strand_alert(&self, name: &str, now: i64) -> Result<bool>;
+    /// True once per down period of a `down` host. `event` is appended in the same
+    /// transaction as the claim, so there is no claim without it.
+    async fn claim_strand_alert(&self, name: &str, now: i64, event: NewEvent) -> Result<bool>;
     async fn placed(&self, id: RunId) -> Result<Option<PlacedRow>>;
     async fn upsert_placed(&self, p: &PlacedRow) -> Result<()>;
     async fn link_launch(&self, id: &str) -> Result<Option<LinkLaunch>>;

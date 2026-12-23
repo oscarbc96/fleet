@@ -1259,6 +1259,7 @@ async fn doctor_through_a_linked_worker() {
         secrets: Arc::new(Secret),
         net: Arc::new(Net),
         probe: Arc::new(NoProbe),
+        strand_after: Duration::from_secs(1800),
     })
     .await
     .unwrap();

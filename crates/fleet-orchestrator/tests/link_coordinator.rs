@@ -151,6 +151,7 @@ fn deps(
         secrets: keys.clone(),
         net: net.clone(),
         probe: probe.clone(),
+        strand_after: Duration::from_secs(1800),
     }
 }
 

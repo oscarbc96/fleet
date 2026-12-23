@@ -1,5 +1,7 @@
 //! Schema v9: placed runs, the host registry and the link outbox.
 
+use fleet_orchestrator::events::EventKind;
+use fleet_orchestrator::store::NewEvent;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -429,26 +431,33 @@ fn host(name: &str, state: &str) -> HostRow {
     }
 }
 
+fn alert() -> NewEvent {
+    EventKind::NeedsOwner.new_event(None, None, Some("vm"), "host_stranded: host vm")
+}
+
 #[tokio::test]
 async fn claim_strand_alert_once() {
     let f = fx().await;
     let s = &f.s;
-    assert!(!s.claim_strand_alert("vm", 1).await.unwrap());
+    assert!(!s.claim_strand_alert("vm", 1, alert()).await.unwrap());
     s.upsert_host(&host("vm", "up")).await.unwrap();
-    assert!(!s.claim_strand_alert("vm", 1).await.unwrap());
+    assert!(!s.claim_strand_alert("vm", 1, alert()).await.unwrap());
     s.upsert_host(&host("vm", "down")).await.unwrap();
-    assert!(s.claim_strand_alert("vm", 100).await.unwrap());
-    assert!(!s.claim_strand_alert("vm", 101).await.unwrap());
+    assert!(s.claim_strand_alert("vm", 100, alert()).await.unwrap());
+    assert!(!s.claim_strand_alert("vm", 101, alert()).await.unwrap());
     // Still the same down period.
     s.upsert_host(&host("vm", "down")).await.unwrap();
-    assert!(!s.claim_strand_alert("vm", 102).await.unwrap());
+    assert!(!s.claim_strand_alert("vm", 102, alert()).await.unwrap());
     assert_eq!(
         s.list_hosts().await.unwrap()[0].strand_notified_at,
         Some(100)
     );
     s.upsert_host(&host("vm", "up")).await.unwrap();
     s.upsert_host(&host("vm", "down")).await.unwrap();
-    assert!(s.claim_strand_alert("vm", 200).await.unwrap());
+    assert!(s.claim_strand_alert("vm", 200, alert()).await.unwrap());
+    // one event per claim that held, none for the refused ones
+    let events = s.events_after(0, Default::default(), 100).await.unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
 }
 
 #[tokio::test]
@@ -456,15 +465,18 @@ async fn strand_alert_rearms_after_locked_only() {
     let f = fx().await;
     let s = &f.s;
     s.upsert_host(&host("vm", "down")).await.unwrap();
-    assert!(s.claim_strand_alert("vm", 100).await.unwrap());
+    assert!(s.claim_strand_alert("vm", 100, alert()).await.unwrap());
     // A locked host answered, so the next down is a new period.
     s.upsert_host(&host("vm", "locked")).await.unwrap();
     s.upsert_host(&host("vm", "down")).await.unwrap();
-    assert!(s.claim_strand_alert("vm", 200).await.unwrap());
+    assert!(s.claim_strand_alert("vm", 200, alert()).await.unwrap());
     for state in ["stale", "skewed"] {
         s.upsert_host(&host("vm", state)).await.unwrap();
         s.upsert_host(&host("vm", "down")).await.unwrap();
-        assert!(!s.claim_strand_alert("vm", 300).await.unwrap(), "{state}");
+        assert!(
+            !s.claim_strand_alert("vm", 300, alert()).await.unwrap(),
+            "{state}"
+        );
     }
 }
 
