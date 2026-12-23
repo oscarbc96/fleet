@@ -867,12 +867,12 @@ pub async fn focus_selected(model: &Model, sel: usize, term: &dyn Terminal) -> b
     matches!(focus(model, sel, term).await, Some(Ok(())))
 }
 
-/// `enter` on a run row: jump to its tab, or say in the footer why it could not.
-pub async fn jump(model: &Model, sel: usize, term: &dyn Terminal, ui: &mut Ui) {
-    match focus(model, sel, term).await {
-        Some(Err(RexError::NotFound { .. })) => ui.flash = Some("tab is gone".into()),
-        Some(Err(_)) => ui.flash = Some("rex unreachable".into()),
-        _ => {}
+/// The footer line of a jump that failed.
+fn jump_error(res: Option<crate::rex::Result<()>>) -> Option<&'static str> {
+    match res {
+        Some(Err(RexError::NotFound { .. })) => Some("tab is gone"),
+        Some(Err(_)) => Some("rex unreachable"),
+        _ => None,
     }
 }
 
@@ -1094,6 +1094,77 @@ enum Msg {
     RunCall(&'static str, Result<Option<String>, String>),
     /// The outcomes list for the `tab` view.
     Outcomes(Result<Vec<crate::protocol::OutcomeView>, String>),
+    /// A jump finished: its request id and the footer line if it failed.
+    Jumped(u64, Option<&'static str>),
+    /// A peek finished: its request id and the popup's title and text.
+    Peeked(u64, Option<(String, String)>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RexAction {
+    Jump,
+    Peek,
+}
+
+/// The one jump or peek in flight. Dropping it cancels the call.
+struct Pending {
+    id: u64,
+    action: RexAction,
+    /// The row it was asked for, and its ticket.
+    key: SelKey,
+    ticket: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Ask Rex in the background to jump to, or peek at, the selected row. The newest request
+/// replaces the one in flight; the same request again is ignored.
+fn start_rex(
+    action: RexAction,
+    view: &Model,
+    sel: usize,
+    term: &Arc<dyn Terminal>,
+    tx: &mpsc::UnboundedSender<Msg>,
+    pending: &mut Option<Pending>,
+    last_id: &mut u64,
+) {
+    let (Some(row), Some(key)) = (view.selected(sel), view.sel_key(sel)) else {
+        return;
+    };
+    let tab = row.window_id.is_some() && (action == RexAction::Jump || row.block_id.is_some());
+    if !tab
+        || pending
+            .as_ref()
+            .is_some_and(|p| p.action == action && p.key == key)
+    {
+        return;
+    }
+    let ticket = row.ticket.clone();
+    *last_id += 1;
+    let id = *last_id;
+    let (view, term, tx) = (view.clone(), term.clone(), tx.clone());
+    let task = tokio::spawn(async move {
+        let _ = tx.send(match action {
+            RexAction::Jump => Msg::Jumped(id, jump_error(focus(&view, sel, term.as_ref()).await)),
+            RexAction::Peek => {
+                let text = peek_selected(&view, sel, term.as_ref()).await;
+                let title = view.selected(sel).map(|r| r.ticket.clone());
+                Msg::Peeked(id, title.zip(text))
+            }
+        });
+    });
+    *pending = Some(Pending {
+        id,
+        action,
+        key,
+        ticket,
+        task,
+    });
 }
 
 #[derive(PartialEq)]
@@ -1308,6 +1379,8 @@ where
     let mut shown = HashSet::new();
     let mut closed = HashSet::new();
     let (mut listing, mut relist) = (false, false);
+    let mut asked: Option<Pending> = None;
+    let mut last_id = 0u64;
 
     loop {
         model.now = jiff::Timestamp::now().as_second();
@@ -1315,6 +1388,21 @@ where
         let mut view = model.filtered(&ui.filter);
         view.unset_tabs(&closed);
         sel = sel.min(view.len().saturating_sub(1));
+        // A peek is dropped once another row is picked or something else takes the screen its
+        // popup would cover. A jump always completes.
+        if asked.as_ref().is_some_and(|p| {
+            p.action == RexAction::Peek
+                && (view.sel_key(sel).as_ref() != Some(&p.key)
+                    || ui.modal()
+                    || review_input.prompt.is_some()
+                    || ui.outcomes)
+        }) {
+            asked = None;
+        }
+        ui.waiting = asked.as_ref().map(|p| match p.action {
+            RexAction::Jump => "jump",
+            RexAction::Peek => "peek",
+        });
         terminal.draw(|f| {
             if ui.outcomes {
                 render_outcomes(f, &outcomes, outcomes_err.as_deref());
@@ -1362,6 +1450,24 @@ where
                     outcomes_err = None;
                 }
                 Msg::Outcomes(Err(e)) => outcomes_err = Some(e),
+                Msg::Jumped(id, said) => {
+                    if let Some(p) = asked.take_if(|p| p.id == id)
+                        && let Some(said) = said
+                    {
+                        // name the ticket when the footer is no longer beside its row
+                        ui.flash = Some(if view.sel_key(sel).as_ref() == Some(&p.key) {
+                            said.into()
+                        } else {
+                            format!("{}: {said}", p.ticket)
+                        });
+                    }
+                }
+                Msg::Peeked(id, shown) => {
+                    if asked.as_ref().is_some_and(|p| p.id == id) {
+                        asked = None;
+                        popup = shown;
+                    }
+                }
                 Msg::Synced(status, fresh) => {
                     inflight = false;
                     let keep = model.filtered(&ui.filter).sel_key(sel);
@@ -1437,12 +1543,11 @@ where
                             let _ = tx.send(Msg::ReviewSet(run_review_call(&p, &call)));
                         });
                     }
-                    Keyed::Run(RunCall::Focus) => jump(&view, sel, term.as_ref(), &mut ui).await,
+                    Keyed::Run(RunCall::Focus) => {
+                        start_rex(RexAction::Jump, &view, sel, &term, &tx, &mut asked, &mut last_id);
+                    }
                     Keyed::Run(RunCall::Peek) => {
-                        if let Some(text) = peek_selected(&view, sel, term.as_ref()).await {
-                            let t = view.selected(sel).map(|r| r.ticket.clone()).unwrap_or_default();
-                            popup = Some((t, text));
-                        }
+                        start_rex(RexAction::Peek, &view, sel, &term, &tx, &mut asked, &mut last_id);
                     }
                     Keyed::Run(call) => {
                         let (p, tx) = (paths.clone(), tx.clone());
@@ -1456,12 +1561,11 @@ where
                     Action::Up => sel = sel.saturating_sub(1),
                     Action::Down => sel += 1,
                     Action::ClosePopup => popup = None,
-                    Action::Focus => jump(&view, sel, term.as_ref(), &mut ui).await,
+                    Action::Focus => {
+                        start_rex(RexAction::Jump, &view, sel, &term, &tx, &mut asked, &mut last_id);
+                    }
                     Action::Peek => {
-                        if let Some(text) = peek_selected(&view, sel, term.as_ref()).await {
-                            let t = view.selected(sel).map(|r| r.ticket.clone()).unwrap_or_default();
-                            popup = Some((t, text));
-                        }
+                        start_rex(RexAction::Peek, &view, sel, &term, &tx, &mut asked, &mut last_id);
                     }
                     Action::None => {}
                     },
