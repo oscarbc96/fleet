@@ -9,6 +9,7 @@ use jiff::Timestamp;
 
 use crate::Result;
 use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
+use crate::link::worker;
 use crate::protocol::RunRef;
 use crate::rex::{ProcState, RexError};
 use crate::spawn::{SpawnCtx, adopt_live};
@@ -342,13 +343,23 @@ impl Liveness {
         if ctx.store.meta_get(&key).await.ok().flatten().is_some() {
             return false;
         }
+        let reason = crate::reviewq::Reason::OpencodePlugin.as_str();
+        let why = "plugin sent no event; liveness falls back to output";
+        match worker::hub_notice(&*ctx.store, run.id, &key, reason, why).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return false,
+            Err(e) => {
+                tracing::warn!(error = %e, "queueing the opencode_plugin notice failed");
+                return false;
+            }
+        }
         match crate::reviewq::daemon_item(
             &ctx.hub,
             Some(run),
             &run.project,
             &run.ticket,
-            crate::reviewq::Reason::OpencodePlugin.as_str(),
-            "plugin sent no event; liveness falls back to output",
+            reason,
+            why,
             None,
         )
         .await
@@ -943,23 +954,30 @@ impl Liveness {
                     ))
                     .await?;
             }
-            if first_for_holder
-                && let Err(e) = crate::reviewq::daemon_item(
-                    &ctx.hub,
-                    Some(run),
-                    &run.project,
-                    &run.ticket,
-                    crate::reviewq::Reason::HolderStalled.as_str(),
-                    &format!(
-                        "{} holds a build slot and has been quiet for {} min while other runs wait",
-                        run.ticket,
-                        quiet / 60
-                    ),
-                    None,
-                )
-                .await
-            {
-                tracing::warn!(error = %e, "filing the holder_stalled item failed");
+            if first_for_holder {
+                let reason = crate::reviewq::Reason::HolderStalled.as_str();
+                let text = format!(
+                    "{} holds a build slot and has been quiet for {} min while other runs wait",
+                    run.ticket,
+                    quiet / 60
+                );
+                let key = format!("{reason}/{}/{now_s}", launch.id);
+                if worker::hub_notice(&*ctx.store, run.id, &key, reason, &text)
+                    .await?
+                    .is_none()
+                    && let Err(e) = crate::reviewq::daemon_item(
+                        &ctx.hub,
+                        Some(run),
+                        &run.project,
+                        &run.ticket,
+                        reason,
+                        &text,
+                        None,
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %e, "filing the holder_stalled item failed");
+                }
             }
         }
         Ok(())
@@ -1040,15 +1058,22 @@ impl Liveness {
                 .await?;
             }
             nudge::Step::Cap => {
-                if ctx
-                    .store
-                    .notify_once(run.id, &format!("nudge_cap:{}", launch.id))
-                    .await?
-                {
-                    let text = format!(
-                        "{} nudges with no change to the status, report or worktree",
-                        launch.nudges
-                    );
+                let text = format!(
+                    "{} nudges with no change to the status, report or worktree",
+                    launch.nudges
+                );
+                let reason = crate::reviewq::Reason::NudgeCap.as_str();
+                let key = format!("{reason}/{}", launch.id);
+                let linked = worker::hub_notice(&*ctx.store, run.id, &key, reason, &text).await?;
+                let fresh = match linked {
+                    Some(queued) => queued,
+                    None => {
+                        ctx.store
+                            .notify_once(run.id, &format!("nudge_cap:{}", launch.id))
+                            .await?
+                    }
+                };
+                if fresh {
                     ctx.hub
                         .emit(EventKind::NudgeCap.new_event(
                             Some(&run.project),
@@ -1057,6 +1082,9 @@ impl Liveness {
                             &text,
                         ))
                         .await?;
+                    if linked.is_some() {
+                        return Ok(());
+                    }
                     if let Err(e) = ctx
                         .notifier
                         .notify("fleet", &format!("{} ignores nudges", run.ticket))

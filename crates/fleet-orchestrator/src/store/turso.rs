@@ -2099,6 +2099,22 @@ impl Store for TursoStore {
         .collect()
     }
 
+    async fn link_launch_of_run(&self, run: RunId) -> Result<Option<LinkLaunch>> {
+        let c = self.lock().await?;
+        one(
+            &c,
+            &format!(
+                "SELECT {LINK_LAUNCH_COLS} FROM link_launches WHERE local_run=?1 \
+                 ORDER BY rowid DESC LIMIT 1"
+            ),
+            vec![Value::Integer(run)],
+        )
+        .await?
+        .as_ref()
+        .map(link_launch_row)
+        .transpose()
+    }
+
     async fn insert_link_launch(&self, l: &LinkLaunch) -> Result<()> {
         let c = self.begin().await?;
         let r = async {
@@ -2181,6 +2197,32 @@ impl Store for TursoStore {
     async fn link_outbox_push(&self, e: &OutboxEntry) -> Result<bool> {
         let c = self.begin().await?;
         let r = outbox_push_on(&c, e).await;
+        finish(&c, r).await
+    }
+
+    async fn link_outbox_push_once(&self, run: RunId, key: &str, e: &OutboxEntry) -> Result<bool> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = async {
+            let n = exec(
+                &c,
+                "INSERT INTO notified(run_id, reason, channel, ts) SELECT ?1,?2,'link',?3 \
+                 WHERE NOT EXISTS (SELECT 1 FROM notified \
+                 WHERE run_id=?1 AND reason=?2 AND channel='link')",
+                vec![
+                    Value::Integer(run),
+                    Value::Text(key.into()),
+                    Value::Integer(now),
+                ],
+            )
+            .await?;
+            if n == 0 {
+                return Ok(false);
+            }
+            outbox_push_on(&c, e).await?;
+            Ok(true)
+        }
+        .await;
         finish(&c, r).await
     }
 
@@ -2298,7 +2340,8 @@ impl Store for TursoStore {
         let c = self.begin().await?;
         let r = exec(
             &c,
-            "DELETE FROM notified WHERE run_id=?1 AND reason=?2 AND channel IN ('rex','ntfy')",
+            "DELETE FROM notified WHERE run_id=?1 AND reason=?2 \
+             AND channel IN ('rex','ntfy','link')",
             vec![Value::Integer(run), Value::Text(reason.into())],
         )
         .await

@@ -1078,17 +1078,27 @@ pub(crate) async fn launch_tokens(
     run: &RunRow,
     prev: &LaunchRow,
 ) -> Option<crate::store::Tokens> {
+    launch_tokens_in(Some(&ctx.paths.claude_home), run, prev).await
+}
+
+/// [`launch_tokens`] for a caller that has no [`SpawnCtx`]. Without a `claude_home` only the
+/// account's own home is read.
+pub(crate) async fn launch_tokens_in(
+    claude_home: Option<&Path>,
+    run: &RunRow,
+    prev: &LaunchRow,
+) -> Option<crate::store::Tokens> {
     if let Some(t) = prev.tokens {
         return Some(t);
     }
     match prev.runtime.as_deref().or(run.runtime.as_deref()) {
-        Some("claude") => crate::tokens::claude(
-            accounts::launch_home(&ctx.paths.claude_home, prev),
-            accounts::launch_session(prev),
-        )
-        .inspect_err(|e| tracing::warn!(error = %e, "token read failed"))
-        .ok()
-        .flatten(),
+        Some("claude") => {
+            let home = prev.claude_home.as_deref().map(Path::new).or(claude_home)?;
+            crate::tokens::claude(home, accounts::launch_session(prev))
+                .inspect_err(|e| tracing::warn!(error = %e, "token read failed"))
+                .ok()
+                .flatten()
+        }
         Some("opencode") => crate::opencode::driver::tokens_from_db(run, prev).await,
         _ => None,
     }

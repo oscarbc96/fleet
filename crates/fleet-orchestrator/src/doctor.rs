@@ -56,7 +56,7 @@ fn is_exec(p: &Path) -> bool {
 }
 
 /// `name` as a path (when it has a slash) or found on PATH.
-fn find_bin(name: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+pub(crate) fn find_bin(name: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     if name.components().count() > 1 {
         return is_exec(name).then(|| name.to_path_buf());
     }
@@ -533,6 +533,16 @@ pub async fn store_check(store: &dyn Store) -> Check {
     }
 }
 
+/// A warning when a message for the hub has waited over an hour.
+pub async fn outbox_check(store: &dyn Store) -> Option<Check> {
+    let age = crate::link::worker::stale_outbox(store).await?;
+    let detail = format!(
+        "the oldest message for the hub has waited {} min",
+        age.as_secs() / 60
+    );
+    Some(mk(Status::Warn, "link-outbox", detail))
+}
+
 /// Load the config once and run every check; a config error becomes `MISS config` and the
 /// checks still run against the embedded defaults.
 pub fn run_checks(paths: &Paths, env: &dyn Fn(&str) -> Option<String>) -> Vec<Check> {
@@ -746,6 +756,7 @@ pub fn checks_loaded(
         out.extend(r.block_on(account_checks(cfg, paths, store)));
         if let Some(store) = store {
             out.push(r.block_on(store_check(store)));
+            out.extend(r.block_on(outbox_check(store)));
         }
     }
 
