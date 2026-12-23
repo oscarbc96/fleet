@@ -420,6 +420,9 @@ fn enter(model: &Model, sel: usize, ui: &mut Ui, open: &dyn Fn(&str) -> bool) ->
             open(&rv.url);
         }
         Some(_) => ui.flash = Some("review item: o open, d done, S seen, c changes".into()),
+        None if row.host_line => {
+            ui.flash = Some("a host line has no tab: H shows the hosts".into())
+        }
         None if row.window_id.is_none() && row.placed_on.is_none() => {
             ui.flash = Some("no tab for this run".into())
         }
