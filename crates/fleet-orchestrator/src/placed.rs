@@ -16,7 +16,22 @@ pub(crate) async fn row(store: &dyn Store, run: &RunRow) -> Result<Option<Placed
 #[allow(dead_code)] // the checks and PR feedback of placed runs use it (M6a Task 10c)
 pub(crate) fn repo(row: &PlacedRow) -> Option<RepoRef> {
     let name = row.repo.as_deref()?;
+    if !is_repo(name) {
+        return None;
+    }
+    // a `.git` suffix is stripped by the parse, so it no longer matches
     RepoRef::from_remote(&format!("https://github.com/{name}")).filter(|r| r.to_string() == name)
+}
+
+/// `owner/name` in GitHub's characters; no part starts with `.` or `-`.
+fn is_repo(s: &str) -> bool {
+    let part = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with(['.', '-'])
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    s.split_once('/').is_some_and(|(o, n)| part(o) && part(n))
 }
 
 #[cfg(test)]
@@ -26,6 +41,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::accounts::live_tokens;
     use crate::clock::FakeClock;
     use crate::config::{self, ExecLevel};
     use crate::notify::{Handoff, Notifier};
@@ -104,6 +120,13 @@ mod tests {
     }
 
     impl Fx {
+        /// The fake Rex sees a running process in `block`.
+        fn alive(&self, block: &str) {
+            let dir = self.dir.path().join("rex/alive");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(block), "").unwrap();
+        }
+
         async fn run(
             &self,
             ticket: &str,
@@ -162,7 +185,7 @@ mod tests {
             .await
             .unwrap();
         // ids that also exist in the local terminal
-        std::fs::create_dir_all(fx.dir.path().join("rex/alive")).unwrap();
+        fx.alive("b1");
         fx.ctx
             .store
             .set_launch_rex("l1", Some("w1"), "b1")
@@ -182,6 +205,73 @@ mod tests {
         let launch = fx.ctx.store.latest_launch(run.id).await.unwrap().unwrap();
         assert_eq!(launch_tokens(&fx.ctx, &run, &launch).await, Some(tokens));
         assert!(!fx.dir.path().join("rex/calls.log").exists());
+    }
+
+    #[tokio::test]
+    async fn guards_follow_the_launch_not_the_run() {
+        let fx = fx().await;
+        let run = fx.run("T-1", RunKind::Work, None, Some("vm"), None).await;
+        fx.ctx
+            .store
+            .insert_launch(NewLaunch {
+                id: "l1".into(),
+                run_id: run.id,
+                runtime: Some("claude".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        fx.alive("b1");
+        fx.ctx
+            .store
+            .set_launch_rex("l1", Some("w1"), "b1")
+            .await
+            .unwrap();
+        let launch = fx.ctx.store.latest_launch(run.id).await.unwrap().unwrap();
+
+        assert_eq!(
+            crate::ops::target(&fx.ctx, &run).await.unwrap(),
+            Some(("S-test".into(), launch.clone()))
+        );
+        assert_eq!(live_launch(&fx.ctx, &run).await.unwrap(), Some(launch));
+    }
+
+    #[tokio::test]
+    async fn transcripts_count_for_hub_launches_only() {
+        let fx = fx().await;
+        let dir = fx.ctx.paths.claude_home.join("projects/p");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (ticket, id, host) in [("T-1", "h1", None), ("T-2", "v1", Some("vm"))] {
+            let run = fx.run(ticket, RunKind::Work, None, host, None).await;
+            fx.ctx
+                .store
+                .insert_launch(NewLaunch {
+                    id: id.into(),
+                    run_id: run.id,
+                    runtime: Some("claude".into()),
+                    host: host.map(str::to_owned),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            std::fs::write(
+                dir.join(format!("{id}.jsonl")),
+                r#"{"message":{"id":"m1","usage":{"input_tokens":3,"output_tokens":4}}}"#,
+            )
+            .unwrap();
+            let launch = fx.ctx.store.latest_launch(run.id).await.unwrap().unwrap();
+            let read = launch_tokens(&fx.ctx, &run, &launch).await;
+            let live = live_tokens(&*fx.ctx.store, &fx.ctx.paths, &launch)
+                .await
+                .unwrap();
+            if host.is_none() {
+                assert_eq!(read.map(|t| (t.input, t.output)), Some((3, 4)));
+                assert_eq!(live, 7);
+            } else {
+                assert_eq!(read, None);
+                assert_eq!(live, 0);
+            }
+        }
     }
 
     /// A verdict or an abandoned review books a host launch and closes no tab here.
@@ -346,7 +436,20 @@ mod tests {
             updated_at: 1,
         };
         assert_eq!(repo(&row("o/n")).unwrap().to_string(), "o/n");
-        for bad in ["", "o", "o/n/x", "/o/n", "o/n.git", "git@example.com:o/n"] {
+        for bad in [
+            "",
+            "o",
+            "o/n/x",
+            "/o/n",
+            "o/n.git",
+            "git@example.com:o/n",
+            "o/..",
+            "o/.",
+            "../n",
+            "o/n?x",
+            " o/n",
+            "o/n ",
+        ] {
             assert_eq!(repo(&row(bad)), None, "{bad}");
         }
     }

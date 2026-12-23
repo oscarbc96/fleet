@@ -47,8 +47,8 @@ fn io(path: &Path, e: std::io::Error) -> Error {
     }
 }
 
-/// Everything spawning needs from the daemon. A clone shares the run locks, so a background
-/// task can take one.
+/// Everything spawning needs from the daemon. A clone shares the run locks and the set-once
+/// fields, so a background task can take one at any time.
 #[derive(Clone)]
 pub struct SpawnCtx {
     pub store: Arc<dyn Store>,
@@ -63,13 +63,13 @@ pub struct SpawnCtx {
     pub trust_poll: Duration,
     /// Builds the project's tracker (title and brief of a tracked ticket). Set once by the
     /// daemon; empty means the local folder tracker.
-    pub tracker_opener: std::sync::OnceLock<Arc<dyn crate::tracker::TrackerOpener>>,
+    pub tracker_opener: Arc<std::sync::OnceLock<Arc<dyn crate::tracker::TrackerOpener>>>,
     /// One lock per run: relaunch, launch and (later) the worker apply serialize on it.
     pub run_locks: RunLocks,
     /// The cached cswap reading. Set once by the daemon when it has one.
-    pub cswap: std::sync::OnceLock<Arc<dyn CswapSource>>,
+    pub cswap: Arc<std::sync::OnceLock<Arc<dyn CswapSource>>>,
     /// The worker hosts of a coordinator. Set once by the link; empty in standalone.
-    pub link: std::sync::OnceLock<Arc<dyn crate::link::HostLink>>,
+    pub link: Arc<std::sync::OnceLock<Arc<dyn crate::link::HostLink>>>,
 }
 
 impl SpawnCtx {

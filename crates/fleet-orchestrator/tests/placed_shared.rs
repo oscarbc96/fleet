@@ -261,6 +261,13 @@ async fn cloned_ctx_shares_run_locks() {
         link: Default::default(),
     };
     let other = ctx.clone();
+    // set after the clone, as the daemon does
+    assert!(ctx.link.set(FakeLink::new(vec![])).is_ok());
+    assert!(ctx.link.get().is_some());
+    assert!(
+        other.link.get().is_some(),
+        "the clone does not see the link"
+    );
     let lock = other.run_locks.lock_for(1);
     let held = lock.lock().await;
     assert!(ctx.run_locks.lock_for(1).try_lock().is_err());
