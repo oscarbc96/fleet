@@ -15,7 +15,7 @@ use fleet_orchestrator::ops;
 use fleet_orchestrator::protocol::RunRef;
 use fleet_orchestrator::spawn::{self};
 use fleet_orchestrator::state::{Cause, RunState};
-use fleet_orchestrator::store::{Store, Verdict};
+use fleet_orchestrator::store::{NewLaunch, RunParams, Store, Verdict};
 
 #[tokio::test]
 async fn quiet_run_flagged_once() {
@@ -462,4 +462,102 @@ async fn nudge_signature_does_not_block_the_runtime() {
     );
     let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
     assert_eq!(l.nudges, 1, "the nudge itself still went out");
+}
+
+const PAST_GRACE: u64 = 6 * 60;
+
+async fn claimed(fx: &Fx, ticket: &str) -> i64 {
+    let run = fx.queue(ticket).await;
+    assert!(fx.store.claim_queued(run.id).await.unwrap());
+    run.id
+}
+
+fn launch_row(run: i64) -> NewLaunch {
+    NewLaunch {
+        id: "launch-1".into(),
+        run_id: run,
+        account: None,
+        runtime: None,
+        model: None,
+        claude_home: None,
+    }
+}
+
+#[tokio::test]
+async fn claim_without_launch_is_requeued_once_then_needs_owner() {
+    let fx = Fx::new().await;
+    // fleetd died between the claim and `insert_launch`
+    let id = claimed(&fx, "T-1").await;
+    fx.run_for(4 * 60, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Spawning, "within grace");
+    fx.run_for(2 * 60, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Queued);
+    assert!(fx.rec.raised.lock().unwrap().is_empty());
+    assert_eq!(fx.windows(), 0, "liveness never launches");
+
+    assert!(fx.store.claim_queued(id).await.unwrap());
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Failed);
+    assert_eq!(*fx.rec.raised.lock().unwrap(), vec!["spawn_failed"]);
+}
+
+#[tokio::test]
+async fn claim_in_progress_is_left_alone_and_launched_once() {
+    let fx = Fx::new().await;
+    let id = claimed(&fx, "T-1").await;
+    let lock = fx.ctx.run_locks.lock_for(id);
+    let guard = lock.lock().await;
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Spawning);
+    drop(guard);
+    let run = fx.row(id).await;
+    place(&fx, &run).await;
+    assert_eq!(fx.row(id).await.state, RunState::Running);
+    assert_eq!(fx.windows(), 1);
+}
+
+#[tokio::test]
+async fn store_error_after_claim_fails_the_launch() {
+    let fx = Fx::new().await;
+    let run = fx.queue("T-1").await;
+    fx.store
+        .update_run_params(
+            run.id,
+            RunParams {
+                priority: Some(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    fx.store.fail_next_update_run_params();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(fx.row(run.id).await.state, RunState::Failed);
+    assert_eq!(*fx.rec.raised.lock().unwrap(), vec!["spawn_failed"]);
+}
+
+#[tokio::test]
+async fn launch_without_block_is_requeued() {
+    let fx = Fx::new().await;
+    // Rex was unreachable at fleetd start, so no reconcile looks at this one
+    let id = claimed(&fx, "T-1").await;
+    fx.store.insert_launch(launch_row(id)).await.unwrap();
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Queued);
+}
+
+#[tokio::test]
+async fn launch_without_block_but_a_labelled_tab_needs_owner() {
+    let fx = Fx::new().await;
+    let id = claimed(&fx, "T-1").await;
+    fx.store.insert_launch(launch_row(id)).await.unwrap();
+    let rex = fx.dir.path().join("rex");
+    for d in ["labels", "alive"] {
+        fs::create_dir_all(rex.join(d)).unwrap();
+    }
+    fs::write(rex.join("labels/w9"), "T-1 spawning thing").unwrap();
+    fs::write(rex.join("alive/b9"), "").unwrap();
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Failed);
+    assert_eq!(*fx.rec.raised.lock().unwrap(), vec!["spawn_interrupted"]);
 }

@@ -716,6 +716,9 @@ async fn adopt_live(ctx: &SpawnCtx, run: RunRow, live: LaunchRow) -> Result<Opti
         .meta_delete(&crate::ops::relaunch_retry_key(run.id))
         .await?;
     ctx.store
+        .meta_delete(&crate::liveness::spawn_recovery_key(run.id))
+        .await?;
+    ctx.store
         .transition(run.id, RunState::Running, Cause::SpawnOk, None)
         .await?;
     let (Some(window), Some(block)) = (live.window_id.clone(), live.block_id.clone()) else {
@@ -793,18 +796,6 @@ pub(crate) async fn launch_locked(
         if run.state != RunState::Spawning {
             return Ok(None);
         }
-        // A requeued dead worker had queue precedence only to be placed.
-        if run.priority != 0 {
-            ctx.store
-                .update_run_params(
-                    id,
-                    RunParams {
-                        priority: Some(0),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-        }
         run
     } else {
         if run.state == RunState::Closed {
@@ -822,14 +813,36 @@ pub(crate) async fn launch_locked(
             .transition(id, RunState::Spawning, cause, None)
             .await?
     };
-    // The launches still unbooked now (the lock is held): the only ones this launch retires.
-    // A relaunch retired its own above, so `launch_inner` has nothing left to retire.
-    let unbooked = if cause == Cause::Scheduler {
-        unbooked_launches(ctx, id).await?
-    } else {
-        Vec::new()
-    };
     let mut progress = Progress::default();
+    // The run is claimed: from here every error must fail the launch, never just return.
+    let prepared = async {
+        if cause != Cause::Scheduler {
+            // A relaunch retired its own above, so `launch_inner` has nothing left to retire.
+            return Ok(Vec::new());
+        }
+        // A requeued dead worker had queue precedence only to be placed.
+        if run.priority != 0 {
+            ctx.store
+                .update_run_params(
+                    id,
+                    RunParams {
+                        priority: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        // The launches still unbooked now (the lock is held): the only ones this launch retires.
+        unbooked_launches(ctx, id).await
+    }
+    .await;
+    let unbooked = match prepared {
+        Ok(u) => u,
+        Err(e) => {
+            fail_launch(ctx, &run, progress, e.to_string()).await?;
+            return Ok(None);
+        }
+    };
     match launch_inner(ctx, &run, cause, o, &unbooked, &mut progress).await {
         Ok(Some(reason)) => {
             hold_launch(ctx, &run, reason).await?;
@@ -839,6 +852,9 @@ pub(crate) async fn launch_locked(
             // any launch that starts ends a deferred-relaunch streak
             ctx.store
                 .meta_delete(&crate::ops::relaunch_retry_key(id))
+                .await?;
+            ctx.store
+                .meta_delete(&crate::liveness::spawn_recovery_key(id))
                 .await?;
             Ok(progress.trust.take())
         }

@@ -156,8 +156,16 @@ impl Fx {
         self.spawn_on(ticket, None).await
     }
 
-    pub async fn spawn_on(&self, ticket: &str, runtime: Option<&str>) -> RunRow {
-        let params = SpawnParams {
+    /// A run prepared and queued, not yet launched.
+    pub async fn queue(&self, ticket: &str) -> RunRow {
+        let params = self.params(ticket, None);
+        spawn::prepare_run(&self.ctx, &self.project, &self.cfg, &params)
+            .await
+            .unwrap()
+    }
+
+    fn params(&self, ticket: &str, runtime: Option<&str>) -> SpawnParams {
+        SpawnParams {
             account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),
@@ -174,7 +182,11 @@ impl Fx {
             rex_session: Some("S-test".into()),
             force: false,
             rounds: None,
-        };
+        }
+    }
+
+    pub async fn spawn_on(&self, ticket: &str, runtime: Option<&str>) -> RunRow {
+        let params = self.params(ticket, runtime);
         let run = spawn::prepare_run(&self.ctx, &self.project, &self.cfg, &params)
             .await
             .unwrap();

@@ -57,6 +57,9 @@ pub struct TursoStore {
     /// Test hook: fail the next `requeue_with_params` after its UPDATE, before its transition.
     #[cfg(feature = "test-hooks")]
     fail_requeue: std::sync::atomic::AtomicBool,
+    /// Test hook: fail the next `update_run_params`.
+    #[cfg(feature = "test-hooks")]
+    fail_update_params: std::sync::atomic::AtomicBool,
 }
 
 struct R(::turso::Row);
@@ -768,6 +771,8 @@ impl TursoStore {
             clock,
             #[cfg(feature = "test-hooks")]
             fail_requeue: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            fail_update_params: Default::default(),
         })
     }
 
@@ -790,6 +795,8 @@ impl TursoStore {
             clock: Arc::new(crate::clock::SystemClock),
             #[cfg(feature = "test-hooks")]
             fail_requeue: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            fail_update_params: Default::default(),
         })
     }
 
@@ -816,6 +823,14 @@ impl TursoStore {
     #[cfg(feature = "test-hooks")]
     pub fn fail_next_requeue_after_update(&self) {
         self.fail_requeue
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next `update_run_params` fail, as a store error would.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next_update_run_params(&self) {
+        self.fail_update_params
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -2233,6 +2248,13 @@ impl Store for TursoStore {
     }
 
     async fn update_run_params(&self, id: RunId, p: RunParams) -> Result<RunRow> {
+        #[cfg(feature = "test-hooks")]
+        if self
+            .fail_update_params
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Db("injected update fault".into()));
+        }
         let c = self.begin().await?;
         let now = self.now();
         let text = |v: Option<String>| v.map_or(Value::Null, Value::Text);
