@@ -5,7 +5,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fleet_orchestrator::rpc::client::Client;
 use fleet_orchestrator::clock::{FakeClock, SystemClock};
 use fleet_orchestrator::config::{self, Config, ExecLevel};
 use fleet_orchestrator::dash::Model;
@@ -14,6 +13,7 @@ use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::{ListParams, RunRef, RunView, SpawnOverrides, SpawnParams};
 use fleet_orchestrator::rex::RexCli;
+use fleet_orchestrator::rpc::client::Client;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::turso::TursoStore;
@@ -1107,6 +1107,28 @@ fn fleetd_start_reads_the_project_config_for_runs_without_a_session() {
     fs::create_dir_all(&rexdir).unwrap();
     seed_run_without_session(&env, &root);
     let _d = start_fleetd(&env, &rexdir);
+    wait_for_session(&env, "S-test");
+}
+
+#[test]
+fn fleetd_resolves_session_labels_once_rex_answers() {
+    let env = TestEnv::new();
+    let root = git_project(&env);
+    fs::write(root.join(".fleet.toml"), "rex_session = \"test\"\n").unwrap();
+    fs::create_dir_all(env.temp.path().join("config")).unwrap();
+    fs::write(
+        env.temp.path().join("config/config.toml"),
+        "[timers]\ntick = \"100ms\"\n",
+    )
+    .unwrap();
+    let rexdir = env.temp.path().join("fakerex");
+    fs::create_dir_all(&rexdir).unwrap();
+    fs::write(rexdir.join("down"), "").unwrap();
+    seed_run_without_session(&env, &root);
+    let _d = start_fleetd(&env, &rexdir);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(listed_session(&env), None);
+    fs::remove_file(rexdir.join("down")).unwrap();
     wait_for_session(&env, "S-test");
 }
 

@@ -77,8 +77,8 @@ async fn try_transition(hub: &Hub, run: &RunRow, to: RunState, cause: Cause, not
 
 /// Open runs stored with a session label (before fleet resolved it at spawn) get the id, and
 /// so do those stored with no session whose project configures a label. One that cannot be
-/// resolved is left as it is, with one warning.
-pub async fn resolve_sessions(ctx: &crate::spawn::SpawnCtx) -> Result<()> {
+/// resolved is left as it is, with one warning. `false`: Rex did not answer, try again later.
+pub async fn resolve_sessions(ctx: &crate::spawn::SpawnCtx) -> Result<bool> {
     let open = RunFilter {
         open_only: true,
         ..Default::default()
@@ -95,12 +95,16 @@ pub async fn resolve_sessions(ctx: &crate::spawn::SpawnCtx) -> Result<()> {
             // a configured id stays unstored, so the run keeps following the config
             Ok(id) if id != given => ctx.store.set_run_rex_session(run.id, &id).await?,
             Ok(_) => {}
+            Err(e @ Error::Terminal(_)) => {
+                tracing::debug!(error = %e, "session labels wait for rex");
+                return Ok(false);
+            }
             Err(e) => {
                 tracing::warn!(ticket = %run.ticket, error = %e, "run keeps its session label")
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Reconcile the store with the blocks Rex has right now. All Rex reads happen

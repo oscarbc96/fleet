@@ -171,6 +171,18 @@ async fn finish_closing_reviews(ctx: &SpawnCtx) {
     }
 }
 
+/// Turn stored and configured session labels into ids; `pending` stays set while Rex does not
+/// answer, so the tick tries again.
+async fn resolve_labels(ctx: &SpawnCtx, pending: &std::sync::atomic::AtomicBool) {
+    let answered = crate::reconcile::resolve_sessions(ctx)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "resolving session labels failed");
+            true
+        });
+    pending.store(!answered, std::sync::atomic::Ordering::Release);
+}
+
 /// Project roots by name, for per-project config lookups from sync code.
 type Roots = Arc<std::sync::Mutex<HashMap<String, std::path::PathBuf>>>;
 
@@ -1236,11 +1248,13 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     // spawning right now, nor spawn over a tab it has not matched yet.
     let reconciled = Arc::new(tokio::sync::Notify::new());
     let reconciled_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let labels_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rex_task = {
         let ctx = spawn_ctx.clone();
         let reconciled = reconciled.clone();
         let reconciled_once = reconciled_once.clone();
         let roots = roots.clone();
+        let labels_pending = labels_pending.clone();
         tokio::spawn(async move {
             // `cfg_for` reads a project's own config through its root
             match ctx.store.list_projects().await {
@@ -1250,9 +1264,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                     .extend(all.into_iter().map(|p| (p.name, p.root))),
                 Err(e) => tracing::warn!(error = %e, "listing projects failed"),
             }
-            if let Err(e) = crate::reconcile::resolve_sessions(&ctx).await {
-                tracing::warn!(error = %e, "resolving session labels failed");
-            }
+            resolve_labels(&ctx, &labels_pending).await;
             match crate::reconcile::startup(&ctx.hub, &*ctx.notifier, &*ctx.term, &*ctx.clock).await
             {
                 Ok(r) if r.deferred => {
@@ -1371,6 +1383,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         let (locks, liveness, unseen) = (locks.clone(), liveness.clone(), unseen.clone());
         let (sync_runner, tracker_opener) = (sync_runner.clone(), tracker_opener.clone());
         let idle_every = global.timers.idle_every;
+        let labels_pending = labels_pending.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = reconciled.notified() => {}
@@ -1397,6 +1410,9 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                         g.values().map(|h| (h.pid, h.run_dir.clone())),
                     )
                 };
+                if labels_pending.load(std::sync::atomic::Ordering::Acquire) {
+                    resolve_labels(&ctx, &labels_pending).await;
+                }
                 // pending account switches; a deferred relaunch is retried by liveness
                 if let Err(e) = crate::switch::tick(&ctx).await {
                     tracing::warn!(error = %e, "switch pass failed");
