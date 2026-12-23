@@ -170,6 +170,7 @@ impl Fx {
         cwd: Option<&Path>,
     ) -> RunRow {
         let params = SpawnParams {
+            host: None,
             account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),

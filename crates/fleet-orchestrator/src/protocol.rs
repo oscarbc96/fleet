@@ -148,6 +148,9 @@ pub struct SpawnParams {
     /// Account requested with `--account`.
     #[serde(default)]
     pub account: Option<String>,
+    /// `--host`: only run there (the project must already list it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

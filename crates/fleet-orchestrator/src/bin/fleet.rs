@@ -191,6 +191,9 @@ enum Cmd {
         /// opencode prompt rounds (opencode runs only).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         rounds: Option<u32>,
+        /// Run only on this host of `requires.hosts`.
+        #[arg(long)]
+        host: Option<String>,
         /// Hold the run until the host meets these, e.g. `cpu<60,mem>=8G,ac`.
         #[arg(long)]
         requires: Option<String>,
@@ -1164,6 +1167,7 @@ fn main() -> anyhow::Result<()> {
             session,
             force,
             account,
+            host,
         }) => {
             use fleet_orchestrator::protocol::{SpawnParams, WorktreeReq};
             if let Some(r) = &requires
@@ -1196,6 +1200,7 @@ fn main() -> anyhow::Result<()> {
             let project = fleet_orchestrator::project::resolve(&here, &[])?;
             let abs = |p: PathBuf| std::path::absolute(p);
             let params = SpawnParams {
+                host,
                 account,
                 requires,
                 project_root: project.root.display().to_string(),

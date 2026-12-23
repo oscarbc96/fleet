@@ -161,6 +161,7 @@ impl Fx {
 
     async fn work_at(&self, cwd: &Path) -> RunRow {
         let p = SpawnParams {
+            host: None,
             account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),

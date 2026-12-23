@@ -329,6 +329,12 @@ pub async fn prepare_run_warned(
             requires: crate::ticket_cfg::parse_requires_flag(text)?,
         });
     }
+    if let Some(host) = &p.host {
+        gates.push(RunGate {
+            source: "cli".into(),
+            requires: crate::placement::narrow_to(cfg, host).map_err(err)?,
+        });
+    }
     let runtime = p
         .runtime
         .clone()
@@ -660,6 +666,12 @@ fn write_meta(
 
 /// Queue entry point: the run is claimed (`spawning`) or still `queued`.
 pub async fn start(ctx: &SpawnCtx, id: RunId) -> Result<Option<TrustTask>> {
+    // never launched here instead
+    if let Some(host) = ctx.store.get_run(id).await?.host {
+        return Err(err(format!(
+            "run {id} is placed on {host}; starting on a worker host is not available yet"
+        )));
+    }
     launch(ctx, id, Cause::Scheduler).await
 }
 

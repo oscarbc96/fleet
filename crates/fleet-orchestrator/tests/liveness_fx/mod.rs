@@ -167,6 +167,7 @@ impl Fx {
 
     fn params(&self, ticket: &str, runtime: Option<&str>) -> SpawnParams {
         SpawnParams {
+            host: None,
             account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),
