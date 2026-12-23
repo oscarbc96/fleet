@@ -1,5 +1,6 @@
 //! Hub-side state of worker hosts.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ use crate::link::wire::{AccountSeen, Beat, Compat, LINK_VERSION, OpState, compat
 use crate::paths::RunKind;
 use crate::placement::{HostState, WorkerHost};
 use crate::queue::{SlotClass, holds_slot, slot_class};
-use crate::store::{HostRow, RunRow};
+use crate::store::{HostRow, RunId, RunRow};
 
 /// `FLEET_TEST_LINK_TIMERS=<factor>` multiplies the link timers, so tests need not wait for
 /// minutes.
@@ -121,14 +122,31 @@ pub fn worker_host(cfg: &HostCfg, row: Option<&HostRow>) -> WorkerHost {
     }
 }
 
+/// The configured worker hosts of a coordinator whose link is not running: none of them has
+/// connected, so what needs one waits.
+pub fn unlinked(cfgs: &[HostCfg]) -> Vec<WorkerHost> {
+    cfgs.iter()
+        .filter(|c| c.role == HostRole::Worker)
+        .map(|c| worker_host(c, None))
+        .collect()
+}
+
 /// Fill in what the store knows now: each host's load from the open runs, and its drain mark
-/// from `rows`. A run the host's last beat did not name as live is not in its sample yet, so it
-/// counts as placed since that beat, on every pass until the host reports it.
-pub fn fill(workers: &mut [WorkerHost], rows: &[HostRow], open: &[RunRow]) {
+/// from `rows`. A run is placed since the last beat when that beat did not name it as live and
+/// its launch in `started` is not older than the beat, or does not exist yet: it is not in the
+/// host's sample, on every pass until the host reports it. Both times are on the hub's clock.
+pub fn fill(
+    workers: &mut [WorkerHost],
+    rows: &[HostRow],
+    open: &[RunRow],
+    started: &HashMap<RunId, i64>,
+) {
     for w in workers {
-        if let Some(r) = rows.iter().find(|r| r.name == w.cfg.name) {
+        let row = rows.iter().find(|r| r.name == w.cfg.name);
+        if let Some(r) = row {
             w.draining = r.drain;
         }
+        let last_beat = row.and_then(|r| r.last_beat);
         (w.live, w.light_live, w.placed_since_beat) = (0, 0, 0);
         let on_host = |r: &&RunRow| r.host.as_deref() == Some(w.cfg.name.as_str());
         for run in open.iter().filter(on_host).filter(|r| holds_slot(r)) {
@@ -141,7 +159,11 @@ pub fn fill(workers: &mut [WorkerHost], rows: &[HostRow], open: &[RunRow]) {
                 .beat
                 .as_ref()
                 .is_some_and(|b| b.live.iter().any(|l| l.run == run.id));
-            if !reported {
+            let older = started
+                .get(&run.id)
+                .zip(last_beat)
+                .is_some_and(|(launch, beat)| *launch < beat);
+            if !reported && !older {
                 w.placed_since_beat += 1;
             }
         }
@@ -182,7 +204,8 @@ pub fn views(cfgs: &[HostCfg], rows: &[HostRow], open: &[RunRow], now: i64) -> V
         .map(|cfg| {
             let row = rows.iter().find(|r| r.name == cfg.name);
             let mut w = [worker_host(cfg, row)];
-            fill(&mut w, rows, open);
+            // the view shows no placement count, so it needs no launch times
+            fill(&mut w, rows, open, &HashMap::new());
             let [w] = w;
             let beat = w.beat.as_ref();
             HostView {

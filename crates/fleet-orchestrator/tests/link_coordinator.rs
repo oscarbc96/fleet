@@ -12,12 +12,12 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-use fleet_orchestrator::clock::{Clock, FakeClock};
+use fleet_orchestrator::clock::FakeClock;
 use fleet_orchestrator::config::{HostCfg, embedded_default};
 use fleet_orchestrator::events::Hub;
 use fleet_orchestrator::link::HostLink;
 use fleet_orchestrator::link::auth::{LinkKey, Role};
-use fleet_orchestrator::link::conn::{Caps, Inbound, Peer, dial, run_conn};
+use fleet_orchestrator::link::conn::{Caps, Inbound, Peer, accept, dial, run_conn};
 use fleet_orchestrator::link::coordinator::{Coordinator, Deps, Prober};
 use fleet_orchestrator::link::tailnet::Tailnet;
 use fleet_orchestrator::link::wire::HostCall;
@@ -155,6 +155,10 @@ fn deps(
 }
 
 async fn rig() -> Rig {
+    rig_with(None).await
+}
+
+async fn rig_with(notifier: Option<Arc<dyn Notifier>>) -> Rig {
     seam();
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(FakeClock::new(jiff::Timestamp::from_second(T0).unwrap()));
@@ -167,9 +171,11 @@ async fn rig() -> Rig {
     let keys = Arc::new(Keys(AtomicBool::new(false)));
     let probe = Arc::new(Probe::default());
     let notes = Arc::new(Notes::default());
-    let coord = Coordinator::load(deps(&store, &clock, &net, &keys, &probe, &notes))
-        .await
-        .unwrap();
+    let mut d = deps(&store, &clock, &net, &keys, &probe, &notes);
+    if let Some(n) = notifier {
+        d.notifier = n;
+    }
+    let coord = Coordinator::load(d).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(coord.clone().serve(listener));
@@ -443,6 +449,7 @@ async fn calls_reach_the_host() {
         .to_string();
     assert!(e.contains("host vm not connected"), "{e}");
     let peer = r.connect().await;
+    ask(&peer, "host.hello", hello((1, 0))).await.unwrap();
     ask(&peer, "host.beat", beat_json()).await.unwrap();
     let at = fleet_orchestrator::link::wire::LaunchRef {
         run: 1,
@@ -547,7 +554,256 @@ async fn drain_survives_restart() {
     // the last known state, until the first beat
     assert_eq!(w.state, HostState::Up);
     assert!(w.beat.is_some());
-    assert!(r.clock.now().as_second() >= T0);
+}
+
+#[tokio::test]
+async fn a_restarted_hub_keeps_down_until_it_hears_something() {
+    let r = rig().await;
+    r.coord
+        .open("vm")
+        .on("vm", "host.beat", beat_json())
+        .await
+        .unwrap();
+    r.advance(120);
+    r.tick().await;
+    r.tick().await;
+    assert_eq!(r.state(), HostState::Down);
+    let events = async || {
+        r.store
+            .events_after(0, EventFilter::default(), 100)
+            .await
+            .unwrap()
+            .len()
+    };
+    let before = events().await;
+    let again = coordinator(&(r.store.clone(), r.clock.clone()), &r).await;
+    for h in again.tick().await {
+        h.await.unwrap();
+    }
+    assert_eq!(again.hosts()[0].state, HostState::Down);
+    assert_eq!(events().await, before);
+}
+
+fn assert_nothing_to_place_on(w: &[fleet_orchestrator::placement::WorkerHost]) {
+    assert_eq!(w[0].beat, None);
+    let requires = toml::from_str("hosts=['vm']").unwrap();
+    let ask = Ask {
+        project: "side-app",
+        runtime: "claude",
+        account: None,
+        needs_op: false,
+        light: false,
+        prefer: None,
+        layers: vec![&requires],
+    };
+    let local = LocalRoom {
+        name: Some("mac"),
+        free: 1,
+    };
+    let placed = place(&ask, w, &local, &embedded_default().unwrap().capacity);
+    assert_eq!(placed, Place::Wait("waiting: vm never connected".into()));
+}
+
+#[tokio::test]
+async fn a_hello_after_a_silence_drops_the_old_beat() {
+    let r = rig().await;
+    let s = r.coord.open("vm");
+    s.on("vm", "host.beat", beat_json()).await.unwrap();
+    r.advance(3600);
+    r.coord
+        .open("vm")
+        .on("vm", "host.hello", hello((1, 0)))
+        .await
+        .unwrap();
+    let row = r.row("vm").await;
+    assert_eq!((row.beat, row.op_state), (None, None));
+    assert_eq!(r.state(), HostState::Up);
+    assert_nothing_to_place_on(&r.coord.hosts());
+}
+
+#[tokio::test]
+async fn hellos_without_beats_do_not_keep_a_host_up() {
+    let r = rig().await;
+    let greet = async || {
+        let s = r.coord.open("vm");
+        s.on("vm", "host.hello", hello((1, 0))).await.unwrap();
+        let mut broken = beat_json();
+        broken["sample"] = json!(null);
+        assert!(s.on("vm", "host.beat", broken).await.is_err());
+    };
+    greet().await;
+    assert_eq!(r.state(), HostState::Up);
+    r.advance(50);
+    r.tick().await;
+    greet().await;
+    assert_eq!(r.state(), HostState::Stale);
+    r.advance(70);
+    r.tick().await;
+    r.tick().await;
+    assert_eq!(r.state(), HostState::Down);
+    greet().await;
+    assert_eq!(r.state(), HostState::Down);
+    assert_nothing_to_place_on_down(&r.coord.hosts());
+}
+
+fn assert_nothing_to_place_on_down(w: &[fleet_orchestrator::placement::WorkerHost]) {
+    assert_eq!(w[0].beat, None);
+}
+
+#[tokio::test]
+async fn calls_need_a_hello_on_this_connection() {
+    let r = rig().await;
+    let first = r.connect().await;
+    ask(&first, "host.hello", hello((1, 0))).await.unwrap();
+    // the next connection inherits nothing
+    let second = r.connect().await;
+    ask(&second, "host.beat", beat_json()).await.unwrap();
+    let e = r
+        .coord
+        .call("vm", HostCall::Doctor)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("host vm not connected"), "{e}");
+    ask(&second, "host.hello", hello((1, 0))).await.unwrap();
+    let e = r
+        .coord
+        .call("vm", HostCall::Doctor)
+        .await
+        .unwrap_err()
+        .to_string();
+    // it reached the host, which refuses this call
+    assert!(e.contains("unexpected"), "{e}");
+}
+
+#[tokio::test]
+async fn a_beat_in_flight_when_the_link_is_closed_changes_nothing() {
+    let r = rig().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let key = LinkKey::from_secret(KEY).unwrap();
+    let (client, server) = tokio::join!(dial(&addr, "vm", &key, &*r.net), async {
+        let (sock, _) = listener.accept().await.unwrap();
+        accept(sock, &*r.coord, &*r.net).await
+    });
+    let _client = client.unwrap();
+    let (host, framed) = server.unwrap();
+    let session = r.coord.open(&host);
+    session.attach(run_conn(
+        framed,
+        host,
+        Role::Coordinator,
+        Arc::new(NoCalls),
+        Caps::default(),
+    ));
+    session.on("vm", "host.beat", beat_json()).await.unwrap();
+    r.advance(45);
+    r.tick().await;
+    let before = r.rows().await;
+    assert!(session.on("vm", "host.beat", beat_json()).await.is_err());
+    assert_eq!(r.rows().await, before);
+}
+
+#[tokio::test]
+async fn peer_text_is_checked_before_it_is_stored() {
+    let r = rig().await;
+    let s = r.coord.open("vm");
+    s.on("vm", "host.beat", beat_json()).await.unwrap();
+    let before = r.rows().await;
+    let escape = "x\u{1b}[2J";
+    for (at, bad) in [
+        ("/version", escape),
+        ("/accounts/0/name", escape),
+        ("/accounts/0/runtime", "a b"),
+        ("/runtimes/0", escape),
+    ] {
+        let mut b = beat_json();
+        *b.pointer_mut(at).unwrap() = json!(bad);
+        assert!(s.on("vm", "host.beat", b).await.is_err(), "{at}");
+    }
+    let mut b = beat_json();
+    b["live"] = json!([{"run": 1, "launch_id": escape, "launch_n": 1}]);
+    assert!(s.on("vm", "host.beat", b).await.is_err());
+    let mut h = hello((1, 0));
+    h["version"] = json!(escape);
+    assert!(s.on("vm", "host.hello", h).await.is_err());
+    assert_eq!(r.rows().await, before);
+    // a skewed host is still marked, without its text
+    let mut h = hello((0, 9));
+    h["version"] = json!(escape);
+    s.on("vm", "host.hello", h).await.unwrap();
+    assert_eq!(r.state(), HostState::Skewed);
+    assert_eq!(r.row("vm").await.version.as_deref(), Some("0.6.0"));
+}
+
+struct Broken;
+
+impl Notifier for Broken {
+    fn notify(&self, _title: &str, _body: &str) -> Result<()> {
+        Err(Error::Other("/opt/secret-path/osascript: failed".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_failed_notice_logs_no_detail() {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+    let r = rig_with(Some(Arc::new(Broken))).await;
+    r.coord
+        .open("vm")
+        .on("vm", "host.hello", hello((0, 9)))
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(text.contains("notification failed"), "{text}");
+    assert!(!text.contains("secret-path"), "{text}");
+}
+
+/// Blocks in the notification until a message arrives, or gives up after a while.
+struct Slow {
+    entered: std::sync::mpsc::Sender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Notifier for Slow {
+    fn notify(&self, _title: &str, _body: &str) -> Result<()> {
+        self.entered.send(()).unwrap();
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20));
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_notice_holds_up_no_host() {
+    let (entered, was_entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let r = rig_with(Some(Arc::new(Slow {
+        entered,
+        release: Mutex::new(released),
+    })))
+    .await;
+    let vm = r.coord.open("vm");
+    let slow = tokio::spawn(async move { vm.on("vm", "host.hello", hello((0, 9))).await });
+    was_entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    let vm2 = r.coord.open("vm2");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        vm2.on("vm2", "host.beat", beat_json()),
+    )
+    .await
+    .expect("the other host waited for the notification")
+    .unwrap();
+    release.send(()).unwrap();
+    slow.await.unwrap().unwrap();
 }
 
 mod daemon {
@@ -568,7 +824,7 @@ mod daemon {
         std::fs::create_dir_all(env.temp.path().join("config")).unwrap();
         std::fs::write(env.temp.path().join("config/config.toml"), CONFIG).unwrap();
         // logged out
-        std::fs::write(env.temp.path().join("tailscale/fail"), "").unwrap();
+        std::fs::write(env.temp.path().join("tailscale/fail"), "secret-stderr").unwrap();
         env
     }
 
@@ -595,6 +851,7 @@ mod daemon {
         assert!(d.stop().success());
         let text = std::fs::read_to_string(&log).unwrap();
         assert_eq!(text.matches("link cannot listen").count(), 1, "{text}");
+        assert!(!text.contains("secret-stderr"), "{text}");
     }
 
     #[test]

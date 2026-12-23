@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
-use crate::config::{self, HostCfg, HostRole, HubCfg};
+use crate::config::{self, HostCfg, HostRole, HubCfg, valid_account_name};
 use crate::events::{EventKind, Hub};
 use crate::hosts::{self, Timers, next_state, scaled};
 use crate::link::HostLink;
@@ -28,6 +28,7 @@ use crate::link::wire::{
 };
 use crate::notify::Notifier;
 use crate::placement::{HostState, WorkerHost};
+use crate::project::validate_ticket;
 use crate::remote::RemoteHost;
 use crate::secrets::{Cached, OpCli, SecretError, SecretSource};
 use crate::spawn::SpawnCtx;
@@ -91,6 +92,10 @@ struct Host {
     probe: Option<bool>,
     probed_at: Option<i64>,
     probing: bool,
+    /// The connection that sent a compatible hello; only that one takes calls.
+    greeted: Option<u64>,
+    /// A hello has counted as a beat and no beat has followed it.
+    hello_counted: bool,
 }
 
 impl Host {
@@ -173,22 +178,43 @@ fn peer_link(params: &Value) -> Result<(u32, u32)> {
         .ok_or_else(bad_params)
 }
 
-fn short(s: &str) -> bool {
-    s.len() <= 128
+/// A ticket-style id: what runtime names and launch ids look like.
+fn is_id(s: &str) -> bool {
+    validate_ticket(s).is_ok()
 }
 
-/// Sizes of what goes to the store.
+fn is_account(s: &str) -> bool {
+    s.len() <= 64 && valid_account_name(s)
+}
+
+fn is_version(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '_' | '-'))
+}
+
+/// Sizes and text of what goes to the store: anything off refuses the whole beat.
 fn check_beat(b: &Beat) -> Result<()> {
-    let ok = short(&b.version)
+    let ok = is_version(&b.version)
         && b.live.len() <= 1024
-        && b.live.iter().all(|l| short(&l.launch_id))
+        && b.live.iter().all(|l| is_id(&l.launch_id))
         && b.runtimes.len() <= 16
-        && b.runtimes.iter().all(|r| short(r))
+        && b.runtimes.iter().all(|r| is_id(r))
         && b.accounts.len() <= 64
         && b.accounts
             .iter()
-            .all(|a| short(&a.name) && short(&a.runtime));
+            .all(|a| is_account(&a.name) && is_id(&a.runtime));
     ok.then_some(()).ok_or_else(bad_params)
+}
+
+/// A notification to send once the writer is free.
+enum Notice {
+    Clear(String),
+    NeedsOwner {
+        host: String,
+        title: String,
+        text: String,
+    },
 }
 
 impl Coordinator {
@@ -285,6 +311,11 @@ impl Coordinator {
                 });
                 if idle && let Some(c) = host.conn.take() {
                     c.peer.close("no beat");
+                    // a beat already on its way counts for nothing, unless a newer
+                    // connection is opening
+                    if c.generation == host.generation {
+                        host.generation += 1;
+                    }
                 }
                 let beat_age = host
                     .row
@@ -334,21 +365,25 @@ impl Coordinator {
 
     /// Write the state a known host has by now, if it changed.
     async fn refresh(&self, name: &str) -> Result<()> {
-        let _one = self.writer.lock().await;
+        let writer = self.writer.lock().await;
         let Some(old) = self.stored(name).await? else {
             return Ok(());
         };
-        self.save(old.clone(), old, false).await
+        let notice = self.save(old.clone(), old, false).await;
+        drop(writer);
+        self.send(notice?);
+        Ok(())
     }
 
-    /// Change the row of a host that said something on connection `generation`.
+    /// Change the row of a host that said something on connection `generation`. `change`
+    /// returns whether this was a sign of life, which makes the last probe answer old news.
     async fn record(
         &self,
         name: &str,
         generation: Option<u64>,
-        change: impl FnOnce(&mut HostRow, i64),
+        change: impl FnOnce(&mut HostRow, i64, &mut Host) -> bool,
     ) -> Result<()> {
-        let _one = self.writer.lock().await;
+        let writer = self.writer.lock().await;
         let now = self.now();
         {
             let mut hosts = self.lock();
@@ -361,7 +396,6 @@ impl Coordinator {
             {
                 c.seen = now;
             }
-            (host.probe, host.probed_at) = (None, None);
         }
         let old = self.stored(name).await.map_err(|e| internal(name, e))?;
         let old = old.unwrap_or_else(|| HostRow {
@@ -380,14 +414,21 @@ impl Coordinator {
             updated_at: now,
         });
         let mut new = old.clone();
-        change(&mut new, now);
-        self.save(old, new, true)
-            .await
-            .map_err(|e| internal(name, e))
+        {
+            let mut hosts = self.lock();
+            let host = hosts.entry(name.to_owned()).or_default();
+            if change(&mut new, now, host) {
+                (host.probe, host.probed_at) = (None, None);
+            }
+        }
+        let notice = self.save(old, new, true).await;
+        drop(writer);
+        self.send(notice.map_err(|e| internal(name, e))?);
+        Ok(())
     }
 
     /// Settle the state of `new`, store it and tell of a change of state. The writer is held.
-    async fn save(&self, old: HostRow, mut new: HostRow, force: bool) -> Result<()> {
+    async fn save(&self, old: HostRow, mut new: HostRow, force: bool) -> Result<Option<Notice>> {
         let now = self.now();
         let (connected, probe) = {
             let hosts = self.lock();
@@ -397,7 +438,11 @@ impl Coordinator {
                 host.and_then(|h| h.probe),
             )
         };
-        let state = next_state(now, &new, connected, probe);
+        let mut state = next_state(now, &new, connected, probe);
+        // a restarted hub has no probe answer yet: a host stays down until it hears something
+        if state == HostState::Stale && probe.is_none() && old.state == HostState::Down.as_str() {
+            state = HostState::Down;
+        }
         new.state = state.as_str().into();
         new.detail = match (state, new.link_major, new.link_minor) {
             (HostState::Skewed, Some(major), Some(minor)) => Some(format!(
@@ -423,13 +468,13 @@ impl Coordinator {
         if let Some(host) = self.lock().get_mut(&new.name) {
             host.row = Some(new.clone());
         }
-        if new.state != old.state {
-            self.changed(&new, &old.state).await?;
+        if new.state == old.state {
+            return Ok(None);
         }
-        Ok(())
+        self.changed(&new, &old.state).await
     }
 
-    async fn changed(&self, row: &HostRow, was: &str) -> Result<()> {
+    async fn changed(&self, row: &HostRow, was: &str) -> Result<Option<Notice>> {
         let name = row.name.as_str();
         tracing::info!(host = name, from = was, to = %row.state, "host state");
         let detail = format!("{was} -> {}", row.state);
@@ -437,9 +482,6 @@ impl Coordinator {
             .hub
             .emit(EventKind::HostState.new_event(None, None, Some(name), &detail))
             .await?;
-        if was == HostState::Skewed.as_str() {
-            let _ = self.deps.notifier.clear(name, SKEWED_REASON);
-        }
         if row.state == HostState::Skewed.as_str() {
             let text = format!(
                 "{SKEWED_REASON}: host {name} has {}, upgrade fleet there",
@@ -449,16 +491,33 @@ impl Coordinator {
                 .hub
                 .emit(EventKind::NeedsOwner.new_event(None, None, Some(name), &text))
                 .await?;
-            let title = format!("fleet: host {name} needs you");
-            if let Err(e) = self
-                .deps
-                .notifier
-                .needs_owner(name, SKEWED_REASON, &title, &text)
-            {
-                tracing::warn!(error = %e, "notification failed");
-            }
+            return Ok(Some(Notice::NeedsOwner {
+                host: name.to_owned(),
+                title: format!("fleet: host {name} needs you"),
+                text,
+            }));
         }
-        Ok(())
+        let skew_over = was == HostState::Skewed.as_str();
+        Ok(skew_over.then(|| Notice::Clear(name.to_owned())))
+    }
+
+    /// Outside the writer: the notifier runs a command and must not hold up the other hosts.
+    fn send(&self, notice: Option<Notice>) {
+        match notice {
+            Some(Notice::Clear(host)) => {
+                let _ = self.deps.notifier.clear(&host, SKEWED_REASON);
+            }
+            Some(Notice::NeedsOwner { host, title, text }) => {
+                let sent = self
+                    .deps
+                    .notifier
+                    .needs_owner(&host, SKEWED_REASON, &title, &text);
+                if sent.is_err() {
+                    tracing::warn!(host, "notification failed");
+                }
+            }
+            None => {}
+        }
     }
 
     async fn inbound(
@@ -486,21 +545,35 @@ impl Coordinator {
             params
                 .get("version")
                 .and_then(Value::as_str)
-                .filter(|v| short(v))
+                .filter(|v| is_version(v))
                 .map(str::to_owned)
         } else {
             let p = HelloParams::deserialize(&params).map_err(|_| bad_params())?;
+            let ids = p.launches.iter().all(|l| is_id(&l.at.launch_id));
             Some(p.version)
-                .filter(|v| short(v))
+                .filter(|v| ids && is_version(v))
                 .ok_or_else(bad_params)?
                 .into()
         };
-        self.record(host, generation, |row, now| {
+        self.record(host, generation, |row, now, host| {
             (row.link_major, row.link_minor) = (Some(link.0), Some(link.1));
             row.version = version.or_else(|| row.version.take());
-            if !skewed {
-                row.last_beat = Some(now);
+            host.greeted = (!skewed).then_some(host.generation);
+            if skewed {
+                return true;
             }
+            // what an old beat said is no longer true of the host
+            let fresh = Timers::current().fresh.as_secs_f64();
+            if row.last_beat.is_none_or(|t| (now - t) as f64 >= fresh) {
+                (row.beat, row.op_state) = (None, None);
+            }
+            // one hello stands for a beat; a host whose beats never arrive ages all the same
+            let counts = !host.hello_counted;
+            if counts {
+                row.last_beat = Some(now);
+                host.hello_counted = true;
+            }
+            counts
         })
         .await?;
         // which launches to stop is decided when the hub routes runs to hosts
@@ -521,14 +594,16 @@ impl Coordinator {
             let json = serde_json::to_string(&beat).map_err(|e| internal(host, e))?;
             Some((beat, json))
         };
-        self.record(host, generation, |row, now| {
+        self.record(host, generation, |row, now, host| {
             (row.link_major, row.link_minor) = (Some(link.0), Some(link.1));
             row.last_beat = Some(now);
+            host.hello_counted = false;
             if let Some((beat, json)) = beat {
                 row.version = Some(beat.version);
                 row.op_state = Some(hosts::op_name(beat.op).into());
                 row.beat = Some(json);
             }
+            true
         })
         .await?;
         serde_json::to_value(Ack {}).map_err(|e| internal(host, e))
@@ -550,7 +625,7 @@ impl Coordinator {
     }
 
     /// Listen on the tailnet, trying again while it is not there, and age the states.
-    async fn run(self: Arc<Self>, hub: HubCfg, mut stop: watch::Receiver<bool>) {
+    async fn run(self: Arc<Self>, hub: HubCfg, name: String, mut stop: watch::Receiver<bool>) {
         let listen = async {
             let mut logged = false;
             loop {
@@ -559,11 +634,16 @@ impl Coordinator {
                         tracing::info!(port = hub.port, "link listening");
                         return self.clone().serve(listener).await;
                     }
-                    Err(e) if !logged => {
+                    // the error quotes the configured address or the tailscale output
+                    Err(_) if !logged => {
                         logged = true;
-                        tracing::warn!(error = %e, "link cannot listen, will retry");
+                        tracing::warn!(
+                            host = %name,
+                            port = hub.port,
+                            "link cannot listen (no tailnet address or port taken), will retry"
+                        );
                     }
-                    Err(e) => tracing::debug!(error = %e, "link cannot listen"),
+                    Err(_) => tracing::debug!(host = %name, "link cannot listen"),
                 }
                 tokio::time::sleep(LISTEN_RETRY).await;
             }
@@ -647,7 +727,7 @@ impl HostLink for Coordinator {
             }
             found
                 .filter(|h| h.connected())
-                .and_then(|h| h.conn.as_ref())
+                .and_then(|h| h.conn.as_ref().filter(|c| h.greeted == Some(c.generation)))
                 .map(|c| c.peer.clone())
                 .ok_or_else(|| no("not connected"))?
         };
@@ -674,6 +754,7 @@ impl HostLink for Coordinator {
 
 pub async fn start(ctx: &Arc<SpawnCtx>, stop: watch::Receiver<bool>) -> Result<()> {
     let (cfg, _) = config::load(&ctx.paths, None, &toml::Table::new())?;
+    let name = cfg.machine_name();
     let coord = Coordinator::load(Deps {
         store: ctx.store.clone(),
         hub: ctx.hub.clone(),
@@ -688,6 +769,6 @@ pub async fn start(ctx: &Arc<SpawnCtx>, stop: watch::Receiver<bool>) -> Result<(
     })
     .await?;
     let _ = ctx.link.set(coord.clone());
-    tokio::spawn(coord.run(cfg.hub, stop));
+    tokio::spawn(coord.run(cfg.hub, name, stop));
     Ok(())
 }

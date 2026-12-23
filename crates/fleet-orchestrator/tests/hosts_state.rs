@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use fleet_orchestrator::config::{ExecLevel, HostCfg, MemoryPressure, Thermal};
@@ -163,16 +164,52 @@ async fn load_counts_slot_holders_of_the_host() {
     let mut workers = vec![worker(&[runs[0].id])];
     let mut drained = row(Some(T0), None);
     drained.drain = true;
-    hosts::fill(&mut workers, &[drained], &runs);
+    hosts::fill(&mut workers, &[drained], &runs, &HashMap::new());
     let w = &workers[0];
     assert_eq!((w.live, w.light_live), (2, 2));
     // the beat named one of them as live: the others are not in its sample yet
     assert_eq!(w.placed_since_beat, 3);
     assert!(w.draining);
     // a second pass reads the same numbers
-    hosts::fill(&mut workers, &[], &runs);
+    hosts::fill(&mut workers, &[], &runs, &HashMap::new());
     assert_eq!(workers[0].placed_since_beat, 3);
     assert_eq!((workers[0].live, workers[0].light_live), (2, 2));
+}
+
+#[tokio::test]
+async fn a_run_started_before_the_last_beat_and_not_listed_is_not_newly_placed() {
+    let s = MemStore::new().await;
+    let (vm, local, running) = (Some("vm"), ExecLevel::Local, RunState::Running);
+    let mut runs = Vec::new();
+    for ticket in ["B-1", "B-2", "B-3", "B-4"] {
+        runs.push(placed_run(&s, ticket, RunKind::Work, local, running, vm).await);
+    }
+    // ended on the worker, started with the beat, started after it, not started yet
+    let started = HashMap::from([
+        (runs[0].id, T0 - 60),
+        (runs[1].id, T0),
+        (runs[2].id, T0 + 5),
+    ]);
+    let mut workers = vec![worker(&[])];
+    hosts::fill(&mut workers, &[row(Some(T0), None)], &runs, &started);
+    assert_eq!(workers[0].live, 4);
+    assert_eq!(workers[0].placed_since_beat, 3);
+}
+
+#[test]
+fn without_a_coordinator_every_configured_worker_has_never_connected() {
+    let cfgs: Vec<HostCfg> = [
+        "name='vm'\nrex='vm'\nrole='worker'",
+        "name='builder'\nrex='builder'",
+    ]
+    .iter()
+    .map(|t| toml::from_str(t).unwrap())
+    .collect();
+    let workers = hosts::unlinked(&cfgs);
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].cfg.name, "vm");
+    assert_eq!(workers[0].state, HostState::Never);
+    assert_eq!(workers[0].beat, None);
 }
 
 #[tokio::test]
@@ -216,6 +253,9 @@ fn rex_host(dir: &std::path::Path) -> RemoteHost {
     let rex = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex");
     // SAFETY: nextest runs each test in its own process, before any other thread reads env.
     unsafe { std::env::set_var("FAKE_REX_DIR", dir.join("rex")) };
+    // the machine running the tests may set it itself
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("MISE_DISABLE_TOOLS") };
     RemoteHost::new(&cfg, &rex)
 }
 

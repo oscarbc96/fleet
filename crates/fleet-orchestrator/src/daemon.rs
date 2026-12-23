@@ -1097,17 +1097,28 @@ impl Sched {
 
     /// The worker hosts with their load by now; none unless this machine is a coordinator.
     async fn worker_hosts(&self) -> Vec<crate::placement::WorkerHost> {
-        let Some(link) = self.spawner.0.link.get() else {
-            return Vec::new();
+        let mut workers = match self.spawner.0.link.get() {
+            Some(link) => link.hosts(),
+            // the coordinator did not start: what needs a worker host waits
+            None => crate::hosts::unlinked(worker_cfgs(&self.global)),
         };
-        let mut workers = link.hosts();
+        if workers.is_empty() {
+            return workers;
+        }
         let read = async {
             let rows = self.store.list_hosts().await?;
             let open = self.store.list_runs(open_runs()).await?;
-            Ok::<_, crate::Error>((rows, open))
+            let mut started = std::collections::HashMap::new();
+            for run in open.iter().filter(|r| r.host.is_some()) {
+                let launch = self.store.latest_launch(run.id).await?;
+                if let Some(at) = launch.and_then(|l| l.started_at) {
+                    started.insert(run.id, at);
+                }
+            }
+            Ok::<_, crate::Error>((rows, open, started))
         };
         match read.await {
-            Ok((rows, open)) => crate::hosts::fill(&mut workers, &rows, &open),
+            Ok((rows, open, started)) => crate::hosts::fill(&mut workers, &rows, &open, &started),
             // a host with an unknown load takes nothing
             Err(e) => {
                 tracing::warn!(error = %e, "worker hosts not read");
