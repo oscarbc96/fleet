@@ -13,6 +13,8 @@ fleetd frees disk space on its own and `fleet janitor` does it on demand.
 
 Worktrees of closed runs (merged at HEAD, or abandoned and never pushed), `target/` and `node_modules/` in idle checkouts, run logs older than `janitor.keep_run_logs`, old browser temp dirs and the paths in `janitor.extra_paths`. It leaves anything a live process uses, anything with a held cargo lock or written in the last hour, dirty worktrees and VM images (reported only).
 
+The local branch is deleted only when the worktree was merged at HEAD. An abandoned run's branch is kept, so commits that were never pushed are not lost.
+
 `git worktree remove` deletes ignored files in the worktrees it removes, for example `.env.local` or local build output. Keep anything you need in tracked files or outside the worktree.
 
 Removed paths are first moved into `<state dir>/janitor-trash`, then deleted.

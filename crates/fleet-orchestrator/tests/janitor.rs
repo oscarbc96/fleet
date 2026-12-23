@@ -330,6 +330,28 @@ async fn abandoned_unpushed_worktree_removed() {
 }
 
 #[tokio::test]
+async fn abandoned_run_keeps_branch_and_unpushed_commit() {
+    let fx = Fx::new().await;
+    let (main, wt, id) = closed_merged_worktree(&fx, "feat/u").await;
+    fs::write(wt.join("work.txt"), "never pushed").unwrap();
+    git(&wt, &["add", "work.txt"]);
+    git(&wt, &["commit", "-q", "-m", "unpushed"]);
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    fx.store
+        .s
+        .set_run_verdict(id, Some(Verdict::Abandoned))
+        .await
+        .unwrap();
+    age_all(&wt, 5 * DAY);
+
+    let p = fx.plan(&fx.cfg(), &FakeProbe::idle()).await;
+    let (r, _) = run_exec(&p, &fx.paths, false);
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    assert!(!wt.exists());
+    assert_eq!(git(&main, &["rev-parse", "refs/heads/feat/u"]), head);
+}
+
+#[tokio::test]
 async fn dirty_worktree_skipped() {
     let fx = Fx::new().await;
     let (_main, wt, id) = closed_merged_worktree(&fx, "feat/c").await;
