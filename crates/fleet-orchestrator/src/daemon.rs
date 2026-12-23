@@ -685,6 +685,34 @@ impl Handler for DaemonHandler {
                     .map_err(internal)?;
                 serde_json::to_value(crate::protocol::LinesReply { lines }).map_err(internal)
             }
+            "hosts.ls" => {
+                let rows = self.store.list_hosts().await.map_err(internal)?;
+                let open = self.store.list_runs(open_runs()).await.map_err(internal)?;
+                let views = crate::hosts::views(
+                    worker_cfgs(&self.sched.global),
+                    &rows,
+                    &open,
+                    self.spawn.clock.now().as_second(),
+                );
+                serde_json::to_value(views).map_err(internal)
+            }
+            "hosts.drain" | "hosts.undrain" => {
+                let p: crate::hosts::HostName = serde_json::from_value(params).map_err(bad)?;
+                let worker = worker_cfgs(&self.sched.global)
+                    .iter()
+                    .any(|h| h.name == p.name && h.role == config::HostRole::Worker);
+                if !worker {
+                    return Err(RpcError::new(
+                        ERR_NOT_FOUND,
+                        format!("{} is not a worker host", p.name),
+                    ));
+                }
+                self.store
+                    .set_host_drain(&p.name, method == "hosts.drain")
+                    .await
+                    .map_err(internal)?;
+                Ok(json!({}))
+            }
             "capacity" => {
                 let mut reply = capacity_now(&self.store, &self.paths)
                     .await
@@ -795,6 +823,21 @@ async fn capacity_now(store: &TursoStore, paths: &Paths) -> crate::Result<Capaci
         free_gb: sample.free_gb,
         hosts: Vec::new(),
     })
+}
+
+/// The hosts a coordinator places runs on; none on any other machine.
+fn worker_cfgs(cfg: &Config) -> &[config::HostCfg] {
+    match cfg.link_role() {
+        Some(config::HubRole::Coordinator) => &cfg.hosts,
+        _ => &[],
+    }
+}
+
+fn open_runs() -> RunFilter {
+    RunFilter {
+        open_only: true,
+        ..Default::default()
+    }
 }
 
 /// Remote hosts for the `capacity` reply, from the cached samples only: a host the sampler task
@@ -1022,7 +1065,8 @@ impl Sched {
             Err(e) => tracing::warn!(error = %e, "list projects failed"),
         }
         let cfg_for = |name: &str| per_project.get(name).unwrap_or(&self.global).clone();
-        let outcome = queue::pass_with(
+        let workers = self.worker_hosts().await;
+        let outcome = queue::pass_placed(
             &*self.store,
             &MacSampler,
             &cfg_for,
@@ -1032,6 +1076,7 @@ impl Sched {
             &self.recent,
             &*self.hosts,
             &|name| self.global.host(name).cloned(),
+            &workers,
         )
         .await;
         match &outcome {
@@ -1048,6 +1093,30 @@ impl Sched {
         }
         self.sync_caffeinate().await;
         outcome
+    }
+
+    /// The worker hosts with their load by now; none unless this machine is a coordinator.
+    async fn worker_hosts(&self) -> Vec<crate::placement::WorkerHost> {
+        let Some(link) = self.spawner.0.link.get() else {
+            return Vec::new();
+        };
+        let mut workers = link.hosts();
+        let read = async {
+            let rows = self.store.list_hosts().await?;
+            let open = self.store.list_runs(open_runs()).await?;
+            Ok::<_, crate::Error>((rows, open))
+        };
+        match read.await {
+            Ok((rows, open)) => crate::hosts::fill(&mut workers, &rows, &open),
+            // a host with an unknown load takes nothing
+            Err(e) => {
+                tracing::warn!(error = %e, "worker hosts not read");
+                for w in &mut workers {
+                    w.draining = true;
+                }
+            }
+        }
+        workers
     }
 
     /// The once-per-tick battery reading: advances the no-spawn state with the global `[power]`

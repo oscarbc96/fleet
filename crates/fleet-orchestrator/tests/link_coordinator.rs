@@ -1,0 +1,618 @@
+//! The hub side of the link over loopback, with fake keys, tailnet, probe and clock.
+
+mod support;
+
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+use fleet_orchestrator::clock::{Clock, FakeClock};
+use fleet_orchestrator::config::{HostCfg, embedded_default};
+use fleet_orchestrator::events::Hub;
+use fleet_orchestrator::link::HostLink;
+use fleet_orchestrator::link::auth::{LinkKey, Role};
+use fleet_orchestrator::link::conn::{Caps, Inbound, Peer, dial, run_conn};
+use fleet_orchestrator::link::coordinator::{Coordinator, Deps, Prober};
+use fleet_orchestrator::link::tailnet::Tailnet;
+use fleet_orchestrator::link::wire::HostCall;
+use fleet_orchestrator::notify::Notifier;
+use fleet_orchestrator::placement::{Ask, HostState, LocalRoom, Place, place};
+use fleet_orchestrator::secrets::{SecretError, SecretSource};
+use fleet_orchestrator::store::turso::TursoStore;
+use fleet_orchestrator::store::{EventFilter, HostRow, Store};
+use fleet_orchestrator::{Error, Result};
+
+const KEY: &str = "0123456789abcdef0123456789abcdef";
+const BAD: &str = "badbadbadbadbadbadbadbadbadbadbad";
+const NODE: &str = "vm.example.ts.net";
+const REF: &str = "op://vault/item/key";
+const T0: i64 = 1_800_000_000;
+
+fn seam() {
+    // SAFETY: nextest runs each test in its own process, before any other thread reads env.
+    unsafe { std::env::set_var("FLEET_TEST_LINK_LOOPBACK", "1") };
+}
+
+#[derive(Default)]
+struct Net {
+    wrong_peer: AtomicBool,
+}
+
+#[async_trait]
+impl Tailnet for Net {
+    async fn ips(&self) -> Result<Vec<IpAddr>> {
+        Ok(vec!["100.101.102.103".parse().unwrap()])
+    }
+    async fn whois(&self, _peer: SocketAddr) -> Result<String> {
+        Ok(match self.wrong_peer.load(Ordering::SeqCst) {
+            true => "other.example.ts.net.".into(),
+            false => format!("{NODE}."),
+        })
+    }
+}
+
+struct Keys(AtomicBool);
+
+impl SecretSource for Keys {
+    fn read(&self, reference: &str) -> std::result::Result<String, SecretError> {
+        assert_eq!(reference, REF);
+        match self.0.load(Ordering::SeqCst) {
+            true => Err(SecretError::Locked),
+            false => Ok(KEY.into()),
+        }
+    }
+}
+
+/// Answers from a queue, then `false`.
+#[derive(Default)]
+struct Probe {
+    answers: Mutex<VecDeque<bool>>,
+    asked: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Prober for Probe {
+    async fn probe(&self, host: &HostCfg) -> bool {
+        self.asked.lock().unwrap().push(host.name.clone());
+        self.answers.lock().unwrap().pop_front().unwrap_or(false)
+    }
+}
+
+#[derive(Default)]
+struct Notes(Mutex<Vec<String>>);
+
+impl Notifier for Notes {
+    fn notify(&self, title: &str, body: &str) -> Result<()> {
+        self.0.lock().unwrap().push(format!("{title} | {body}"));
+        Ok(())
+    }
+}
+
+struct NoCalls;
+
+#[async_trait]
+impl Inbound for NoCalls {
+    async fn on(&self, _host: &str, method: &str, _params: Value) -> Result<Value> {
+        match method {
+            "host.peek" => Ok(json!({"kind": "screen", "data": {"text": "hi"}})),
+            _ => Err(Error::Other("unexpected".into())),
+        }
+    }
+}
+
+fn host_cfg(name: &str) -> HostCfg {
+    toml::from_str(&format!(
+        "name='{name}'\nrex='{name}'\nrole='worker'\nkey_ref='{REF}'\ntailnet='{NODE}'\naccept=['*']"
+    ))
+    .unwrap()
+}
+
+struct Rig {
+    store: Arc<TursoStore>,
+    clock: Arc<FakeClock>,
+    net: Arc<Net>,
+    keys: Arc<Keys>,
+    probe: Arc<Probe>,
+    notes: Arc<Notes>,
+    coord: Arc<Coordinator>,
+    addr: String,
+    _dir: tempfile::TempDir,
+}
+
+async fn coordinator(rig_parts: &(Arc<TursoStore>, Arc<FakeClock>), rig: &Rig) -> Arc<Coordinator> {
+    let (store, clock) = rig_parts;
+    Coordinator::load(deps(
+        store, clock, &rig.net, &rig.keys, &rig.probe, &rig.notes,
+    ))
+    .await
+    .unwrap()
+}
+
+fn deps(
+    store: &Arc<TursoStore>,
+    clock: &Arc<FakeClock>,
+    net: &Arc<Net>,
+    keys: &Arc<Keys>,
+    probe: &Arc<Probe>,
+    notes: &Arc<Notes>,
+) -> Deps {
+    Deps {
+        store: store.clone(),
+        hub: Hub::new(store.clone(), clock.clone()),
+        notifier: notes.clone(),
+        clock: clock.clone(),
+        hosts: vec![host_cfg("vm"), host_cfg("vm2")],
+        secrets: keys.clone(),
+        net: net.clone(),
+        probe: probe.clone(),
+    }
+}
+
+async fn rig() -> Rig {
+    seam();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FakeClock::new(jiff::Timestamp::from_second(T0).unwrap()));
+    let store = Arc::new(
+        TursoStore::open(&dir.path().join("fleet.db"), clock.clone())
+            .await
+            .unwrap(),
+    );
+    let net = Arc::new(Net::default());
+    let keys = Arc::new(Keys(AtomicBool::new(false)));
+    let probe = Arc::new(Probe::default());
+    let notes = Arc::new(Notes::default());
+    let coord = Coordinator::load(deps(&store, &clock, &net, &keys, &probe, &notes))
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(coord.clone().serve(listener));
+    Rig {
+        store,
+        clock,
+        net,
+        keys,
+        probe,
+        notes,
+        coord,
+        addr,
+        _dir: dir,
+    }
+}
+
+impl Rig {
+    async fn connect_with(&self, key: &str) -> Result<Peer> {
+        let key = LinkKey::from_secret(key).unwrap();
+        let framed = dial(&self.addr, "vm", &key, &*self.net).await?;
+        Ok(run_conn(
+            framed,
+            "vm".into(),
+            Role::Worker,
+            Arc::new(NoCalls),
+            Caps::default(),
+        ))
+    }
+
+    async fn connect(&self) -> Peer {
+        self.connect_with(KEY).await.unwrap()
+    }
+
+    async fn rows(&self) -> Vec<HostRow> {
+        self.store.list_hosts().await.unwrap()
+    }
+
+    async fn row(&self, name: &str) -> HostRow {
+        let rows = self.rows().await;
+        rows.into_iter().find(|r| r.name == name).unwrap()
+    }
+
+    fn state(&self) -> HostState {
+        self.coord.hosts()[0].state
+    }
+
+    fn advance(&self, secs: u64) {
+        self.clock.advance(Duration::from_secs(secs));
+    }
+
+    /// One tick, with its probes finished.
+    async fn tick(&self) {
+        for probe in self.coord.tick().await {
+            probe.await.unwrap();
+        }
+    }
+}
+
+async fn ask(peer: &Peer, method: &str, params: Value) -> Result<Value> {
+    peer.request(method, params, Duration::from_secs(5)).await
+}
+
+fn hello(link: (u32, u32)) -> Value {
+    json!({"host": "vm", "version": "0.6.0", "link": link, "launches": []})
+}
+
+fn beat(op: &str) -> Value {
+    json!({
+        "sample": {"free_gb": 32.0, "load1": 1.0, "ncpu": 8, "disk_free_gb": 50.0,
+            "swap_used_gb": 0.0, "pressure": "Normal", "thermal": "Nominal",
+            "on_ac": null, "battery_pct": null, "network_up": null},
+        "live": [], "lock_used": 0, "lock_total": 2, "op": op,
+        "accounts": [{"name": "main", "runtime": "claude"}],
+        "runtimes": ["claude"], "version": "0.6.0", "link": [1, 0],
+    })
+}
+
+fn beat_json() -> Value {
+    let sample = fleet_orchestrator::probe::SystemSample {
+        free_gb: 32.0,
+        load1: 1.0,
+        ncpu: 8,
+        disk_free_gb: 50.0,
+        swap_used_gb: 0.0,
+        pressure: fleet_orchestrator::config::MemoryPressure::Normal,
+        thermal: fleet_orchestrator::config::Thermal::Nominal,
+        on_ac: None,
+        battery_pct: None,
+        network_up: None,
+    };
+    let mut b = beat("unlocked");
+    b["sample"] = serde_json::to_value(sample).unwrap();
+    b
+}
+
+#[tokio::test]
+async fn beat_updates_row_and_view() {
+    let r = rig().await;
+    let peer = r.connect().await;
+    assert_eq!(r.state(), HostState::Never);
+    assert_eq!(
+        ask(&peer, "host.beat", beat_json()).await.unwrap(),
+        json!({})
+    );
+    let row = r.row("vm").await;
+    assert_eq!(row.state, "up");
+    assert_eq!(row.last_beat, Some(T0));
+    assert_eq!(row.version.as_deref(), Some("0.6.0"));
+    assert_eq!((row.link_major, row.link_minor), (Some(1), Some(0)));
+    assert_eq!(row.op_state.as_deref(), Some("unlocked"));
+    let w = &r.coord.hosts()[0];
+    assert_eq!(w.state, HostState::Up);
+    assert_eq!(w.beat.as_ref().unwrap().runtimes, ["claude"]);
+    let events = r
+        .store
+        .events_after(0, EventFilter::default(), 100)
+        .await
+        .unwrap();
+    let states: Vec<_> = events.iter().filter(|e| e.kind == "host_state").collect();
+    assert_eq!(states.len(), 1, "{states:?}");
+
+    let mut locked = beat_json();
+    locked["op"] = json!("locked");
+    ask(&peer, "host.beat", locked).await.unwrap();
+    assert_eq!(r.state(), HostState::Locked);
+}
+
+#[tokio::test]
+async fn beat_from_other_name_is_ignored() {
+    let r = rig().await;
+    let peer = r.connect().await;
+    let mut b = beat_json();
+    b["host"] = json!("vm2");
+    ask(&peer, "host.beat", b).await.unwrap();
+    let rows = r.rows().await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].name, "vm");
+    assert_eq!(r.coord.hosts()[1].state, HostState::Never);
+}
+
+#[tokio::test]
+async fn signals_and_reports_are_not_acked_yet() {
+    let r = rig().await;
+    let peer = r.connect().await;
+    for method in ["host.signal", "host.report"] {
+        let e = ask(&peer, method, json!({})).await.unwrap_err().to_string();
+        assert!(e.contains("-32000") && e.contains("retry"), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn down_needs_failed_fleetd_probe() {
+    let r = rig().await;
+    let peer = r.connect().await;
+    ask(&peer, "host.beat", beat_json()).await.unwrap();
+    r.advance(104);
+    r.tick().await;
+    assert!(r.probe.asked.lock().unwrap().is_empty());
+    assert_eq!(r.state(), HostState::Stale);
+    // beats stopped, so the connection is closed
+    assert!(*peer.closed().borrow() || peer.closed().changed().await.is_ok());
+    r.advance(1);
+    r.tick().await;
+    assert_eq!(*r.probe.asked.lock().unwrap(), ["vm"]);
+    r.advance(15);
+    r.tick().await;
+    assert_eq!(r.state(), HostState::Down);
+    assert_eq!(r.row("vm").await.down_since, Some(T0 + 120));
+    let e = r
+        .coord
+        .call("vm", HostCall::Doctor)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("host vm down"), "{e}");
+    // the next beat ends the down period
+    let peer = r.connect().await;
+    ask(&peer, "host.beat", beat_json()).await.unwrap();
+    assert_eq!(r.state(), HostState::Up);
+    assert_eq!(r.row("vm").await.down_since, None);
+}
+
+#[tokio::test]
+async fn probe_ok_without_link_stays_stale() {
+    let r = rig().await;
+    r.probe.answers.lock().unwrap().extend([true, true]);
+    let peer = r.connect().await;
+    ask(&peer, "host.beat", beat_json()).await.unwrap();
+    r.advance(105);
+    r.tick().await;
+    r.advance(15);
+    r.tick().await;
+    assert_eq!(r.state(), HostState::Stale);
+    assert_eq!(
+        r.row("vm").await.detail.as_deref(),
+        Some("fleetd answers, link is down")
+    );
+    // repeats every 30 s: the second try at 135 s
+    assert_eq!(r.probe.asked.lock().unwrap().len(), 1);
+    r.advance(15);
+    r.tick().await;
+    assert_eq!(r.probe.asked.lock().unwrap().len(), 2);
+    assert_eq!(r.state(), HostState::Stale);
+}
+
+#[tokio::test]
+async fn skewed_hello_blocks_placement() {
+    let r = rig().await;
+    let peer = r.connect().await;
+    // a skewed peer may send params this hub cannot decode
+    let params = json!({"link": [0, 9], "launches": "not a list"});
+    let reply = ask(&peer, "host.hello", params.clone()).await.unwrap();
+    assert_eq!(reply, json!({"skewed": true, "stop": []}));
+    ask(&peer, "host.hello", params).await.unwrap();
+    assert_eq!(r.state(), HostState::Skewed);
+    let notes = r.notes.0.lock().unwrap().clone();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("vm"), "{notes:?}");
+    let e = r
+        .coord
+        .call("vm", HostCall::Doctor)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("skewed"), "{e}");
+
+    let requires = toml::from_str("hosts=['vm']").unwrap();
+    let ask_vm = Ask {
+        project: "side-app",
+        layers: vec![&requires],
+        runtime: "claude",
+        account: None,
+        needs_op: false,
+        light: false,
+        prefer: None,
+    };
+    let local = LocalRoom {
+        name: Some("mac"),
+        free: 1,
+    };
+    let placed = place(
+        &ask_vm,
+        &r.coord.hosts(),
+        &local,
+        &embedded_default().unwrap().capacity,
+    );
+    assert_eq!(placed, Place::Wait("waiting: vm skewed".into()));
+
+    let reply = ask(&peer, "host.hello", hello((1, 0))).await.unwrap();
+    assert_eq!(reply, json!({"skewed": false, "stop": []}));
+    assert_eq!(r.state(), HostState::Up);
+}
+
+#[tokio::test]
+async fn newer_minor_is_up() {
+    let r = rig().await;
+    let peer = r.connect().await;
+    let reply = ask(&peer, "host.hello", hello((1, 7))).await.unwrap();
+    assert_eq!(reply["skewed"], false);
+    assert_eq!(r.state(), HostState::Up);
+}
+
+#[tokio::test]
+async fn calls_reach_the_host() {
+    let r = rig().await;
+    let e = r
+        .coord
+        .call("vm", HostCall::Doctor)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("host vm not connected"), "{e}");
+    let peer = r.connect().await;
+    ask(&peer, "host.beat", beat_json()).await.unwrap();
+    let at = fleet_orchestrator::link::wire::LaunchRef {
+        run: 1,
+        launch_id: "l1".into(),
+        launch_n: 1,
+    };
+    let reply = r
+        .coord
+        .call("vm", HostCall::Peek { at, lines: 5 })
+        .await
+        .unwrap();
+    assert_eq!(
+        reply,
+        fleet_orchestrator::link::wire::HostReply::Screen { text: "hi".into() }
+    );
+}
+
+#[tokio::test]
+async fn second_connection_replaces_first() {
+    let r = rig().await;
+    let first = r.connect().await;
+    ask(&first, "host.beat", beat_json()).await.unwrap();
+    let second = r.connect().await;
+    ask(&second, "host.beat", beat_json()).await.unwrap();
+    let mut closed = first.closed();
+    tokio::time::timeout(Duration::from_secs(5), closed.wait_for(|c| *c))
+        .await
+        .expect("the first connection was not closed")
+        .unwrap();
+    assert!(!*second.closed().borrow());
+    assert!(ask(&first, "host.beat", beat_json()).await.is_err());
+}
+
+#[tokio::test]
+async fn late_beat_of_a_replaced_connection_changes_nothing() {
+    let r = rig().await;
+    let old = r.coord.open("vm");
+    let new = r.coord.open("vm");
+    let mut fresh = beat_json();
+    fresh["version"] = json!("0.6.1");
+    new.on("vm", "host.beat", fresh).await.unwrap();
+    r.advance(1);
+    let before = r.rows().await;
+    assert!(old.on("vm", "host.beat", beat_json()).await.is_err());
+    assert!(old.on("vm", "host.hello", hello((0, 9))).await.is_err());
+    assert_eq!(r.rows().await, before);
+}
+
+#[tokio::test]
+async fn failed_auth_changes_no_state() {
+    let r = rig().await;
+    r.store.set_host_drain("vm", true).await.unwrap();
+    let before = format!("{:?}", r.rows().await);
+    assert!(r.connect_with(BAD).await.is_err());
+    r.net.wrong_peer.store(true, Ordering::SeqCst);
+    assert!(r.connect_with(KEY).await.is_err());
+    assert_eq!(format!("{:?}", r.rows().await), before);
+}
+
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn op_locked_on_hub_refuses_link() {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+    let r = rig().await;
+    r.keys.0.store(true, Ordering::SeqCst);
+    assert!(r.connect_with(KEY).await.is_err());
+    let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(text.contains("link key cannot be read"), "{text}");
+    assert!(text.contains("vm"), "{text}");
+    assert!(!text.contains("op://"), "{text}");
+    assert!(r.rows().await.is_empty());
+}
+
+#[tokio::test]
+async fn drain_survives_restart() {
+    let r = rig().await;
+    r.store.set_host_drain("vm", true).await.unwrap();
+    let peer = r.connect().await;
+    ask(&peer, "host.beat", beat_json()).await.unwrap();
+    assert!(r.row("vm").await.drain);
+    let again = coordinator(&(r.store.clone(), r.clock.clone()), &r).await;
+    let w = &again.hosts()[0];
+    assert!(w.draining);
+    // the last known state, until the first beat
+    assert_eq!(w.state, HostState::Up);
+    assert!(w.beat.is_some());
+    assert!(r.clock.now().as_second() >= T0);
+}
+
+mod daemon {
+    use std::time::{Duration, Instant};
+
+    use fleet_orchestrator::hosts::HostView;
+    use fleet_orchestrator::rpc::client::Client;
+    use serde_json::{Value, json};
+
+    use super::support::TestEnv;
+
+    const CONFIG: &str = "[machine]\nmode = 'hub'\nname = 'mac'\n[hub]\nrole = 'coordinator'\n\
+        [[hosts]]\nname = 'vm'\nrex = 'vm'\nrole = 'worker'\nkey_ref = 'op://vault/item/key'\n\
+        tailnet = 'vm.example.ts.net'\n";
+
+    fn env() -> TestEnv {
+        let env = TestEnv::new();
+        std::fs::create_dir_all(env.temp.path().join("config")).unwrap();
+        std::fs::write(env.temp.path().join("config/config.toml"), CONFIG).unwrap();
+        // logged out
+        std::fs::write(env.temp.path().join("tailscale/fail"), "").unwrap();
+        env
+    }
+
+    fn hosts(c: &mut Client) -> Vec<HostView> {
+        c.call("hosts.ls", &json!({})).unwrap()
+    }
+
+    #[test]
+    fn no_tailscale_keeps_daemon_alive() {
+        let env = env();
+        let mut d = env.start_fleetd();
+        let log = env.temp.path().join("state/fleetd.log");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("link cannot listen")
+        {
+            assert!(Instant::now() < deadline, "no warning");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        env.fleet(&["ls"]).assert().success();
+        let mut c = Client::connect(&env.paths()).unwrap();
+        assert_eq!(hosts(&mut c)[0].state, "never");
+        assert!(d.stop().success());
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.matches("link cannot listen").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn drain_rpc_survives_a_daemon_restart() {
+        let env = env();
+        let mut d = env.start_fleetd();
+        let mut c = Client::connect(&env.paths()).unwrap();
+        let _: Value = c.call("hosts.drain", &json!({"name": "vm"})).unwrap();
+        assert!(
+            c.call::<_, Value>("hosts.drain", &json!({"name": "nope"}))
+                .is_err()
+        );
+        assert!(d.stop().success());
+        let mut d = env.start_fleetd();
+        let mut c = Client::connect(&env.paths()).unwrap();
+        assert!(hosts(&mut c)[0].draining);
+        let _: Value = c.call("hosts.undrain", &json!({"name": "vm"})).unwrap();
+        assert!(!hosts(&mut c)[0].draining);
+        assert!(d.stop().success());
+    }
+}

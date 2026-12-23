@@ -77,6 +77,8 @@ pub enum EventKind {
     PrApproved,
     /// A reviewer requested changes on the PR.
     PrChanges,
+    /// A worker host of the hub changed state.
+    HostState,
     /// An account reached its usage limit.
     AccountLimited,
     /// A run moved to another account.
@@ -129,6 +131,7 @@ impl EventKind {
             EventKind::PrChanges => "PR_CHANGES",
             EventKind::AccountLimited => "ACCOUNT_LIMITED",
             EventKind::Switched => "SWITCHED",
+            EventKind::HostState => "host_state",
         }
     }
 
