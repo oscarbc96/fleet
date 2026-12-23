@@ -341,6 +341,26 @@ async fn spawn_rejects_bad_names() {
 }
 
 #[tokio::test]
+async fn spawn_takes_github_repo_names_up_to_200_bytes() {
+    let long = |n: usize| format!("a/{}", "x".repeat(n - 2));
+    for (repo, ok) in [
+        ("acme/.github".to_string(), true),
+        ("a_b/x".to_string(), true),
+        (long(200), true),
+        (long(201), false),
+    ] {
+        let fx = Fx::new().await;
+        let mut s = spec(7, 1);
+        s.repo = repo.clone();
+        let done = fx.spawn(s).await;
+        let cloned = fx
+            .read("gh.log")
+            .starts_with(&format!("repo clone {repo} "));
+        assert_eq!(cloned, ok, "{repo}: {done:?}");
+    }
+}
+
+#[tokio::test]
 async fn spawn_refuses_foreign_clone() {
     let fx = Fx::new().await;
     let dir = fx.t().join("work/work-app");

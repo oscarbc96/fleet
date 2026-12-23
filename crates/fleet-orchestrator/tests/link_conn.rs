@@ -291,9 +291,92 @@ async fn requests_over_the_inflight_cap_are_refused() {
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
     let err = h.request("host.peek", json!({}), T).await.unwrap_err();
-    assert!(err.to_string().contains("too many"), "{err}");
+    // the host did nothing with it
+    assert!(
+        matches!(&err, Error::HostAway(t) if t.contains("too many")),
+        "{err:?}"
+    );
     on_worker.release.notify_one();
     slow.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_worker_sees_a_busy_hub_as_an_answer() {
+    seam();
+    let (addr, task) = hub(vec![KEY], net()).await;
+    let worker = connect(addr, "vm", KEY).await.unwrap();
+    let (host, hub_side) = task.await.unwrap().unwrap();
+    let w = run_conn(
+        worker,
+        "vm".into(),
+        Role::Worker,
+        Arc::new(Recorder::default()),
+        Caps::default(),
+    );
+    let on_hub = Arc::new(Recorder::default());
+    let caps = Caps {
+        inflight: 0,
+        ..Caps::default()
+    };
+    let _h = run_conn(hub_side, host, Role::Coordinator, on_hub, caps);
+    // the link is fine: the worker keeps its queue and the connection
+    let err = w.request("host.beat", json!({}), T).await.unwrap_err();
+    assert!(matches!(err, Error::HostRefused(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn an_oversized_request_is_not_transient() {
+    seam();
+    let (_w, h, on_worker, _) = linked().await;
+    let brief = "x".repeat(MAX_LINE);
+    let err = h
+        .request("host.spawn", json!({"brief": brief}), T)
+        .await
+        .unwrap_err();
+    assert!(!err.is_transient(), "{err:?}");
+    let text = err.to_string();
+    let limit = format!(" bytes, the limit is {MAX_LINE}");
+    assert!(
+        text.starts_with("host vm: the request is ") && text.ends_with(&limit),
+        "{text}"
+    );
+    assert!(on_worker.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_request_that_never_left_the_queue_is_away() {
+    seam();
+    let (addr, task) = hub(vec![KEY], net()).await;
+    // this peer never reads
+    let _client = connect(addr, "vm", KEY).await.unwrap();
+    let (host, hub_side) = task.await.unwrap().unwrap();
+    let caps = Caps {
+        frame_burst: 1,
+        inflight: 1,
+        ..Caps::default()
+    };
+    let inbound = Arc::new(Recorder::default());
+    let h = run_conn(hub_side, host, Role::Coordinator, inbound, caps);
+    let big = "x".repeat(MAX_LINE / 2);
+    let mut away = None;
+    for _ in 0..64 {
+        let wait = Duration::from_millis(50);
+        let err = h
+            .request("host.spawn", json!({"brief": big}), wait)
+            .await
+            .unwrap_err();
+        match err {
+            Error::HostUnclear(_) => {}
+            e => {
+                away = Some(e);
+                break;
+            }
+        }
+    }
+    assert!(
+        matches!(&away, Some(Error::HostAway(t)) if t == "host.spawn: timed out"),
+        "{away:?}"
+    );
 }
 
 /// A refused handshake: the worker is told only `refused`, one warning says who and why.

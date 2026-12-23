@@ -445,6 +445,11 @@ impl Sparse {
     }
 }
 
+/// The answer to a call that arrives while the daemon stops.
+fn stopping(method: &str) -> Error {
+    Error::HostAway(format!("{method}: the host is stopping"))
+}
+
 /// Calls of the hub, run by the executor; none once the daemon stops.
 struct ExecInbound(Arc<Executor>, watch::Receiver<bool>);
 
@@ -453,7 +458,7 @@ impl Inbound for ExecInbound {
     async fn on(&self, _host: &str, method: &str, params: Value) -> Result<Value> {
         let bad = || Error::Other(format!("{method}: bad call"));
         if *self.1.borrow() {
-            return Err(Error::Other(format!("{method}: the host is stopping")));
+            return Err(stopping(method));
         }
         let call: HostCall = serde_json::from_value(json!({"method": method, "params": params}))
             .map_err(|_| bad())?;
@@ -616,7 +621,14 @@ impl Service {
     ) -> Result<T> {
         let bad = || Error::Other(format!("{method}: cannot encode or decode"));
         let params = serde_json::to_value(params).map_err(|_| bad())?;
-        let reply = peer.request(method, params, self.timers.reply).await?;
+        let reply = peer
+            .request(method, params, self.timers.reply)
+            .await
+            .map_err(|e| match e {
+                // the hub's text alone does not say which call it was
+                Error::HostRefused(text) => Error::HostRefused(format!("{method}: {text}")),
+                e => e,
+            })?;
         serde_json::from_value(reply).map_err(|_| bad())
     }
 
@@ -826,4 +838,18 @@ pub async fn start(ctx: &Arc<SpawnCtx>, stop: watch::Receiver<bool>) -> Result<(
         Err(e) => tracing::warn!("not dialing the hub: {e}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopping_host_did_nothing() {
+        let e = stopping("host.spawn");
+        assert!(
+            matches!(&e, Error::HostAway(t) if t == "host.spawn: the host is stopping"),
+            "{e:?}"
+        );
+    }
 }
