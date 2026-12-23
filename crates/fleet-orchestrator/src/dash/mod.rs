@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 pub use actions::{
-    CTRL_P, Keyed, OutcomeStats, PaletteState, RunCall, SayPrompt, Ui, VERDICTS, call_footer,
-    fetch_outcomes, handle_key, key_code, outcome_stats, palette_items, palette_sel,
+    CTRL_C, CTRL_P, Keyed, OutcomeStats, PaletteState, RunCall, SayPrompt, Ui, VERDICTS,
+    call_footer, fetch_outcomes, handle_key, key_code, outcome_stats, palette_items, palette_sel,
     render_outcomes, render_ui, run_ref, run_run_call,
 };
 pub use osc::{Alerts, OscRecord, osc7501, record_for_row};
@@ -848,7 +848,7 @@ pub enum Action {
 /// Key map. Read-only: no write keys in M1.
 pub fn action_for(code: KeyCode, popup_open: bool) -> Action {
     match code {
-        KeyCode::Char('q') => Action::Quit,
+        KeyCode::Char('q') | CTRL_C => Action::Quit,
         KeyCode::Esc if popup_open => Action::ClosePopup,
         KeyCode::Esc => Action::Quit,
         _ if popup_open => Action::ClosePopup,

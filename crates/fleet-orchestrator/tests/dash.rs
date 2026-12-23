@@ -1591,3 +1591,28 @@ fn rows_without_a_tab_are_marked() {
     }
     assert!(!line("T-5 ").contains("[no tab]"), "{s}");
 }
+
+#[test]
+fn ctrl_c_quits_from_any_state() {
+    use fleet_orchestrator::dash::{Action, action_for, key_code};
+    use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+    let code = key_code(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(action_for(code, false), Action::Quit);
+    assert_eq!(action_for(code, true), Action::Quit);
+    // no prompt or view swallows it
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    press(&m, 1, KeyCode::Char('s'), &mut ui, &mut ri);
+    assert_eq!(press(&m, 1, code, &mut ui, &mut ri), Keyed::No);
+    let mut ui = Ui {
+        outcomes: true,
+        ..Ui::default()
+    };
+    assert_eq!(press(&m, 1, code, &mut ui, &mut ri), Keyed::No);
+    let mut r = run_model();
+    r.set_review(&[item(7, "T-9", "pending", 800)]);
+    let mut ui = Ui::default();
+    press(&r, 1, KeyCode::Char('c'), &mut ui, &mut ri);
+    assert!(ri.prompt.is_some());
+    assert_eq!(press(&r, 1, code, &mut ui, &mut ri), Keyed::No);
+}
