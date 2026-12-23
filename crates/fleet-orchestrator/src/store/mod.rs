@@ -827,6 +827,8 @@ pub trait Store: Send + Sync {
     async fn set_run_cwd(&self, id: RunId, cwd: &str) -> Result<()>;
     /// Small key/value settings (`None` when unset).
     async fn meta_get(&self, key: &str) -> Result<Option<String>>;
+    /// Every entry whose key starts with `prefix`, by key.
+    async fn meta_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>>;
     async fn meta_set(&self, key: &str, value: &str) -> Result<()>;
     async fn meta_delete(&self, key: &str) -> Result<()>;
     /// Names of every event consumer that has a cursor, sorted.

@@ -1449,6 +1449,16 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     if let Err(e) = crate::link::start(&spawn_ctx, review_hook, stop_rx.clone()).await {
         tracing::warn!(error = %e, "link start failed");
     }
+    if !worker {
+        let ctx = spawn_ctx.clone();
+        tokio::spawn(async move {
+            // a host takes some seconds to connect to a new fleetd
+            let wait = Duration::from_secs(60);
+            if let Err(e) = crate::ops::send_owed_stops(&ctx, wait).await {
+                tracing::warn!(error = %e, "owed stops not sent");
+            }
+        });
+    }
     let mut server_task = {
         let paths = paths.clone();
         tokio::spawn(async move { server::serve_bound(&paths, bound, handler).await })

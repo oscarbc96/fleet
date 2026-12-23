@@ -2513,6 +2513,19 @@ impl Store for TursoStore {
         .transpose()
     }
 
+    async fn meta_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let c = self.lock().await?;
+        all(
+            &c,
+            "SELECT key, value FROM meta WHERE substr(key, 1, length(?1))=?1 ORDER BY key",
+            vec![Value::Text(prefix.into())],
+        )
+        .await?
+        .iter()
+        .map(|r| Ok((r.s(0)?, r.s(1)?)))
+        .collect()
+    }
+
     async fn meta_set(&self, key: &str, value: &str) -> Result<()> {
         let c = self.begin().await?;
         let r = exec(

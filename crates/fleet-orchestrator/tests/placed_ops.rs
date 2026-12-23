@@ -1848,3 +1848,197 @@ async fn failed_say_creates_no_empty_inbox() {
     fx.say(&run, "hello").await.unwrap_err();
     assert!(!inbox.exists());
 }
+
+// --- stops the hub still owes a host ---
+
+impl Fx {
+    /// fleetd restarted: the store stays, what was only in memory is gone.
+    fn restart(&mut self) {
+        let mut ctx = (*self.ctx).clone();
+        ctx.run_locks = Default::default();
+        self.ctx = Arc::new(ctx);
+    }
+
+    async fn owed(&self) -> Vec<String> {
+        let owed = ops::owed_stops(&self.ctx, "vm").await.unwrap();
+        owed.into_iter().map(|o| o.launch).collect()
+    }
+
+    async fn no_owed(&self) {
+        for _ in 0..500 {
+            if self.owed().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("still owed: {:?}", self.owed().await);
+    }
+
+    /// The host refused a relaunch after it recorded it, and the stop sent then was lost.
+    async fn lost_stop_after_a_refusal(&self) -> RunRow {
+        let run = self.running().await;
+        self.link.answer("relaunch", refused("no"));
+        self.link.answer("stop", unclear());
+        spawn::launch(&self.ctx, run.id, Cause::RelaunchReplace)
+            .await
+            .unwrap();
+        self.calls(3).await;
+        self.state(run.id, RunState::Running).await
+    }
+
+    async fn send_owed(&self) {
+        ops::send_owed_stops(&self.ctx, Duration::ZERO)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn close_after_a_restart_stops_the_launch_still_in_its_call() {
+    let mut fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    let _reply = fx.link.hold("spawn");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.calls(1).await;
+    fx.restart();
+    fx.link.answer("stop", refused("busy"));
+    fx.close(&run).await;
+    let l = fx.launches(run.id).await;
+    assert_eq!(fx.stops(1), fx.launch_ids(&l));
+    fx.noted(&run, 1, "host vm: launch 1 not confirmed stopped")
+        .await;
+}
+
+#[tokio::test]
+async fn restart_after_a_close_sends_the_promised_stop() {
+    let mut fx = Fx::new().await;
+    let (run, _reply) = fx.closed_while_spawning().await;
+    let first = fx.launches(run.id).await[0].id.clone();
+    assert_eq!(fx.owed().await, vec![first]);
+    fx.silent(&run).await;
+    fx.restart();
+    fx.link.answer("stop", stopped());
+    fx.send_owed().await;
+    let l = fx.launches(run.id).await;
+    assert_eq!(fx.stops(1), fx.launch_ids(&l));
+    assert!(fx.owed().await.is_empty());
+    fx.silent(&run).await;
+}
+
+#[tokio::test]
+async fn an_owed_stop_that_fails_at_startup_is_told_and_kept() {
+    let mut fx = Fx::new().await;
+    let (run, _reply) = fx.closed_while_spawning().await;
+    fx.restart();
+    fx.link.away("vm", "host vm down");
+    fx.send_owed().await;
+    fx.noted(&run, 1, AWAY_NOTE).await;
+    assert_eq!(fx.owed().await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_answered_close_owes_nothing() {
+    let fx = Fx::new().await;
+    let (run, reply) = fx.closed_while_spawning().await;
+    reply.send(Err(Error::HostAway("host vm down".into()))).ok();
+    fx.no_owed().await;
+    fx.silent(&run).await;
+
+    let fx = Fx::new().await;
+    let (run, reply) = fx.closed_while_spawning().await;
+    fx.link.answer("stop", stopped());
+    reply.send(ok()).ok();
+    fx.calls(2).await;
+    fx.no_owed().await;
+    fx.silent(&run).await;
+}
+
+#[tokio::test]
+async fn stop_after_a_restart_says_to_close() {
+    let mut fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    let _reply = fx.link.hold("spawn");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.calls(1).await;
+    fx.restart();
+    let e = ops::stop(&fx.ctx, &run_ref(&run)).await.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "SIDE-1: vm did not say whether the worker started: use `fleet close`"
+    );
+    fx.calls(1).await;
+}
+
+#[tokio::test]
+async fn close_sends_the_stop_lost_after_a_refusal() {
+    let fx = Fx::new().await;
+    let run = fx.lost_stop_after_a_refusal().await;
+    let l = fx.launches(run.id).await;
+    assert_eq!(fx.owed().await, vec![l[1].id.clone()]);
+    fx.link.answer("stop", refused("stale launch"));
+    fx.link.answer("stop", stopped());
+    fx.close(&run).await;
+    assert_eq!(fx.stops(3), fx.launch_ids(&l));
+    assert!(fx.owed().await.is_empty());
+    for o in fx.store.list_outcomes(run.id).await.unwrap() {
+        assert_eq!(o.note, None, "launch {}", o.launches);
+    }
+    // only the refused relaunch is told
+    assert_eq!(
+        fx.needs_owner().await,
+        vec!["spawn_failed: spawn failed: host vm: no".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn close_tells_a_stale_stop_while_a_newer_one_is_unconfirmed() {
+    let fx = Fx::new().await;
+    let run = fx.lost_stop_after_a_refusal().await;
+    fx.link.answer("stop", refused("stale launch"));
+    fx.link.answer("stop", refused("busy"));
+    fx.close(&run).await;
+    fx.noted(&run, 1, "host vm: launch 2 not confirmed stopped")
+        .await;
+    fx.noted(&run, 1, "host vm: launch 1 not confirmed stopped")
+        .await;
+    assert_eq!(fx.owed().await.len(), 2);
+}
+
+#[tokio::test]
+async fn startup_sends_the_stop_lost_after_a_refusal() {
+    let mut fx = Fx::new().await;
+    let run = fx.lost_stop_after_a_refusal().await;
+    fx.restart();
+    fx.link.answer("stop", stopped());
+    fx.send_owed().await;
+    let l = fx.launches(run.id).await;
+    assert_eq!(fx.stops(3), fx.launch_ids(&l[1..]));
+    assert!(fx.owed().await.is_empty());
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+}
+
+#[tokio::test]
+async fn stop_retries_when_a_relaunch_opened_meanwhile() {
+    let fx = Arc::new(Fx::new().await);
+    let run = fx.running().await;
+    let held = fx.link.hold("stop");
+    let stopping = {
+        let (fx, run) = (fx.clone(), run.clone());
+        tokio::spawn(async move { ops::stop(&fx.ctx, &run_ref(&run)).await })
+    };
+    fx.calls(2).await;
+    fx.link.answer("relaunch", ok());
+    spawn::launch(&fx.ctx, run.id, Cause::RelaunchReplace)
+        .await
+        .unwrap();
+    fx.calls(3).await;
+    fx.state(run.id, RunState::Running).await;
+    held.send(stopped()).ok();
+    let e = stopping.await.unwrap().unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "SIDE-1 is still starting on vm, retry in a moment"
+    );
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+    assert_eq!(fx.launches(run.id).await[1].ended_at, None);
+}
