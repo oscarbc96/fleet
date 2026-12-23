@@ -101,6 +101,18 @@ fn resync_table() {
         )
     };
 
+    let refused = |state| {
+        on(
+            1,
+            state,
+            vec![
+                lo("a", 1, true, false),
+                lo("b", 2, false, true),
+                lo("c", 3, false, true),
+            ],
+        )
+    };
+
     let cases: Vec<(&str, Vec<RunOnHost>, Vec<HeldLaunch>, Want)> = vec![
         ("empty, no runs", vec![], vec![], nothing()),
         (
@@ -224,11 +236,50 @@ fn resync_table() {
             vec![],
             lost(at(1, "a", 2)),
         ),
+        ("7 closing", vec![open(Closing)], vec![], nothing()),
         (
-            "7 closing",
-            vec![open(Closing)],
+            "7 ended",
+            vec![on(1, Review, vec![lo("a", 1, true, true)])],
             vec![],
-            lost(at(1, "a", 2)),
+            nothing(),
+        ),
+        (
+            "7 newer launches refused",
+            vec![refused(Running)],
+            vec![],
+            lost(at(1, "a", 1)),
+        ),
+        (
+            "5 newer launches refused",
+            vec![refused(Running)],
+            vec![held(1, "a", 1)],
+            nothing(),
+        ),
+        (
+            "5 refused after an opened one",
+            vec![on(
+                1,
+                Running,
+                vec![
+                    lo("a", 1, true, true),
+                    lo("b", 2, true, false),
+                    lo("c", 3, false, true),
+                ],
+            )],
+            vec![held(1, "a", 1), held(1, "b", 2)],
+            [vec![], vec![], vec![at(1, "a", 1)], vec![]],
+        ),
+        (
+            "closing, current id",
+            vec![open(Closing)],
+            vec![held(1, "a", 2)],
+            nothing(),
+        ),
+        (
+            "closing, newer number",
+            vec![open(Closing)],
+            vec![held(1, "z", 3)],
+            stop(at(1, "z", 3)),
         ),
         (
             "7 never opened",
@@ -290,6 +341,29 @@ impl Rng {
     }
 }
 
+/// Held, and in no list by design: rule 5, and the current launch of a closing run.
+fn left_alone(hub: &[RunOnHost], at: &LaunchRef) -> bool {
+    let Some(r) = hub.iter().find(|r| r.run == at.run) else {
+        return false;
+    };
+    let Some(current) = r.launches.iter().max_by_key(|l| l.n) else {
+        return false;
+    };
+    if r.state == RunState::Closed || !r.current_here {
+        return false;
+    }
+    if at.launch_id == current.id {
+        return r.state == RunState::Closing;
+    }
+    let unanswered = !current.opened && !current.ended;
+    let refused = r
+        .launches
+        .iter()
+        .filter(|l| l.n > at.launch_n)
+        .all(|l| l.ended && !l.opened);
+    at.launch_n < current.n && (unanswered || refused)
+}
+
 #[test]
 fn resync_adopts_and_stops_never_overlap() {
     use RunState::*;
@@ -342,6 +416,25 @@ fn resync_adopts_and_stops_never_overlap() {
                     .chain(&out.lost)
                     .any(|a| a.launch_id == *id)
             );
+            let refs: Vec<&LaunchRef> = list
+                .iter()
+                .map(|h| &h.at)
+                .filter(|a| a.launch_id == *id)
+                .collect();
+            // a known launch under another run id
+            let foreign = hub.iter().any(|r| {
+                r.launches.iter().any(|l| l.id == *id) && refs.iter().any(|a| a.run != r.run)
+            });
+            let adopted = out.adopt.iter().any(|a| a.launch_id == *id);
+            let stopped = out.stop.iter().any(|a| a.launch_id == *id);
+            let what = format!("round {round}, {id}: {out:?} {hub:?}");
+            if foreign {
+                assert!(!adopted && stopped, "{what}");
+                continue;
+            }
+            let at = refs.iter().min_by_key(|a| (a.run, a.launch_n)).unwrap();
+            let lists = usize::from(adopted) + usize::from(stopped);
+            assert_eq!(lists, usize::from(!left_alone(&hub, at)), "{what}");
         }
 
         // the order of the inputs changes nothing

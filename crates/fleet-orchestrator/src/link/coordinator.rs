@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use crate::clock::Clock;
 use crate::config::{self, HostCfg, HostRole, HubCfg};
 use crate::events::{EventKind, Hub};
-use crate::hosts::{self, Timers, next_state, scaled};
+use crate::hosts::{self, SKEWED_REASON, STRANDED_REASON, Timers, next_state, scaled};
 use crate::link::HostLink;
 use crate::link::auth::{LinkKey, Role};
 use crate::link::conn::{self, Caps, HostKeys, Inbound, KnownHost, Peer};
@@ -41,8 +41,6 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const LISTEN_RETRY: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_secs(1);
-const SKEWED_REASON: &str = "host_skewed";
-const STRANDED_REASON: &str = "host_stranded";
 
 /// Asks a host's fleetd whether it is there, by another way than the link.
 #[async_trait]

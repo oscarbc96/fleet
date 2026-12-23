@@ -306,6 +306,16 @@ impl RunOnHost {
             .max_by_key(|l| l.n)
             .filter(|_| self.current_here)
     }
+
+    /// The newest launch that is open or did open: a later one that was refused leaves this
+    /// one as the run's worker.
+    fn live(&self) -> Option<&LaunchOnHost> {
+        self.current()?;
+        self.launches
+            .iter()
+            .filter(|l| l.opened || !l.ended)
+            .max_by_key(|l| l.n)
+    }
 }
 
 enum Verdict {
@@ -316,14 +326,28 @@ enum Verdict {
 
 /// What a held launch is to its run, before the run's other held launches are counted.
 fn judge(run: Option<&RunOnHost>, at: &LaunchRef) -> Verdict {
-    let Some(current) = run
+    let Some((run, current)) = run
         .filter(|r| r.state != RunState::Closed)
-        .and_then(RunOnHost::current)
+        .and_then(|r| Some((r, r.current()?)))
     else {
         return Verdict::Stop;
     };
-    if at.launch_id == current.id || at.launch_n > current.n {
-        return Verdict::Adopt;
+    let closing = run.state == RunState::Closing;
+    if at.launch_id == current.id {
+        // the close is under way
+        return if closing {
+            Verdict::Leave
+        } else {
+            Verdict::Adopt
+        };
+    }
+    if at.launch_n > current.n {
+        // a closing run takes no new launch
+        return if closing {
+            Verdict::Stop
+        } else {
+            Verdict::Adopt
+        };
     }
     if at.launch_n == current.n {
         // the hub refused its own launch with that number
@@ -336,7 +360,12 @@ fn judge(run: Option<&RunOnHost>, at: &LaunchRef) -> Verdict {
     }
     // an unanswered relaunch: the host's older worker may be all the run has
     let unanswered = !current.opened && !current.ended;
-    if unanswered {
+    // every newer launch was refused: the held one is the run's live one
+    let superseded = run
+        .launches
+        .iter()
+        .any(|l| l.n > at.launch_n && (l.opened || !l.ended));
+    if unanswered || !superseded {
         Verdict::Leave
     } else {
         Verdict::Stop
@@ -384,7 +413,7 @@ pub fn resync(hub: &[RunOnHost], held: &[HeldLaunch]) -> Resync {
     }
 
     for run in hub {
-        let Some(current) = run.current() else {
+        let Some(current) = run.live() else {
             continue;
         };
         if by_id.contains_key(current.id.as_str()) || adoptable.contains_key(&run.run) {
@@ -397,8 +426,8 @@ pub fn resync(hub: &[RunOnHost], held: &[HeldLaunch]) -> Resync {
         };
         match run.state {
             RunState::Spawning if !current.ended => out.resend.push(at),
-            RunState::Running | RunState::Blocked | RunState::Review | RunState::Closing
-                if current.opened =>
+            RunState::Running | RunState::Blocked | RunState::Review
+                if current.opened && !current.ended =>
             {
                 out.lost.push(at)
             }
@@ -418,6 +447,11 @@ pub fn resync(hub: &[RunOnHost], held: &[HeldLaunch]) -> Resync {
     }
     out
 }
+
+/// Reason of the notice for a host that stays down with open runs.
+pub const STRANDED_REASON: &str = "host_stranded";
+/// Reason of the notice for a host with another link version.
+pub const SKEWED_REASON: &str = "host_skewed";
 
 /// Runs named in a strand alert.
 const STRAND_NAMED: usize = 10;
@@ -443,7 +477,7 @@ pub fn strand_text(host: &str, down: Duration, runs: &[(RunId, String)]) -> Stri
         list = format!("{list} and {} more", runs.len() - STRAND_NAMED);
     }
     format!(
-        "host_stranded: host {} down for {} min with open runs: {list}. Wait for it to come back, \
+        "{STRANDED_REASON}: host {} down for {} min with open runs: {list}. Wait for it to come back, \
          or move a run with `fleet relaunch RUN --host local`",
         shown(host),
         down.as_secs() / 60

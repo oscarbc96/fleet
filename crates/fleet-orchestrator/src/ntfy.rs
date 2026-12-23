@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::clock::Clock;
 use crate::config::{NtfyCfg, NtfyWhen};
+use crate::hosts::{SKEWED_REASON, STRANDED_REASON};
 use crate::redact::redact;
 use crate::secrets::SecretSource;
 use crate::store::{EventFilter, EventRow, RunId, Store};
@@ -104,7 +105,8 @@ pub struct Push {
     pub text: String,
     pub url: Option<String>,
     pub high: bool,
-    /// Dedupe key: the NEEDS_OWNER reason (the rex slot key) so one slot clears both channels;
+    /// Dedupe key: the NEEDS_OWNER reason (the rex slot key) so one slot clears both channels
+    /// (a host's notice adds the host and the event id);
     /// `BLOCKED:<reason>`; `review:#<n>`.
     pub dedupe: String,
 }
@@ -142,7 +144,16 @@ pub fn push_for(e: &EventRow) -> Option<Push> {
         "NEEDS_OWNER" => {
             let key = detail.split(": ").next().unwrap_or("").to_owned();
             text = key.clone();
-            ("NEEDS_OWNER", true, key, None)
+            // A host's notice has no run: each host and each period is its own alert, and
+            // the event id tells the periods apart.
+            let host_notice =
+                e.run_id.is_none() && [STRANDED_REASON, SKEWED_REASON].contains(&key.as_str());
+            let slot = if host_notice {
+                format!("{key}:{}:{}", e.ticket.as_deref().unwrap_or("-"), e.id)
+            } else {
+                key
+            };
+            ("NEEDS_OWNER", true, slot, None)
         }
         "BLOCKED" => {
             let key = format!("BLOCKED:{}", detail.split(": ").next().unwrap_or(""));
