@@ -87,6 +87,8 @@ cmd="${1:-}"
 shift || true
 case "$cmd" in
   whoami)
+    # a caller outside any pane gets an answer without a session
+    [ -e "$d/no_pane" ] && { echo '{}'; exit 0; }
     echo '{"session_id":"S-test"}'
     ;;
   window)

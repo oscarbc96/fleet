@@ -1334,8 +1334,14 @@ fn rex_session(paths: &Paths, configured: Option<String>) -> anyhow::Result<Stri
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(rex.whoami())
-        .map_err(|e| anyhow::anyhow!("rex whoami: {e}"))
+    use fleet_orchestrator::rex::RexError;
+    rt.block_on(rex.whoami()).map_err(|e| match e {
+        // no fallback: the project's session is not the caller's
+        RexError::Call { msg, .. } if msg == "no session_id" => {
+            anyhow::anyhow!("no Rex session here: pass --session NAME")
+        }
+        e => anyhow::anyhow!("rex whoami: {e}"),
+    })
 }
 
 fn account(paths: &Paths, cmd: AccountCmd) -> anyhow::Result<()> {
