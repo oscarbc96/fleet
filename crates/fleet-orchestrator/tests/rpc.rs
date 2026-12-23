@@ -669,8 +669,7 @@ fn a_bound_socket_without_an_answered_hello_is_not_started() {
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         support::start_daemon(cmd, socket, std::time::Duration::from_secs(1));
     }));
-    assert!(
-        failed.is_err(),
-        "a socket nobody answers on counted as started"
-    );
+    let panic = failed.expect_err("a socket nobody answers on counted as started");
+    let text = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(text.contains("no hello answer"), "{text}");
 }
