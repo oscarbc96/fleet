@@ -9,35 +9,89 @@ project that the `accept` lists match, `TICKET` is a throwaway ticket of that pr
 
 ## Before you start
 
-1. Back up both state databases, on the hub and on `HOST`. Stop fleetd first:
+`HOST` is either new (no fleet, no fleetd, no database) or one that already runs fleet. Both need
+`mise` and the tools of [hub.md](hub.md). Both Macs must have the same CPU architecture, because
+`HOST` gets the binaries built on the hub.
+
+1. Back up the hub, and `HOST` if it already runs fleet. A new `HOST` has nothing to back up.
+   Each run makes a new directory; never write into an earlier one.
 
    ```sh
+   B="$(mktemp -d "$HOME/fleet-backup-XXXXXX")"
+   echo "$B"
    launchctl bootout gui/$(id -u)/dev.mise.fleetd
-   mkdir -p ~/fleet-backup
-   cp -p "$HOME/Library/Application Support/fleet/"fleet.db* ~/fleet-backup/
+   cp -p "$HOME/Library/Application Support/fleet/"fleet.db* "$B/"
+   cp -p ~/.config/fleet/config.toml "$B/fleet-config.toml"
+   cp -p ~/.config/mise/config.toml "$B/mise-config.toml"
    mise bootstrap services apply --yes
    ```
 
-2. Run check 0 (standalone) before you turn on hub mode.
-3. Call fleet by the full path that `mise which fleet` prints, because another `fleet` may come
-   first on `PATH`. On each machine, in each new shell:
+2. Put the release candidate in its own mise install directory, on the hub and on `HOST`. The
+   directory of the old version stays as it is. On the hub, in the checkout of the candidate:
 
    ```sh
+   cargo build --release
+   SRC="$PWD/target/release"
+   ```
+
+   Copy the binaries to `HOST` (`scp`, or any other way):
+
+   ```sh
+   ssh HOST mkdir -p fleet-candidate
+   scp target/release/fleet target/release/fleetd HOST:fleet-candidate/
+   ```
+
+   On `HOST`:
+
+   ```sh
+   SRC="$HOME/fleet-candidate"
+   ```
+
+   Then on both:
+
+   ```sh
+   VERSION="$("$SRC/fleet" --version | awk '{print $2}')"
+   echo "$VERSION"
+   mise ls --installed github:oscarbc96/fleet
+   ```
+
+   `VERSION` must not be in that list: the candidate needs a version of its own. If it is there,
+   stop. If not, on both:
+
+   ```sh
+   dir="$HOME/.local/share/mise/installs/github-oscarbc96-fleet/$VERSION"
+   mkdir -p "$dir"
+   cp "$SRC/fleet" "$SRC/fleetd" "$dir/"
+   ln -s fleet "$dir/fleet-next"
+   m="$HOME/.local/share/mise/installs/.mise-installs.toml"
+   grep -q github-oscarbc96-fleet "$m" 2>/dev/null || printf '\n[github-oscarbc96-fleet]\nshort = "github:oscarbc96/fleet"\nfull = "github:oscarbc96/fleet"\nexplicit_backend = true\n' >> "$m"
+   mise reshim
+   ```
+
+   The entry in `.mise-installs.toml` is needed on a Mac that never had fleet: without it
+   `mise reshim` makes no `fleet` or `fleetd` shim for a hand-made directory. This was tried with
+   mise 2026.12.11.
+
+3. On the hub, pin the candidate: in `~/.config/mise/config.toml` set the version of
+   `"github:oscarbc96/fleet"` to the value of `VERSION`. Then:
+
+   ```sh
+   mise install github:oscarbc96/fleet
+   mise bootstrap services apply --yes
    FLEET="$(mise which fleet)"
+   "$FLEET" daemon restart
    "$FLEET" --version
    ```
 
-4. Install the release candidate by path on both machines. On each:
+   `mise install` must say `already installed`, and `--version` must print `VERSION`. Do not pin or
+   start anything on `HOST` by hand: `hosts bootstrap` in check 1 does it.
+
+4. Call fleet by the full path that `mise which fleet` prints, because another `fleet` may come
+   first on `PATH`. Set `FLEET` again in each new shell:
 
    ```sh
-   dir="$(dirname "$(mise which fleet)")"
-   cp -p "$dir/fleet" "$dir/fleetd" ~/fleet-backup/
-   cp target/release/fleet target/release/fleetd "$dir/"
-   "$FLEET" daemon restart
+   FLEET="$(mise which fleet)"
    ```
-
-   `fleet hosts bootstrap` and `fleet hosts upgrade` install a released version through mise. On
-   `HOST`, run these lines again after the bootstrap of check 1.
 
 The fleetd log of each machine is `~/Library/Application Support/fleet/fleetd.log`. Call it
 `LOG` below:
@@ -45,6 +99,9 @@ The fleetd log of each machine is `~/Library/Application Support/fleet/fleetd.lo
 ```sh
 LOG="$HOME/Library/Application Support/fleet/fleetd.log"
 ```
+
+Replace a binary that may be running only by rename, never by `cp` over it: on Apple silicon the
+overwritten program is killed.
 
 ## Check 0: standalone parity
 
@@ -82,7 +139,16 @@ On the hub:
 "$FLEET" hosts ls
 ```
 
-Set `requires.hosts = ["HOST"]` in `SIDE`'s `.fleet.toml`, then, in its repository:
+On `HOST`, set `FLEET` now that the bootstrap has pinned the candidate:
+
+```sh
+FLEET="$(mise which fleet)"
+"$FLEET" --version
+```
+
+It must print `VERSION`.
+
+Set `requires.hosts = ["HOST"]` in `SIDE`'s `.fleet.toml`, then on the hub, in its repository:
 
 ```sh
 "$FLEET" spawn TICKET --brief brief.md
@@ -136,15 +202,16 @@ Must be seen: the spawn is refused (`HOST is excluded by requires.not_hosts`).
 
 Part 2, the host's own check. Remove `not_hosts`. Pick a project that the `[hub] accept` on
 `HOST` does not match. List it in the hub's `[[hosts]]` `accept` and in its `requires.hosts`, run
-`"$FLEET" daemon restart` on the hub, and spawn a throwaway ticket. Do not bootstrap `HOST` again
-during this check: it copies the hub's `accept`. On `HOST`:
+`"$FLEET" daemon restart` on the hub, and spawn a throwaway ticket. `HOST` keeps its own
+`accept`: a new `hosts bootstrap` would not copy the hub's change, it would stop because the
+`[hub]` on `HOST` differs. On `HOST`:
 
 ```sh
-rg "does not accept" "$LOG"
+grep "does not accept" "$LOG"
 ```
 
-Must be seen: the launch fails and `HOST`'s log has `does not accept`. Revert the config and
-restart the hub.
+Must be seen: the launch fails and `HOST`'s log has `does not accept`. Close the ticket, revert
+the config and restart the hub.
 
 Result: ______
 
@@ -152,28 +219,47 @@ Result: ______
 
 Purpose: a wrong key, a wrong node and a wrong listen address never get a run.
 
-Do each change on its own, then restore it and restart before the next one:
+Keep `requires.hosts = ["HOST"]` for `SIDE`. Do each change on its own:
 
 - (a) on `HOST`, point `[hub] key_ref` at another 1Password item;
 - (b) on the hub, set a wrong `tailnet` in the `[[hosts]]` entry of `HOST`;
 - (c) on the hub, set `[hub] bind = "0.0.0.0"`.
 
-After each change, on the machine that changed:
+For each, after the edit, first mark where the hub's log ends. On the hub:
+
+```sh
+seen=$(wc -l < "$LOG")
+```
+
+Then restart fleetd on the machine that changed:
 
 ```sh
 "$FLEET" daemon restart
 ```
 
-Then, on the hub:
+Wait at least 60 seconds, so that an earlier `up` is gone. Then, on the hub, spawn a ticket that
+must stay waiting, and read only the new log lines:
 
 ```sh
-rg "refused|not a Tailscale address|link cannot listen" "$LOG"
-"$FLEET" events --all --last 20
+sleep 60
+"$FLEET" spawn TICKET --brief brief.md
+tail -n "+$((seen + 1))" "$LOG" | grep -E "link handshake refused|link cannot listen"
+"$FLEET" events --last 20
 "$FLEET" hosts ls
+"$FLEET" ls --json | jq '.[] | select(.ticket == "TICKET") | {state, placed_on, waiting_reason}'
 ```
 
-Must be seen: (a) and (b) log `link handshake refused`; (c) logs `link cannot listen`; no new
-event, no `up` state and no placement.
+Must be seen: (a) and (b) log `link handshake refused`; (c) logs `link cannot listen`; `hosts ls`
+does not show `up`; the ticket stays `queued`, with no `placed_on` and a `waiting_reason` that
+names `HOST`; no new event says it started.
+
+Then, before you undo the change:
+
+```sh
+"$FLEET" close TICKET --verdict abandoned
+```
+
+Restore the config and restart the same machine before the next case.
 
 Result (a): ______
 
@@ -185,17 +271,22 @@ Result (c): ______
 
 Purpose: a worker keeps working and its signals arrive once, in order.
 
-With a run of `TICKET` busy on `HOST` (its brief asks for at least 3 notes, about 3 minutes
-apart, with `fleet set working "note N"`), on the hub:
+Spawn `TICKET` so that it runs on `HOST`. Its brief tells the worker to send 3 questions with
+different texts, about 3 minutes apart, and to keep working after each: `fleet ask "note 1"`,
+`fleet ask "note 2"`, `fleet ask "note 3"`. Each new question text makes its own `BLOCKED` event.
+(`fleet set working "note"` writes no event on a working run, so it cannot show this.) Right after
+the worker starts, on the hub:
 
 ```sh
 launchctl bootout gui/$(id -u)/dev.mise.fleetd
 sleep 600
 mise bootstrap services apply --yes
-"$FLEET" events --all --last 100
+sleep 60
+"$FLEET" events --last 100
 ```
 
-Must be seen: each note once, in the order the worker set them.
+Must be seen: `BLOCKED TICKET note 1`, `BLOCKED TICKET note 2` and `BLOCKED TICKET note 3`, each
+once, in this order.
 
 Result: ______
 
@@ -203,8 +294,18 @@ Result: ______
 
 Purpose: a lost host shows `down`, raises one notice and its run can move.
 
-On the hub set `[hub] strand_after = "5m"` and run `"$FLEET" daemon restart`. With a run open on
-`HOST`, stop fleetd on `HOST` (a plain kill is restarted by launchd):
+On the hub set `[hub] strand_after = "5m"` and run `"$FLEET" daemon restart`. Set
+`requires.hosts = ["HOST", "local"]` in `SIDE`'s `.fleet.toml`: the move to the hub is refused
+with `HOST` alone. Spawn without `--host` (with it the run may only go to `HOST`), and let the
+brief tell the worker to commit and push its branch: a branch that was never pushed cannot move.
+
+```sh
+"$FLEET" spawn TICKET --brief brief.md
+"$FLEET" ls --json | jq '.[] | select(.ticket == "TICKET") | .placed_on'
+```
+
+Must be seen: `HOST`. After the worker has pushed, stop fleetd on `HOST` (a plain kill is
+restarted by launchd):
 
 ```sh
 launchctl bootout gui/$(id -u)/dev.mise.fleetd
@@ -213,21 +314,27 @@ launchctl bootout gui/$(id -u)/dev.mise.fleetd
 On the hub:
 
 ```sh
+sleep 150
 "$FLEET" hosts ls
-"$FLEET" events --all --last 20
+sleep 330
+"$FLEET" events --last 20
 "$FLEET" relaunch --help
 ```
 
-Must be seen: `down` within 2 minutes; after 5 more minutes one notice that starts with
-`host_stranded`.
+Must be seen: `down` at the first `hosts ls` (if it still shows `stale`, wait 30 seconds and look
+again); at the end one notice that starts with `host_stranded`.
 
 Moving the run needs `--host` on `relaunch`. If `relaunch --help` does not list it, this build
 cannot move the run: record that and skip to the start of `HOST`. If it does:
 
 ```sh
+"$FLEET" get TICKET
 "$FLEET" relaunch TICKET --host local
 "$FLEET" get TICKET
 ```
+
+Must be seen: the command prints `unpushed work on HOST stays there`, and `launch_n` is one higher
+than before.
 
 Start `HOST` again:
 
@@ -235,10 +342,10 @@ Start `HOST` again:
 mise bootstrap services apply --yes
 ```
 
-Must be seen: `launch_n` is one higher than before; the old tab on `HOST` closes and its worktree
-stays; only one tab of the run is open.
+Must be seen: the old tab on `HOST` closes and its worktree stays; only one tab of the run is
+open.
 
-Remove `strand_after` and restart the hub.
+Remove `strand_after`, set `requires.hosts` back and restart the hub.
 
 Result: ______
 
@@ -246,10 +353,24 @@ Result: ______
 
 Purpose: a host with another link version shows `skewed` and comes back without losing its tab.
 
-In a throwaway worktree of this repository set `LINK_VERSION` to `(0, 9)` in
-`crates/fleet-orchestrator/src/link/wire.rs` and build it. With a run open on `HOST`, copy its
-`fleet` and `fleetd` over the installed ones on `HOST` as in "Before you start", step 4 (back up
-to another directory), and run `"$FLEET" daemon restart`. On the hub:
+On the hub, in a throwaway worktree of the candidate, set `LINK_VERSION` to `(0, 9)` in
+`crates/fleet-orchestrator/src/link/wire.rs`, run `cargo build --release` and copy the two
+binaries to `fleet-skew/` on `HOST`, as in "Before you start", step 2. With a run of `TICKET` open
+on `HOST`, note its tab on the hub:
+
+```sh
+"$FLEET" get TICKET | jq -r .window_id
+```
+
+On `HOST`, swap the binaries by rename and restart (`VERSION` as in "Before you start"):
+
+```sh
+dir="$HOME/.local/share/mise/installs/github-oscarbc96-fleet/$VERSION"
+for b in fleet fleetd; do cp "$HOME/fleet-skew/$b" "$dir/$b.new" && mv -f "$dir/$b.new" "$dir/$b"; done
+"$(mise which fleet)" daemon restart
+```
+
+On the hub:
 
 ```sh
 "$FLEET" hosts ls
@@ -258,21 +379,53 @@ to another directory), and run `"$FLEET" daemon restart`. On the hub:
 
 Must be seen: `skewed`, with one notice.
 
-`hosts upgrade` does not replace a version that mise has already installed. So on `HOST` copy the
-saved binaries back first. Then, on the hub:
+`hosts upgrade` does not replace a version that mise has already installed. So put the candidate
+binaries back first, again by rename. On `HOST`:
 
 ```sh
-"$FLEET" hosts upgrade HOST --to VERSION
-"$FLEET" hosts ls
+for b in fleet fleetd; do cp "$HOME/fleet-candidate/$b" "$dir/$b.new" && mv -f "$dir/$b.new" "$dir/$b"; done
 ```
 
-`VERSION` is the released version that `HOST`'s mise config pins.
+Then, on the hub, with `VERSION` the candidate's own version (the upgrade waits for a beat with
+exactly this version and refuses a lower one):
 
-Must be seen: `up` again, and the worker tab has the same id.
+```sh
+"$FLEET" hosts upgrade HOST --to "$VERSION"
+"$FLEET" hosts ls
+"$FLEET" get TICKET | jq -r .window_id
+```
+
+Must be seen: `up` again, and the same `window_id` as before the swap.
 
 Result: ______
 
 ## After
 
-Record the results above with neutral host names. Restore the saved binaries if the release
-candidate must not stay.
+Record the results above with neutral host names.
+
+To keep the release: once it is out under the same version number, mise still sees the hand-made
+directory. On each machine replace it:
+
+```sh
+mise uninstall github:oscarbc96/fleet@"$VERSION"
+mise install github:oscarbc96/fleet
+"$(mise which fleet)" daemon restart
+```
+
+To go back to the old version, on each machine that has a backup, follow the order of
+[Upgrading to 0.6.0](../README.md#upgrading-to-060). An older build refuses the upgraded database
+and the hub mode keys, so restoring the binaries alone is not enough. `B` is the backup directory
+of step 1:
+
+1. Remove the `[machine]` and `[hub]` tables from the fleet config, and the `role`, `tailnet`,
+   `key_ref`, `key_ref_next` and `accept` keys from its `[[hosts]]` entries (or copy
+   `"$B/fleet-config.toml"` back).
+2. `launchctl bootout gui/$(id -u)/dev.mise.fleetd`
+3. In `~/Library/Application Support/fleet`, delete `fleet.db-wal` and `fleet.db-shm`.
+4. There, copy `fleet.db.v8.bak` over `fleet.db`. Changes made since the upgrade are lost.
+5. Put the old version back: copy `"$B/mise-config.toml"` to `~/.config/mise/config.toml`, then
+   `mise install`.
+6. `mise bootstrap services apply --yes`
+
+A `HOST` that was new has no old version: stop its fleetd and remove the fleet tool and the
+`fleetd` service from its mise config.
