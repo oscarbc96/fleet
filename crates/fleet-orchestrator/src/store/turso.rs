@@ -68,9 +68,9 @@ pub struct TursoStore {
     /// Test hook: fail the next `update_run_params`.
     #[cfg(feature = "test-hooks")]
     fail_update_params: std::sync::atomic::AtomicBool,
-    /// Test hook: fail the next `latest_launch`.
+    /// Test hook: fail the next `list_launches`.
     #[cfg(feature = "test-hooks")]
-    fail_latest_launch: std::sync::atomic::AtomicBool,
+    fail_list_launches: std::sync::atomic::AtomicBool,
     /// Test hook: fail the next clearing of a waiting reason.
     #[cfg(feature = "test-hooks")]
     fail_clear_waiting: std::sync::atomic::AtomicBool,
@@ -611,7 +611,20 @@ async fn apply_op(
     .map(|r| r.s(0))
     .transpose()?
     .unwrap_or_default();
-    if current != *launch_id {
+    // while a host has not answered its newest launch, the one before it still works
+    let kept = current != *launch_id
+        && one(
+            c,
+            "SELECT k.id FROM launches k JOIN launches n ON k.run_id=n.run_id AND k.host=n.host \
+             WHERE n.id=?1 AND n.block_id IS NULL AND n.ended_at IS NULL AND k.id<>n.id \
+             AND k.block_id IS NOT NULL AND k.ended_at IS NULL ORDER BY k.n DESC LIMIT 1",
+            vec![Value::Text(current.clone())],
+        )
+        .await?
+        .map(|r| r.s(0))
+        .transpose()?
+        .is_some_and(|k| k == *launch_id);
+    if current != *launch_id && !kept {
         return refuse(format!("stale launch {launch_id}, current {current}"));
     }
     // A replayed op older than the run's last state change describes a past the run has left
@@ -928,7 +941,7 @@ impl TursoStore {
             #[cfg(feature = "test-hooks")]
             fail_update_params: Default::default(),
             #[cfg(feature = "test-hooks")]
-            fail_latest_launch: Default::default(),
+            fail_list_launches: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
         })
@@ -959,7 +972,7 @@ impl TursoStore {
             #[cfg(feature = "test-hooks")]
             fail_update_params: Default::default(),
             #[cfg(feature = "test-hooks")]
-            fail_latest_launch: Default::default(),
+            fail_list_launches: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
         })
@@ -1014,11 +1027,11 @@ impl TursoStore {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Make the next `latest_launch` fail, as a store error would.
+    /// Make the next `list_launches` fail, as a store error would.
     #[doc(hidden)]
     #[cfg(feature = "test-hooks")]
-    pub fn fail_next_latest_launch(&self) {
-        self.fail_latest_launch
+    pub fn fail_next_list_launches(&self) {
+        self.fail_list_launches
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -1964,7 +1977,8 @@ impl Store for TursoStore {
             if run.state != RunState::Queued {
                 let latest = one(
                     &c,
-                    "SELECT ended_at FROM launches WHERE run_id=?1 ORDER BY n DESC LIMIT 1",
+                    "SELECT ended_at FROM launches WHERE run_id=?1 ORDER BY n DESC, \
+                     (host IS NOT NULL AND block_id IS NULL AND verdict IS 'abandoned') ASC LIMIT 1",
                     vec![Value::Integer(id)],
                 )
                 .await?;
@@ -2871,10 +2885,21 @@ impl Store for TursoStore {
     }
 
     async fn list_launches(&self, run: RunId) -> Result<Vec<LaunchRow>> {
+        #[cfg(feature = "test-hooks")]
+        if self
+            .fail_list_launches
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Other("list_launches failed (test hook)".into()));
+        }
         let c = self.lock().await?;
         all(
             &c,
-            &format!("SELECT {LAUNCH_COLS} FROM launches WHERE run_id=?1 ORDER BY n ASC"),
+            // of two launches with one number, the one never opened comes first
+            &format!(
+                "SELECT {LAUNCH_COLS} FROM launches WHERE run_id=?1 ORDER BY n ASC, \
+                 (host IS NOT NULL AND block_id IS NULL AND verdict IS 'abandoned') DESC"
+            ),
             vec![Value::Integer(run)],
         )
         .await?
@@ -2934,17 +2959,14 @@ impl Store for TursoStore {
     }
 
     async fn latest_launch(&self, run: RunId) -> Result<Option<LaunchRow>> {
-        #[cfg(feature = "test-hooks")]
-        if self
-            .fail_latest_launch
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(Error::Db("injected launch read fault".into()));
-        }
         let c = self.lock().await?;
         let row = one(
             &c,
-            &format!("SELECT {LAUNCH_COLS} FROM launches WHERE run_id=?1 ORDER BY n DESC LIMIT 1"),
+            // of two launches with one number, the one a host refused and never opened loses
+            &format!(
+                "SELECT {LAUNCH_COLS} FROM launches WHERE run_id=?1 ORDER BY n DESC, \
+                 (host IS NOT NULL AND block_id IS NULL AND verdict IS 'abandoned') ASC LIMIT 1"
+            ),
             vec![Value::Integer(run)],
         )
         .await?;
