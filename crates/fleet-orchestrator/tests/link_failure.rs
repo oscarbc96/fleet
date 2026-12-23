@@ -546,6 +546,7 @@ async fn load(
         secrets: Arc::new(Keys),
         net: Arc::new(Net),
         probe: Arc::new(Probe),
+        apply: None,
         strand_after: Duration::from_secs(STRAND),
     })
     .await

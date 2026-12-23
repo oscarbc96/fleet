@@ -91,11 +91,19 @@ pub async fn resolve_sessions(ctx: &crate::spawn::SpawnCtx) -> Result<bool> {
         if run.host.is_some() {
             continue;
         }
-        let Some(given) = run
-            .rex_session
-            .clone()
-            .or_else(|| (ctx.cfg_for)(&run.project).rex_session)
-        else {
+        let cfg = (ctx.cfg_for)(&run.project);
+        // one queued that may still go to a worker host keeps its label until it is placed
+        if run.state == RunState::Queued
+            && crate::placement::may_leave(&cfg, &run.requires)
+            && !ctx
+                .store
+                .latest_launch(run.id)
+                .await?
+                .is_some_and(|l| l.on_hub())
+        {
+            continue;
+        }
+        let Some(given) = run.rex_session.clone().or_else(|| cfg.rex_session.clone()) else {
             continue;
         };
         match crate::rex::resolve_session(&*ctx.term, &given).await {
@@ -190,6 +198,10 @@ async fn plan(hub: &Hub, term: &dyn Terminal, reconnect: bool) -> Result<Option<
             continue;
         };
         if reconnect && run.state == RunState::Spawning && launch.block_id.is_none() {
+            continue;
+        }
+        // a host's window and block ids name nothing here
+        if !launch.on_hub() {
             continue;
         }
         live.push((run.clone(), launch));
@@ -540,6 +552,7 @@ async fn find_run(
         // An ended launch (relaunched, abandoned) no longer owns its window or block.
         if let Some(l) = hub.store().latest_launch(run.id).await?
             && l.ended_at.is_none()
+            && l.on_hub()
             && by(&l)
         {
             return Ok(Some((run, l)));

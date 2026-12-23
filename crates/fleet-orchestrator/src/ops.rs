@@ -185,7 +185,7 @@ fn append(path: &Path, text: &str) -> Result<()> {
     f.write_all(text.as_bytes()).map_err(|e| io(path, e))
 }
 
-fn entry(ctx: &SpawnCtx, text: &str) -> String {
+pub(crate) fn entry(ctx: &SpawnCtx, text: &str) -> String {
     format!("\n## {} manager\n{text}\n", stamp(ctx))
 }
 

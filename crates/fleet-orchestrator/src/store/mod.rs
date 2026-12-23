@@ -664,6 +664,9 @@ pub trait Store: Send + Sync {
     /// Atomically move `queued` to `spawning`; true for exactly one caller.
     async fn claim_queued(&self, id: RunId) -> Result<bool>;
     async fn insert_launch(&self, launch: NewLaunch) -> Result<LaunchRow>;
+    /// A launch a host made on its own, with the number the host gave it: it may repeat the
+    /// number of a launch the host refused.
+    async fn insert_adopted_launch(&self, launch: NewLaunch, n: u32) -> Result<LaunchRow>;
     /// Record what a launch actually ran with; a `None` leaves the column alone.
     async fn set_launch_ran(
         &self,

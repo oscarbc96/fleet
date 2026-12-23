@@ -1,0 +1,859 @@
+//! The hub launching and operating runs placed on worker hosts.
+
+mod fake_store;
+mod queue_fx;
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fake_store::RecordingNotifier;
+use fleet_orchestrator::clock::FakeClock;
+use fleet_orchestrator::config::{self, Config, HostRole};
+use fleet_orchestrator::guard::GuardSpec;
+use fleet_orchestrator::link::HostLink;
+use fleet_orchestrator::link::wire::{Beat, HostCall, HostReply, OpState, SpawnSpec, Spawned};
+use fleet_orchestrator::paths::{Paths, RunKind};
+use fleet_orchestrator::placement::{HostState as WorkerState, WorkerHost};
+use fleet_orchestrator::project::Project;
+use fleet_orchestrator::protocol::{RunRef, SpawnParams, WorktreeReq};
+use fleet_orchestrator::queue::{RecentSpawns, pass_placed};
+use fleet_orchestrator::remote::hostcache::NoHosts;
+use fleet_orchestrator::rex::RexCli;
+use fleet_orchestrator::spawn::{self, SpawnCtx};
+use fleet_orchestrator::state::{Cause, RunState};
+use fleet_orchestrator::store::turso::TursoStore;
+use fleet_orchestrator::store::{
+    LaunchRow, NewLaunch, NewRun, PlacedRow, RunId, RunRow, Store, Verdict,
+};
+use fleet_orchestrator::{Error, ops};
+use queue_fx::{FakeSampler, clock, sample, vm_cfg};
+use support::fake_link::FakeLink;
+use tempfile::TempDir;
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-C", &dir.display().to_string()])
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn worker(name: &str) -> WorkerHost {
+    let mut cfg = vm_cfg(Some(4));
+    cfg.name = name.into();
+    cfg.role = HostRole::Worker;
+    cfg.accept = vec!["side-*".into()];
+    let mut s = sample(64.0, 0.0);
+    s.ncpu = 16;
+    WorkerHost {
+        cfg,
+        state: WorkerState::Up,
+        draining: false,
+        beat: Some(Beat {
+            sample: s,
+            live: vec![],
+            lock_used: 0,
+            lock_total: 2,
+            op: OpState::Unlocked,
+            accounts: vec![],
+            runtimes: vec!["claude".into()],
+            version: "0.6.0".into(),
+            link: (1, 0),
+        }),
+        live: 0,
+        light_live: 0,
+        placed_since_beat: 0,
+    }
+}
+
+struct Fx {
+    dir: TempDir,
+    ctx: Arc<SpawnCtx>,
+    store: Arc<TursoStore>,
+    link: Arc<FakeLink>,
+    project: Project,
+    cfg: Config,
+}
+
+impl Fx {
+    async fn new() -> Fx {
+        let fx = Fx::unlinked().await;
+        assert!(
+            fx.ctx
+                .link
+                .set(fx.link.clone() as Arc<dyn HostLink>)
+                .is_ok()
+        );
+        fx
+    }
+
+    async fn unlinked() -> Fx {
+        let dir = TempDir::new().unwrap();
+        let t = dir.path();
+        let state = t.join("state");
+        let root = t.join("side-app");
+        fs::create_dir_all(root.join(".fleet/tickets")).unwrap();
+        for n in 1..=3 {
+            fs::write(
+                root.join(format!(".fleet/tickets/SIDE-{n}.md")),
+                format!("---\nid: SIDE-{n}\ntitle: Fix the thing\nstate: ready\n---\n\nDo it.\n"),
+            )
+            .unwrap();
+        }
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(
+            &root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/side-app.git",
+            ],
+        );
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let rexdir = t.join("rex");
+        fs::create_dir_all(&rexdir).unwrap();
+        fs::create_dir_all(t.join("bin")).unwrap();
+        fs::write(t.join("bin/fleet"), "").unwrap();
+        let state_s = state.display().to_string();
+        let paths = Paths::from_lookup(|k| match k {
+            "FLEET_OPENCODE_BIN" => Some(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/host-fakes/opencode"
+                )
+                .to_string(),
+            ),
+            "HOME" => Some(t.join("home").display().to_string()),
+            "FLEET_STATE_DIR" => Some(state_s.clone()),
+            "FLEET_BIN" => Some(t.join("bin/fleet").display().to_string()),
+            _ => None,
+        });
+        let cfg = config::embedded_default().unwrap();
+        let cfg2 = cfg.clone();
+        let term =
+            RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
+                .with_env("FAKE_REX_DIR", &rexdir);
+        let clock: Arc<FakeClock> =
+            Arc::new(FakeClock::new("2026-12-19T10:00:00Z".parse().unwrap()));
+        let store = fake_store::open(&state, clock.clone()).await;
+        let ctx = Arc::new(SpawnCtx {
+            store: store.clone(),
+            term: Arc::new(term),
+            notifier: Arc::new(RecordingNotifier::default()),
+            clock: clock.clone(),
+            paths,
+            cfg_for: Arc::new(move |_| cfg2.clone()),
+            hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
+            trust_poll: Duration::from_millis(1),
+            tracker_opener: Default::default(),
+            run_locks: Default::default(),
+            cswap: Default::default(),
+            link: Default::default(),
+        });
+        let link = FakeLink::new(vec![worker("vm"), worker("vm2")]);
+        Fx {
+            dir,
+            ctx,
+            store,
+            link,
+            project: Project {
+                name: "side-app".into(),
+                root,
+            },
+            cfg,
+        }
+    }
+
+    async fn queued(&self, ticket: &str) -> RunRow {
+        let p = SpawnParams {
+            host: None,
+            account: None,
+            requires: None,
+            project_root: self.project.root.display().to_string(),
+            ticket: ticket.into(),
+            runtime: None,
+            persona: None,
+            model: None,
+            effort: None,
+            exec: None,
+            brief_path: None,
+            goal: Some("ship it".into()),
+            worktree: None,
+            cwd: None,
+            rex_session: Some("session:S-test".into()),
+            force: false,
+            rounds: None,
+        };
+        spawn::prepare_run(&self.ctx, &self.project, &self.cfg, &p)
+            .await
+            .unwrap()
+    }
+
+    async fn placed(&self, ticket: &str) -> RunRow {
+        let run = self.queued(ticket).await;
+        assert!(self.store.place_run(run.id, Some("vm")).await.unwrap());
+        self.run(run.id).await
+    }
+
+    /// A review run of `work`, bound to `host`.
+    async fn review(&self, work: &RunRow, host: Option<&str>, sha: &str) -> RunRow {
+        let run_dir = self.dir.path().join(format!("review-{}", work.id));
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("brief.md"), "Review it.\n").unwrap();
+        fs::write(run_dir.join("inbox.md"), "").unwrap();
+        fs::write(run_dir.join("status"), "queued\n").unwrap();
+        fs::write(
+            run_dir.join("guard.json"),
+            serde_json::to_string(&GuardSpec::default()).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("spawn.json"),
+            serde_json::json!({
+                "title": "review",
+                "goal": null,
+                "project_root": self.project.root.display().to_string(),
+                "worktree": null,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let run = self
+            .store
+            .insert_run(NewRun {
+                project: work.project.clone(),
+                ticket: work.ticket.clone(),
+                kind: RunKind::Review,
+                parent_run: Some(work.id),
+                exec: work.exec,
+                exec_host: None,
+                runtime: None,
+                persona: None,
+                model: None,
+                effort: None,
+                cwd: None,
+                run_dir,
+                rex_session: Some("S-test".into()),
+                priority: 0,
+                review_sha: Some(sha.into()),
+                rounds: None,
+                oc_session: None,
+                requires: vec![],
+            })
+            .await
+            .unwrap();
+        if let Some(h) = host {
+            assert!(self.store.place_run(run.id, Some(h)).await.unwrap());
+        }
+        self.run(run.id).await
+    }
+
+    async fn run(&self, id: RunId) -> RunRow {
+        self.store.get_run(id).await.unwrap()
+    }
+
+    async fn launches(&self, id: RunId) -> Vec<LaunchRow> {
+        self.store.list_launches(id).await.unwrap()
+    }
+
+    /// Wait for the background task that sends a launch.
+    async fn state(&self, id: RunId, want: RunState) -> RunRow {
+        for _ in 0..500 {
+            let run = self.run(id).await;
+            if run.state == want {
+                return run;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("run {id} is {:?}, not {want:?}", self.run(id).await.state);
+    }
+
+    async fn calls(&self, n: usize) -> Vec<(String, HostCall)> {
+        for _ in 0..500 {
+            if self.link.calls().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let calls = self.link.calls();
+        assert_eq!(calls.len(), n, "{calls:?}");
+        calls
+    }
+
+    /// What the hub's own terminal was asked.
+    fn rex_calls(&self) -> String {
+        fs::read_to_string(self.dir.path().join("rex/calls.log")).unwrap_or_default()
+    }
+
+    fn inbox(&self, run: &RunRow) -> String {
+        fs::read_to_string(Path::new(&run.run_dir).join("inbox.md")).unwrap_or_default()
+    }
+
+    fn say_later(&self, run: &RunRow, text: &str) {
+        fs::write(Path::new(&run.run_dir).join("inbox.md"), text).unwrap();
+    }
+
+    async fn needs_owner(&self) -> Vec<String> {
+        fake_store::events(&self.store)
+            .await
+            .into_iter()
+            .filter(|e| e.kind == "NEEDS_OWNER")
+            .map(|e| e.payload.unwrap()["detail"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+fn spawned() -> Spawned {
+    Spawned {
+        cwd: "/home/w/side-app".into(),
+        branch: Some("feature-x".into()),
+        session: "fleet".into(),
+        window_id: "w7".into(),
+        block_id: Some("b7".into()),
+        label: "SIDE-1".into(),
+        account: Some("work".into()),
+        model: Some("opus".into()),
+    }
+}
+
+fn ok() -> fleet_orchestrator::Result<HostReply> {
+    Ok(HostReply::Spawned(spawned()))
+}
+
+fn stopped() -> fleet_orchestrator::Result<HostReply> {
+    Ok(HostReply::Stopped { tokens: None })
+}
+
+fn spec(call: &HostCall) -> &SpawnSpec {
+    match call {
+        HostCall::Spawn(s) => s,
+        HostCall::Relaunch { spec, .. } => spec,
+        c => panic!("not a launch: {c:?}"),
+    }
+}
+
+fn run_ref(run: &RunRow) -> RunRef {
+    RunRef {
+        project: run.project.clone(),
+        ticket: run.ticket.clone(),
+        kind: run.kind,
+    }
+}
+
+#[tokio::test]
+async fn placed_start_sends_one_spawn() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.say_later(&run, "hello\n");
+    fx.link.answer("spawn", ok());
+    assert!(spawn::start(&fx.ctx, run.id).await.unwrap().is_none());
+    let run = fx.state(run.id, RunState::Running).await;
+    let calls = fx.calls(1).await;
+    assert_eq!(calls[0].0, "vm");
+    let s = spec(&calls[0].1);
+    assert!(matches!(calls[0].1, HostCall::Spawn(_)));
+    assert_eq!(s.repo, "example/side-app");
+    assert_eq!(
+        s.brief,
+        fs::read_to_string(Path::new(&run.run_dir).join("brief.md")).unwrap()
+    );
+    assert!(s.inbox.contains("hello"), "{}", s.inbox);
+    assert_eq!(s.goal.as_deref(), Some("ship it"));
+    let l = fx.launches(run.id).await;
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].id, s.at.launch_id);
+    assert_eq!(l[0].host.as_deref(), Some("vm"));
+    assert_eq!(l[0].window_id.as_deref(), Some("w7"));
+    assert_eq!(l[0].account.as_deref(), Some("work"));
+    assert_eq!(run.cwd, None);
+    let p = fx.store.placed(run.id).await.unwrap().unwrap();
+    assert_eq!(p.host, "vm");
+    assert_eq!(p.host_cwd.as_deref(), Some("/home/w/side-app"));
+    assert_eq!(p.branch.as_deref(), Some("feature-x"));
+    assert_eq!(p.label.as_deref(), Some("SIDE-1"));
+    assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn placed_run_without_a_link_fails() {
+    let fx = Fx::unlinked().await;
+    let run = fx.placed("SIDE-1").await;
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(fx.run(run.id).await.state, RunState::Failed);
+    let want = format!(
+        "run {} is placed on vm, but this machine has no link to worker hosts",
+        run.id
+    );
+    assert!(fx.needs_owner().await[0].contains(&want));
+    assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn same_host_relaunch_sends_host_relaunch() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.link.answer("spawn", ok());
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.state(run.id, RunState::Running).await;
+    let key = ops::relaunch_retry_key(run.id);
+    fx.store.meta_set(&key, "1:0").await.unwrap();
+    fx.link.answer("relaunch", ok());
+    spawn::launch(&fx.ctx, run.id, Cause::RelaunchReplace)
+        .await
+        .unwrap();
+    fx.state(run.id, RunState::Running).await;
+    let calls = fx.calls(2).await;
+    let HostCall::Relaunch { from, spec } = &calls[1].1 else {
+        panic!("{:?}", calls[1]);
+    };
+    assert_eq!(from.launch_id, self::spec(&calls[0].1).at.launch_id);
+    assert_eq!(from.launch_n, 1);
+    assert_eq!(spec.at.launch_n, 2);
+    let l = fx.launches(run.id).await;
+    assert_eq!(l[0].verdict, Some(Verdict::Relaunched));
+    assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 1);
+    assert_eq!(fx.store.meta_get(&key).await.unwrap(), None);
+    assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn relaunch_after_a_refused_launch_sends_spawn() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.link.answer(
+        "spawn",
+        Err(Error::HostRefused("host vm: refused: no".into())),
+    );
+    fx.link.answer("stop", stopped());
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.state(run.id, RunState::Failed).await;
+    fx.calls(2).await;
+    fx.link.answer("spawn", ok());
+    spawn::launch(&fx.ctx, run.id, Cause::Relaunch)
+        .await
+        .unwrap();
+    fx.state(run.id, RunState::Running).await;
+    assert!(matches!(fx.calls(3).await[2].1, HostCall::Spawn(_)));
+}
+
+#[tokio::test]
+async fn host_refusal_raises_needs_owner() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.say_later(&run, "hello\n");
+    let text = "host vm: refused: vm does not accept side-app";
+    fx.link
+        .answer("spawn", Err(Error::HostRefused(text.into())));
+    fx.link.answer("stop", stopped());
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let run = fx.state(run.id, RunState::Failed).await;
+    let calls = fx.calls(2).await;
+    let HostCall::Stop { at, close, .. } = &calls[1].1 else {
+        panic!("{:?}", calls[1]);
+    };
+    assert_eq!(at.launch_id, spec(&calls[0].1).at.launch_id);
+    assert_eq!(*close, Some(Verdict::Abandoned));
+    let n = fx.needs_owner().await;
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert_eq!(n[0], format!("spawn_failed: spawn failed: {text}"));
+    assert!(fx.inbox(&run).contains("hello"));
+    assert_eq!(
+        fx.launches(run.id).await[0].verdict,
+        Some(Verdict::Abandoned)
+    );
+}
+
+#[tokio::test]
+async fn spawn_timeout_stays_spawning() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.link
+        .answer("spawn", Err(Error::HostUnclear("spawn: timed out".into())));
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.calls(1).await;
+    for _ in 0..2 {
+        fx.pass().await;
+    }
+    assert_eq!(fx.run(run.id).await.state, RunState::Spawning);
+    assert_eq!(fx.launches(run.id).await[0].ended_at, None);
+    assert_eq!(fx.needs_owner().await, Vec::<String>::new());
+    fx.calls(1).await;
+}
+
+#[tokio::test]
+async fn unanswered_launch_is_never_requeued() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.link
+        .answer("spawn", Err(Error::HostUnclear("spawn: timed out".into())));
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.calls(1).await;
+    // asked again while the host is away: the first send may have opened a tab
+    fx.link.away("vm", "host vm down");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(fx.run(run.id).await.state, RunState::Spawning);
+    assert_eq!(fx.launches(run.id).await.len(), 1);
+    assert_eq!(fx.launches(run.id).await[0].ended_at, None);
+}
+
+#[tokio::test]
+async fn host_down_before_spawn_requeues() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.say_later(&run, "hello\n");
+    fx.link.away("vm", "host vm down");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let run = fx.run(run.id).await;
+    assert_eq!(run.state, RunState::Queued);
+    assert_eq!(run.waiting_reason.as_deref(), Some("waiting: host vm down"));
+    assert_eq!(fx.launches(run.id).await.len(), 0);
+    assert_eq!(fx.inbox(&run), "hello\n");
+}
+
+#[tokio::test]
+async fn signals_apply_while_spawn_is_open() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    let reply = fx.link.hold("spawn");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.calls(1).await;
+    let lock = fx.ctx.run_locks.lock_for(run.id);
+    let free = tokio::time::timeout(Duration::from_secs(1), lock.lock()).await;
+    assert!(free.is_ok(), "the run lock is held while the call is open");
+    drop(free);
+    reply.send(ok()).ok();
+    fx.state(run.id, RunState::Running).await;
+}
+
+#[tokio::test]
+async fn close_while_spawning_stops_on_reply() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    let reply = fx.link.hold("spawn");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.calls(1).await;
+    ops::close(&fx.ctx, &run_ref(&run), Verdict::Pass, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.calls(1).await.len(), 1);
+    fx.link.answer("stop", stopped());
+    reply.send(ok()).ok();
+    let calls = fx.calls(2).await;
+    let HostCall::Stop { close, .. } = &calls[1].1 else {
+        panic!("{:?}", calls[1]);
+    };
+    assert_eq!(*close, Some(Verdict::Stopped));
+    assert_eq!(fx.run(run.id).await.state, RunState::Closed);
+    assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn text_during_spawn_is_said_after_it() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    let reply = fx.link.hold("spawn");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.calls(1).await;
+    fx.say_later(&run, "one more thing\n");
+    fx.link.answer(
+        "say",
+        Ok(HostReply::Said(ops::SayResult {
+            outcome: ops::SayOutcome::Typed,
+            message: "typed".into(),
+        })),
+    );
+    reply.send(ok()).ok();
+    let calls = fx.calls(2).await;
+    let HostCall::Say { text, .. } = &calls[1].1 else {
+        panic!("{:?}", calls[1]);
+    };
+    assert!(text.contains("one more thing"), "{text}");
+    fx.state(run.id, RunState::Running).await;
+    assert_eq!(fx.inbox(&run), "");
+}
+
+#[tokio::test]
+async fn review_on_other_host_uses_pr_branch() {
+    let fx = Fx::new().await;
+    let work = fx.placed("SIDE-1").await;
+    fx.store
+        .upsert_placed(&PlacedRow {
+            run_id: work.id,
+            host: "vm".into(),
+            repo: Some("example/side-app".into()),
+            branch: Some("feature-x".into()),
+            head_sha: None,
+            host_cwd: Some("/home/w/side-app".into()),
+            rex_session: Some("fleet".into()),
+            label: None,
+            program_status: None,
+            updated_at: 0,
+        })
+        .await
+        .unwrap();
+    let review = fx.review(&work, Some("vm2"), SHA).await;
+    fx.link.answer("spawn", ok());
+    spawn::start(&fx.ctx, review.id).await.unwrap();
+    fx.state(review.id, RunState::Running).await;
+    let calls = fx.calls(1).await;
+    assert_eq!(calls[0].0, "vm2");
+    let s = spec(&calls[0].1);
+    assert_eq!(
+        s.worktree,
+        Some(WorktreeReq {
+            branch: "review/SIDE-1-01234567".into(),
+            base: Some("feature-x".into()),
+        })
+    );
+    assert_eq!(s.review_sha.as_deref(), Some(SHA));
+    assert_eq!(s.goal, None);
+    assert_eq!(s.reuse_run, None);
+    let sent = serde_json::to_string(s).unwrap();
+    let hub = fx.dir.path().display().to_string();
+    assert!(!sent.contains(&hub), "{sent}");
+}
+
+#[tokio::test]
+async fn review_on_same_host_reuses_run() {
+    let fx = Fx::new().await;
+    let work = fx.placed("SIDE-1").await;
+    let review = fx.review(&work, Some("vm"), SHA).await;
+    fx.link.answer("spawn", ok());
+    spawn::start(&fx.ctx, review.id).await.unwrap();
+    fx.state(review.id, RunState::Running).await;
+    let calls = fx.calls(1).await;
+    let s = spec(&calls[0].1);
+    assert_eq!(s.reuse_run, Some(work.id));
+    assert_eq!(s.worktree, None);
+}
+
+#[tokio::test]
+async fn hub_review_of_placed_work_uses_pr_branch() {
+    let fx = Fx::new().await;
+    let work = fx.placed("SIDE-1").await;
+    git(&fx.project.root, &["branch", "feature-x"]);
+    let head = git(&fx.project.root, &["rev-parse", "feature-x"]);
+    fx.store
+        .upsert_placed(&PlacedRow {
+            run_id: work.id,
+            host: "vm".into(),
+            repo: None,
+            branch: Some("feature-x".into()),
+            head_sha: None,
+            host_cwd: None,
+            rex_session: None,
+            label: None,
+            program_status: None,
+            updated_at: 0,
+        })
+        .await
+        .unwrap();
+    let review = fx.review(&work, None, &head).await;
+    spawn::start(&fx.ctx, review.id).await.unwrap();
+    let review = fx.run(review.id).await;
+    assert_eq!(review.state, RunState::Running);
+    let cwd = PathBuf::from(review.cwd.unwrap());
+    assert_eq!(
+        git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        format!("review/SIDE-1-{}", &head[..8])
+    );
+    assert_eq!(fx.link.calls().len(), 0);
+}
+
+#[tokio::test]
+async fn hub_review_on_the_wrong_commit_fails() {
+    let fx = Fx::new().await;
+    let work = fx.placed("SIDE-1").await;
+    git(&fx.project.root, &["branch", "feature-x"]);
+    let head = git(&fx.project.root, &["rev-parse", "feature-x"]);
+    fx.store
+        .upsert_placed(&PlacedRow {
+            run_id: work.id,
+            host: "vm".into(),
+            repo: None,
+            branch: Some("feature-x".into()),
+            head_sha: None,
+            host_cwd: None,
+            rex_session: None,
+            label: None,
+            program_status: None,
+            updated_at: 0,
+        })
+        .await
+        .unwrap();
+    let review = fx.review(&work, None, SHA).await;
+    spawn::start(&fx.ctx, review.id).await.unwrap();
+    assert_eq!(fx.run(review.id).await.state, RunState::Failed);
+    let want = format!("HEAD of review/SIDE-1-01234567 is {head}, not {SHA}");
+    assert!(fx.needs_owner().await[0].contains(&want));
+}
+
+#[tokio::test]
+async fn run_back_on_the_hub_starts_in_the_project_root() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    assert!(fx.store.place_run(run.id, None).await.unwrap());
+    assert_eq!(fx.run(run.id).await.cwd, None);
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let run = fx.run(run.id).await;
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(run.cwd, Some(fx.project.root.display().to_string()));
+}
+
+impl Fx {
+    /// One queue pass with `side-app` allowed on the worker only.
+    async fn pass(&self) {
+        let cfg = self.cfg.clone();
+        let cfg_for = move |_: &str| {
+            let mut c = cfg.clone();
+            c.requires.hosts = Some(vec!["vm".into()]);
+            c.machine.name = Some("mac".into());
+            c
+        };
+        pass_placed(
+            &*self.store,
+            &FakeSampler(sample(64.0, 0.0)),
+            &cfg_for,
+            &clock(),
+            &*self.ctx,
+            &self.cfg.capacity,
+            &RecentSpawns::default(),
+            &NoHosts,
+            &|_| None,
+            &[worker("vm")],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A queued run whose last launch is an open tab of the hub.
+    async fn queued_with_hub_tab(&self) -> RunRow {
+        let run = self.queued("SIDE-1").await;
+        self.store
+            .insert_launch(NewLaunch {
+                id: "l-hub".into(),
+                run_id: run.id,
+                account: None,
+                claude_home: None,
+                runtime: Some("claude".into()),
+                model: None,
+                host: None,
+            })
+            .await
+            .unwrap();
+        self.store
+            .set_launch_rex("l-hub", Some("w1"), "b1")
+            .await
+            .unwrap();
+        self.run(run.id).await
+    }
+}
+
+#[tokio::test]
+async fn queued_run_with_live_hub_tab_is_not_placed() {
+    let fx = Fx::new().await;
+    let run = fx.queued_with_hub_tab().await;
+    fs::create_dir_all(fx.dir.path().join("rex/alive")).unwrap();
+    fs::write(fx.dir.path().join("rex/alive/b1"), "").unwrap();
+    fx.pass().await;
+    let run = fx.run(run.id).await;
+    assert_eq!(run.host, None);
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(fx.launches(run.id).await.len(), 1);
+    assert_eq!(fx.link.calls().len(), 0);
+}
+
+#[tokio::test]
+async fn unreadable_rex_places_nothing() {
+    let fx = Fx::new().await;
+    let run = fx.queued_with_hub_tab().await;
+    fs::write(fx.dir.path().join("rex/down"), "").unwrap();
+    fx.pass().await;
+    let run = fx.run(run.id).await;
+    assert_eq!(run.host, None);
+    assert_eq!(run.state, RunState::Queued);
+    assert_eq!(
+        run.waiting_reason.as_deref(),
+        Some("waiting: the tab of the last launch cannot be checked")
+    );
+    assert_eq!(fx.link.calls().len(), 0);
+}
+
+#[tokio::test]
+async fn move_stops_the_old_host() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.link.answer("spawn", ok());
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.state(run.id, RunState::Running).await;
+    let old = spec(&fx.calls(1).await[0].1).at.launch_id.clone();
+    // back in the queue with the launch still open, then placed elsewhere
+    fx.store
+        .transition(run.id, RunState::Spawning, Cause::RelaunchReplace, None)
+        .await
+        .unwrap();
+    fx.store
+        .transition(run.id, RunState::Queued, Cause::SpawnAborted, None)
+        .await
+        .unwrap();
+    assert!(fx.store.place_run(run.id, Some("vm2")).await.unwrap());
+    fx.link.answer("stop", stopped());
+    fx.link.answer("spawn", ok());
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.state(run.id, RunState::Running).await;
+    let calls = fx.calls(3).await;
+    let stop = calls
+        .iter()
+        .find_map(|(h, c)| match c {
+            HostCall::Stop { at, close, .. } => Some((h, at, close)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(stop.0, "vm");
+    assert_eq!(stop.1.launch_id, old);
+    assert_eq!(*stop.2, Some(Verdict::Relaunched));
+    let spawn = calls
+        .iter()
+        .rfind(|(_, c)| matches!(c, HostCall::Spawn(_)))
+        .unwrap();
+    assert_eq!(spawn.0, "vm2");
+    let l = fx.launches(run.id).await;
+    assert_eq!(l[0].id, old);
+    assert_eq!(l[0].verdict, Some(Verdict::Relaunched));
+    assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 1);
+    assert_eq!(fx.rex_calls(), "");
+}
+
+#[tokio::test]
+async fn text_of_an_unanswered_launch_reaches_the_next_one() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.say_later(&run, "hello");
+    fx.link
+        .answer("spawn", Err(Error::HostUnclear("vm".into())));
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.calls(1).await;
+    // the run fails later; the host never reported the launch
+    fx.store
+        .transition(run.id, RunState::Failed, Cause::SpawnFailed, None)
+        .await
+        .unwrap();
+    fx.link.answer("spawn", ok());
+    ops::relaunch(&fx.ctx, &run_ref(&run), false, false, &Default::default())
+        .await
+        .unwrap();
+    fx.calls(2).await;
+    assert!(spec(&fx.link.calls()[1].1).inbox.contains("hello"));
+}

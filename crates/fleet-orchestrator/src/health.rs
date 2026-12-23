@@ -117,8 +117,21 @@ pub async fn build_with_scan<S: Store + ?Sized>(
     let mut pending = Vec::new();
     for r in runs {
         let launch = store.latest_launch(r.id).await?;
+        // nothing of a placed run is on this disk: the last word from its host is in the store
+        let heard = match r.host.as_deref() {
+            Some(host) => store
+                .placed(r.id)
+                .await?
+                .filter(|p| p.host == host)
+                .map(|p| p.updated_at)
+                .or(launch.as_ref().and_then(|l| l.started_at))
+                .or(r.updated_at)
+                .or(r.created_at),
+            None => None,
+        };
         let cheap = launch
             .as_ref()
+            .filter(|_| r.host.is_none())
             .map(|l| last_output_cheap(&r, l, claude_home));
         // start every scan now so they run side by side under the one deadline; past the cap a
         // scan waits for a slot, until the deadline
@@ -136,10 +149,10 @@ pub async fn build_with_scan<S: Store + ?Sized>(
                 tokio::time::timeout_at(deadline, job).await.ok()?.ok()?
             })
         });
-        pending.push((r, launch, cheap, job));
+        pending.push((r, launch, cheap, job, heard));
     }
     let mut rows = Vec::new();
-    for (r, launch, cheap, job) in pending {
+    for (r, launch, cheap, job, heard) in pending {
         let last = match cheap {
             Some(cheap) => {
                 let scanned = match job {
@@ -151,7 +164,7 @@ pub async fn build_with_scan<S: Store + ?Sized>(
                 };
                 cheap.max(scanned.unwrap_or_default()).as_second()
             }
-            None => r.updated_at.or(r.created_at).unwrap_or(0),
+            None => heard.or(r.updated_at).or(r.created_at).unwrap_or(0),
         };
         rows.push(HealthRow {
             project: r.project,

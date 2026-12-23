@@ -5,13 +5,14 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, ExecLevel};
+use crate::config::{Config, ExecLevel, HostRole};
 use crate::events::{EventKind, raise_needs_owner};
+use crate::link::wire::{HostCall, LaunchRef};
 use crate::paths::RunKind;
 use crate::protocol::{SetParams, WorktreeReq};
 use crate::spawn::{SpawnCtx, SpawnFile, enqueue_run};
 use crate::state::{Cause, RunState, WorkerState};
-use crate::store::{NewRun, Outcome, RunId, RunRow, Verdict};
+use crate::store::{NewRun, Outcome, RunGate, RunId, RunRow, Verdict};
 use crate::{Error, Result};
 
 const TEMPLATE: &str = include_str!("../templates/review-brief.md");
@@ -142,6 +143,10 @@ pub async fn try_carry_over(
     work: &RunRow,
     pushed: Option<bool>,
 ) -> Result<Carry> {
+    // a placed run's diff is on its host: it is always reviewed again
+    if work.host.is_some() {
+        return Ok(Carry::No);
+    }
     let pending = ctx.store.meta_get(&pending_key(work.id)).await?;
     if pending.is_none_or(|v| v.is_empty()) {
         return Ok(Carry::No);
@@ -186,7 +191,7 @@ pub async fn try_carry_over(
 }
 
 /// Where the reviewer of a placed pair gets the work run's code.
-#[allow(dead_code)] // the review routing uses it (M6a Task 10c)
+#[allow(dead_code)] // the placed launch uses it (M6a Task 10b)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReviewSource {
     /// The work run's worktree on the hub.
@@ -197,7 +202,7 @@ pub(crate) enum ReviewSource {
     Worktree(WorktreeReq),
 }
 
-#[allow(dead_code)] // the review routing uses it (M6a Task 10c)
+#[allow(dead_code)] // the placed launch uses it (M6a Task 10b)
 pub(crate) async fn source(ctx: &SpawnCtx, run: &RunRow) -> Result<ReviewSource> {
     let ticket = &run.ticket;
     let gone = || err(format!("{ticket}: the work run of this review is gone"));
@@ -285,11 +290,28 @@ pub async fn on_worker_review(
     if prev.as_ref().is_some_and(|r| r.state != RunState::Closed) {
         return Ok(None);
     }
-    let cwd = work
-        .cwd
-        .clone()
-        .ok_or_else(|| err(format!("{} has no worktree to review", work.ticket)))?;
-    let sha = head_sha(&cwd).await?;
+    let (cwd, sha) = match work.host.as_deref() {
+        Some(host) => {
+            let head = crate::placed::row(&*ctx.store, &work)
+                .await?
+                .and_then(|p| p.head_sha)
+                .ok_or_else(|| {
+                    err(format!(
+                        "{}: the head of its branch on {host} is not known yet",
+                        work.ticket
+                    ))
+                })?;
+            (None, head)
+        }
+        None => {
+            let cwd = work
+                .cwd
+                .clone()
+                .ok_or_else(|| err(format!("{} has no worktree to review", work.ticket)))?;
+            let head = head_sha(&cwd).await?;
+            (Some(cwd), head)
+        }
+    };
     let attempt = prev.map_or(1, |r| r.attempt + 1);
     let work_dir = PathBuf::from(&work.run_dir);
     let sf_work: Option<SpawnFile> = std::fs::read_to_string(work_dir.join("spawn.json"))
@@ -300,6 +322,9 @@ pub async fn on_worker_review(
         .map(|s| s.title.clone())
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| work.ticket.clone());
+    // the session comes from the work run: none when that is on a host
+    let session_unresolved =
+        work.host.is_some() || sf_work.as_ref().is_some_and(|s| s.session_unresolved);
     let project_root = sf_work.map(|s| s.project_root).unwrap_or_default();
 
     let verdict_cmd = "$FLEET_BIN set done --verdict pass|fail \"<one line>\"";
@@ -349,9 +374,15 @@ pub async fn on_worker_review(
         )),
         project_root,
         worktree: None,
+        session_unresolved,
     };
+    let requires = match &cwd {
+        Some(cwd) => unpushed_gate(cfg, cwd, &sha).await,
+        None => Vec::new(),
+    };
+    let rex_session = work.rex_session.clone().filter(|_| work.host.is_none());
     let new = NewRun {
-        requires: Vec::new(),
+        requires,
         project: work.project.clone(),
         ticket: work.ticket.clone(),
         kind: RunKind::Review,
@@ -362,8 +393,8 @@ pub async fn on_worker_review(
         persona: Some(cfg.review.persona.clone()),
         model: Some(cfg.review.model.clone()),
         effort: None,
-        cwd: Some(PathBuf::from(&cwd)),
-        rex_session: work.rex_session.clone(),
+        cwd: cwd.map(PathBuf::from),
+        rex_session,
         run_dir,
         priority: 0,
         review_sha: Some(sha),
@@ -372,6 +403,28 @@ pub async fn on_worker_review(
     };
     let run = enqueue_run(ctx, new, None, &brief, &spec, &sf).await?;
     Ok(Some(run.id))
+}
+
+/// A commit no worker host can fetch is reviewed on the hub.
+async fn unpushed_gate(cfg: &Config, cwd: &str, sha: &str) -> Vec<RunGate> {
+    if !cfg.hosts.iter().any(|h| h.role == HostRole::Worker) {
+        return Vec::new();
+    }
+    let origin = match git_out(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await {
+        Some(b) => git_out(cwd, &["rev-parse", &format!("refs/remotes/origin/{b}")]).await,
+        None => None,
+    };
+    if origin.as_deref() == Some(sha) {
+        return Vec::new();
+    }
+    let hub = cfg.machine.name.as_deref().unwrap_or("local");
+    match crate::placement::narrow_to(cfg, hub) {
+        Ok(requires) => vec![RunGate {
+            source: "review".into(),
+            requires,
+        }],
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Close a `failed` review run (`failed -> closing -> closed`, both `Close`).
@@ -402,6 +455,17 @@ async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Optio
         && l.on_hub()
     {
         let _ = ctx.term.close_window(&session, w).await;
+    }
+    // sent before the booking: a launch that cannot be ended must not leave the tab open
+    if let Some(host) = l.host.clone()
+        && l.block_id.is_some()
+    {
+        let at = LaunchRef {
+            run: run.id,
+            launch_id: l.id.clone(),
+            launch_n: l.n,
+        };
+        stop_on_host(ctx.clone(), host, at, verdict);
     }
     if let Err(e) = ctx.store.end_launch(&l.id, verdict, l.tokens).await {
         tracing::warn!(error = %e, run = run.id, "could not end the review launch");
@@ -434,6 +498,24 @@ async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Optio
     if let Err(e) = ctx.store.insert_outcome(outcome).await {
         tracing::warn!(error = %e, run = run.id, "could not record the review outcome");
     }
+}
+
+/// Close the reviewer's tab on its worker host. A task of its own: a hook never waits on the link.
+fn stop_on_host(ctx: SpawnCtx, host: String, at: LaunchRef, verdict: Verdict) {
+    tokio::spawn(async move {
+        let Some(link) = ctx.link.get() else {
+            return;
+        };
+        let run = at.run;
+        let call = HostCall::Stop {
+            at,
+            close: Some(verdict),
+            note: None,
+        };
+        if let Err(e) = link.call(&host, call).await {
+            tracing::warn!(error = %e, run, host, "could not close the review tab on its host");
+        }
+    });
 }
 
 /// The reviewer reported done with a verdict: close its run, book its launch, store the verdict

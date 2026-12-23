@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use crate::capacity;
 use crate::config::{CapacityCfg, Config, HostCfg, HostRole, Requires, host_allowed};
 use crate::link::wire::{Beat, OpState};
+use crate::store::RunGate;
 
 /// What the hub knows about a worker host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +100,17 @@ pub fn accepts(globs: &[String], project: &str) -> bool {
     globs
         .iter()
         .any(|g| globset::Glob::new(g).is_ok_and(|g| g.compile_matcher().is_match(project)))
+}
+
+/// Whether a run may still go to a worker host: `requires.hosts` names one that every gate
+/// lets through. Until it is placed, its session label is not this Rex's to know.
+pub fn may_leave(cfg: &Config, gates: &[RunGate]) -> bool {
+    cfg.requires.hosts.is_some()
+        && cfg.hosts.iter().any(|h| {
+            h.role == HostRole::Worker
+                && host_allowed(&cfg.requires, h).is_ok()
+                && gates.iter().all(|g| host_allowed(&g.requires, h).is_ok())
+        })
 }
 
 /// The `requires` layer of `spawn --host`: the run may only go to `host`, which the project

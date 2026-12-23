@@ -70,6 +70,11 @@ impl FakeLink {
         s.away.insert(host.to_owned(), text.to_owned());
     }
 
+    /// `host` is reachable again.
+    pub fn back(&self, host: &str) {
+        self.state.lock().unwrap().away.remove(host);
+    }
+
     /// The calls that reached a host, in order.
     pub fn calls(&self) -> Vec<(String, HostCall)> {
         self.state.lock().unwrap().calls.clone()

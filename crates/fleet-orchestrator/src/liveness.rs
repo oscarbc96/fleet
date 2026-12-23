@@ -174,6 +174,7 @@ async fn recover_spawning(ctx: &SpawnCtx, id: i64, now_s: i64) -> Result<()> {
             }
             if let Some(l) = ctx.store.latest_launch(other.id).await?
                 && l.ended_at.is_none()
+                && l.on_hub()
             {
                 owned.extend(l.block_id);
             }
@@ -734,7 +735,7 @@ impl Liveness {
         self.prune(&open.iter().map(|r| r.id).collect());
         for run in open {
             let cfg = (ctx.cfg_for)(&run.project).liveness;
-            if run.state != RunState::Running && run.stalled_at.is_some() {
+            if (run.state != RunState::Running || run.host.is_some()) && run.stalled_at.is_some() {
                 ctx.store.set_stalled(run.id, None).await?;
                 clear_needs_owner(
                     ctx.notifier.as_ref(),
@@ -784,6 +785,10 @@ impl Liveness {
                     }
                     continue;
                 }
+            }
+            // the rest judges a tab and files of this machine: a placed run belongs to its host
+            if run.host.is_some() {
+                continue;
             }
             match self.status_file(ctx, &run).await {
                 Ok(true) => continue,

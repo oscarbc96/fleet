@@ -9,6 +9,7 @@ use tokio::sync::watch;
 use crate::config::{self, HubRole};
 use crate::placement::WorkerHost;
 use crate::spawn::SpawnCtx;
+use crate::spool::SetHook;
 use crate::{Result, link::wire::HostCall, link::wire::HostReply};
 
 pub mod apply;
@@ -37,13 +38,17 @@ pub trait HostLink: Send + Sync {
 
 /// Start the side of the link this machine plays. Does nothing unless `machine.mode = "hub"`;
 /// an unloadable config is standalone, as for the rest of the daemon.
-pub async fn start(ctx: &Arc<SpawnCtx>, stop: watch::Receiver<bool>) -> Result<()> {
+pub async fn start(
+    ctx: &Arc<SpawnCtx>,
+    hook: Arc<dyn SetHook>,
+    stop: watch::Receiver<bool>,
+) -> Result<()> {
     let Ok((cfg, _)) = config::load(&ctx.paths, None, &toml::Table::new()) else {
         return Ok(());
     };
     match cfg.link_role() {
         None => Ok(()),
-        Some(HubRole::Coordinator) => coordinator::start(ctx, stop).await,
+        Some(HubRole::Coordinator) => coordinator::start(ctx, hook, stop).await,
         Some(HubRole::Worker) => worker::start(ctx, stop).await,
     }
 }

@@ -657,6 +657,7 @@ impl Executor {
             } else {
                 spec.worktree.clone()
             },
+            session_unresolved: false,
         };
         // without a worktree the run starts in the clone, as a local spawn does
         let cwd = match &reused {
@@ -1090,7 +1091,7 @@ fn check_runtime(spec: &SpawnSpec, cfg: &config::Config) -> Result<()> {
     }
 }
 
-fn spawn_file(run: &RunRow) -> Result<SpawnFile> {
+pub(crate) fn spawn_file(run: &RunRow) -> Result<SpawnFile> {
     let path = Path::new(&run.run_dir).join("spawn.json");
     let text = std::fs::read_to_string(&path).map_err(|e| Error::Io { path, source: e })?;
     serde_json::from_str(&text).map_err(|e| err(format!("spawn.json: {e}")))

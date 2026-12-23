@@ -553,6 +553,42 @@ fn spawn_on_a_worker_host_takes_no_session_of_the_hub() {
         .stdout(predicate::str::contains("\"rex_session\":null"));
 }
 
+/// A project that may use a worker host: the CLI leaves its configured label to fleetd, so the
+/// run follows the config; a session given by hand is sent.
+#[test]
+fn spawn_leaves_the_configured_session_out_when_a_host_may_take_the_run() {
+    let env = TestEnv::new();
+    let repo = git_repo(&env, "demo");
+    std::fs::write(repo.join("brief.md"), "# b\n").unwrap();
+    std::fs::create_dir_all(env.temp.path().join("config")).unwrap();
+    std::fs::write(
+        env.temp.path().join("config/config.toml"),
+        "rex_session = \"hub-only\"\n[machine]\nname = \"mac\"\nmode = \"hub\"\n[hub]\nrole = \"coordinator\"\n\
+         [[hosts]]\nname = \"vm\"\nrex = \"vm\"\nrole = \"worker\"\n\
+         key_ref = \"op://vault/vm/key\"\ntailnet = \"vm.example.ts.net\"\naccept = [\"demo\"]\n[requires]\nhosts = [\"vm\"]\n",
+    )
+    .unwrap();
+    let rex = env.temp.path().join("fakerex");
+    std::fs::create_dir_all(&rex).unwrap();
+    let _d = env.start_fleetd();
+    for (ticket, args, want) in [
+        ("T-1", &[][..], "\"rex_session\":null"),
+        ("T-2", &["--session", "work"], "\"rex_session\":\"work\""),
+    ] {
+        env.fleet(&["spawn", ticket, "--brief", "brief.md"])
+            .args(args)
+            .current_dir(&repo)
+            .env(
+                "FLEET_REX_BIN",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-rex"),
+            )
+            .env("FAKE_REX_DIR", &rex)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(want));
+    }
+}
+
 #[test]
 fn account_add_outside_a_rex_pane_gives_advice_it_accepts() {
     let env = TestEnv::new();

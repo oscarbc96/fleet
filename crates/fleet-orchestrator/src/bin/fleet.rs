@@ -1281,6 +1281,11 @@ fn main() -> anyhow::Result<()> {
                     (Some(h), Some(_)) => {
                         fail(&format!("host {h} uses its own session: drop --session"))
                     }
+                    // fleetd takes the project's own when the run stays here, so a label
+                    // corrected later is followed
+                    (None, None)
+                        if cfg.rex_session.is_some()
+                            && fleet_orchestrator::placement::may_leave(&cfg, &[]) => {}
                     (None, None) => {
                         params.rex_session =
                             Some(rex_session(&paths, cfg.rex_session, "pass --session NAME")?);
