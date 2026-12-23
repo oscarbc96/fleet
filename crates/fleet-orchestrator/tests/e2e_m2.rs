@@ -514,8 +514,8 @@ fn m2_end_to_end() {
         .output()
         .unwrap();
     assert!(
-        String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
-        "local branch kept"
+        !String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+        "abandoned run's local branch deleted"
     );
     let janitor_events = rig
         .ok(&["events", "--all", "--last", "500"])

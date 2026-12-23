@@ -8,14 +8,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fleet_orchestrator::config::{self};
+use fleet_orchestrator::config::{self, AccountCfg, ExecLevel};
 use fleet_orchestrator::hooks;
 use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::ops;
+use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::protocol::RunRef;
 use fleet_orchestrator::spawn::{self};
 use fleet_orchestrator::state::{Cause, RunState};
-use fleet_orchestrator::store::{Store, Verdict};
+use fleet_orchestrator::store::{NewLaunch, NewRun, RunParams, Store, Verdict};
 
 #[tokio::test]
 async fn quiet_run_flagged_once() {
@@ -462,4 +463,263 @@ async fn nudge_signature_does_not_block_the_runtime() {
     );
     let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
     assert_eq!(l.nudges, 1, "the nudge itself still went out");
+}
+
+const PAST_GRACE: u64 = 6 * 60;
+
+async fn claimed(fx: &Fx, ticket: &str) -> i64 {
+    let run = fx.queue(ticket).await;
+    assert!(fx.store.claim_queued(run.id).await.unwrap());
+    run.id
+}
+
+fn launch_row(run: i64) -> NewLaunch {
+    NewLaunch {
+        id: "launch-1".into(),
+        run_id: run,
+        account: None,
+        runtime: None,
+        model: None,
+        claude_home: None,
+    }
+}
+
+#[tokio::test]
+async fn claim_without_launch_is_requeued_once_then_needs_owner() {
+    let fx = Fx::new().await;
+    // fleetd died between the claim and `insert_launch`
+    let id = claimed(&fx, "T-1").await;
+    fx.run_for(4 * 60, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Spawning, "within grace");
+    fx.run_for(2 * 60, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Queued);
+    assert!(fx.rec.raised.lock().unwrap().is_empty());
+    assert_eq!(fx.windows(), 0, "liveness never launches");
+
+    assert!(fx.store.claim_queued(id).await.unwrap());
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Failed);
+    assert_eq!(*fx.rec.raised.lock().unwrap(), vec!["spawn_failed"]);
+}
+
+#[tokio::test]
+async fn claim_in_progress_is_left_alone_and_launched_once() {
+    let fx = Fx::new().await;
+    let id = claimed(&fx, "T-1").await;
+    let lock = fx.ctx.run_locks.lock_for(id);
+    let guard = lock.lock().await;
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Spawning);
+    drop(guard);
+    let run = fx.row(id).await;
+    place(&fx, &run).await;
+    assert_eq!(fx.row(id).await.state, RunState::Running);
+    assert_eq!(fx.windows(), 1);
+}
+
+#[tokio::test]
+async fn store_error_after_claim_fails_the_launch() {
+    let fx = Fx::new().await;
+    let run = fx.queue("T-1").await;
+    fx.store
+        .update_run_params(
+            run.id,
+            RunParams {
+                priority: Some(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    fx.store.fail_next_update_run_params();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(fx.row(run.id).await.state, RunState::Failed);
+    assert_eq!(*fx.rec.raised.lock().unwrap(), vec!["spawn_failed"]);
+}
+
+#[tokio::test]
+async fn launch_without_block_is_requeued() {
+    let fx = Fx::new().await;
+    // Rex was unreachable at fleetd start, so no reconcile looks at this one
+    let id = claimed(&fx, "T-1").await;
+    fx.store.insert_launch(launch_row(id)).await.unwrap();
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Queued);
+}
+
+#[tokio::test]
+async fn launch_without_block_but_a_labelled_tab_needs_owner() {
+    let fx = Fx::new().await;
+    let id = claimed(&fx, "T-1").await;
+    fx.store.insert_launch(launch_row(id)).await.unwrap();
+    let rex = fx.dir.path().join("rex");
+    for d in ["labels", "alive"] {
+        fs::create_dir_all(rex.join(d)).unwrap();
+    }
+    fs::write(rex.join("labels/w9"), "T-1 spawning thing").unwrap();
+    fs::write(rex.join("alive/b9"), "").unwrap();
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Failed);
+    assert_eq!(*fx.rec.raised.lock().unwrap(), vec!["spawn_interrupted"]);
+}
+
+/// A claimed run of `project`/T-1 with a launch row that never got a block.
+async fn stuck_beside(fx: &Fx, project: &str, kind: RunKind) -> i64 {
+    let run = fx
+        .store
+        .insert_run(NewRun {
+            project: project.into(),
+            ticket: "T-1".into(),
+            kind,
+            parent_run: None,
+            exec: ExecLevel::Local,
+            exec_host: None,
+            runtime: None,
+            persona: None,
+            model: None,
+            effort: None,
+            cwd: None,
+            run_dir: fx.dir.path().join("stuck"),
+            rex_session: Some("S-test".into()),
+            priority: 0,
+            review_sha: None,
+            rounds: None,
+            oc_session: None,
+            requires: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(fx.store.claim_queued(run.id).await.unwrap());
+    let mut launch = launch_row(run.id);
+    launch.id = "launch-stuck".into();
+    fx.store.insert_launch(launch).await.unwrap();
+    run.id
+}
+
+#[tokio::test]
+async fn requeued_dead_worker_stuck_after_claim_is_requeued() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    kill(&fx, &run).await;
+    fx.pass(&none()).await;
+    // the queue claimed it and the launch returned on a store error: the dead worker's
+    // launch row is still open, with its block
+    assert!(fx.store.claim_queued(run.id).await.unwrap());
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Queued);
+    assert!(fx.rec.raised.lock().unwrap().is_empty());
+    place(&fx, &run).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    assert_eq!(fx.windows(), 2);
+}
+
+#[tokio::test]
+async fn stuck_spawning_with_a_live_worker_adopts_it() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.store
+        .transition(run.id, RunState::Spawning, Cause::RelaunchReplace, None)
+        .await
+        .unwrap();
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    assert_eq!(fx.windows(), 1, "never a second worker");
+}
+
+#[tokio::test]
+async fn store_error_reading_the_launch_fails_the_claimed_run() {
+    let fx = Fx::new().await;
+    let id = claimed(&fx, "T-1").await;
+    fx.store.fail_next_latest_launch();
+    spawn::start(&fx.ctx, id).await.unwrap();
+    assert_eq!(fx.row(id).await.state, RunState::Failed);
+    assert_eq!(*fx.rec.raised.lock().unwrap(), vec!["spawn_failed"]);
+    let status = fs::read_to_string(fx.run_dir("T-1").join("status")).unwrap();
+    assert!(
+        status.contains("a previous tab may still be open"),
+        "{status}"
+    );
+}
+
+#[tokio::test]
+async fn stuck_review_ignores_the_work_runs_tab() {
+    let fx = Fx::new().await;
+    let work = fx.spawn("T-1").await;
+    let id = stuck_beside(&fx, "demo", RunKind::Review).await;
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Queued);
+    assert_eq!(fx.row(work.id).await.state, RunState::Running);
+}
+
+#[tokio::test]
+async fn stuck_run_ignores_another_projects_tab() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    let id = stuck_beside(&fx, "other", RunKind::Work).await;
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Queued);
+}
+
+/// A `spawning` run whose launch has a block, with that block's probe exiting `code`.
+async fn stuck_on_probe(fx: &Fx, code: u8) -> i64 {
+    let run = fx.spawn("T-1").await;
+    fx.store
+        .transition(run.id, RunState::Spawning, Cause::RelaunchReplace, None)
+        .await
+        .unwrap();
+    let dir = fx.dir.path().join("rex/procfail");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("b1"), code.to_string()).unwrap();
+    run.id
+}
+
+#[tokio::test]
+async fn stuck_run_waits_while_rex_is_unreachable() {
+    let fx = Fx::new().await;
+    let id = stuck_on_probe(&fx, 4).await;
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Spawning);
+    assert!(fx.rec.raised.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stuck_run_with_a_missing_block_is_requeued_once() {
+    let fx = Fx::new().await;
+    let id = stuck_on_probe(&fx, 3).await;
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Queued);
+    assert!(fx.rec.raised.lock().unwrap().is_empty());
+    assert!(fx.store.claim_queued(id).await.unwrap());
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Failed);
+    assert_eq!(*fx.rec.raised.lock().unwrap(), vec!["spawn_failed"]);
+}
+
+#[tokio::test]
+async fn stuck_run_with_a_rejected_probe_goes_to_the_owner() {
+    let fx = Fx::new().await;
+    let id = stuck_on_probe(&fx, 1).await;
+    fx.run_for(PAST_GRACE, &none()).await;
+    assert_eq!(fx.row(id).await.state, RunState::Failed);
+    assert_eq!(*fx.rec.raised.lock().unwrap(), vec!["spawn_interrupted"]);
+    assert_eq!(fx.windows(), 1);
+}
+
+#[tokio::test]
+async fn held_launch_clears_the_recovery_key() {
+    let mut fx = Fx::new().await;
+    let mut cfg = fx.cfg.clone();
+    let elsewhere = AccountCfg {
+        runtime: "claude".into(),
+        projects: vec!["elsewhere".into()],
+        ..AccountCfg::default()
+    };
+    cfg.accounts.insert("a".into(), elsewhere);
+    fx.ctx.cfg_for = Arc::new(move |_| cfg.clone());
+    let id = claimed(&fx, "T-1").await;
+    let key = format!("spawn_recovery:{id}");
+    fx.store.meta_set(&key, "1").await.unwrap();
+    spawn::start(&fx.ctx, id).await.unwrap();
+    assert_eq!(fx.row(id).await.state, RunState::Queued);
+    assert_eq!(fx.store.meta_get(&key).await.unwrap(), None);
 }

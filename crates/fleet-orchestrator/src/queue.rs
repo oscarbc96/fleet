@@ -498,7 +498,10 @@ pub async fn pass_with(
         if !store.claim_queued(run.id).await? {
             continue;
         }
-        store.set_waiting_reason(run.id, None).await?;
+        // cosmetic (the claim cleared it): an error here must not strand the claimed run
+        if let Err(e) = store.set_waiting_reason(run.id, None).await {
+            tracing::warn!(run = run.id, error = %e, "clearing the waiting reason failed");
+        }
         if let (ExecLevel::Remote, Some(h)) = (run.exec, &run.exec_host) {
             *live_hosts.entry(h.clone()).or_default() += 1;
             recent.record_host(now, h);

@@ -469,7 +469,11 @@ impl Hub {
         };
         let mut stored = pos;
         let mut acks_open = true;
+        // events the store writes itself (a worker's `ask`) never pass through `emit`
+        let mut written = self.store.events_written();
         loop {
+            // a commit from here on is either read below or wakes the wait
+            written.mark_unchanged();
             loop {
                 let rows = self.store.events_after(pos, filter.clone(), 100).await?;
                 if rows.is_empty() {
@@ -502,6 +506,7 @@ impl Hub {
                         return Ok(());
                     }
                 }
+                Ok(()) = written.changed() => {}
                 ack = acks.recv(), if acks_open => match ack {
                     Some(_) if tail.is_some() => {}
                     Some(n) => self.ack(dash, name, &mut stored, n).await?,

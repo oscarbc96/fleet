@@ -10,8 +10,9 @@ use jiff::Timestamp;
 use crate::Result;
 use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
 use crate::protocol::RunRef;
-use crate::spawn::SpawnCtx;
-use crate::state::RunState;
+use crate::rex::{ProcState, RexError};
+use crate::spawn::{SpawnCtx, adopt_live};
+use crate::state::{Cause, RunState};
 use crate::store::{LaunchRow, RunFilter, RunRow};
 use crate::supervise::{holder, mtime, nudge, signals};
 
@@ -73,6 +74,122 @@ pub const RELAUNCH_PRIORITY: i64 = 1000;
 
 /// Failed `say continue` attempts after a limit wait before the run is flagged stalled.
 pub const CONTINUE_ATTEMPTS: u32 = 3;
+
+/// How long a `spawning` run with no tab may sit before it counts as stuck. A launch in
+/// progress also holds the run's lock (building a worktree can take longer than this); the
+/// grace covers the gap between the queue's claim and the launch taking that lock.
+pub const SPAWN_GRACE_SECS: i64 = 5 * 60;
+
+/// Meta key: the run was already requeued once for being stuck in `spawning`.
+pub(crate) fn spawn_recovery_key(run: i64) -> String {
+    format!("spawn_recovery:{run}")
+}
+
+/// Recover a `spawning` run nobody is launching (fleetd restarted mid-claim, a store error,
+/// Rex down at startup): adopt its worker if that is alive, else requeue it, and hand it to the
+/// owner if that happens again. A tab labelled with the ticket that no other run owns may be the
+/// worker: never requeued. Nothing is done while Rex cannot answer.
+async fn recover_spawning(ctx: &SpawnCtx, id: i64, now_s: i64) -> Result<()> {
+    let lock = ctx.run_locks.lock_for(id);
+    // held: a launch (or relaunch) of this run is under way
+    let Ok(_guard) = lock.try_lock() else {
+        return Ok(());
+    };
+    let run = ctx.store.get_run(id).await?;
+    if run.state != RunState::Spawning
+        || run.updated_at.is_some_and(|t| now_s - t < SPAWN_GRACE_SECS)
+    {
+        return Ok(());
+    }
+    let launch = ctx.store.latest_launch(id).await?;
+    if let Some(launch) = launch.filter(|l| l.ended_at.is_none()) {
+        // Rex unreachable: cannot tell whether a tab is open, look again next pass
+        let Ok(blocks) = ctx.term.list_blocks(None).await else {
+            return Ok(());
+        };
+        if let Some(bid) = launch.block_id.as_deref() {
+            let session = blocks
+                .iter()
+                .find(|b| b.block_id == bid)
+                .map(|b| b.session.clone())
+                .or_else(|| run.rex_session.clone())
+                .or_else(|| (ctx.cfg_for)(&run.project).rex_session);
+            if let Some(session) = session {
+                match ctx.term.process(&session, bid).await {
+                    Ok(ProcState::Running { .. }) => {
+                        // the folder-trust watcher runs detached
+                        adopt_live(ctx, run, launch).await?;
+                        return Ok(());
+                    }
+                    Ok(ProcState::Exited { .. }) | Err(RexError::NotFound { .. }) => {}
+                    Err(RexError::Unreachable(_)) => return Ok(()),
+                    // Rex answered but cannot say: the worker may be alive, never requeued
+                    Err(e) => {
+                        let text = format!(
+                            "spawn interrupted for {}: a tab may be open ({bid}): {e}",
+                            run.ticket
+                        );
+                        return fail_stuck(ctx, id, "spawn_interrupted", &text).await;
+                    }
+                }
+            }
+        }
+        // the launch's own block is dead or unknown; other runs' blocks are theirs
+        let mut owned: HashSet<String> = launch.block_id.into_iter().collect();
+        for other in ctx.store.list_runs(RunFilter::default()).await? {
+            if other.id == id {
+                continue;
+            }
+            if let Some(l) = ctx.store.latest_launch(other.id).await?
+                && l.ended_at.is_none()
+            {
+                owned.extend(l.block_id);
+            }
+        }
+        let mut ids: Vec<&str> = blocks
+            .iter()
+            .filter(|b| {
+                !owned.contains(&b.block_id)
+                    && b.label.split_whitespace().next() == Some(run.ticket.as_str())
+            })
+            .map(|b| b.block_id.as_str())
+            .collect();
+        if !ids.is_empty() {
+            ids.sort_unstable();
+            let text = format!(
+                "spawn interrupted for {}: a tab may be open ({})",
+                run.ticket,
+                ids.join(",")
+            );
+            return fail_stuck(ctx, id, "spawn_interrupted", &text).await;
+        }
+    }
+    let key = spawn_recovery_key(id);
+    if ctx.store.meta_get(&key).await?.is_some() {
+        let text = format!("spawn stuck twice for {}", run.ticket);
+        fail_stuck(ctx, id, "spawn_failed", &text).await?;
+        return ctx.store.meta_delete(&key).await;
+    }
+    tracing::warn!(ticket = %run.ticket, "run stuck in spawning, requeueing");
+    ctx.store.meta_set(&key, "1").await?;
+    ctx.store
+        .transition(
+            id,
+            RunState::Queued,
+            Cause::SpawnAborted,
+            Some("stuck in spawning, requeued".into()),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn fail_stuck(ctx: &SpawnCtx, id: i64, reason: &str, text: &str) -> Result<()> {
+    let failed = ctx
+        .store
+        .transition(id, RunState::Failed, Cause::SpawnFailed, Some(text.into()))
+        .await?;
+    raise_needs_owner(&ctx.hub, ctx.notifier.as_ref(), &failed, reason, text).await
+}
 
 /// Run dirs of the build-lock holders whose process still exists. A holder killed without a
 /// release (a dead tab, a lost RPC) must not keep its run looking busy.
@@ -507,6 +624,7 @@ impl Liveness {
                 }
             }
             match run.state {
+                RunState::Spawning => recover_spawning(ctx, run.id, now_s).await?,
                 RunState::Running => {
                     // paused on a refusal: no stall judgment, no continue nudge, until the
                     // worker reports real progress (a new turn: `working`); the idle prompt the

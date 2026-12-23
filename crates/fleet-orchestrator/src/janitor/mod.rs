@@ -641,6 +641,10 @@ fn act(a: &Action, trash: &Path) -> std::result::Result<(), String> {
         };
         let path = a.path.to_string_lossy();
         run_git(repo, &["worktree", "remove", &path])?;
+        // An abandoned branch may hold commits that exist nowhere else: keep it.
+        if a.abandoned {
+            return Ok(());
+        }
         return run_git(repo, &["branch", "-D", branch]);
     }
     fs::create_dir_all(trash).map_err(|e| format!("trash: {e}"))?;
@@ -684,7 +688,8 @@ fn recheck(a: &Action, safety: &Safety) -> std::result::Result<(), String> {
 
 /// Note: `git worktree remove` (no `--force`) also deletes ignored files in the worktree, such
 /// as a local `.env` or notes under ignored directories. Only clean, merged or never-pushed
-/// worktrees are removed, but ignored files are not part of "clean".
+/// worktrees are removed, but ignored files are not part of "clean". The local branch is deleted
+/// only for a worktree merged at HEAD; an abandoned run's branch is kept.
 ///
 /// Carry out `plan`, logging one line per action to `log`. With `dry_run` nothing is touched
 /// (and `freed_bytes` stays 0). The trash dir is emptied first on a real run.

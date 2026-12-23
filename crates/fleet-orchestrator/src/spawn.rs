@@ -701,7 +701,11 @@ pub(crate) async fn live_launch(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<L
 /// opening the tab and recording `running`): adopt the launch instead of opening a second tab.
 /// A queued run is claimed first. The run moves to `running` by `SpawnOk`, `meta.json` gets the
 /// open launch's window and block, and the folder-trust watcher starts.
-async fn adopt_live(ctx: &SpawnCtx, run: RunRow, live: LaunchRow) -> Result<Option<TrustTask>> {
+pub(crate) async fn adopt_live(
+    ctx: &SpawnCtx,
+    run: RunRow,
+    live: LaunchRow,
+) -> Result<Option<TrustTask>> {
     let run = if run.state == RunState::Queued {
         if !ctx.store.claim_queued(run.id).await? {
             return Ok(None);
@@ -716,6 +720,9 @@ async fn adopt_live(ctx: &SpawnCtx, run: RunRow, live: LaunchRow) -> Result<Opti
     tracing::warn!(ticket = %run.ticket, launch = %live.id, "run has a live launch; adopting it");
     ctx.store
         .meta_delete(&crate::ops::relaunch_retry_key(run.id))
+        .await?;
+    ctx.store
+        .meta_delete(&crate::liveness::spawn_recovery_key(run.id))
         .await?;
     ctx.store
         .transition(run.id, RunState::Running, Cause::SpawnOk, None)
@@ -765,6 +772,37 @@ pub async fn launch(ctx: &SpawnCtx, id: RunId, cause: Cause) -> Result<Option<Tr
     launch_locked(ctx, id, cause, false, &SpawnOverrides::default()).await
 }
 
+enum Claim {
+    /// A live launch exists: never a second tab, never moved back to queued.
+    Adopt(Box<RunRow>, Box<LaunchRow>),
+    /// The run is `spawning` and needs a tab.
+    Launch(Box<RunRow>),
+    Nothing,
+}
+
+/// Claim a run for the queue's launch.
+async fn scheduler_claim(ctx: &SpawnCtx, id: RunId) -> Result<Claim> {
+    let run = ctx.store.get_run(id).await?;
+    if matches!(run.state, RunState::Queued | RunState::Spawning)
+        && let Some(live) = live_launch(ctx, &run).await?
+    {
+        return Ok(Claim::Adopt(Box::new(run), Box::new(live)));
+    }
+    let run = if run.state == RunState::Queued {
+        if !ctx.store.claim_queued(id).await? {
+            return Ok(Claim::Nothing);
+        }
+        ctx.store.get_run(id).await?
+    } else {
+        run
+    };
+    Ok(if run.state == RunState::Spawning {
+        Claim::Launch(Box::new(run))
+    } else {
+        Claim::Nothing
+    })
+}
+
 /// [`launch`] with the run's lock already held by the caller (`ops::relaunch`). With `defer`, a
 /// transient failure of a relaunch (Rex unreachable, a busy lock) leaves the run where it was
 /// instead of failing it: the error is returned and the caller schedules a retry.
@@ -775,40 +813,28 @@ pub(crate) async fn launch_locked(
     defer: bool,
     o: &SpawnOverrides,
 ) -> Result<Option<TrustTask>> {
-    let run = ctx.store.get_run(id).await?;
-    let prior = run.state;
+    let mut prior = RunState::Queued;
     let run = if cause == Cause::Scheduler {
-        if matches!(run.state, RunState::Queued | RunState::Spawning)
-            && let Some(live) = live_launch(ctx, &run).await?
-        {
-            // a live launch exists: never a second tab, never moved back to queued
-            return adopt_live(ctx, run, live).await;
-        }
-        let run = if run.state == RunState::Queued {
-            if !ctx.store.claim_queued(id).await? {
-                return Ok(None);
+        match scheduler_claim(ctx, id).await {
+            // errors of the adoption leave the run `spawning`: liveness adopts it again
+            Ok(Claim::Adopt(run, live)) => return adopt_live(ctx, *run, *live).await,
+            Ok(Claim::Launch(run)) => *run,
+            Ok(Claim::Nothing) => return Ok(None),
+            Err(e) => {
+                // the queue had claimed the run: it must not stay `spawning`
+                if let Ok(run) = ctx.store.get_run(id).await
+                    && run.state == RunState::Spawning
+                {
+                    let reason = format!("{e} (a previous tab may still be open)");
+                    fail_launch(ctx, &run, Progress::default(), reason).await?;
+                    return Ok(None);
+                }
+                return Err(e);
             }
-            ctx.store.get_run(id).await?
-        } else {
-            run
-        };
-        if run.state != RunState::Spawning {
-            return Ok(None);
         }
-        // A requeued dead worker had queue precedence only to be placed.
-        if run.priority != 0 {
-            ctx.store
-                .update_run_params(
-                    id,
-                    RunParams {
-                        priority: Some(0),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-        }
-        run
     } else {
+        let run = ctx.store.get_run(id).await?;
+        prior = run.state;
         if run.state == RunState::Closed {
             return Ok(None);
         }
@@ -824,14 +850,36 @@ pub(crate) async fn launch_locked(
             .transition(id, RunState::Spawning, cause, None)
             .await?
     };
-    // The launches still unbooked now (the lock is held): the only ones this launch retires.
-    // A relaunch retired its own above, so `launch_inner` has nothing left to retire.
-    let unbooked = if cause == Cause::Scheduler {
-        unbooked_launches(ctx, id).await?
-    } else {
-        Vec::new()
-    };
     let mut progress = Progress::default();
+    // The run is claimed: from here every error must fail the launch, never just return.
+    let prepared = async {
+        if cause != Cause::Scheduler {
+            // A relaunch retired its own above, so `launch_inner` has nothing left to retire.
+            return Ok(Vec::new());
+        }
+        // A requeued dead worker had queue precedence only to be placed.
+        if run.priority != 0 {
+            ctx.store
+                .update_run_params(
+                    id,
+                    RunParams {
+                        priority: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        // The launches still unbooked now (the lock is held): the only ones this launch retires.
+        unbooked_launches(ctx, id).await
+    }
+    .await;
+    let unbooked = match prepared {
+        Ok(u) => u,
+        Err(e) => {
+            fail_launch(ctx, &run, progress, e.to_string()).await?;
+            return Ok(None);
+        }
+    };
     match launch_inner(ctx, &run, cause, o, &unbooked, &mut progress).await {
         Ok(Some(reason)) => {
             hold_launch(ctx, &run, reason).await?;
@@ -841,6 +889,9 @@ pub(crate) async fn launch_locked(
             // any launch that starts ends a deferred-relaunch streak
             ctx.store
                 .meta_delete(&crate::ops::relaunch_retry_key(id))
+                .await?;
+            ctx.store
+                .meta_delete(&crate::liveness::spawn_recovery_key(id))
                 .await?;
             Ok(progress.trust.take())
         }
@@ -908,6 +959,10 @@ async fn hold_launch(ctx: &SpawnCtx, run: &RunRow, reason: String) -> Result<()>
         .await?;
     write(&Path::new(&run.run_dir).join("status"), "queued\n")?;
     ctx.store.set_waiting_reason(run.id, Some(reason)).await?;
+    // the launch reached an answer: a later stall counts as new
+    ctx.store
+        .meta_delete(&crate::liveness::spawn_recovery_key(run.id))
+        .await?;
     ctx.store
         .meta_delete(&crate::ops::relaunch_retry_key(run.id))
         .await
