@@ -63,7 +63,8 @@ pub use error::{Error, Result};
 /// Name of the CLI binary.
 pub const BIN_NAME: &str = "fleet";
 /// Former names the CLI still answers to (a symlink next to `fleet`): hooks written into runs
-/// by v0.3.0 call `fleet-next`. Dropped one release after the rename.
+/// by v0.3.0 call `fleet-next`. fleetd moves open runs off it at startup
+/// ([`guard::migrate_hook_alias`]); keep the alias until that migration has shipped in a release.
 pub const ALIAS_NAMES: [&str; 1] = ["fleet-next"];
 pub mod daemon;
 pub mod hints;

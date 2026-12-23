@@ -767,6 +767,100 @@ pub fn write_run_files(run_dir: &Path, spec: &GuardSpec, fleet_bin: &Path) -> Fl
     write("settings.json", &settings)
 }
 
+/// `command` with every absolute path to a retired CLI name ([`crate::ALIAS_NAMES`]) replaced
+/// by `fleet_bin`; the rest of the string stays byte for byte.
+fn unalias_command(command: &str, fleet_bin: &Path) -> String {
+    let new = format!("'{}'", sh_quote(&fleet_bin.display().to_string()));
+    let mut out = String::new();
+    let mut copied = 0;
+    // the shell word being read: where it starts and its unquoted text
+    let mut start = None;
+    let mut word = String::new();
+    let mut quote = None;
+    let mut chars = command.char_indices();
+    loop {
+        let next = chars.next();
+        let end = next.map_or(command.len(), |(i, _)| i);
+        match (next.map(|(_, c)| c), quote) {
+            (Some(c), Some(q)) if c == q => quote = None,
+            (Some('\\'), Some('"') | None) => {
+                start.get_or_insert(end);
+                word.extend(chars.next().map(|(_, c)| c));
+            }
+            (Some(c), Some(_)) => word.push(c),
+            (Some(c @ ('\'' | '"')), None) => {
+                start.get_or_insert(end);
+                quote = Some(c);
+            }
+            (Some(c), None) if !c.is_whitespace() && !";&|<>()".contains(c) => {
+                start.get_or_insert(end);
+                word.push(c);
+            }
+            // a word boundary or the end
+            (c, _) => {
+                let path = Path::new(&word);
+                let alias = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| crate::ALIAS_NAMES.contains(&n));
+                if let Some(from) = start.take()
+                    && alias
+                    && path.is_absolute()
+                {
+                    out.push_str(&command[copied..from]);
+                    out.push_str(&new);
+                    copied = end;
+                }
+                word.clear();
+                if c.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    out.push_str(&command[copied..]);
+    out
+}
+
+/// Move the hook commands of `<run_dir>/settings.json` off a retired CLI name: once the alias
+/// symlink is gone the fail closed guard denies every command. Only `hooks.*[].hooks[].command`
+/// strings change. Returns whether the file was rewritten; a run dir without one is left alone.
+pub fn migrate_hook_alias(run_dir: &Path, fleet_bin: &Path) -> FleetResult<bool> {
+    let path = run_dir.join("settings.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_err(&path, e)),
+    };
+    let bad = |e: &dyn std::fmt::Display| Error::Other(format!("{}: {e}", path.display()));
+    let mut v: serde_json::Value = serde_json::from_str(&text).map_err(|e| bad(&e))?;
+    let mut changed = false;
+    let entries = v
+        .get_mut("hooks")
+        .and_then(|h| h.as_object_mut())
+        .into_iter()
+        .flat_map(|events| events.values_mut())
+        .filter_map(|e| e.as_array_mut())
+        .flatten()
+        .filter_map(|e| e.get_mut("hooks")?.as_array_mut())
+        .flatten();
+    for hook in entries {
+        let Some(serde_json::Value::String(command)) = hook.get_mut("command") else {
+            continue;
+        };
+        let new = unalias_command(command, fleet_bin);
+        if new != *command {
+            *command = new;
+            changed = true;
+        }
+    }
+    if changed {
+        let text = serde_json::to_string_pretty(&v).map_err(|e| bad(&e))?;
+        crate::worker::atomic_write(&path, (text + "\n").as_bytes())?;
+    }
+    Ok(changed)
+}
+
 /// Point the hooks of an existing `<run_dir>/settings.json` at `fleet_bin`, keeping every other
 /// key: the file may name the binary of an older release. A run dir without one is left alone.
 pub fn refresh_hooks(run_dir: &Path, fleet_bin: &Path) -> FleetResult<()> {

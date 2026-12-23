@@ -1,5 +1,6 @@
 //! fleetd main loop. Later tasks register handlers and timers here.
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1101,6 +1102,29 @@ impl Sched {
     }
 }
 
+/// Runs started while the CLI had another name call that path from their hooks: repoint the
+/// open ones at `fleet_bin`. A file that cannot be migrated is logged and skipped.
+async fn migrate_hook_aliases(store: &dyn Store, fleet_bin: &Path) {
+    let filter = RunFilter {
+        open_only: true,
+        ..Default::default()
+    };
+    let runs = match store.list_runs(filter).await {
+        Ok(runs) => runs,
+        Err(e) => {
+            tracing::warn!(error = %e, "hook migration: cannot list runs");
+            return;
+        }
+    };
+    for run in runs {
+        match crate::guard::migrate_hook_alias(Path::new(&run.run_dir), fleet_bin) {
+            Ok(true) => tracing::info!(run_dir = %run.run_dir, "hooks moved to the current CLI"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %e, "hook migration skipped"),
+        }
+    }
+}
+
 /// Run until shutdown; returns the process exit code.
 pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     // Claim the singleton before touching the store.
@@ -1116,6 +1140,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
             config::embedded_default()?
         }
     };
+    migrate_hook_aliases(&*store, &paths.fleet_bin).await;
     let tick = global.timers.tick;
     let hub = Hub::new(store.clone(), clock.clone());
     hub.set_state_dir(paths.state_dir.clone());
