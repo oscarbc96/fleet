@@ -1823,9 +1823,12 @@ impl Store for TursoStore {
                     vec![Value::Integer(id)],
                 )
                 .await?;
-                if let Some(l) = latest
-                    && l.oi(0)?.is_none()
-                {
+                let live = match latest {
+                    Some(l) => l.oi(0)?.is_none(),
+                    // Claimed, the launch row is not written yet.
+                    None => run.state == RunState::Spawning,
+                };
+                if live {
                     return Ok(false);
                 }
             }
@@ -1854,7 +1857,7 @@ impl Store for TursoStore {
              version=excluded.version, link_major=excluded.link_major, link_minor=excluded.link_minor, \
              last_beat=excluded.last_beat, op_state=excluded.op_state, beat=excluded.beat, \
              down_since=excluded.down_since, updated_at=excluded.updated_at, \
-             strand_notified_at=CASE WHEN excluded.state='up' THEN NULL ELSE hosts.strand_notified_at END",
+             strand_notified_at=CASE WHEN excluded.state IN ('up','locked') THEN NULL ELSE hosts.strand_notified_at END",
             vec![
                 Value::Text(h.name.clone()),
                 Value::Text(h.state.clone()),
@@ -1892,7 +1895,7 @@ impl Store for TursoStore {
         let c = self.begin().await?;
         let r = exec(
             &c,
-            "INSERT INTO hosts(name, state, drain, updated_at) VALUES (?1, 'unknown', ?2, ?3) \
+            "INSERT INTO hosts(name, state, drain, updated_at) VALUES (?1, 'never', ?2, ?3) \
              ON CONFLICT(name) DO UPDATE SET drain=excluded.drain, updated_at=excluded.updated_at",
             vec![
                 Value::Text(name.into()),
@@ -2001,12 +2004,19 @@ impl Store for TursoStore {
     async fn insert_link_launch(&self, l: &LinkLaunch) -> Result<()> {
         let c = self.begin().await?;
         let r = async {
+            let known = one(
+                &c,
+                "SELECT 1 FROM link_launches WHERE launch_id=?1",
+                vec![Value::Text(l.launch_id.clone())],
+            )
+            .await?
+            .is_some();
             exec(
                 &c,
                 "INSERT INTO link_launches(launch_id, local_run, hub_run, hub_n, spawned, stopped_at) \
                  VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(launch_id) DO UPDATE SET \
-                 local_run=excluded.local_run, hub_run=excluded.hub_run, hub_n=excluded.hub_n, \
-                 spawned=excluded.spawned, stopped_at=excluded.stopped_at",
+                 spawned=COALESCE(excluded.spawned, link_launches.spawned), \
+                 stopped_at=COALESCE(excluded.stopped_at, link_launches.stopped_at)",
                 vec![
                     Value::Text(l.launch_id.clone()),
                     Value::Integer(l.local_run),
@@ -2017,6 +2027,9 @@ impl Store for TursoStore {
                 ],
             )
             .await?;
+            if known {
+                return Ok(());
+            }
             // The pair is one to one; the newest launch names it.
             exec(
                 &c,
@@ -2048,7 +2061,10 @@ impl Store for TursoStore {
             let res = apply_once(&c, self.now(), self.now_ms(), &uuid, op, Some(ts_ms)).await?;
             if res == ApplyResult::Applied {
                 for e in out {
-                    outbox_push_on(&c, e).await?;
+                    // Dropping one would lose it for good: the op is never applied again.
+                    if !outbox_push_on(&c, e).await? {
+                        return Err(Error::Db(format!("outbox uuid {} already queued", e.uuid)));
+                    }
                 }
             }
             #[cfg(feature = "test-hooks")]

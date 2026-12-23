@@ -307,6 +307,22 @@ async fn apply_spool_linked_is_atomic() {
 }
 
 #[tokio::test]
+async fn apply_spool_linked_refuses_a_uuid_collision() {
+    let f = fx().await;
+    let s = &f.s;
+    let id = running(s).await;
+    let ts = f.clock.now().as_millisecond();
+    let out = [entry("o1", "report"), entry("o1", "signal")];
+    let r = s
+        .apply_spool_linked("u1".into(), &set_blocked("l1"), ts, &out)
+        .await;
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(s.get_run(id).await.unwrap().state, RunState::Running);
+    assert_eq!(applied_rows(&f).await, 0);
+    assert!(uuids(s).await.is_empty());
+}
+
+#[tokio::test]
 async fn outbox_is_fifo_and_bounded() {
     let f = fx().await;
     let s = &f.s;
@@ -339,6 +355,26 @@ async fn outbox_is_fifo_and_bounded() {
     assert_eq!(s.link_outbox_head(32, 200).await.unwrap().len(), 2);
     assert_eq!(s.link_outbox_head(32, 199).await.unwrap().len(), 1);
     assert!(s.link_outbox_head(0, 200).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn place_run_refuses_spawning_without_a_launch() {
+    let f = fx().await;
+    let s = &f.s;
+    let id = run(s, "T-1").await;
+    assert!(s.claim_queued(id).await.unwrap());
+    assert!(!s.place_run(id, Some("vm")).await.unwrap());
+    assert_eq!(s.get_run(id).await.unwrap().host, None);
+}
+
+#[tokio::test]
+async fn place_run_accepts_a_queued_run_with_a_live_launch() {
+    let f = fx().await;
+    let s = &f.s;
+    let id = run(s, "T-1").await;
+    launch(s, id, "l1").await;
+    assert_eq!(s.get_run(id).await.unwrap().state, RunState::Queued);
+    assert!(s.place_run(id, Some("vm")).await.unwrap());
 }
 
 #[tokio::test]
@@ -403,6 +439,23 @@ async fn claim_strand_alert_once() {
 }
 
 #[tokio::test]
+async fn strand_alert_rearms_after_locked_only() {
+    let f = fx().await;
+    let s = &f.s;
+    s.upsert_host(&host("vm", "down")).await.unwrap();
+    assert!(s.claim_strand_alert("vm", 100).await.unwrap());
+    // A locked host answered, so the next down is a new period.
+    s.upsert_host(&host("vm", "locked")).await.unwrap();
+    s.upsert_host(&host("vm", "down")).await.unwrap();
+    assert!(s.claim_strand_alert("vm", 200).await.unwrap());
+    for state in ["stale", "skewed"] {
+        s.upsert_host(&host("vm", state)).await.unwrap();
+        s.upsert_host(&host("vm", "down")).await.unwrap();
+        assert!(!s.claim_strand_alert("vm", 300).await.unwrap(), "{state}");
+    }
+}
+
+#[tokio::test]
 async fn hosts_roundtrip_and_drain_survives_upsert() {
     let f = fx().await;
     let s = &f.s;
@@ -420,6 +473,7 @@ async fn hosts_roundtrip_and_drain_survives_upsert() {
         }
     );
     assert_eq!((hosts[1].name.as_str(), hosts[1].drain), ("zed", true));
+    assert_eq!(hosts[1].state, "never");
     s.set_host_drain("vm", false).await.unwrap();
     assert!(!s.list_hosts().await.unwrap()[0].drain);
 }
@@ -483,4 +537,61 @@ async fn placed_and_link_launches_roundtrip() {
         (id, 77)
     );
     assert!(rows.next().await.unwrap().is_none());
+}
+
+fn link(launch: &str, hub_run: RunId, hub_n: u32) -> LinkLaunch {
+    LinkLaunch {
+        launch_id: launch.into(),
+        local_run: 1,
+        hub_run,
+        hub_n,
+        spawned: None,
+        stopped_at: None,
+    }
+}
+
+async fn link_runs(s: &TursoStore) -> Vec<(i64, i64)> {
+    let c = s.raw_connection().unwrap();
+    let mut rows = c
+        .query("SELECT local_run, hub_run FROM link_runs", ())
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    while let Some(r) = rows.next().await.unwrap() {
+        out.push((r.get::<i64>(0).unwrap(), r.get::<i64>(1).unwrap()));
+    }
+    out
+}
+
+#[tokio::test]
+async fn rewriting_an_old_launch_keeps_the_run_pair() {
+    let f = fx().await;
+    let s = &f.s;
+    let mut a = link("a", 77, 1);
+    s.insert_link_launch(&a).await.unwrap();
+    s.insert_link_launch(&link("b", 78, 1)).await.unwrap();
+    a.stopped_at = Some(9);
+    s.insert_link_launch(&a).await.unwrap();
+    assert_eq!(s.link_launch("a").await.unwrap(), Some(a));
+    assert_eq!(link_runs(s).await, [(1, 78)]);
+}
+
+#[tokio::test]
+async fn rewriting_a_launch_keeps_what_was_recorded() {
+    let f = fx().await;
+    let s = &f.s;
+    let full = LinkLaunch {
+        spawned: Some("{}".into()),
+        stopped_at: Some(9),
+        ..link("a", 77, 1)
+    };
+    s.insert_link_launch(&full).await.unwrap();
+    // None says nothing, and a launch never moves to another run.
+    let again = LinkLaunch {
+        local_run: 2,
+        ..link("a", 78, 2)
+    };
+    s.insert_link_launch(&again).await.unwrap();
+    assert_eq!(s.link_launch("a").await.unwrap(), Some(full));
+    assert_eq!(link_runs(s).await, [(1, 77)]);
 }

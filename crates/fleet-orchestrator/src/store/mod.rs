@@ -738,14 +738,14 @@ pub trait Store: Send + Sync {
         ts_ms: Option<i64>,
     ) -> Result<ApplyResult>;
     /// Set `runs.host`. Only while the run is queued or has no live launch; `false`, with
-    /// nothing written, otherwise.
+    /// nothing written, otherwise. A `spawning` run with no launch row counts as live.
     async fn place_run(&self, id: RunId, host: Option<&str>) -> Result<bool>;
     /// Insert or update a host. `drain` of a known host and `strand_notified_at` are kept,
-    /// except that a host that is `up` again ends its down period and forgets the alert.
+    /// except that a host that is `up` or `locked` ends its down period and forgets the alert.
     async fn upsert_host(&self, h: &HostRow) -> Result<()>;
     /// Ordered by name.
     async fn list_hosts(&self) -> Result<Vec<HostRow>>;
-    /// Creates an unknown host in state `unknown`.
+    /// Creates an unknown host in state `never`.
     async fn set_host_drain(&self, name: &str, on: bool) -> Result<()>;
     /// True once per down period of a `down` host.
     async fn claim_strand_alert(&self, name: &str, now: i64) -> Result<bool>;
@@ -754,10 +754,11 @@ pub trait Store: Send + Sync {
     async fn link_launch(&self, id: &str) -> Result<Option<LinkLaunch>>;
     /// Oldest first.
     async fn link_launches(&self) -> Result<Vec<LinkLaunch>>;
-    /// Insert or update by `launch_id`, and point `link_runs` at its run pair.
+    /// Insert by `launch_id` and point `link_runs` at its run pair. For a known launch only
+    /// `spawned` and `stopped_at` are written, and `None` keeps what is stored.
     async fn insert_link_launch(&self, l: &LinkLaunch) -> Result<()>;
     /// [`Store::apply_spool_at`] that also queues `out` in the same transaction, only when
-    /// the op is applied now.
+    /// the op is applied now. A uuid of `out` that is already queued is an error.
     async fn apply_spool_linked(
         &self,
         uuid: Uuid,
