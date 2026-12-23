@@ -3098,6 +3098,25 @@ impl Store for TursoStore {
         finish(&c, r).await
     }
 
+    async fn add_launch_tokens_once(&self, uuid: &str, launch: &str, t: Tokens) -> Result<()> {
+        let c = self.begin().await?;
+        let r = async {
+            let new = exec(
+                &c,
+                "INSERT INTO spool_applied(uuid, applied_at, result) VALUES (?1,?2,'applied') \
+                 ON CONFLICT(uuid) DO NOTHING",
+                vec![Value::Text(uuid.into()), Value::Integer(self.now())],
+            )
+            .await?;
+            if new > 0 {
+                add_launch_tokens_on(&c, launch, t).await?;
+            }
+            Ok(())
+        }
+        .await;
+        finish(&c, r).await
+    }
+
     async fn add_launch_tokens(&self, launch: &str, t: Tokens) -> Result<()> {
         let c = self.begin().await?;
         let r = add_launch_tokens_on(&c, launch, t).await;

@@ -181,6 +181,19 @@ pub trait ApplyGate: Send + Sync {
     async fn enter(&self, run_dir: &str) -> Option<tokio::sync::OwnedMutexGuard<()>>;
 }
 
+/// [`apply_op_gated`] for a signal of a worker host: no clock staleness check, since the hub
+/// cannot compare another machine's clock with its own. Outbox order and launch fencing keep a
+/// host's ops from rewinding a run.
+pub async fn apply_op_ordered(
+    store: &dyn Store,
+    uuid: &str,
+    op: SpoolOp,
+    hook: Option<&dyn SetHook>,
+    gate: Option<&dyn ApplyGate>,
+) -> Result<ApplyResult> {
+    apply_op_gated(store, uuid, op, None, hook, gate).await
+}
+
 /// [`apply_op_at`] with the store apply of a `set` or `ask` held under `gate`.
 pub async fn apply_op_gated(
     store: &dyn Store,
