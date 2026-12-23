@@ -106,11 +106,11 @@ async fn locked_op_retries_and_calls_sink_once_per_lock() {
 }
 
 #[tokio::test]
-async fn missing_op_binary_counts_as_locked() {
+async fn missing_op_binary_is_retried_and_is_no_lock() {
     let f = fx(Some("/nonexistent/op"));
     let step = f.runner.token_step(&cfg(Some(REF)), 0).await;
-    assert!(matches!(step, TokenStep::Locked { .. }), "{step:?}");
-    assert_eq!(f.sink.locked.load(SeqCst), 1);
+    assert!(matches!(step, TokenStep::Retry { .. }), "{step:?}");
+    assert_eq!(f.sink.locked.load(SeqCst), 0);
 }
 
 #[tokio::test]

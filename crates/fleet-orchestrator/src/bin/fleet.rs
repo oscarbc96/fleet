@@ -1880,6 +1880,9 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
                 } else {
                     print!("{diff}");
                 }
+                for note in plan.notes() {
+                    println!("{}", printable(note));
+                }
                 println!(
                     "{name}: this runs `mise install` for fleet, applies the fleetd service and will \
                      restart fleetd"

@@ -62,6 +62,9 @@ pub struct OpCli {
     timeout: Duration,
 }
 
+/// Said of a missing `op`, here and by the doctor of a host.
+pub(crate) const OP_NOT_FOUND: &str = "`op` is not on fleetd's PATH";
+
 /// How long `op read` may take: a prompt nobody answers must not pin a thread forever.
 const OP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -95,8 +98,8 @@ impl OpCli {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| match e.kind() {
-                // no `op` binary: the vault cannot be reached, same as locked
-                std::io::ErrorKind::NotFound => SecretError::Locked,
+                // not a lock: unlocking would change nothing
+                std::io::ErrorKind::NotFound => SecretError::Io(OP_NOT_FOUND.into()),
                 k => SecretError::Io(format!("cannot run op: {k}")),
             })?;
         fn drain<R: Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {

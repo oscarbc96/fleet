@@ -185,6 +185,15 @@ impl LocalBins {
     }
 }
 
+/// Whether there is a file to start for `bin`, a path or a name to look up in `PATH`.
+fn on_path(bin: &Path) -> bool {
+    if bin.components().count() > 1 {
+        return bin.exists();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).any(|d| d.join(bin).is_file())
+}
+
 /// The answer to `host.doctor`: what fleetd itself can reach. The details are fixed texts, so
 /// no command output, path or account name leaves the host. Blocks while the commands run.
 pub fn local_checks(bins: &LocalBins, min_disk_gb: f64) -> Vec<Check> {
@@ -216,11 +225,16 @@ pub fn local_checks(bins: &LocalBins, min_disk_gb: f64) -> Vec<Check> {
         )
     };
     let op = || {
+        let found = on_path(&bins.op);
         check(
             "op",
-            passes(&bins.op, &["whoami"]),
+            found && passes(&bins.op, &["whoami"]),
             "signed in",
-            "not signed in",
+            if found {
+                "not signed in"
+            } else {
+                crate::secrets::OP_NOT_FOUND
+            },
         )
     };
     let gh = || {

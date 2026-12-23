@@ -15,6 +15,12 @@ use crate::link::tailnet::Tailnet;
 use crate::{Error, Result};
 
 const TOOL: &str = "github:oscarbc96/fleet";
+/// The PATH every service has.
+const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+/// What fleetd or its runs start by name.
+const TOOLS: [&str; 7] = ["op", "gh", "git", "rex", "claude", "opencode", "tailscale"];
+/// Of [`TOOLS`], the ones every worker host must have.
+const NEEDED: [&str; 4] = ["op", "gh", "git", "rex"];
 const POSTINSTALL: &str = "ln -sf fleet \"$MISE_TOOL_INSTALL_PATH/fleet-next\"; mise reshim; \
      fleet daemon restart || true";
 
@@ -106,6 +112,38 @@ fn put_version(entry: &mut Item, version: &str) -> Result<()> {
 /// The global mise config with the fleet tool at `version` and the fleetd user service, as in
 /// `docs/install.md`. Keys that are already there are kept, except the version.
 pub fn merge_mise(current: &str, version: &str, home: &str) -> Result<String> {
+    merge_mise_with(current, version, home, &[])
+}
+
+fn shims_path(home: &str) -> String {
+    format!("{home}/.local/share/mise/shims")
+}
+
+/// The PATH of the service: mise shims, then the directories of `tools`, then the system ones.
+fn service_path(home: &str, tools: &[(&str, String)]) -> String {
+    let shims = shims_path(home);
+    // the shims already lead to what mise installed
+    let mise = format!("{home}/.local/share/mise/");
+    let mut path = vec![shims.as_str()];
+    for (_, dir) in tools {
+        if !dir.starts_with(&mise)
+            && !SYSTEM_PATH.split(':').any(|s| s == dir)
+            && !path.contains(&dir.as_str())
+        {
+            path.push(dir);
+        }
+    }
+    path.push(SYSTEM_PATH);
+    path.join(":")
+}
+
+/// [`merge_mise`] with the directories where the host has its tools.
+fn merge_mise_with(
+    current: &str,
+    version: &str,
+    home: &str,
+    found: &[(&str, String)],
+) -> Result<String> {
     check_version(version)?;
     let mut doc = parse(current, "mise config")?;
     let tools = table(doc.as_table_mut(), "tools")?;
@@ -134,12 +172,9 @@ pub fn merge_mise(current: &str, version: &str, home: &str) -> Result<String> {
     }
     let services = table(table(doc.as_table_mut(), "bootstrap")?, "services")?;
     let service = table(services, "fleetd")?;
-    let shims = format!("{home}/.local/share/mise/shims");
+    let shims = shims_path(home);
     let mut environment = InlineTable::new();
-    environment.insert(
-        "PATH",
-        format!("{shims}:/usr/bin:/bin:/usr/sbin:/sbin").into(),
-    );
+    environment.insert("PATH", service_path(home, found).into());
     environment.insert("FLEET_BIN", format!("{shims}/fleet").into());
     for (key, item) in [
         ("scope", value("user")),
@@ -303,6 +338,77 @@ printf '\nfleet-home=%s\n' "$HOME""#;
         .ok_or_else(|| err(format!("{}: cannot use the home directory", host.name)))
 }
 
+/// The directory of a `command -v` answer for `name`, when it can go into a PATH. The text
+/// comes from the host: an alias, a relative path or anything mise would expand is dropped.
+fn tool_dir(name: &str, answer: &str) -> Option<String> {
+    let dir = answer.strip_suffix(name)?.strip_suffix('/')?;
+    (dir.starts_with('/') && !dir.chars().any(|c| c.is_control() || ":{}$".contains(c)))
+        .then(|| dir.to_owned())
+}
+
+/// Where the login shell of the host finds each of [`TOOLS`].
+async fn remote_tools(host: &RemoteHost) -> Result<Vec<(&'static str, String)>> {
+    // fish and csh cannot run the line
+    const SCRIPT: &str = r#"s=${SHELL:-/bin/sh}
+case $s in *fish|*csh) s=/bin/sh ;; esac
+"$s" -lc 'for t; do p=$(command -v "$t") && printf "\nfleet-tool-%s=%s\n" "$t" "$p"; done' sh "$@" </dev/null 2>/dev/null
+true"#;
+    let (_, out) = sh(host, SCRIPT, &TOOLS).await?;
+    Ok(TOOLS
+        .iter()
+        .filter_map(|name| {
+            let dir = tool_dir(name, marker(&out, &format!("tool-{name}"))?)?;
+            Some((*name, dir))
+        })
+        .collect())
+}
+
+/// What the service in `mise` cannot reach: tools the host has in a directory its PATH leaves
+/// out, and needed tools that were not found at all.
+fn tool_notes(host: &str, mise: &str, home: &str, found: &[(&str, String)]) -> Vec<String> {
+    let doc: toml::Table = mise.parse().unwrap_or_default();
+    let env = doc
+        .get("bootstrap")
+        .and_then(|t| t.get("services")?.get("fleetd")?.get("environment"));
+    let var = |key: &str| env.and_then(|e| e.get(key)?.as_str());
+    // launchd's own PATH when the service sets none
+    let path: Vec<&str> = var("PATH").unwrap_or(SYSTEM_PATH).split(':').collect();
+    let mise = format!("{home}/.local/share/mise/");
+    let shims = path.contains(&shims_path(home).as_str());
+    let mut tools = Vec::new();
+    let mut dirs: Vec<&str> = Vec::new();
+    for (name, dir) in found {
+        let named = var(&format!("FLEET_{}_BIN", name.to_uppercase())).is_some();
+        if named || path.contains(&dir.as_str()) || (shims && dir.starts_with(&mise)) {
+            continue;
+        }
+        tools.push(*name);
+        if !dirs.contains(&dir.as_str()) {
+            dirs.push(dir);
+        }
+    }
+    let mut notes = Vec::new();
+    if !tools.is_empty() {
+        notes.push(format!(
+            "{host}: the PATH of fleetd in the mise config does not reach {}: add {}",
+            tools.join(", "),
+            dirs.join(":")
+        ));
+    }
+    let missing: Vec<&str> = NEEDED
+        .into_iter()
+        .filter(|n| !found.iter().any(|(name, _)| name == n))
+        .collect();
+    if !missing.is_empty() {
+        notes.push(format!(
+            "{host}: not found by the login shell there: {}. Install them, then add their \
+             directories to the PATH of fleetd in the mise config",
+            missing.join(", ")
+        ));
+    }
+    notes
+}
+
 fn mise_path(home: &str) -> String {
     format!("{home}/.config/mise/config.toml")
 }
@@ -458,9 +564,15 @@ pub struct Plan {
     fleet: FileChange,
     mise: FileChange,
     version: String,
+    notes: Vec<String>,
 }
 
 impl Plan {
+    /// What the owner of the host still has to do.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
     /// The changed lines of both files; empty when there is nothing to write.
     pub fn diff(&self) -> String {
         [&self.fleet, &self.mise]
@@ -482,9 +594,12 @@ pub async fn plan(
     let (mise, fleet) = (mise_path(&home), fleet_path(&home));
     let old_mise = read_remote(host, &mise, limits).await?;
     let old_fleet = read_remote(host, &fleet, limits).await?;
-    let new_mise = merge_mise(old_mise.as_deref().unwrap_or_default(), version, &home)?;
+    let found = remote_tools(host).await?;
+    let current = old_mise.as_deref().unwrap_or_default();
+    let new_mise = merge_mise_with(current, version, &home, &found)?;
     let new_fleet = worker_config(old_fleet.as_deref().unwrap_or_default(), cfg, hub_addr)?;
     Ok(Plan {
+        notes: tool_notes(&host.name, &new_mise, &home, &found),
         version: version.to_owned(),
         fleet: FileChange {
             path: fleet,
