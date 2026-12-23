@@ -714,36 +714,54 @@ impl HostKeys for Coordinator {
     }
 }
 
+impl Coordinator {
+    /// The connection a call to `host` would use, or why nothing can be sent. No I/O.
+    fn usable(&self, host: &str) -> Result<Peer> {
+        let no = |why: &str| Error::HostAway(format!("host {host} {why}"));
+        let hosts = self.lock();
+        let found = hosts.get(host);
+        let state = found
+            .and_then(|h| h.row.as_ref())
+            .and_then(|r| HostState::parse(&r.state));
+        match state {
+            Some(HostState::Skewed) => return Err(no("skewed")),
+            Some(HostState::Down) => return Err(no("down")),
+            _ => {}
+        }
+        found
+            .filter(|h| h.connected())
+            .and_then(|h| h.conn.as_ref().filter(|c| h.greeted == Some(c.generation)))
+            .map(|c| c.peer.clone())
+            .ok_or_else(|| no("not connected"))
+    }
+}
+
 #[async_trait]
 impl HostLink for Coordinator {
     async fn call(&self, host: &str, call: HostCall) -> Result<HostReply> {
-        let no = |why: &str| Error::Other(format!("host {host} {why}"));
-        let peer = {
-            let hosts = self.lock();
-            let found = hosts.get(host);
-            let state = found
-                .and_then(|h| h.row.as_ref())
-                .and_then(|r| HostState::parse(&r.state));
-            match state {
-                Some(HostState::Skewed) => return Err(no("skewed")),
-                Some(HostState::Down) => return Err(no("down")),
-                _ => {}
-            }
-            found
-                .filter(|h| h.connected())
-                .and_then(|h| h.conn.as_ref().filter(|c| h.greeted == Some(c.generation)))
-                .map(|c| c.peer.clone())
-                .ok_or_else(|| no("not connected"))?
-        };
+        let peer = self.usable(host)?;
         let wait = match call {
             HostCall::Spawn(_) | HostCall::Relaunch { .. } => SPAWN_TIMEOUT,
             _ => CALL_TIMEOUT,
         };
-        let mut wire = serde_json::to_value(&call).map_err(|_| no("cannot take this call"))?;
+        let mut wire = serde_json::to_value(&call)
+            .map_err(|_| Error::HostAway(format!("host {host} cannot take this call")))?;
         let method = wire["method"].as_str().unwrap_or_default().to_owned();
         let params = wire.get_mut("params").map(Value::take).unwrap_or(json!({}));
-        let reply = peer.request(&method, params, wait).await?;
-        serde_json::from_value(reply).map_err(|_| no("sent a reply the hub cannot read"))
+        let reply = peer
+            .request(&method, params, wait)
+            .await
+            .map_err(|e| match e {
+                Error::HostRefused(text) => Error::HostRefused(format!("host {host}: {text}")),
+                e => e,
+            })?;
+        serde_json::from_value(reply).map_err(|_| {
+            Error::HostUnclear(format!("host {host} sent a reply the hub cannot read"))
+        })
+    }
+
+    async fn ready(&self, host: &str) -> Result<()> {
+        self.usable(host).map(drop)
     }
 
     fn hosts(&self) -> Vec<WorkerHost> {

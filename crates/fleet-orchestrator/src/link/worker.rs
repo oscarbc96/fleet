@@ -769,7 +769,7 @@ impl Service {
 
 /// An answer that is an error, as opposed to a lost or silent link.
 fn is_error_reply(e: &Error) -> bool {
-    e.to_string().contains(": rpc error ")
+    matches!(e, Error::HostRefused(_))
 }
 
 /// Say in the log that messages for the hub are piling up.

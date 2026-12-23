@@ -23,11 +23,12 @@ pub(crate) fn repo(row: &PlacedRow) -> Option<RepoRef> {
     RepoRef::from_remote(&format!("https://github.com/{name}")).filter(|r| r.to_string() == name)
 }
 
-/// `owner/name` in GitHub's characters; no part starts with `.` or `-`.
-fn is_repo(s: &str) -> bool {
+/// `owner/name` in GitHub's characters: no part is `.`, `..` or starts with `-`. Callers bound
+/// the length.
+pub(crate) fn is_repo(s: &str) -> bool {
     let part = |p: &str| {
-        !p.is_empty()
-            && !p.starts_with(['.', '-'])
+        !matches!(p, "" | "." | "..")
+            && !p.starts_with('-')
             && p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     };
@@ -82,6 +83,7 @@ mod tests {
         let paths = Paths::from_lookup(|k| match k {
             "HOME" => Some(home.clone()),
             "FLEET_STATE_DIR" => Some(state.clone()),
+            "FLEET_OPENCODE_BIN" => Some(format!("{state}/no-opencode")),
             _ => None,
         });
         let clock = Arc::new(FakeClock::new(
@@ -241,8 +243,13 @@ mod tests {
         let fx = fx().await;
         let dir = fx.ctx.paths.claude_home.join("projects/p");
         std::fs::create_dir_all(&dir).unwrap();
-        for (ticket, id, host) in [("T-1", "h1", None), ("T-2", "v1", Some("vm"))] {
-            let run = fx.run(ticket, RunKind::Work, None, host, None).await;
+        // the launch's host decides, not the run's: the third run is bound to `vm`, its launch is not
+        for (ticket, id, bound, host) in [
+            ("T-1", "h1", None, None),
+            ("T-2", "v1", Some("vm"), Some("vm")),
+            ("T-3", "h2", Some("vm"), None),
+        ] {
+            let run = fx.run(ticket, RunKind::Work, None, bound, None).await;
             fx.ctx
                 .store
                 .insert_launch(NewLaunch {
@@ -274,47 +281,56 @@ mod tests {
         }
     }
 
-    /// A verdict or an abandoned review books a host launch and closes no tab here.
+    /// A verdict or an abandoned review closes the tab of a hub launch only, on a run bound to
+    /// `vm` either way.
     #[tokio::test]
     async fn abandoning_a_placed_review_closes_no_local_tab() {
-        let fx = fx().await;
-        let work = fx.run("T-1", RunKind::Work, None, Some("vm"), None).await;
-        let review = fx
-            .run("T-1", RunKind::Review, Some(work.id), Some("vm"), None)
-            .await;
-        assert!(fx.ctx.store.claim_queued(review.id).await.unwrap());
-        fx.ctx
-            .store
-            .insert_launch(NewLaunch {
-                id: "r1".into(),
-                run_id: review.id,
-                host: Some("vm".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        fx.ctx
-            .store
-            .set_launch_rex("r1", Some("w1"), "b1")
-            .await
-            .unwrap();
-        fx.ctx
-            .store
-            .transition(review.id, RunState::Running, Cause::SpawnOk, None)
-            .await
-            .unwrap();
-        crate::review::on_worker_working(&fx.ctx, work.id)
-            .await
-            .unwrap();
-        let l = fx
-            .ctx
-            .store
-            .latest_launch(review.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(l.ended_at.is_some());
-        assert!(!fx.dir.path().join("rex/calls.log").exists());
+        for launch_host in [Some("vm"), None] {
+            let fx = fx().await;
+            let work = fx.run("T-1", RunKind::Work, None, Some("vm"), None).await;
+            let review = fx
+                .run("T-1", RunKind::Review, Some(work.id), Some("vm"), None)
+                .await;
+            assert!(fx.ctx.store.claim_queued(review.id).await.unwrap());
+            fx.ctx
+                .store
+                .insert_launch(NewLaunch {
+                    id: "r1".into(),
+                    run_id: review.id,
+                    host: launch_host.map(str::to_owned),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            fx.ctx
+                .store
+                .set_launch_rex("r1", Some("w1"), "b1")
+                .await
+                .unwrap();
+            fx.ctx
+                .store
+                .transition(review.id, RunState::Running, Cause::SpawnOk, None)
+                .await
+                .unwrap();
+            crate::review::on_worker_working(&fx.ctx, work.id)
+                .await
+                .unwrap();
+            let l = fx
+                .ctx
+                .store
+                .latest_launch(review.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(l.ended_at.is_some());
+            let calls =
+                std::fs::read_to_string(fx.dir.path().join("rex/calls.log")).unwrap_or_default();
+            assert_eq!(
+                calls.contains("close_window"),
+                launch_host.is_none(),
+                "{calls}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -435,7 +451,9 @@ mod tests {
             program_status: None,
             updated_at: 1,
         };
-        assert_eq!(repo(&row("o/n")).unwrap().to_string(), "o/n");
+        for good in ["o/n", "o/.github", "a_b/.x", "o/n..m"] {
+            assert_eq!(repo(&row(good)).unwrap().to_string(), good);
+        }
         for bad in [
             "",
             "o",
@@ -446,6 +464,9 @@ mod tests {
             "o/..",
             "o/.",
             "../n",
+            "./n",
+            "-o/n",
+            "o/-n",
             "o/n?x",
             " o/n",
             "o/n ",

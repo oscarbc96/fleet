@@ -234,6 +234,39 @@ async fn request_times_out_and_close_fails_pending_calls() {
 }
 
 #[tokio::test]
+async fn request_errors_say_what_is_known() {
+    let err = answered(r#","error":{"code":-32000,"message":"SIDE-1 is closed"}"#)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::HostRefused(t) if t == "SIDE-1 is closed"),
+        "{err:?}"
+    );
+    let err = answered("").await.unwrap_err();
+    assert!(matches!(err, Error::HostUnclear(_)), "{err:?}");
+
+    let (w, h, _, _) = linked().await;
+    let pending = {
+        let h = h.clone();
+        tokio::spawn(async move { h.request("host.spawn", json!({}), T).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.close("test");
+    let err = pending.await.unwrap().unwrap_err();
+    assert!(
+        matches!(&err, Error::HostUnclear(t) if t == "host.spawn: link closed"),
+        "{err:?}"
+    );
+    // nothing is written on a connection that is already closed
+    let err = h.request("host.peek", json!({}), T).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::HostAway(t) if t == "host.peek: link closed"),
+        "{err:?}"
+    );
+    wait_closed(&w).await;
+}
+
+#[tokio::test]
 async fn requests_over_the_inflight_cap_are_refused() {
     seam();
     let (addr, task) = hub(vec![KEY], net()).await;
@@ -572,7 +605,10 @@ async fn refuses(peer: &Peer, inbound: &Recorder, methods: &[&str]) {
     let (logs, _guard) = Logs::capture();
     for m in methods {
         let err = peer.request(m, json!({}), T).await.unwrap_err();
-        assert!(err.to_string().contains("-32601"), "{err}");
+        assert!(
+            matches!(&err, Error::HostRefused(t) if t == "unknown method"),
+            "{err:?}"
+        );
     }
     let long = format!("a\u{1b}\n{}", "z".repeat(100));
     peer.request(&long, json!({}), T).await.unwrap_err();

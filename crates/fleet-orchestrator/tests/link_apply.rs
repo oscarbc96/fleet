@@ -581,6 +581,32 @@ async fn launched_adopted_when_replaces_current() {
 }
 
 #[tokio::test]
+async fn adopted_launch_carries_its_host() {
+    let fx = Fx::new().await;
+    let body = SignalBody::Launched {
+        replaces: L1.into(),
+        spawned: spawned(),
+    };
+    fx.send(vec![signal(fx.at(L2, 2), body)]).await;
+    let launches = fx.launches().await;
+    assert_eq!(launches[1].id, L2);
+    assert_eq!(launches[1].host.as_deref(), Some("vm"));
+}
+
+#[tokio::test]
+async fn an_empty_program_status_is_no_status() {
+    let fx = Fx::new().await;
+    for (sent, stored) in [("working", Some("working")), ("", None)] {
+        let body = SignalBody::Program {
+            status: sent.into(),
+        };
+        fx.send(vec![signal(fx.at(L1, 1), body)]).await;
+        let p = fx.store.placed(fx.run.id).await.unwrap().unwrap();
+        assert_eq!(p.program_status.as_deref(), stored, "{sent:?}");
+    }
+}
+
+#[tokio::test]
 async fn launched_refused_after_move() {
     let fx = Fx::new().await;
     fx.store

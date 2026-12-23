@@ -387,18 +387,20 @@ impl Bucket {
 }
 
 type Answer = std::result::Result<Value, RpcError>;
+/// What came back for a call of ours; `Err(None)` is a reply that cannot be read.
+type Reply = std::result::Result<Value, Option<RpcError>>;
 
 struct Shared {
     host: String,
     out: mpsc::Sender<String>,
     /// `None` once the connection is closed.
-    pending: Mutex<Option<HashMap<u64, oneshot::Sender<Answer>>>>,
+    pending: Mutex<Option<HashMap<u64, oneshot::Sender<Reply>>>>,
     next_id: AtomicU64,
     closed: watch::Sender<bool>,
 }
 
 impl Shared {
-    fn pending(&self) -> MutexGuard<'_, Option<HashMap<u64, oneshot::Sender<Answer>>>> {
+    fn pending(&self) -> MutexGuard<'_, Option<HashMap<u64, oneshot::Sender<Reply>>>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -440,38 +442,44 @@ pub struct Peer {
 }
 
 impl Peer {
+    /// The error says what is known: `HostAway` when nothing was written, `HostRefused` with the
+    /// peer's text when it answered with an error, `HostUnclear` otherwise.
     pub async fn request(&self, method: &str, params: Value, wait: Duration) -> Result<Value> {
-        let fail = |why: &str| Error::Other(format!("{method}: {why}"));
+        let away = |why: &str| Error::HostAway(format!("{method}: {why}"));
+        let unclear = |why: &str| Error::HostUnclear(format!("{method}: {why}"));
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let line = serde_json::to_string(&Request::new(id, method, params))
-            .map_err(|_| fail("cannot encode"))?;
+            .map_err(|_| away("cannot encode"))?;
         if line.len() > MAX_LINE {
-            return Err(fail("request too large"));
+            return Err(away("request too large"));
         }
         let (tx, rx) = oneshot::channel();
         self.shared
             .pending()
             .as_mut()
-            .ok_or_else(|| fail("link closed"))?
+            .ok_or_else(|| away("link closed"))?
             .insert(id, tx);
         let _forget = Forget {
             shared: &self.shared,
             id,
         };
+        let mut queued = false;
         let exchange = async {
-            self.shared.out.send(line).await.ok()?;
-            rx.await.ok()
+            let sent = self.shared.out.send(line).await;
+            sent.map_err(|_| away("link closed"))?;
+            queued = true;
+            rx.await.map_err(|_| unclear("link closed"))
         };
-        match timeout(wait, exchange).await {
-            Ok(Some(Ok(v))) => Ok(v),
-            // the message is the peer's text
-            Ok(Some(Err(e))) => Err(fail(&format!(
-                "rpc error {}: {}",
-                e.code,
-                printable(&e.message, 500)
-            ))),
-            Ok(None) => Err(fail("link closed")),
-            Err(_) => Err(fail("timed out")),
+        let reply = timeout(wait, exchange).await;
+        match reply {
+            Ok(reply) => match reply? {
+                Ok(v) => Ok(v),
+                // the message is the peer's text
+                Err(Some(e)) => Err(Error::HostRefused(printable(&e.message, 500))),
+                Err(None) => Err(unclear("reply without result or error")),
+            },
+            Err(_) if queued => Err(unclear("timed out")),
+            Err(_) => Err(away("timed out")),
         }
     }
 
@@ -632,9 +640,9 @@ impl Reader {
             let waiting = self.shared.pending().as_mut().and_then(|p| p.remove(&id));
             if let Some(tx) = waiting {
                 let answer = match (frame.error, frame.result) {
-                    (Some(e), _) => Err(e),
+                    (Some(e), _) => Err(Some(e)),
                     (None, Some(v)) => Ok(v),
-                    (None, None) => Err(RpcError::new(ERR_FAILED, "reply without result or error")),
+                    (None, None) => Err(None),
                 };
                 let _ = tx.send(answer);
             }

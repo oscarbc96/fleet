@@ -128,6 +128,7 @@ impl Fx {
                 runtime: None,
                 model: None,
                 claude_home: None,
+                host: None,
             })
             .await
             .unwrap();
@@ -1008,6 +1009,7 @@ async fn every_refused_launch_of_a_linked_run_tells_the_hub() {
             runtime: None,
             model: None,
             claude_home: None,
+            host: None,
         })
         .await
         .unwrap();

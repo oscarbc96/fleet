@@ -251,7 +251,11 @@ async fn cloned_ctx_shares_run_locks() {
         ),
         notifier: Arc::new(RecordingNotifier::default()),
         clock: clk.clone(),
-        paths: Paths::from_lookup(|k| (k == "FLEET_STATE_DIR").then(|| s.clone())),
+        paths: Paths::from_lookup(|k| match k {
+            "FLEET_STATE_DIR" => Some(s.clone()),
+            "FLEET_OPENCODE_BIN" => Some(format!("{s}/no-opencode")),
+            _ => None,
+        }),
         cfg_for: Arc::new(|_| cfg()),
         hub: fleet_orchestrator::events::Hub::new(store.clone(), clk),
         trust_poll: std::time::Duration::from_millis(1),

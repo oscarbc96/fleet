@@ -14,6 +14,7 @@ use crate::link::wire::{
     GitFacts, LaunchRef, ReportParams, SignalBody, SignalEnvelope, SignalReply, Spawned,
 };
 use crate::opencode::events::OcAction;
+use crate::placed::is_repo;
 use crate::redact::redact;
 use crate::spawn::{RunLocks, SpawnCtx};
 use crate::spool::{ApplyGate, SetHook, SpoolOp, apply_op_ordered, hook_mark};
@@ -235,9 +236,9 @@ async fn apply_one(
                         .await?;
                 }
                 SignalBody::Program { status } => {
-                    let status = clean(&status, STATUS_MAX, false);
-                    update_placed(ctx, &run, host, ts_ms, |p| p.program_status = Some(status))
-                        .await?;
+                    // empty means the program has no status
+                    let status = Some(clean(&status, STATUS_MAX, false)).filter(|s| !s.is_empty());
+                    update_placed(ctx, &run, host, ts_ms, |p| p.program_status = status).await?;
                 }
                 SignalBody::NeedsOwner { reason, text } => {
                     let text = clean(&text, TEXT_MAX, true);
@@ -401,6 +402,7 @@ async fn adopt(
                     runtime: old.runtime.clone().or_else(|| run.runtime.clone()),
                     model: field(spawned.model.as_deref()),
                     claude_home: None,
+                    host: Some(host.to_string()),
                 })
                 .await?;
         }
@@ -485,16 +487,6 @@ async fn store_git(
 fn field(s: Option<&str>) -> Option<String> {
     s.filter(|s| !s.is_empty() && s.len() <= FIELD_MAX && !s.chars().any(char::is_control))
         .map(str::to_string)
-}
-
-fn is_repo(s: &str) -> bool {
-    let part = |p: &str| {
-        !p.is_empty()
-            && !p.starts_with(['.', '-'])
-            && p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    };
-    s.split_once('/').is_some_and(|(o, n)| part(o) && part(n))
 }
 
 fn is_branch(s: &str) -> bool {
