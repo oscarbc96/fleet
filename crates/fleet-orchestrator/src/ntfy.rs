@@ -489,6 +489,10 @@ pub async fn run_listener(
             rows.into_iter().partition(|e| e.kind == REVIEW_ADDED);
         for e in rest.into_iter().chain(reviews) {
             let Some(p) = push_for(&e) else { continue };
+            // a run of the hub is the hub's to push
+            if p.run_id != 0 && matches!(store.link_launch_of_run(p.run_id).await, Ok(Some(_))) {
+                continue;
+            }
             if pairing.skip(&e, clock.now().as_second()) {
                 continue;
             }

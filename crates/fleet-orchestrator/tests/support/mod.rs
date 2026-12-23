@@ -282,3 +282,58 @@ pub fn bash_home_fixture(env: &TestEnv) -> std::path::PathBuf {
     );
     to
 }
+
+/// Fake `mise` and `fleet` of a remote host, logging to `log` (and each `mise exec` to
+/// `<log>.exec`). Version 9.9.9 cannot be installed: `mise exec` fails on it unless auto-install
+/// is off, as the real one does. A mise config with `not toml` in it fails every `mise exec`.
+/// With `$HOME/down-for` = N, the next N `fleet daemon` calls after a restart fail.
+pub fn host_tools(bin: &std::path::Path, log: &std::path::Path) {
+    let mise = r#"conf="$HOME/.config/mise/config.toml"
+bad() { grep -q '"9\.9\.9"' "$conf" 2>/dev/null; }
+if [ "$1" = exec ]; then
+  grep -q 'not toml' "$conf" 2>/dev/null && { echo 'mise ERROR parse error' >&2; exit 1; }
+  if bad && [ "${MISE_EXEC_AUTO_INSTALL:-1}" != 0 ]; then echo 'mise ERROR install' >&2; exit 1; fi
+  shift; [ "$1" = -- ] && shift
+  if [ "$1" = sh ]; then
+    (shift 4; echo "sh $*" | sed "s|$HOME|~|g") >> 'LOG.exec'
+  else echo "$*" >> 'LOG.exec'; fi
+  exec "$@"
+fi
+echo "mise $*" >> 'LOG'
+if [ "$1" = ls ]; then
+  [ -f "$HOME/ls-fails" ] && { echo 'mise ERROR ls' >&2; exit 1; }
+  for v in $(cat "$HOME/installed" 2>/dev/null); do echo "github:oscarbc96/fleet  $v"; done
+  exit 0
+fi
+if [ "$1" = install ]; then
+  v=$(sed -n 's/.*oscarbc96\/fleet" = [^0-9]*\([0-9][0-9.]*\).*/\1/p' "$conf")
+  if [ -f "$HOME/edit-on-install" ]; then
+    for f in "$conf" "$HOME/.config/fleet/config.toml"; do echo '# mine' >> "$f"; done
+  fi
+  bad && { echo 'mise ERROR cannot install' >&2; exit 1; }
+  echo "$v" >> "$HOME/installed"
+  [ -f "$HOME/install-then-fail" ] && { echo 'mise ERROR hook' >&2; exit 1; }
+  [ -f "$HOME/down-for" ] && cp "$HOME/down-for" "$HOME/down-left"
+fi
+exit 0
+"#;
+    let fleet = r#"echo "fleet $*" >> 'LOG'
+left=$(cat "$HOME/down-left" 2>/dev/null || echo 0)
+if [ "$1" = daemon ] && [ "$left" -gt 0 ]; then
+  echo $((left - 1)) > "$HOME/down-left"; echo 'fleetd is not running' >&2; exit 1
+fi
+[ "$1 $2" = "daemon restart" ] && [ -f "$HOME/down-for" ] && cp "$HOME/down-for" "$HOME/down-left"
+exit 0
+"#;
+    for (name, body) in [("mise", mise), ("fleet", fleet)] {
+        let body = body.replace("LOG", &log.display().to_string());
+        script(&bin.join(name), &body);
+    }
+}
+
+/// An executable shell script.
+pub fn script(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}

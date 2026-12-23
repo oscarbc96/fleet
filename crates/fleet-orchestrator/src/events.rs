@@ -14,6 +14,7 @@ use tokio::io::{
 use tokio::sync::{mpsc, watch};
 
 use crate::clock::Clock;
+use crate::link::worker;
 use crate::notify::{Handoff, Notifier};
 use crate::paths::Paths;
 use crate::protocol::SubscribeParams;
@@ -77,6 +78,8 @@ pub enum EventKind {
     PrApproved,
     /// A reviewer requested changes on the PR.
     PrChanges,
+    /// A worker host of the hub changed state.
+    HostState,
     /// An account reached its usage limit.
     AccountLimited,
     /// A run moved to another account.
@@ -129,6 +132,7 @@ impl EventKind {
             EventKind::PrChanges => "PR_CHANGES",
             EventKind::AccountLimited => "ACCOUNT_LIMITED",
             EventKind::Switched => "SWITCHED",
+            EventKind::HostState => "host_state",
         }
     }
 
@@ -270,6 +274,7 @@ pub struct Hub {
     next_sub: Mutex<u64>,
     wake: watch::Sender<u64>,
     state_dir: std::sync::OnceLock<std::path::PathBuf>,
+    claude_home: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 fn is_dash(consumer: &Option<String>) -> bool {
@@ -295,6 +300,7 @@ impl Hub {
             next_sub: Mutex::new(0),
             wake: watch::channel(0).0,
             state_dir: std::sync::OnceLock::new(),
+            claude_home: std::sync::OnceLock::new(),
         })
     }
 
@@ -306,6 +312,15 @@ impl Hub {
 
     pub fn state_dir(&self) -> Option<&std::path::Path> {
         self.state_dir.get().map(|p| p.as_path())
+    }
+
+    /// The default Claude home, for token reads on the event path; set once by the daemon.
+    pub fn set_claude_home(&self, dir: std::path::PathBuf) {
+        let _ = self.claude_home.set(dir);
+    }
+
+    pub fn claude_home(&self) -> Option<&std::path::Path> {
+        self.claude_home.get().map(|p| p.as_path())
     }
 
     pub fn clock(&self) -> &Arc<dyn Clock> {
@@ -657,6 +672,14 @@ pub async fn raise_needs_owner(
         &detail,
     ))
     .await?;
+    // A run of the hub tells the hub, which notifies; the relaunch cap has its own signal.
+    if reason != crate::reviewq::Reason::RelaunchCap.as_str()
+        && worker::hub_notice(&*hub.store, run.id, reason, reason, text)
+            .await?
+            .is_some()
+    {
+        return Ok(());
+    }
     if crate::reviewq::is_decision(reason)
         && let Err(e) = crate::reviewq::daemon_item(
             hub,

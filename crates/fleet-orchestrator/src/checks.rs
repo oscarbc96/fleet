@@ -575,6 +575,14 @@ async fn green(
                 .await?
             {
                 let text = format!("ready to merge: PR #{}", pr.number);
+                let reason = crate::reviewq::Reason::ReadyToMerge.as_str();
+                let key = format!("ready:{}", pr.head_sha);
+                if crate::link::worker::hub_notice(&*ctx.store, run.id, &key, reason, &text)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(());
+                }
                 crate::reviewq::daemon_item(
                     &ctx.hub,
                     Some(run),

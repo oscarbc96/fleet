@@ -690,16 +690,22 @@ pub async fn relaunch_or_fail(
         }
         if attempt == 1 {
             let text = format!("relaunch failed, retrying with backoff: {e}");
-            if let Err(err) = crate::reviewq::daemon_item(
-                &ctx.hub,
-                Some(&run),
-                &run.project,
-                &run.ticket,
-                crate::reviewq::Reason::FailoverRelaunch.as_str(),
-                &text,
-                None,
-            )
-            .await
+            let reason = crate::reviewq::Reason::FailoverRelaunch.as_str();
+            // one notice per streak
+            let once = format!("{reason}/{next_at}");
+            if crate::link::worker::hub_notice(&*ctx.store, run.id, &once, reason, &text)
+                .await?
+                .is_none()
+                && let Err(err) = crate::reviewq::daemon_item(
+                    &ctx.hub,
+                    Some(&run),
+                    &run.project,
+                    &run.ticket,
+                    reason,
+                    &text,
+                    None,
+                )
+                .await
             {
                 tracing::warn!(error = %err, "filing the relaunch item failed");
             }

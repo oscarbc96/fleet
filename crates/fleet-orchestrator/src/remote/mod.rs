@@ -1,5 +1,6 @@
 //! Remote host transport over `rex -S <host>`: run, cp and sample.
 
+pub mod bootstrap;
 pub mod doctor;
 pub mod sync;
 
@@ -188,6 +189,44 @@ impl RemoteHost {
 
     /// Runs `argv` in `dir` on the host; output goes to `out`, the remote exit code is returned.
     pub fn run(&self, dir: &str, argv: &[String], out: &mut dyn Write) -> Result<i32, RemoteError> {
+        // a command on the host must not pick up the `fleet` of the synced tree
+        self.run_with(dir, argv, "MISE_DISABLE_TOOLS=github:oscarbc96/fleet", out)
+    }
+
+    /// Runs `argv` in the home directory of the host with the host's own tools, its installed
+    /// `fleet` included, and returns the exit code and the output. Gives up after `timeout`.
+    ///
+    /// mise installs nothing on the way in: a pin that cannot be installed must not stop the
+    /// commands that repair it.
+    pub async fn control(&self, argv: &[&str], timeout: Duration) -> crate::Result<(i32, String)> {
+        let host = self.within(timeout);
+        let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+        let done = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            let code = host.run_with("~", &argv, "MISE_EXEC_AUTO_INSTALL=0", &mut out)?;
+            Ok::<_, RemoteError>((code, String::from_utf8_lossy(&out).into_owned()))
+        })
+        .await
+        .map_err(|e| crate::Error::Other(e.to_string()))?;
+        done.map_err(|e| crate::Error::Other(e.to_string()))
+    }
+
+    /// This host with every `rex` child killed `timeout` from now.
+    pub(crate) fn within(&self, timeout: Duration) -> RemoteHost {
+        RemoteHost {
+            deadline: Some(Instant::now() + timeout),
+            ..self.clone()
+        }
+    }
+
+    /// [`run`](Self::run) with extra assignments for the `export` of the remote script.
+    fn run_with(
+        &self,
+        dir: &str,
+        argv: &[String],
+        env: &str,
+        out: &mut dyn Write,
+    ) -> Result<i32, RemoteError> {
         self.ensure_session()?;
         let q = argv.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
         let remote_out = format!("{}/fleet-vm-{}.out", self.tmp, uuid::Uuid::new_v4());
@@ -198,7 +237,7 @@ impl RemoteHost {
         let remote_out_q = quote_path(&remote_out);
         let script = format!(
             "{{ {{ cd {dir} 2>/dev/null || {{ echo {nodir} >&2; false; }}; }} \
-             && export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\" MISE_DISABLE_TOOLS=github:oscarbc96/fleet \
+             && export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\" {env} \
              && {{ if command -v mise >/dev/null 2>&1; then mise exec -- {q}; else {q}; fi; }}; }} > {remote_out_q} 2>&1; \
              echo \"[exit $?]\" >> {remote_out_q}"
         );
@@ -274,7 +313,7 @@ impl RemoteHost {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|e| RemoteError::Io(e.to_string()))?;
+            .map_err(|e| RemoteError::Io(format!("cp failed on {}: {e}", self.name)))?;
         if st.success() {
             Ok(())
         } else {

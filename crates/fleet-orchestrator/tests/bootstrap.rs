@@ -1,0 +1,685 @@
+//! Config edits, the remote write and the upgrade loop of `fleet hosts`, against a fake Rex.
+
+mod support;
+
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use fleet_orchestrator::config::HostCfg;
+use fleet_orchestrator::hosts::HostView;
+use fleet_orchestrator::remote::RemoteHost;
+use fleet_orchestrator::remote::bootstrap::{self, Limits};
+use fleet_orchestrator::remote::doctor::{LocalBins, local_checks};
+use support::script;
+use tempfile::TempDir;
+
+const HOME: &str = "/home/u";
+
+#[test]
+fn merge_mise_adds_tool_and_service_and_keeps_the_rest() {
+    let current = "# mine\n[tools]\nnode = \"22\" # pinned\n\n[env]\nA = \"b\"\n";
+    let out = bootstrap::merge_mise(current, "1.2.3", HOME).unwrap();
+    assert!(out.contains("# mine") && out.contains("node = \"22\" # pinned"));
+    assert!(out.contains("A = \"b\""));
+    let t: toml::Table = out.parse().unwrap();
+    let tool = &t["tools"]["github:oscarbc96/fleet"];
+    assert_eq!(tool["version"].as_str(), Some("1.2.3"));
+    assert!(
+        tool["postinstall"]
+            .as_str()
+            .unwrap()
+            .contains("fleet daemon restart")
+    );
+    let svc = &t["bootstrap"]["services"]["fleetd"];
+    assert_eq!(svc["scope"].as_str(), Some("user"));
+    assert_eq!(
+        svc["command"].as_str(),
+        Some("/home/u/.local/share/mise/shims/fleetd")
+    );
+    assert_eq!(svc["requires_tools"].as_bool(), Some(true));
+    assert_eq!(
+        svc["environment"]["FLEET_BIN"].as_str(),
+        Some("/home/u/.local/share/mise/shims/fleet")
+    );
+    assert_eq!(bootstrap::merge_mise(&out, "1.2.3", HOME).unwrap(), out);
+}
+
+#[test]
+fn set_version_only_moves_the_version() {
+    let first = bootstrap::merge_mise("", "1.0.0", HOME).unwrap();
+    let out = bootstrap::set_version(&first, "1.1.0").unwrap();
+    assert_eq!(out, first.replace("\"1.0.0\"", "\"1.1.0\""));
+    let plain = "[tools]\n\"github:oscarbc96/fleet\" = \"1.0.0\"\n";
+    let out = bootstrap::set_version(plain, "1.1.0").unwrap();
+    assert_eq!(out, plain.replace("1.0.0", "1.1.0"));
+    assert!(bootstrap::set_version("[tools]\n", "1.1.0").is_err());
+    for bad in ["latest", "1.2", "1.2.3; rm -rf /", "1.2.3\n", "$(id)"] {
+        assert!(bootstrap::set_version(plain, bad).is_err(), "{bad:?}");
+        assert!(bootstrap::merge_mise("", bad, HOME).is_err(), "{bad:?}");
+    }
+}
+
+fn cfg() -> HostCfg {
+    toml::from_str(
+        "name='vm'\nrex='vm'\nrole='worker'\nkey_ref='op://vault/vm/key'\ntailnet='vm.example.ts.net'\naccept=['side-app']",
+    )
+    .unwrap()
+}
+
+#[test]
+fn worker_config_adds_machine_and_hub_and_refuses_a_different_one() {
+    let current = "[capacity]\nmin_disk_gb = 1 # keep\n";
+    let out = bootstrap::worker_config(current, &cfg(), "100.101.102.103:7493").unwrap();
+    assert!(out.starts_with(current));
+    let t: toml::Table = out.parse().unwrap();
+    assert_eq!(t["machine"]["name"].as_str(), Some("vm"));
+    assert_eq!(t["machine"]["mode"].as_str(), Some("hub"));
+    assert_eq!(t["hub"]["role"].as_str(), Some("worker"));
+    assert_eq!(t["hub"]["addr"].as_str(), Some("100.101.102.103:7493"));
+    assert_eq!(t["hub"]["key_ref"].as_str(), Some("op://vault/vm/key"));
+    assert_eq!(t["hub"]["accept"][0].as_str(), Some("side-app"));
+    assert_eq!(
+        bootstrap::worker_config(&out, &cfg(), "100.101.102.103:7493").unwrap(),
+        out
+    );
+    let other = bootstrap::worker_config(&out, &cfg(), "100.101.102.104:7493").unwrap_err();
+    assert!(other.to_string().contains("[hub]"), "{other}");
+    let machine = "[machine]\nname = \"elsewhere\"\n";
+    let other = bootstrap::worker_config(machine, &cfg(), "a:1").unwrap_err();
+    assert!(other.to_string().contains("[machine]"), "{other}");
+}
+
+/// A fake Rex with its own host homes; `rex_bin` carries its environment.
+struct Fake {
+    dir: TempDir,
+    rex_bin: PathBuf,
+}
+
+impl Fake {
+    fn new() -> Fake {
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(dir.path().join("tmp")).unwrap();
+        support::host_tools(&bin, &dir.path().join("host.log"));
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex");
+        let rex_bin = dir.path().join("rex");
+        script(
+            &rex_bin,
+            &format!(
+                "export FAKE_REX_DIR='{d}/state' PATH='{d}/bin':/usr/bin:/bin:/usr/sbin:/sbin\n\
+                 [ -e '{d}/hangcp' ] && [ \"$3\" = cp ] && case \"$*\" in *toml*) exec sleep 30;; esac\n\
+                 exec '{}' \"$@\"\n",
+                fake.display(),
+                d = dir.path().display()
+            ),
+        );
+        Fake { dir, rex_bin }
+    }
+
+    fn host(&self, name: &str) -> RemoteHost {
+        let cfg: HostCfg = toml::from_str(&format!(
+            "name='{name}'\nrex='{name}'\ntmp='{}'",
+            self.dir.path().join("tmp").display()
+        ))
+        .unwrap();
+        RemoteHost::new(&cfg, &self.rex_bin)
+    }
+
+    fn home(&self, name: &str) -> PathBuf {
+        self.dir.path().join("state/hosts").join(name).join("home")
+    }
+
+    fn mise_config(&self, name: &str) -> PathBuf {
+        self.home(name).join(".config/mise/config.toml")
+    }
+
+    fn seed(&self, name: &str) {
+        let p = self.mise_config(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, bootstrap::merge_mise("", "1.0.0", HOME).unwrap()).unwrap();
+    }
+
+    fn log(&self, name: &str) -> String {
+        fs::read_to_string(self.dir.path().join(name)).unwrap_or_default()
+    }
+
+    fn put_home(&self, host: &str, file: &str, text: &str) {
+        let p = self.home(host).join(file);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    fn pin(&self, host: &str) -> String {
+        fs::read_to_string(self.mise_config(host)).unwrap_or_default()
+    }
+
+    async fn bootstrap(&self, version: &str, limits: &Limits) -> fleet_orchestrator::Result<()> {
+        let host = self.host("vm");
+        let plan = bootstrap::plan(&host, &cfg(), "a:1", version, limits).await?;
+        bootstrap::apply(&host, &plan, limits, &mut Vec::new()).await
+    }
+
+    async fn upgrade(&self, to: &str, down: bool, has: &str) -> fleet_orchestrator::Result<()> {
+        let hosts = [self.host("vm")];
+        // the host reports `has` until it is asked to restart, then `to`
+        let seen = |_: &str| {
+            let restarted = self.log("host.log").contains("daemon restart");
+            Ok(Some(view(if restarted { to } else { has }, 0)))
+        };
+        bootstrap::upgrade(&hosts, to, down, &limits(), seen, &mut Vec::new()).await
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.dir.path().join("state/calls.log")).unwrap_or_default()
+    }
+}
+
+#[tokio::test]
+async fn write_remote_keeps_a_backup_and_stops_on_a_changed_file() {
+    let fake = Fake::new();
+    let host = fake.host("vm");
+    let path = fake.home("vm").join("dir/file.toml");
+    let path_s = path.display().to_string();
+    bootstrap::write_remote(&host, &path_s, None, "one\n", &limits())
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "one\n");
+    bootstrap::write_remote(&host, &path_s, Some("one\n"), "two\n", &limits())
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "two\n");
+    assert_eq!(
+        fs::read_to_string(format!("{path_s}.bak")).unwrap(),
+        "one\n"
+    );
+    for stale in [Some("one\n"), None] {
+        let e = bootstrap::write_remote(&host, &path_s, stale, "three\n", &limits())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("changed"), "{e}");
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), "two\n");
+    let mut left: Vec<_> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["file.toml", "file.toml.bak"]);
+}
+
+fn limits() -> Limits {
+    Limits {
+        copy: Duration::from_secs(20),
+        retry: Duration::from_secs(20),
+        every: Duration::from_millis(10),
+        beat_wait: Duration::from_secs(30),
+    }
+}
+
+fn view(version: &str, age: u64) -> HostView {
+    serde_json::from_value(serde_json::json!({
+        "name": "x", "role": "worker", "state": "up", "draining": false, "detail": null,
+        "runs": 0, "max_runs": 1, "free_gb": null, "disk_free_gb": null, "op": null,
+        "accounts": [], "runtimes": [], "version": version, "link": null,
+        "last_beat_age_s": age,
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn upgrade_one_by_one() {
+    let fake = Fake::new();
+    fake.seed("vm1");
+    fake.seed("vm2");
+    let hosts = [fake.host("vm1"), fake.host("vm2")];
+    let polls = RefCell::new(Vec::<String>::new());
+    let mut out = Vec::new();
+    bootstrap::upgrade(
+        &hosts,
+        "1.1.0",
+        false,
+        &limits(),
+        |name| {
+            polls.borrow_mut().push(name.to_owned());
+            let n = polls.borrow().iter().filter(|p| *p == name).count();
+            if name == "vm1" && n < 4 {
+                assert!(!fake.calls().contains("-S vm2"), "vm2 touched too early");
+                return Ok(Some(view("1.0.0", 0)));
+            }
+            Ok(Some(view("1.1.0", 0)))
+        },
+        &mut out,
+    )
+    .await
+    .unwrap();
+    let mut order = polls.borrow().clone();
+    order.dedup();
+    assert_eq!(order, ["vm1", "vm2"]);
+    for name in ["vm1", "vm2"] {
+        let text = fs::read_to_string(fake.mise_config(name)).unwrap();
+        assert!(text.contains("version = \"1.1.0\""), "{text}");
+    }
+    let log = fs::read_to_string(fake.dir.path().join("host.log")).unwrap();
+    assert_eq!(log.matches("mise install").count(), 2, "{log}");
+    assert_eq!(log.matches("fleet daemon restart").count(), 2, "{log}");
+    // upgrade_keeps_tabs: these commands and no others
+    let conf = "~/.config/mise/config.toml";
+    let one = [
+        "sh ".to_owned(),
+        format!("sh {conf}"),
+        format!("sh {conf}"),
+        format!("sh {conf} {conf}.fleet-new {conf}.fleet-old 1"),
+        "mise install github:oscarbc96/fleet".to_owned(),
+        "fleet daemon restart".to_owned(),
+    ];
+    let ran: Vec<String> = fake
+        .log("host.log.exec")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(ran, [one.clone(), one].concat());
+    let calls = fake.calls();
+    for word in ["close", "kill"] {
+        assert!(!calls.contains(word), "{calls}");
+    }
+}
+
+#[tokio::test]
+async fn upgrade_stops_on_timeout() {
+    let fake = Fake::new();
+    fake.seed("vm1");
+    fake.seed("vm2");
+    let hosts = [fake.host("vm1"), fake.host("vm2")];
+    let e = bootstrap::upgrade(
+        &hosts,
+        "1.1.0",
+        false,
+        &Limits {
+            beat_wait: Duration::from_millis(100),
+            ..limits()
+        },
+        // the right version, but the beat is from before the restart
+        |_| Ok(Some(view("1.1.0", 600))),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("vm1"), "{e}");
+    assert!(!fake.calls().contains("-S vm2"));
+}
+
+#[test]
+fn local_checks_say_pass_or_fail_and_never_the_output() {
+    let dir = TempDir::new().unwrap();
+    let secret = "SECRET-OUTPUT";
+    for name in ["op", "gh", "git", "tailscale"] {
+        script(&dir.path().join(name), &format!("echo {secret}\nexit 0\n"));
+    }
+    let bins = LocalBins {
+        op: dir.path().join("op"),
+        gh: dir.path().join("gh"),
+        git: dir.path().join("git"),
+        tailscale: dir.path().join("tailscale"),
+        home: dir.path().to_path_buf(),
+    };
+    let checks = local_checks(&bins, 0.0);
+    let names: Vec<_> = checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["op", "gh", "git", "signing", "tailscale", "disk"]);
+    assert!(checks.iter().all(|c| c.ok), "{checks:?}");
+    assert!(!format!("{checks:?}").contains(secret));
+    script(&bins.gh, &format!("echo {secret} >&2\nexit 1\n"));
+    script(&bins.git, "[ \"$1\" = config ] && exit 1\nexit 0\n");
+    let checks = local_checks(&bins, 1e12);
+    let bad: Vec<_> = checks
+        .iter()
+        .filter(|c| !c.ok)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(bad, ["gh", "signing", "disk"]);
+    assert!(!format!("{checks:?}").contains(secret));
+}
+
+#[tokio::test]
+async fn a_beat_from_before_the_restart_does_not_count() {
+    let fake = Fake::new();
+    fake.seed("vm");
+    let limits = Limits {
+        beat_wait: Duration::from_millis(400),
+        ..limits()
+    };
+    let e = bootstrap::upgrade(
+        &[fake.host("vm")],
+        "1.1.0",
+        false,
+        &limits,
+        |_| Ok(Some(view("1.1.0", 1))),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("no beat"), "{e}");
+}
+
+#[tokio::test]
+async fn a_failed_upgrade_install_puts_the_pin_back_and_a_good_one_then_works() {
+    let fake = Fake::new();
+    fake.seed("vm");
+    let before = fake.pin("vm");
+    let e = fake.upgrade("9.9.9", false, "1.0.0").await.unwrap_err();
+    assert!(e.to_string().contains("put back"), "{e}");
+    assert_eq!(fake.pin("vm"), before);
+    assert!(!fake.log("host.log").contains("fleet daemon"));
+    fake.upgrade("1.1.0", false, "1.0.0").await.unwrap();
+    assert!(fake.pin("vm").contains("\"1.1.0\""));
+}
+
+#[tokio::test]
+async fn a_pin_that_cannot_be_installed_does_not_lock_the_host_out() {
+    let fake = Fake::new();
+    fake.put_home(
+        "vm",
+        ".config/mise/config.toml",
+        "[tools]\n\"github:oscarbc96/fleet\" = \"9.9.9\"\n",
+    );
+    fake.upgrade("9.9.10", false, "1.0.0").await.unwrap();
+    assert!(fake.pin("vm").contains("9.9.10"));
+}
+
+const FLEET: &str = ".config/fleet/config.toml";
+
+#[tokio::test]
+async fn a_failed_bootstrap_install_puts_the_mise_file_back() {
+    let fake = Fake::new();
+    let fleet = fake.home("vm").join(FLEET);
+    // there was neither file before
+    let e = fake.bootstrap("9.9.9", &limits()).await.unwrap_err();
+    let e = e.to_string();
+    assert!(e.contains("put back"), "{e}");
+    assert!(
+        e.contains(".config/mise/config.toml") && e.contains(FLEET),
+        "{e}"
+    );
+    assert!(!fake.mise_config("vm").exists(), "{}", fake.pin("vm"));
+    assert!(!fleet.exists());
+    // both were there
+    let old_fleet = "[capacity]\nmin_disk_gb = 1\n";
+    let old_mise = "[tools]\nnode = \"22\"\n";
+    fake.put_home("vm", FLEET, old_fleet);
+    fake.put_home("vm", ".config/mise/config.toml", old_mise);
+    let e = fake.bootstrap("9.9.9", &limits()).await.unwrap_err();
+    assert!(e.to_string().contains("put back"), "{e}");
+    assert_eq!(fake.pin("vm"), old_mise);
+    assert_eq!(fs::read_to_string(&fleet).unwrap(), old_fleet);
+}
+
+#[tokio::test]
+async fn only_fleet_is_installed() {
+    let fake = Fake::new();
+    fake.bootstrap("1.0.0", &limits()).await.unwrap();
+    fake.upgrade("1.1.0", false, "1.0.0").await.unwrap();
+    let log = fake.log("host.log");
+    let installs: Vec<_> = log
+        .lines()
+        .filter(|l| l.starts_with("mise install"))
+        .collect();
+    assert_eq!(
+        installs, ["mise install github:oscarbc96/fleet"; 2],
+        "{log}"
+    );
+}
+
+/// The install fails after the new version is in place: its hook may have started it.
+#[tokio::test]
+async fn no_rollback_when_the_new_version_is_installed() {
+    let fake = Fake::new();
+    fake.put_home("vm", "install-then-fail", "");
+    let e = fake.bootstrap("1.0.0", &limits()).await.unwrap_err();
+    assert!(e.to_string().contains("1.0.0 is installed"), "{e}");
+    assert!(fake.pin("vm").contains("1.0.0"));
+    assert!(fake.home("vm").join(FLEET).exists());
+    let e = fake.upgrade("1.1.0", false, "1.0.0").await.unwrap_err();
+    assert!(e.to_string().contains("not rolled back"), "{e}");
+    assert!(fake.pin("vm").contains("1.1.0"));
+}
+
+#[tokio::test]
+async fn no_rollback_when_the_installed_version_cannot_be_checked() {
+    let fake = Fake::new();
+    fake.put_home("vm", "ls-fails", "");
+    let e = fake.bootstrap("9.9.9", &limits()).await.unwrap_err();
+    let e = e.to_string();
+    assert!(
+        e.contains("not rolled back") && e.contains("mise ls"),
+        "{e}"
+    );
+    assert!(
+        e.contains(".config/mise/config.toml") && e.contains(FLEET),
+        "{e}"
+    );
+    assert!(fake.pin("vm").contains("9.9.9"));
+    assert!(fake.home("vm").join(FLEET).exists());
+}
+
+#[tokio::test]
+async fn rollback_leaves_a_file_that_changed_since_it_was_written() {
+    // with no file before (removal) and with one (restore)
+    for had in [false, true] {
+        let fake = Fake::new();
+        if had {
+            fake.put_home("vm", FLEET, "[capacity]\nmin_disk_gb = 1\n");
+            fake.put_home("vm", ".config/mise/config.toml", "[tools]\n");
+        }
+        fake.put_home("vm", "edit-on-install", "");
+        let e = fake.bootstrap("9.9.9", &limits()).await.unwrap_err();
+        assert!(e.to_string().contains("changed since"), "{e}");
+        for f in [".config/mise/config.toml", FLEET] {
+            let text = fs::read_to_string(fake.home("vm").join(f)).unwrap();
+            assert!(text.ends_with("# mine\n"), "{had} {f}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_and_upgrade_wait_for_a_daemon_that_is_restarting() {
+    let fake = Fake::new();
+    fake.put_home("vm", "down-for", "3");
+    fake.bootstrap("1.0.0", &limits()).await.unwrap();
+    let log = fake.log("host.log");
+    assert!(log.matches("fleet daemon restart").count() > 1, "{log}");
+    fake.upgrade("1.1.0", false, "1.0.0").await.unwrap();
+
+    fake.put_home("vm", "down-for", "100000");
+    let short = Limits {
+        retry: Duration::from_millis(300),
+        ..limits()
+    };
+    let e = fake.bootstrap("1.1.0", &short).await.unwrap_err();
+    assert!(e.to_string().contains("daemon"), "{e}");
+}
+
+#[tokio::test]
+async fn bootstrap_restarts_fleetd_even_with_nothing_to_write() {
+    let fake = Fake::new();
+    for _ in 0..2 {
+        fs::write(fake.dir.path().join("host.log"), "").unwrap();
+        fake.bootstrap("1.0.0", &limits()).await.unwrap();
+        let log = fake.log("host.log");
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "mise install github:oscarbc96/fleet",
+                "mise bootstrap services apply --yes",
+                "fleet daemon restart",
+                "fleet daemon status"
+            ]
+        );
+    }
+}
+
+/// Cut off after the first write: the fleet config is there first, and a rerun finishes.
+#[tokio::test]
+async fn bootstrap_cut_off_between_the_writes_is_repaired_by_a_rerun() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = Fake::new();
+    let dir = fake.home("vm").join(".config/mise");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    fake.bootstrap("1.0.0", &limits()).await.unwrap_err();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(fake.home("vm").join(".config/fleet/config.toml").exists());
+    assert!(!fake.mise_config("vm").exists());
+    fake.bootstrap("1.0.0", &limits()).await.unwrap();
+    assert!(fake.log("host.log").contains("fleet daemon restart"));
+}
+
+/// Cut off after the second write, with copies left behind.
+#[tokio::test]
+async fn bootstrap_cut_off_after_the_writes_is_repaired_by_a_rerun() {
+    let fake = Fake::new();
+    fake.bootstrap("1.0.0", &limits()).await.unwrap();
+    for f in [".config/mise/config.toml", ".config/fleet/config.toml"] {
+        for ext in ["fleet-new", "fleet-old", "fleet-tmp"] {
+            fake.put_home("vm", &format!("{f}.{ext}"), "left over");
+        }
+    }
+    fs::write(fake.dir.path().join("host.log"), "").unwrap();
+    fake.bootstrap("1.0.0", &limits()).await.unwrap();
+    assert!(fake.log("host.log").contains("fleet daemon restart"));
+    for dir in [".config/mise", ".config/fleet"] {
+        let left: Vec<_> = fs::read_dir(fake.home("vm").join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, ["config.toml"]);
+    }
+}
+
+#[tokio::test]
+async fn a_hung_copy_ends_with_the_host_name_and_copies_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = Fake::new();
+    let host = fake.host("vm");
+    fake.put_home("vm", "a.toml", "one\n");
+    let path = fake.home("vm").join("a.toml");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let path_s = path.display().to_string();
+    let mode = |p: String| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    bootstrap::write_remote(&host, &path_s, Some("one\n"), "two\n", &limits())
+        .await
+        .unwrap();
+    assert_eq!(mode(format!("{path_s}.bak")), 0o600);
+
+    fs::write(fake.dir.path().join("hangcp"), "").unwrap();
+    let short = Limits {
+        copy: Duration::from_millis(500),
+        ..limits()
+    };
+    let start = std::time::Instant::now();
+    let e = bootstrap::write_remote(&host, &path_s, Some("two\n"), "three\n", &short)
+        .await
+        .unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert!(e.to_string().contains("vm"), "{e}");
+    assert_eq!(mode(format!("{path_s}.fleet-new")), 0o600);
+}
+
+#[tokio::test]
+async fn a_host_that_is_down_is_named() {
+    let fake = Fake::new();
+    let dir = fake.dir.path().join("state/hosts/vm");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("down"), "").unwrap();
+    let e = fake.bootstrap("1.0.0", &limits()).await.unwrap_err();
+    assert!(e.to_string().contains("vm"), "{e}");
+    let e = fake.upgrade("1.1.0", false, "1.0.0").await.unwrap_err();
+    assert!(e.to_string().contains("vm"), "{e}");
+}
+
+#[tokio::test]
+async fn a_host_already_on_the_version_is_only_installed_and_restarted() {
+    let fake = Fake::new();
+    fake.seed("vm");
+    let before = fake.pin("vm");
+    fake.upgrade("1.0.0", false, "1.0.0").await.unwrap();
+    assert_eq!(fake.pin("vm"), before);
+    assert!(!fake.mise_config("vm").with_extension("toml.bak").exists());
+    assert_eq!(
+        fake.log("host.log"),
+        "mise install github:oscarbc96/fleet\nfleet daemon restart\n"
+    );
+}
+
+#[tokio::test]
+async fn a_downgrade_needs_the_flag() {
+    let fake = Fake::new();
+    fake.seed("vm");
+    let before = fake.pin("vm");
+    let e = fake.upgrade("1.1.0", false, "1.2.0").await.unwrap_err();
+    let e = e.to_string();
+    assert!(
+        e.contains("1.1.0") && e.contains("1.2.0") && e.contains("--allow-downgrade"),
+        "{e}"
+    );
+    assert_eq!(fake.pin("vm"), before);
+    assert_eq!(fake.log("host.log"), "");
+    fake.upgrade("1.1.0", true, "1.2.0").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_malformed_remote_config_is_reported_as_such() {
+    let fake = Fake::new();
+    fake.put_home("vm", ".config/mise/config.toml", "not toml SECRET\n");
+    let e = fake
+        .bootstrap("1.0.0", &limits())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!e.contains("not installed"), "{e}");
+    assert!(e.contains("mise config") && !e.contains("SECRET"), "{e}");
+    assert_eq!(fake.pin("vm"), "not toml SECRET\n");
+
+    let fake = Fake::new();
+    fake.put_home("vm", ".config/fleet/config.toml", "key = SECRET\n");
+    let e = fake
+        .bootstrap("1.0.0", &limits())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("not valid TOML") && !e.contains("SECRET"), "{e}");
+    assert!(!fake.mise_config("vm").exists());
+}
+
+#[test]
+fn a_string_entry_that_becomes_a_table_keeps_its_comment() {
+    let plain = "[tools]\n\"github:oscarbc96/fleet\" = \"1.0.0\" # pinned\n";
+    let out = bootstrap::merge_mise(plain, "1.1.0", HOME).unwrap();
+    let line = out.lines().find(|l| l.contains("postinstall")).unwrap();
+    assert!(line.ends_with("} # pinned"), "{out}");
+}
+
+#[test]
+fn local_checks_run_at_the_same_time() {
+    let dir = TempDir::new().unwrap();
+    for name in ["op", "gh", "git", "tailscale"] {
+        script(&dir.path().join(name), "sleep 2\necho key\n");
+    }
+    let bins = LocalBins {
+        op: dir.path().join("op"),
+        gh: dir.path().join("gh"),
+        git: dir.path().join("git"),
+        tailscale: dir.path().join("tailscale"),
+        home: dir.path().to_path_buf(),
+    };
+    let start = std::time::Instant::now();
+    let checks = local_checks(&bins, 0.0);
+    assert!(checks.iter().all(|c| c.ok), "{checks:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(7),
+        "{:?}",
+        start.elapsed()
+    );
+}

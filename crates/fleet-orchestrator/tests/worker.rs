@@ -349,3 +349,16 @@ async fn set_failed_needs_no_report() {
         .unwrap();
     assert_eq!(store.state(rd).await, RunState::Failed);
 }
+
+#[test]
+fn gate_names_a_linked_report() {
+    let d = tempfile::tempdir().unwrap();
+    let real = d.path().join("real.md");
+    fs::write(&real, "ran `ls` -> ok").unwrap();
+    std::os::unix::fs::symlink(&real, d.path().join("report.md")).unwrap();
+    let e = report_gate(d.path(), long_ago()).unwrap_err().to_string();
+    assert!(
+        e.contains("report.md is a link, write a regular file"),
+        "{e}"
+    );
+}
