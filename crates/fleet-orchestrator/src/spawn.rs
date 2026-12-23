@@ -27,8 +27,8 @@ use crate::review::ReviewSource;
 use crate::rex::{OpenWindow, ProcState, Terminal};
 use crate::state::{Cause, RunState};
 use crate::store::{
-    EventFilter, LaunchRow, NewLaunch, NewRun, Outcome, PlacedRow, RunGate, RunId, RunParams,
-    RunRow, Store, Verdict,
+    LaunchRow, NewLaunch, NewRun, Outcome, PlacedRow, RunGate, RunId, RunParams, RunRow, Store,
+    Verdict,
 };
 use crate::tracker::{LocalTracker, Tracker};
 use crate::{Error, Result};
@@ -1799,13 +1799,6 @@ pub(crate) async fn launch_placed(
         Err(e) => return refuse(e).await,
     };
     if !queue {
-        // where the run came from is kept in the store: the reply may come after a restart, and
-        // a run held for a host that is away is launched again from the queue
-        if just_left_review(ctx, id).await? {
-            ctx.store.meta_set(&from_review_key(id), "1").await?;
-        } else {
-            ctx.store.meta_delete(&from_review_key(id)).await?;
-        }
         ctx.store
             .transition(id, RunState::Spawning, cause, None)
             .await?;
@@ -1981,21 +1974,6 @@ async fn stop_elsewhere(ctx: &SpawnCtx, run: &RunRow, here: Option<&str>) -> Res
 /// launch puts it back.
 pub(crate) fn from_review_key(run: RunId) -> String {
     format!("launch_from_review:{run}")
-}
-
-/// Whether the run's last state change took it out of `review`. The command launching it does
-/// that right before the launch, under the same lock (`ops::relaunch`), and every launch that
-/// was claimed since moved the state again.
-async fn just_left_review(ctx: &SpawnCtx, id: RunId) -> Result<bool> {
-    let filter = EventFilter {
-        run_id: Some(id),
-        kind: Some("state_changed".into()),
-        ..Default::default()
-    };
-    let last = ctx.store.events_after(0, filter, 10_000).await?.pop();
-    Ok(last
-        .and_then(|e| e.payload)
-        .is_some_and(|p| p["from"] == "review" && p["cause"] == "changes_asked"))
 }
 
 /// A placed launch failed. A worker of the run still open on the host keeps the run: it goes

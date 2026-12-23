@@ -1070,3 +1070,46 @@ async fn a_queue_failure_before_the_send_keeps_the_live_worker() {
     let n = fx.needs_owner().await;
     assert!(n.iter().any(|n| n.starts_with("spawn_failed: ")), "{n:?}");
 }
+
+// --- N3: only the command that relaunches says where the run came from
+
+#[tokio::test]
+async fn a_run_reviewed_earlier_stays_working_after_a_refused_replace() {
+    let fx = Fx::new().await;
+    let (run, _) = fx.running().await;
+    for (to, why) in [
+        (RunState::Review, Cause::Worker),
+        (RunState::Running, Cause::ChangesAsked),
+    ] {
+        fx.store.transition(run.id, to, why, None).await.unwrap();
+    }
+    fx.link.answer("relaunch", refusal());
+    fx.link.answer("stop", stopped());
+    ops::relaunch(&fx.ctx, &run_ref(&run), true, false, &Default::default())
+        .await
+        .unwrap();
+    fx.calls(3).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+}
+
+#[tokio::test]
+async fn a_relaunch_refused_before_its_claim_leaves_no_review_origin() {
+    let fx = Fx::new().await;
+    let run = fx.reviewed().await;
+    let spawn_file = fx.file(&run, "spawn.json");
+    let kept = fs::read(&spawn_file).unwrap();
+    fs::remove_file(&spawn_file).unwrap();
+    ops::relaunch(&fx.ctx, &run_ref(&run), true, false, &Default::default())
+        .await
+        .err()
+        .expect("no spawn file");
+    assert!(fx.review_mark(run.id).await.is_none());
+    fs::write(&spawn_file, kept).unwrap();
+    fx.link.answer("relaunch", refusal());
+    fx.link.answer("stop", stopped());
+    ops::relaunch(&fx.ctx, &run_ref(&run), true, false, &Default::default())
+        .await
+        .unwrap();
+    fx.calls(3).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+}

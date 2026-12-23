@@ -1281,7 +1281,21 @@ async fn relaunch_inner(
             .await?;
         return Ok(None);
     }
-    spawn::launch_locked(ctx, run.id, cause, defer, o).await
+    // a placed run's reply may come late or after a restart: where the run came from is stored.
+    // A queued run keeps what the command that queued it said.
+    let origin = spawn::from_review_key(run.id);
+    let placed = run.host.is_some() && run.state != RunState::Queued;
+    if placed && run.state == RunState::Review {
+        ctx.store.meta_set(&origin, "1").await?;
+    } else if placed {
+        ctx.store.meta_delete(&origin).await?;
+    }
+    let launched = spawn::launch_locked(ctx, run.id, cause, defer, o).await;
+    // refused before the claim: nothing is left to settle
+    if launched.is_err() && placed {
+        ctx.store.meta_delete(&origin).await?;
+    }
+    launched
 }
 
 /// A queued run that only another machine may start: placed, or asked for one by `spawn --host`.
