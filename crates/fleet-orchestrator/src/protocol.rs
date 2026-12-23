@@ -346,6 +346,33 @@ pub struct NotifyTestParams {
     pub ntfy_only: bool,
 }
 
+/// Params of `focus`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FocusParams {
+    pub run: RunRef,
+}
+
+/// The `focus` reply. `host` is set for a run placed on a worker host, where `selected` only
+/// says the host answered: the person looks for the tab there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusReply {
+    pub selected: bool,
+    pub host: Option<String>,
+    pub session: String,
+    pub label: String,
+}
+
+impl FocusReply {
+    /// What to show for a placed run; `None` for a run of this machine.
+    pub fn line(&self) -> Option<String> {
+        let host = self.host.as_ref()?;
+        Some(format!(
+            "on {host}, session {}, tab {}",
+            self.session, self.label
+        ))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeekParams {
     pub run: RunRef,

@@ -9,6 +9,7 @@ use crate::config::{HostCfg, HostRole};
 use crate::link::wire::{AccountSeen, Beat, Compat, LINK_VERSION, OpState, compat};
 use crate::paths::RunKind;
 use crate::placement::{HostState, WorkerHost};
+use crate::protocol::RunView;
 use crate::queue::{SlotClass, holds_slot, slot_class};
 use crate::state::RunState;
 use crate::store::{HostRow, RunId, RunRow};
@@ -171,6 +172,19 @@ pub fn fill(
                 w.placed_since_beat += 1;
             }
         }
+    }
+}
+
+/// Set `host_state` on the placed runs whose host is not up. `hosts` is the coordinator's
+/// memory: no I/O.
+pub fn fill_host_state(views: &mut [RunView], hosts: &[WorkerHost]) {
+    for v in views {
+        v.host_state = v
+            .placed_on
+            .as_deref()
+            .and_then(|name| hosts.iter().find(|h| h.cfg.name == name))
+            .filter(|h| h.state != HostState::Up)
+            .map(|h| h.state.as_str().into());
     }
 }
 

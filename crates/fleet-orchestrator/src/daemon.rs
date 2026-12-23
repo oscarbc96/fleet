@@ -13,6 +13,7 @@ use crate::capacity;
 use crate::clock::{Clock, SystemClock};
 use crate::config::{self, Config};
 use crate::events::{self, Hub, IdleProbe};
+use crate::link::wire::{HostCall, HostReply, LaunchRef};
 use crate::notify::{Notifier, Osascript, Rex};
 use crate::ops;
 use crate::paths::Paths;
@@ -25,7 +26,7 @@ use crate::spawn::{self, SpawnCtx};
 use crate::state::RunState;
 use crate::store::EventKind;
 use crate::store::turso::TursoStore;
-use crate::store::{RunFilter, RunId, RunRow, Store};
+use crate::store::{PlacedRow, RunFilter, RunId, RunRow, Store};
 
 /// Exit code that makes the mise user service restart fleetd.
 pub const EXIT_RESTART: i32 = 75;
@@ -364,12 +365,14 @@ impl Handler for DaemonHandler {
             }
             "ls" => {
                 let p: ListParams = serde_json::from_value(params).map_err(bad)?;
-                let out = ops::ls(&self.spawn, &p).await.map_err(op_err)?;
+                let mut out = ops::ls(&self.spawn, &p).await.map_err(op_err)?;
+                self.fill_host_state(&mut out);
                 serde_json::to_value(out).map_err(internal)
             }
             "get" => {
                 let r: RunRef = serde_json::from_value(params).map_err(bad)?;
-                let v = ops::get(&self.spawn, &r).await.map_err(op_err)?;
+                let mut v = ops::get(&self.spawn, &r).await.map_err(op_err)?;
+                self.fill_host_state(std::slice::from_mut(&mut v));
                 serde_json::to_value(v).map_err(internal)
             }
             "say" => {
@@ -402,6 +405,11 @@ impl Handler for DaemonHandler {
                     .await
                     .map_err(op_err)?;
                 Ok(json!({ "text": text }))
+            }
+            "focus" => {
+                let p: FocusParams = serde_json::from_value(params).map_err(bad)?;
+                let reply = self.focus(&p.run).await?;
+                serde_json::to_value(reply).map_err(internal)
             }
             "stop" => {
                 let r: RunRef = serde_json::from_value(params).map_err(bad)?;
@@ -732,7 +740,6 @@ impl Handler for DaemonHandler {
                 Ok(json!({}))
             }
             "hosts.doctor" => {
-                use crate::link::wire::{HostCall, HostReply};
                 let p: crate::hosts::HostName = serde_json::from_value(params).map_err(bad)?;
                 let link = self.spawn.link.get().ok_or_else(|| {
                     RpcError::new(ERR_NOT_FOUND, "this machine has no link to worker hosts")
@@ -780,6 +787,62 @@ impl Handler for DaemonHandler {
 }
 
 impl DaemonHandler {
+    fn fill_host_state(&self, views: &mut [RunView]) {
+        if let Some(link) = self.spawn.link.get()
+            && views.iter().any(|v| v.placed_on.is_some())
+        {
+            crate::hosts::fill_host_state(views, &link.hosts());
+        }
+    }
+
+    /// Select the run's tab: here, or best effort on its worker host. Run state is only read.
+    async fn focus(&self, r: &RunRef) -> Result<FocusReply, RpcError> {
+        let run = ops::find(&self.spawn, r).await.map_err(op_err)?;
+        let launch = self.store.latest_launch(run.id).await.map_err(internal)?;
+        if let Some(host) = &run.host {
+            let placed = self.store.placed(run.id).await.map_err(internal)?;
+            let at = launch.map(|l| LaunchRef {
+                run: run.id,
+                launch_id: l.id,
+                launch_n: l.n,
+            });
+            return Ok(focus_placed(
+                self.spawn.link.get().map(AsRef::as_ref),
+                host,
+                at,
+                placed.as_ref(),
+                crate::hosts::scaled(FOCUS_TIMEOUT),
+            )
+            .await);
+        }
+        let Some(window) = launch.and_then(|l| l.window_id) else {
+            return Err(bad(format!("{} has no open tab", run.ticket)));
+        };
+        let blocks = self.spawn.term.list_blocks(None).await;
+        let block = blocks
+            .iter()
+            .flatten()
+            .find(|b| b.window_id.as_deref() == Some(window.as_str()));
+        let Some(session) = run
+            .rex_session
+            .clone()
+            .or_else(|| block.map(|b| b.session.clone()))
+        else {
+            return Err(bad(format!("no Rex session for {}", run.ticket)));
+        };
+        self.spawn
+            .term
+            .focus(&session, &window)
+            .await
+            .map_err(internal)?;
+        Ok(FocusReply {
+            selected: true,
+            host: None,
+            session,
+            label: block.map_or_else(|| run.ticket.clone(), |b| b.label.clone()),
+        })
+    }
+
     /// Track who holds a build slot and log it as a non-judgment `lock` event. A `release`
     /// that arrives before its `acquire` (the daemon restarted in between) is accepted.
     async fn lock_event(&self, p: LockParams) -> Result<Value, RpcError> {
@@ -832,6 +895,54 @@ impl DaemonHandler {
             self.store.append_event(ev).await.map_err(internal)?;
         }
         Ok(json!({}))
+    }
+}
+
+/// How long `focus` waits for a worker host.
+const FOCUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ask `host` to select the tab of launch `at` (`None`: never launched), waiting at most
+/// `wait`. Whatever happens the reply names the tab to look for: the host's answer, else the
+/// stored one.
+pub async fn focus_placed(
+    link: Option<&dyn crate::link::HostLink>,
+    host: &str,
+    at: Option<LaunchRef>,
+    placed: Option<&PlacedRow>,
+    wait: Duration,
+) -> FocusReply {
+    let answer = match (link, at) {
+        (Some(link), Some(at)) => {
+            tokio::time::timeout(wait, link.call(host, HostCall::Focus { at }))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }
+        _ => None,
+    };
+    let (selected, session, label) = match answer {
+        Some(HostReply::Focused { session, label }) => (true, Some(session), Some(label)),
+        _ => (false, None, None),
+    };
+    // the host's text is data: it reaches a terminal
+    let text = |answered: Option<String>, stored: Option<&String>| {
+        answered
+            .into_iter()
+            .chain(stored.cloned())
+            .map(|s| {
+                s.chars()
+                    .filter(|c| !c.is_control())
+                    .take(200)
+                    .collect::<String>()
+            })
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".into())
+    };
+    FocusReply {
+        selected,
+        host: Some(host.to_owned()),
+        session: text(session, placed.and_then(|p| p.rex_session.as_ref())),
+        label: text(label, placed.and_then(|p| p.label.as_ref())),
     }
 }
 

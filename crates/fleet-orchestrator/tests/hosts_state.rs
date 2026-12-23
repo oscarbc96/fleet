@@ -299,3 +299,25 @@ async fn control_returns_the_exit_code_and_output_and_keeps_the_fleet_tool() {
             .is_err()
     );
 }
+
+#[test]
+fn only_a_placed_run_on_a_host_that_is_not_up_has_a_host_state() {
+    let run = |placed: Option<&str>| {
+        serde_json::from_value::<fleet_orchestrator::protocol::RunView>(serde_json::json!({
+            "id": 1, "project": "p", "ticket": "T", "kind": "work", "attempt": 1,
+            "state": "running", "exec": "local", "runtime": "claude", "launch_n": 1,
+            "run_dir": "/r", "updated_at": 1, "placed_on": placed,
+        }))
+        .unwrap()
+    };
+    let mut vm = worker(&[]);
+    vm.state = HostState::Down;
+    let mut vm2 = worker(&[]);
+    vm2.cfg.name = "vm2".into();
+    vm2.state = HostState::Up;
+    let name = vm.cfg.name.clone();
+    let mut views = vec![run(Some(&name)), run(Some("vm2")), run(None)];
+    fleet_orchestrator::hosts::fill_host_state(&mut views, &[vm, vm2]);
+    let got: Vec<_> = views.iter().map(|v| v.host_state.as_deref()).collect();
+    assert_eq!(got, [Some("down"), None, None]);
+}
