@@ -963,6 +963,12 @@ impl TursoStore {
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
+    /// Test hook: every store call waits while the returned value lives.
+    #[cfg(feature = "test-hooks")]
+    pub async fn hold(&self) -> impl Drop + '_ {
+        self.conn.lock().await
+    }
+
     /// An independent connection to the same database. For tests that need to hold a
     /// transaction open next to the store.
     #[doc(hidden)]

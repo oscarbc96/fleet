@@ -676,6 +676,55 @@ async fn calls_need_a_hello_on_this_connection() {
     assert!(e.contains("unexpected"), "{e}");
 }
 
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_hello_overtaken_by_a_new_connection_does_not_greet_it() {
+    let r = rig().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let key = LinkKey::from_secret(KEY).unwrap();
+    let (client, server) = tokio::join!(dial(&addr, "vm", &key, &*r.net), async {
+        let (sock, _) = listener.accept().await.unwrap();
+        accept(sock, &*r.coord, &*r.net).await
+    });
+    let _client = run_conn(
+        client.unwrap(),
+        "vm".into(),
+        Role::Worker,
+        Arc::new(NoCalls),
+        Caps::default(),
+    );
+    let (host, framed) = server.unwrap();
+
+    // hold the old connection's hello between its generation check and its change
+    let old = r.coord.open(&host);
+    let held = r.store.hold().await;
+    let mut greeting = std::pin::pin!(old.on("vm", "host.hello", hello((1, 0))));
+    tokio::select! {
+        biased;
+        _ = &mut greeting => panic!("the hello did not wait for the store"),
+        _ = std::future::ready(()) => {}
+    }
+    let new = r.coord.open(&host);
+    new.attach(run_conn(
+        framed,
+        host,
+        Role::Coordinator,
+        Arc::new(NoCalls),
+        Caps::default(),
+    ));
+    drop(held);
+    let _ = greeting.await;
+
+    let e = r
+        .coord
+        .call("vm", HostCall::Doctor)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("host vm not connected"), "{e}");
+}
+
 #[tokio::test]
 async fn a_beat_in_flight_when_the_link_is_closed_changes_nothing() {
     let r = rig().await;

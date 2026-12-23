@@ -10,6 +10,7 @@ use crate::link::wire::{AccountSeen, Beat, Compat, LINK_VERSION, OpState, compat
 use crate::paths::RunKind;
 use crate::placement::{HostState, WorkerHost};
 use crate::queue::{SlotClass, holds_slot, slot_class};
+use crate::state::RunState;
 use crate::store::{HostRow, RunId, RunRow};
 
 /// `FLEET_TEST_LINK_TIMERS=<factor>` multiplies the link timers, so tests need not wait for
@@ -133,8 +134,9 @@ pub fn unlinked(cfgs: &[HostCfg]) -> Vec<WorkerHost> {
 
 /// Fill in what the store knows now: each host's load from the open runs, and its drain mark
 /// from `rows`. A run is placed since the last beat when that beat did not name it as live and
-/// its launch in `started` is not older than the beat, or does not exist yet: it is not in the
-/// host's sample, on every pass until the host reports it. Both times are on the hub's clock.
+/// the run is still spawning, or its launch in `started` is not older than the beat or does
+/// not exist yet: it is not in the host's sample, on every pass until the host reports it. Both
+/// times are on the hub's clock.
 pub fn fill(
     workers: &mut [WorkerHost],
     rows: &[HostRow],
@@ -159,10 +161,12 @@ pub fn fill(
                 .beat
                 .as_ref()
                 .is_some_and(|b| b.live.iter().any(|l| l.run == run.id));
-            let older = started
-                .get(&run.id)
-                .zip(last_beat)
-                .is_some_and(|(launch, beat)| *launch < beat);
+            // a spawn call may outlast many beats, and no beat lists the run until it ends
+            let older = run.state != RunState::Spawning
+                && started
+                    .get(&run.id)
+                    .zip(last_beat)
+                    .is_some_and(|(launch, beat)| *launch < beat);
             if !reported && !older {
                 w.placed_since_beat += 1;
             }

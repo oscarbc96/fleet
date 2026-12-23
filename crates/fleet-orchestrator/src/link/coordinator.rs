@@ -417,6 +417,10 @@ impl Coordinator {
         {
             let mut hosts = self.lock();
             let host = hosts.entry(name.to_owned()).or_default();
+            // a newer connection may have opened while the store was read
+            if generation.is_some_and(|g| g != host.generation) {
+                return Err(Error::Other("connection replaced".into()));
+            }
             if change(&mut new, now, host) {
                 (host.probe, host.probed_at) = (None, None);
             }

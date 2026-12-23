@@ -196,6 +196,25 @@ async fn a_run_started_before_the_last_beat_and_not_listed_is_not_newly_placed()
     assert_eq!(workers[0].placed_since_beat, 3);
 }
 
+#[tokio::test]
+async fn a_spawning_run_launched_before_the_last_beat_is_still_newly_placed() {
+    let s = MemStore::new().await;
+    let run = placed_run(
+        &s,
+        "C-1",
+        RunKind::Work,
+        ExecLevel::Local,
+        RunState::Spawning,
+        Some("vm"),
+    )
+    .await;
+    // the spawn call is still running, so no beat can list it yet
+    let started = HashMap::from([(run.id, T0 - 10)]);
+    let mut workers = vec![worker(&[])];
+    hosts::fill(&mut workers, &[row(Some(T0), None)], &[run], &started);
+    assert_eq!((workers[0].live, workers[0].placed_since_beat), (1, 1));
+}
+
 #[test]
 fn without_a_coordinator_every_configured_worker_has_never_connected() {
     let cfgs: Vec<HostCfg> = [
