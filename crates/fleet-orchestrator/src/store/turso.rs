@@ -62,6 +62,8 @@ pub struct TursoStore {
     /// Test hook: fail the next `update_run_params`.
     #[cfg(feature = "test-hooks")]
     fail_update_params: std::sync::atomic::AtomicBool,
+    fail_latest_launch: std::sync::atomic::AtomicBool,
+    fail_clear_waiting: std::sync::atomic::AtomicBool,
 }
 
 /// The store's connection, noting whether the open transaction inserted an event, so the
@@ -806,6 +808,8 @@ impl TursoStore {
             fail_requeue: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_update_params: Default::default(),
+            fail_latest_launch: Default::default(),
+            fail_clear_waiting: Default::default(),
         })
     }
 
@@ -831,6 +835,8 @@ impl TursoStore {
             fail_requeue: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_update_params: Default::default(),
+            fail_latest_launch: Default::default(),
+            fail_clear_waiting: Default::default(),
         })
     }
 
@@ -865,6 +871,22 @@ impl TursoStore {
     #[cfg(feature = "test-hooks")]
     pub fn fail_next_update_run_params(&self) {
         self.fail_update_params
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next `latest_launch` fail, as a store error would.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next_latest_launch(&self) {
+        self.fail_latest_launch
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next `set_waiting_reason(_, None)` fail, as a store error would.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next_clear_waiting_reason(&self) {
+        self.fail_clear_waiting
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -1916,6 +1938,14 @@ impl Store for TursoStore {
     }
 
     async fn set_waiting_reason(&self, id: RunId, reason: Option<String>) -> Result<()> {
+        #[cfg(feature = "test-hooks")]
+        if reason.is_none()
+            && self
+                .fail_clear_waiting
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Db("injected waiting fault".into()));
+        }
         let c = self.begin().await?;
         let now = self.now();
         let r = exec(
@@ -2394,6 +2424,13 @@ impl Store for TursoStore {
     }
 
     async fn latest_launch(&self, run: RunId) -> Result<Option<LaunchRow>> {
+        #[cfg(feature = "test-hooks")]
+        if self
+            .fail_latest_launch
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Db("injected launch read fault".into()));
+        }
         let c = self.lock().await?;
         let row = one(
             &c,

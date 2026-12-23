@@ -914,3 +914,15 @@ async fn held_run_starts_after_reset() {
     assert_eq!(run.waiting_reason, None);
     assert_eq!(fx.launches(run.id).await[0].account.as_deref(), Some("a"));
 }
+
+#[tokio::test]
+async fn failing_to_clear_the_reason_after_the_claim_still_starts_the_run() {
+    let store = MemStore::new().await;
+    let id = store
+        .add("p", "T-1", RunState::Queued, ExecLevel::Local, 0, 1)
+        .await;
+    store.s.fail_next_clear_waiting_reason();
+    let sp = FakeSpawner::default();
+    run_pass(&store, roomy(), &sp).await;
+    assert_eq!(sp.started(), vec![id]);
+}

@@ -10,7 +10,8 @@ use jiff::Timestamp;
 use crate::Result;
 use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
 use crate::protocol::RunRef;
-use crate::spawn::SpawnCtx;
+use crate::rex::{ProcState, RexError};
+use crate::spawn::{SpawnCtx, adopt_live};
 use crate::state::{Cause, RunState};
 use crate::store::{LaunchRow, RunFilter, RunRow};
 use crate::supervise::{holder, mtime, nudge, signals};
@@ -85,8 +86,9 @@ pub(crate) fn spawn_recovery_key(run: i64) -> String {
 }
 
 /// Recover a `spawning` run nobody is launching (fleetd restarted mid-claim, a store error,
-/// Rex down at startup): requeue it, and hand it to the owner if that happens again. A tab
-/// labelled with the ticket while the launch has no block may be the worker: never requeued.
+/// Rex down at startup): adopt its worker if that is alive, else requeue it, and hand it to the
+/// owner if that happens again. A tab labelled with the ticket that no other run owns may be the
+/// worker: never requeued. Nothing is done while Rex cannot answer.
 async fn recover_spawning(ctx: &SpawnCtx, id: i64, now_s: i64) -> Result<()> {
     let lock = ctx.run_locks.lock_for(id);
     // held: a launch (or relaunch) of this run is under way
@@ -100,22 +102,57 @@ async fn recover_spawning(ctx: &SpawnCtx, id: i64, now_s: i64) -> Result<()> {
         return Ok(());
     }
     let launch = ctx.store.latest_launch(id).await?;
-    let unlinked = match &launch {
-        // the block exists or existed: reconcile and the Rex events own it
-        Some(l) if l.ended_at.is_none() && l.block_id.is_some() => return Ok(()),
-        Some(l) => l.ended_at.is_none(),
-        None => false,
-    };
-    if unlinked {
+    if let Some(launch) = launch.filter(|l| l.ended_at.is_none()) {
         // Rex unreachable: cannot tell whether a tab is open, look again next pass
         let Ok(blocks) = ctx.term.list_blocks(None).await else {
             return Ok(());
         };
-        if blocks
+        if let Some(bid) = launch.block_id.as_deref() {
+            let session = blocks
+                .iter()
+                .find(|b| b.block_id == bid)
+                .map(|b| b.session.clone())
+                .or_else(|| run.rex_session.clone())
+                .or_else(|| (ctx.cfg_for)(&run.project).rex_session);
+            if let Some(session) = session {
+                match ctx.term.process(&session, bid).await {
+                    Ok(ProcState::Running { .. }) => {
+                        // the folder-trust watcher runs detached
+                        adopt_live(ctx, run, launch).await?;
+                        return Ok(());
+                    }
+                    Ok(ProcState::Exited { .. }) | Err(RexError::NotFound { .. }) => {}
+                    Err(_) => return Ok(()),
+                }
+            }
+        }
+        // the launch's own block is dead or unknown; other runs' blocks are theirs
+        let mut owned: HashSet<String> = launch.block_id.into_iter().collect();
+        for other in ctx.store.list_runs(RunFilter::default()).await? {
+            if other.id == id {
+                continue;
+            }
+            if let Some(l) = ctx.store.latest_launch(other.id).await?
+                && l.ended_at.is_none()
+            {
+                owned.extend(l.block_id);
+            }
+        }
+        let mut ids: Vec<&str> = blocks
             .iter()
-            .any(|b| b.label.split_whitespace().next() == Some(run.ticket.as_str()))
-        {
-            let text = format!("spawn interrupted for {}: a tab may be open", run.ticket);
+            .filter(|b| {
+                !owned.contains(&b.block_id)
+                    && b.label.split_whitespace().next() == Some(run.ticket.as_str())
+            })
+            .map(|b| b.block_id.as_str())
+            .collect();
+        if !ids.is_empty() {
+            ids.sort_unstable();
+            let text = format!(
+                "spawn interrupted for {}: a tab may be open ({})",
+                run.ticket,
+                ids.join(",")
+            );
             return fail_stuck(ctx, id, "spawn_interrupted", &text).await;
         }
     }
