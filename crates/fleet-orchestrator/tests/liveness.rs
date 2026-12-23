@@ -481,6 +481,7 @@ fn launch_row(run: i64) -> NewLaunch {
         runtime: None,
         model: None,
         claude_home: None,
+        host: None,
     }
 }
 

@@ -289,7 +289,13 @@ async fn launch_and_requeue(store: &MemStore, id: i64) {
             runtime: None,
             model: None,
             claude_home: None,
+            host: None,
         })
+        .await
+        .unwrap();
+    store
+        .s
+        .set_launch_rex(&format!("launch-{id}"), Some("w1"), "b1")
         .await
         .unwrap();
     for (to, cause) in [

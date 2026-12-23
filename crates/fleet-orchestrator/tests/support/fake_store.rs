@@ -67,6 +67,7 @@ impl FakeStore {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();

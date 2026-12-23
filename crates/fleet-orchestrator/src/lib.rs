@@ -32,6 +32,7 @@ pub mod ntfy;
 pub mod opencode;
 pub mod ops;
 pub mod paths;
+mod placed;
 pub mod power;
 pub mod probe;
 pub mod project;

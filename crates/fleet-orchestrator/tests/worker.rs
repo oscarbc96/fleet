@@ -148,6 +148,7 @@ async fn stale_launch_set_is_refused() {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();

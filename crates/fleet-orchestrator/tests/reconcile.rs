@@ -171,6 +171,7 @@ async fn add_run(
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -805,6 +806,7 @@ async fn add_unlinked_spawning(s: &TursoStore, ticket: &str) -> RunId {
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();

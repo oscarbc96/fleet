@@ -194,13 +194,17 @@ async fn rig_with(notifier: Option<Arc<dyn Notifier>>) -> Rig {
 
 impl Rig {
     async fn connect_with(&self, key: &str) -> Result<Peer> {
+        self.connect_as(key, Arc::new(NoCalls)).await
+    }
+
+    async fn connect_as(&self, key: &str, inbound: Arc<dyn Inbound>) -> Result<Peer> {
         let key = LinkKey::from_secret(key).unwrap();
         let framed = dial(&self.addr, "vm", &key, &*self.net).await?;
         Ok(run_conn(
             framed,
             "vm".into(),
             Role::Worker,
-            Arc::new(NoCalls),
+            inbound,
             Caps::default(),
         ))
     }
@@ -321,8 +325,11 @@ async fn signals_and_reports_are_not_acked_yet() {
     let r = rig().await;
     let peer = r.connect().await;
     for method in ["host.signal", "host.report"] {
-        let e = ask(&peer, method, json!({})).await.unwrap_err().to_string();
-        assert!(e.contains("-32000") && e.contains("retry"), "{e}");
+        let e = ask(&peer, method, json!({})).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::HostRefused(t) if t.contains("retry")),
+            "{e:?}"
+        );
     }
 }
 
@@ -465,6 +472,133 @@ async fn calls_reach_the_host() {
         reply,
         fleet_orchestrator::link::wire::HostReply::Screen { text: "hi".into() }
     );
+}
+
+/// Answers `host.peek` by its line count: 1 with an error, 3 with no reply of the protocol, 4 as
+/// a stopping host, else never. `host.stop` is answered with the reply of another call.
+#[derive(Default)]
+struct Script(Mutex<Vec<String>>);
+
+#[async_trait]
+impl Inbound for Script {
+    async fn on(&self, _host: &str, method: &str, params: Value) -> Result<Value> {
+        self.0.lock().unwrap().push(method.into());
+        if method == "host.stop" {
+            return Ok(json!({"kind": "screen", "data": {"text": "hi"}}));
+        }
+        match params["lines"].as_u64() {
+            Some(1) => Err(Error::Other("SIDE-1 is closed".into())),
+            Some(3) => Ok(json!({"kind": "nonsense"})),
+            Some(4) => Err(Error::HostAway("host.peek: the host is stopping".into())),
+            _ => std::future::pending().await,
+        }
+    }
+}
+
+fn peek(lines: u32) -> HostCall {
+    let at = fleet_orchestrator::link::wire::LaunchRef {
+        run: 1,
+        launch_id: "l1".into(),
+        launch_n: 1,
+    };
+    HostCall::Peek { at, lines }
+}
+
+#[tokio::test]
+async fn host_errors_say_what_is_known() {
+    let r = rig().await;
+    let on_host = Arc::new(Script::default());
+    let peer = r.connect_as(KEY, on_host.clone()).await.unwrap();
+    ask(&peer, "host.hello", hello((1, 0))).await.unwrap();
+    ask(&peer, "host.beat", beat_json()).await.unwrap();
+
+    let e = r.coord.call("vm", peek(1)).await.unwrap_err();
+    assert!(
+        matches!(&e, Error::HostRefused(t) if t == "host vm: SIDE-1 is closed"),
+        "{e:?}"
+    );
+    assert!(!e.is_transient());
+
+    tokio::time::pause();
+    let e = r.coord.call("vm", peek(2)).await.unwrap_err();
+    tokio::time::resume();
+    assert!(
+        matches!(&e, Error::HostUnclear(t) if t == "host vm: host.peek: timed out"),
+        "{e:?}"
+    );
+    assert!(!e.is_transient());
+
+    r.advance(120);
+    r.tick().await;
+    r.tick().await;
+    assert_eq!(r.state(), HostState::Down);
+    let seen = on_host.0.lock().unwrap().len();
+    let e = r.coord.call("vm", peek(2)).await.unwrap_err();
+    assert!(
+        matches!(&e, Error::HostAway(t) if t == "host vm down"),
+        "{e:?}"
+    );
+    assert!(e.is_transient());
+    assert_eq!(on_host.0.lock().unwrap().len(), seen);
+}
+
+#[tokio::test]
+async fn only_the_reply_of_the_call_is_ok() {
+    let r = rig().await;
+    let peer = r
+        .connect_as(KEY, Arc::new(Script::default()))
+        .await
+        .unwrap();
+    ask(&peer, "host.hello", hello((1, 0))).await.unwrap();
+    ask(&peer, "host.beat", beat_json()).await.unwrap();
+    let at = fleet_orchestrator::link::wire::LaunchRef {
+        run: 1,
+        launch_id: "l1".into(),
+        launch_n: 1,
+    };
+    let stop = HostCall::Stop {
+        at,
+        close: None,
+        note: None,
+    };
+    for call in [stop, peek(3)] {
+        let e = r.coord.call("vm", call).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::HostUnclear(t) if t == "host vm sent a reply the hub cannot read"),
+            "{e:?}"
+        );
+    }
+    let e = r.coord.call("vm", peek(4)).await.unwrap_err();
+    assert!(
+        matches!(&e, Error::HostAway(t) if t == "host vm: not sent, host.peek: the host is stopping"),
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn ready_matches_call() {
+    let r = rig().await;
+    let both = async |want: &str| {
+        let ready = r.coord.ready("vm").await.unwrap_err();
+        let call = r.coord.call("vm", HostCall::Doctor).await.unwrap_err();
+        for e in [ready, call] {
+            assert!(matches!(&e, Error::HostAway(t) if t == want), "{e:?}");
+        }
+    };
+    both("host vm not connected").await;
+
+    let peer = r.connect().await;
+    ask(&peer, "host.hello", hello((0, 9))).await.unwrap();
+    both("host vm skewed").await;
+
+    ask(&peer, "host.hello", hello((1, 0))).await.unwrap();
+    ask(&peer, "host.beat", beat_json()).await.unwrap();
+    r.coord.ready("vm").await.unwrap();
+
+    r.advance(120);
+    r.tick().await;
+    r.tick().await;
+    both("host vm down").await;
 }
 
 #[tokio::test]

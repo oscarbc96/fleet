@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod fake_link;
 pub mod mem_store;
 
 use assert_cmd::Command;

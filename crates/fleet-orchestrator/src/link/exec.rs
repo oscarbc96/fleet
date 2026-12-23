@@ -15,6 +15,7 @@ use crate::guard::GuardSpec;
 use crate::link::wire::{HeldLaunch, HostCall, HostReply, LaunchRef, SpawnSpec, Spawned};
 use crate::ops;
 use crate::paths::RunKind;
+use crate::placed::is_repo;
 use crate::project::{self, Project};
 use crate::protocol::{RunRef, SpawnOverrides, WorktreeReq};
 use crate::remote::doctor::{LocalBins, local_checks};
@@ -691,20 +692,6 @@ fn is_uuid(s: &str) -> bool {
         })
 }
 
-fn is_repo(s: &str) -> bool {
-    let Some((owner, name)) = s.split_once('/') else {
-        return false;
-    };
-    s.len() <= 200
-        && !owner.is_empty()
-        && !owner.starts_with('-')
-        && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        && !matches!(name, "" | "." | "..")
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-}
-
 /// A branch or base name, checked as `worktree::ensure` will use it: without `origin/`.
 async fn is_branch(b: &str) -> bool {
     let b = b.trim_start_matches("origin/");
@@ -725,7 +712,7 @@ async fn validate(s: &SpawnSpec) -> Result<()> {
         return bad("project name");
     }
     project::validate_ticket(&s.ticket)?;
-    if !is_repo(&s.repo) {
+    if s.repo.len() > 200 || !is_repo(&s.repo) {
         return bad("repository");
     }
     if let Some(w) = &s.worktree {

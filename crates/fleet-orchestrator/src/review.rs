@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{Config, ExecLevel};
 use crate::events::{EventKind, raise_needs_owner};
 use crate::paths::RunKind;
-use crate::protocol::SetParams;
+use crate::protocol::{SetParams, WorktreeReq};
 use crate::spawn::{SpawnCtx, SpawnFile, enqueue_run};
 use crate::state::{Cause, RunState, WorkerState};
 use crate::store::{NewRun, Outcome, RunId, RunRow, Verdict};
@@ -185,6 +185,67 @@ pub async fn try_carry_over(
     Ok(Carry::Done(n))
 }
 
+/// Where the reviewer of a placed pair gets the work run's code.
+#[allow(dead_code)] // the review routing uses it (M6a Task 10c)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReviewSource {
+    /// The work run's worktree on the hub.
+    Cwd(String),
+    /// The work run's worktree on the same worker host.
+    Reuse(RunId),
+    /// A new worktree from the branch of the pull request.
+    Worktree(WorktreeReq),
+}
+
+#[allow(dead_code)] // the review routing uses it (M6a Task 10c)
+pub(crate) async fn source(ctx: &SpawnCtx, run: &RunRow) -> Result<ReviewSource> {
+    let ticket = &run.ticket;
+    let gone = || err(format!("{ticket}: the work run of this review is gone"));
+    let parent = match run.parent_run {
+        Some(id) => ctx.store.get_run(id).await.map_err(|e| match e {
+            Error::NotFound(_) => gone(),
+            e => e,
+        })?,
+        None => return Err(gone()),
+    };
+    match (parent.host.as_deref(), run.host.as_deref()) {
+        (None, None) => {
+            return parent
+                .cwd
+                .map(ReviewSource::Cwd)
+                .ok_or_else(|| err(format!("{ticket}: the work run has no worktree")));
+        }
+        (Some(a), Some(b)) if a == b => return Ok(ReviewSource::Reuse(parent.id)),
+        _ => {}
+    }
+    let branch = match (&parent.host, &parent.cwd) {
+        (Some(_), _) => crate::placed::row(&*ctx.store, &parent)
+            .await?
+            .and_then(|p| p.branch),
+        (None, Some(cwd)) => git_out(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await,
+        (None, None) => None,
+    };
+    let unknown = || {
+        err(format!(
+            "{ticket}: the branch of its pull request is not known yet"
+        ))
+    };
+    let base = branch
+        .filter(|b| !matches!(b.as_str(), "" | "HEAD" | "main" | "master"))
+        .ok_or_else(unknown)?;
+    let sha: String = run
+        .review_sha
+        .as_deref()
+        .ok_or_else(|| err(format!("{ticket}: the review has no commit")))?
+        .chars()
+        .take(8)
+        .collect();
+    Ok(ReviewSource::Worktree(WorktreeReq {
+        branch: format!("review/{ticket}-{sha}"),
+        base: Some(base),
+    }))
+}
+
 /// A work run entered `review`: queue a reviewer run unless `review.auto` is off or a review
 /// run of the ticket is still open. Returns the new review run.
 pub async fn on_worker_review(
@@ -337,7 +398,9 @@ async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Optio
         return;
     }
     let cfg = (ctx.cfg_for)(&run.project);
-    if let (Some(session), Some(w)) = (run.rex_session.clone().or(cfg.rex_session), &l.window_id) {
+    if let (Some(session), Some(w)) = (run.rex_session.clone().or(cfg.rex_session), &l.window_id)
+        && l.on_hub()
+    {
         let _ = ctx.term.close_window(&session, w).await;
     }
     if let Err(e) = ctx.store.end_launch(&l.id, verdict, l.tokens).await {

@@ -80,7 +80,7 @@ INSERT INTO spool_applied(uuid, applied_at, result) VALUES ('u1', 1, 'applied')"
 
 const SNAPSHOTS: [&str; 5] = [
     "SELECT id, project, ticket, kind, attempt, state, exec, run_dir, priority, enqueued_at, created_at, updated_at FROM runs ORDER BY id",
-    "SELECT * FROM launches ORDER BY id",
+    "SELECT id, run_id, n, window_id, block_id, started_at, ended_at, verdict, messages, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, account, runtime, model, nudges, nudged_at, nudge_sig, oc_base, plugin_seen_at, round, claude_home, session_id, cause FROM launches ORDER BY id",
     "SELECT * FROM review_items ORDER BY id",
     "SELECT * FROM spool_applied ORDER BY uuid",
     "SELECT * FROM projects ORDER BY name",

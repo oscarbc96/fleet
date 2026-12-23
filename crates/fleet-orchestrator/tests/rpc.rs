@@ -466,6 +466,7 @@ fn seed_running(env: &TestEnv) -> String {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();

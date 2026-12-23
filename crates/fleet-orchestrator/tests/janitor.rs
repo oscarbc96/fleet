@@ -1516,6 +1516,7 @@ fn seed_live_run(env: &TestEnv) {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();
