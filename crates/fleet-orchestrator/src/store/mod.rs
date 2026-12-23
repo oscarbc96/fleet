@@ -210,6 +210,8 @@ pub struct RunRow {
     pub account: Option<String>,
     /// Account the run is waiting to move to.
     pub switch_to: Option<String>,
+    /// Worker host the hub placed the run on (`None`: this machine).
+    pub host: Option<String>,
 }
 
 macro_rules! str_enum {
@@ -518,6 +520,65 @@ pub struct AccountState {
     pub updated_at: i64,
 }
 
+/// One worker host as the hub last saw it (`hosts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRow {
+    pub name: String,
+    pub state: String,
+    pub detail: Option<String>,
+    pub version: Option<String>,
+    pub link_major: Option<u32>,
+    pub link_minor: Option<u32>,
+    pub last_beat: Option<i64>,
+    pub op_state: Option<String>,
+    /// The last beat as JSON.
+    pub beat: Option<String>,
+    /// Written by [`Store::set_host_drain`]; an upsert of a known host keeps it.
+    pub drain: bool,
+    pub down_since: Option<i64>,
+    /// Written by [`Store::claim_strand_alert`]; [`Store::upsert_host`] never sets it.
+    pub strand_notified_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+/// Host facts of a placed run, on the hub (`placed_runs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedRow {
+    pub run_id: RunId,
+    pub host: String,
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub host_cwd: Option<String>,
+    pub rex_session: Option<String>,
+    pub label: Option<String>,
+    pub program_status: Option<String>,
+    pub updated_at: i64,
+}
+
+/// A hub launch held by this worker host (`link_launches`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkLaunch {
+    pub launch_id: LaunchId,
+    pub local_run: RunId,
+    pub hub_run: RunId,
+    /// The hub's launch number.
+    pub hub_n: u32,
+    /// What was opened for the launch, as JSON.
+    pub spawned: Option<String>,
+    pub stopped_at: Option<i64>,
+}
+
+/// One message waiting to be sent to the hub (`link_outbox`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxEntry {
+    pub uuid: Uuid,
+    pub kind: String,
+    pub launch_id: LaunchId,
+    pub body: String,
+    pub created_at: i64,
+}
+
 /// One spooled operation. The store owns this type (and the params above); the spool and
 /// worker modules import `store::SpoolOp`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -676,6 +737,40 @@ pub trait Store: Send + Sync {
         op: SpoolOp,
         ts_ms: Option<i64>,
     ) -> Result<ApplyResult>;
+    /// Set `runs.host`. Only while the run is queued or has no live launch; `false`, with
+    /// nothing written, otherwise.
+    async fn place_run(&self, id: RunId, host: Option<&str>) -> Result<bool>;
+    /// Insert or update a host. `drain` of a known host and `strand_notified_at` are kept,
+    /// except that a host that is `up` again ends its down period and forgets the alert.
+    async fn upsert_host(&self, h: &HostRow) -> Result<()>;
+    /// Ordered by name.
+    async fn list_hosts(&self) -> Result<Vec<HostRow>>;
+    /// Creates an unknown host in state `unknown`.
+    async fn set_host_drain(&self, name: &str, on: bool) -> Result<()>;
+    /// True once per down period of a `down` host.
+    async fn claim_strand_alert(&self, name: &str, now: i64) -> Result<bool>;
+    async fn placed(&self, id: RunId) -> Result<Option<PlacedRow>>;
+    async fn upsert_placed(&self, p: &PlacedRow) -> Result<()>;
+    async fn link_launch(&self, id: &str) -> Result<Option<LinkLaunch>>;
+    /// Oldest first.
+    async fn link_launches(&self) -> Result<Vec<LinkLaunch>>;
+    /// Insert or update by `launch_id`, and point `link_runs` at its run pair.
+    async fn insert_link_launch(&self, l: &LinkLaunch) -> Result<()>;
+    /// [`Store::apply_spool_at`] that also queues `out` in the same transaction, only when
+    /// the op is applied now.
+    async fn apply_spool_linked(
+        &self,
+        uuid: Uuid,
+        op: &SpoolOp,
+        ts_ms: i64,
+        out: &[OutboxEntry],
+    ) -> Result<ApplyResult>;
+    /// `false` when the uuid is already queued.
+    async fn link_outbox_push(&self, e: &OutboxEntry) -> Result<bool>;
+    /// Oldest first, at most `max` entries and `max_bytes` of bodies; the first entry is
+    /// returned whatever its size.
+    async fn link_outbox_head(&self, max: usize, max_bytes: usize) -> Result<Vec<OutboxEntry>>;
+    async fn link_outbox_ack(&self, uuids: &[Uuid]) -> Result<()>;
     /// Read-only check of what `notify_once` wrote.
     async fn was_notified(&self, run: RunId, reason: &str) -> Result<bool>;
     /// True the first time `(run, reason)` is seen.
