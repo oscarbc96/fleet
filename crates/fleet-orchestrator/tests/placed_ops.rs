@@ -1402,7 +1402,13 @@ impl Fx {
             .await
             .unwrap();
         self.calls(3).await;
-        self.state(run.id, RunState::Failed).await
+        // the refused relaunch keeps the run running: it fails later, its worker still open
+        self.state(run.id, RunState::Running).await;
+        self.store
+            .transition(run.id, RunState::Failed, Cause::Daemon, None)
+            .await
+            .unwrap();
+        self.run(run.id).await
     }
 
     /// A `Queued` run whose first launch is still open: the relaunch never left the hub.
