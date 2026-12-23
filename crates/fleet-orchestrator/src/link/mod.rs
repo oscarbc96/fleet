@@ -23,6 +23,12 @@ pub mod worker;
 /// The coordinator's calls to its worker hosts.
 #[async_trait]
 pub trait HostLink: Send + Sync {
+    /// Make one call on `host`. What the result says about the work:
+    /// - `Ok(reply)`: done; the reply kind matches the call.
+    /// - `Error::HostAway`: certainly not done, a later retry is fine.
+    /// - `Error::HostUnclear`: maybe done.
+    /// - `Error::HostRefused`: the host answered with an error; part of the work may be done.
+    /// - any other error: nothing was sent and a retry cannot help.
     async fn call(&self, host: &str, call: HostCall) -> Result<HostReply>;
     /// The error `call` would give without sending anything to `host`; no I/O.
     async fn ready(&self, host: &str) -> Result<()>;

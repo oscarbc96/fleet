@@ -202,6 +202,9 @@ fn op_err(e: crate::Error) -> RpcError {
     match e {
         crate::Error::NotFound(m) => RpcError::new(ERR_NOT_FOUND, m),
         crate::Error::Transition(t) => RpcError::new(ERR_REFUSED_TRANSITION, t.to_string()),
+        crate::Error::HostAway(m) => RpcError::new(ERR_HOST_AWAY, m),
+        crate::Error::HostRefused(m) => RpcError::new(ERR_HOST_REFUSED, m),
+        crate::Error::HostUnclear(m) => RpcError::new(ERR_HOST_UNCLEAR, m),
         e @ (crate::Error::Io { .. }
         | crate::Error::Db(_)
         | crate::Error::Busy(_)
@@ -743,6 +746,11 @@ impl Handler for DaemonHandler {
                         ERR_NOT_FOUND,
                         "unexpected reply from the host",
                     )),
+                    Err(
+                        e @ (crate::Error::HostAway(_)
+                        | crate::Error::HostRefused(_)
+                        | crate::Error::HostUnclear(_)),
+                    ) => Err(op_err(e)),
                     Err(e) => Err(internal(e)),
                 }
             }
@@ -1774,5 +1782,23 @@ mod hook_migration_tests {
 
         let now = std::fs::read_to_string(run_dir.join("settings.json")).unwrap();
         assert_eq!(now, text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_errors_have_their_own_codes() {
+        let text = || "host vm: x".to_string();
+        for (e, code) in [
+            (crate::Error::HostAway(text()), ERR_HOST_AWAY),
+            (crate::Error::HostRefused(text()), ERR_HOST_REFUSED),
+            (crate::Error::HostUnclear(text()), ERR_HOST_UNCLEAR),
+        ] {
+            let got = op_err(e);
+            assert_eq!((got.code, got.message), (code, text()));
+        }
     }
 }

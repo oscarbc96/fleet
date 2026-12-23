@@ -316,6 +316,8 @@ struct FakeHub {
     fail_first: bool,
     /// Every beat is answered with an error.
     refuse_beats: bool,
+    /// Every hello is answered with an error.
+    refuse_hello: bool,
 }
 
 impl FakeHub {
@@ -365,6 +367,9 @@ impl Inbound for FakeHub {
             .unwrap()
             .push((method.into(), params.clone()));
         Ok(match method {
+            "host.hello" if self.refuse_hello => {
+                return Err(fleet_orchestrator::Error::Other("bad hello".into()));
+            }
             "host.hello" => json!({"skewed": self.skewed, "stop": []}),
             "host.beat" if self.refuse_beats => {
                 return Err(fleet_orchestrator::Error::Other("bad beat".into()));
@@ -1099,6 +1104,46 @@ async fn refused_beats_keep_the_link_until_they_last() {
     assert_eq!(h.calls("host.hello").len(), 1);
     h.wait("a redial", |h| h.calls("host.hello").len() >= 2)
         .await;
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_refused_hello_is_logged_with_its_method() {
+    let log = Log::default();
+    let sink = log.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    // the worker's tasks run on this thread
+    let _g = tracing::subscriber::set_default(sub);
+    let fx = Fx::new().await;
+    let (addr, h) = hub(FakeHub {
+        refuse_hello: true,
+        ..Default::default()
+    })
+    .await;
+    let _stop = start_with(fx.ctx.clone(), addr, |_| {});
+    h.wait("a redial", |h| h.calls("host.hello").len() >= 2)
+        .await;
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.contains("link to the hub: host.hello: bad hello"),
+        "{text}"
+    );
 }
 
 #[test]

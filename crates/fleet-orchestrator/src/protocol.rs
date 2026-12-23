@@ -26,6 +26,14 @@ pub const ERR_TRACKER_TIMEOUT: i64 = 1007;
 pub const ERR_TRACKER_UNAVAILABLE: i64 = 1008;
 /// The tracker refused the credentials.
 pub const ERR_TRACKER_AUTH: i64 = 1009;
+/// A worker host was not reached, or says it did nothing: a later retry is fine.
+pub const ERR_HOST_AWAY: i64 = 1010;
+/// A worker host answered with an error.
+pub const ERR_HOST_REFUSED: i64 = 1011;
+/// Sent to a worker host, outcome unknown.
+pub const ERR_HOST_UNCLEAR: i64 = 1012;
+/// Said by a peer over the link: the call certainly did nothing.
+pub const ERR_HOST_NOT_DONE: i64 = 1013;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {

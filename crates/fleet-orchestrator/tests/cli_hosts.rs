@@ -368,6 +368,13 @@ fn doctor_asks_fleetd_about_a_worker() {
             .call::<_, serde_json::Value>("hosts.doctor", &serde_json::json!({"name": name}))
             .unwrap_err();
         assert!(e.to_string().contains(want), "{e}");
+        if name == "vm" {
+            let away = fleet_orchestrator::protocol::ERR_HOST_AWAY;
+            assert!(
+                matches!(&e, fleet_orchestrator::rpc::client::ClientError::Rpc(r) if r.code == away),
+                "{e}"
+            );
+        }
     }
     let t = text(&fx.run(&["hosts", "doctor", "vm"]));
     assert!(

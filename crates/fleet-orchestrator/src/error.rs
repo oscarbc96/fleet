@@ -39,7 +39,7 @@ pub enum Error {
     /// A worker host was not reached: nothing was sent.
     #[error("{0}")]
     HostAway(String),
-    /// The worker host answered with an error.
+    /// The worker host answered with an error; part of the work may be done.
     #[error("{0}")]
     HostRefused(String),
     /// Sent to a worker host, outcome unknown.

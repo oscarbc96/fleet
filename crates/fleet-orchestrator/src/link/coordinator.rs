@@ -736,6 +736,21 @@ impl Coordinator {
     }
 }
 
+/// Whether `reply` is of the kind that answers `call`.
+fn answers(call: &HostCall, reply: &HostReply) -> bool {
+    matches!(
+        (call, reply),
+        (
+            HostCall::Spawn(_) | HostCall::Relaunch { .. },
+            HostReply::Spawned(_)
+        ) | (HostCall::Stop { .. }, HostReply::Stopped { .. })
+            | (HostCall::Say { .. }, HostReply::Said(_))
+            | (HostCall::Peek { .. }, HostReply::Screen { .. })
+            | (HostCall::Focus { .. }, HostReply::Focused { .. })
+            | (HostCall::Doctor, HostReply::Checks(_))
+    )
+}
+
 #[async_trait]
 impl HostLink for Coordinator {
     async fn call(&self, host: &str, call: HostCall) -> Result<HostReply> {
@@ -752,12 +767,17 @@ impl HostLink for Coordinator {
             .request(&method, params, wait)
             .await
             .map_err(|e| match e {
+                Error::HostAway(why) => Error::HostAway(format!("host {host}: not sent, {why}")),
                 Error::HostRefused(text) => Error::HostRefused(format!("host {host}: {text}")),
+                Error::HostUnclear(why) => Error::HostUnclear(format!("host {host}: {why}")),
                 e => e,
             })?;
-        serde_json::from_value(reply).map_err(|_| {
-            Error::HostUnclear(format!("host {host} sent a reply the hub cannot read"))
-        })
+        serde_json::from_value(reply)
+            .ok()
+            .filter(|reply| answers(&call, reply))
+            .ok_or_else(|| {
+                Error::HostUnclear(format!("host {host} sent a reply the hub cannot read"))
+            })
     }
 
     async fn ready(&self, host: &str) -> Result<()> {
