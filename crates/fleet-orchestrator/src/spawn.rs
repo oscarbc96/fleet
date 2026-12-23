@@ -1770,10 +1770,10 @@ pub(crate) async fn launch_placed(
         }
         crate::state::check(run.state, RunState::Spawning, cause)?;
     }
-    // for the queue a failure fails the run; a command gets it back with nothing changed
+    // for the queue a failure is one of the launch; a command gets the run back unchanged
     let refuse = async |e: Error| -> Result<()> {
         if queue {
-            fail_launch(ctx, &run, Progress::default(), e.to_string()).await
+            fail_placed(ctx, &run, &host, None, e.to_string()).await
         } else {
             Err(e)
         }

@@ -1053,3 +1053,20 @@ async fn refused_late_say_stays_for_the_next_launch() {
     assert_eq!(fx.inbox(&run), "more\n");
     assert_eq!(fx.needs_owner().await.len(), 1);
 }
+
+// --- N2: the queue pass keeps a run whose worker is alive
+
+#[tokio::test]
+async fn a_queue_failure_before_the_send_keeps_the_live_worker() {
+    let fx = Fx::new().await;
+    let (run, _) = fx.running().await;
+    fx.link
+        .answer("relaunch", Err(Error::HostAway("vm down".into())));
+    fx.replace(&run).await;
+    fx.state(run.id, RunState::Queued).await;
+    fs::remove_file(fx.file(&run, "spawn.json")).unwrap();
+    fx.pass_on(&["vm"], &[worker("vm")]).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+    let n = fx.needs_owner().await;
+    assert!(n.iter().any(|n| n.starts_with("spawn_failed: ")), "{n:?}");
+}
