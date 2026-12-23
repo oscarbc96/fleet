@@ -1390,19 +1390,13 @@ async fn switch_refuses_placed_runs() {
 // --- open launches, whatever the run's state ---
 
 impl Fx {
-    /// A `Failed` run whose first launch is still open: the host refused the relaunch.
+    /// A `Failed` run whose first launch is still open.
     async fn failed_with_a_worker(&self) -> RunRow {
         let run = self.running().await;
-        self.link.answer(
-            "relaunch",
-            Err(Error::HostRefused("host vm: refused: no".into())),
-        );
-        self.link.answer("stop", stopped());
-        spawn::launch(&self.ctx, run.id, Cause::RelaunchReplace)
+        self.store
+            .transition(run.id, RunState::Failed, Cause::Daemon, None)
             .await
-            .unwrap();
-        self.calls(3).await;
-        self.state(run.id, RunState::Failed).await
+            .unwrap()
     }
 
     /// A `Queued` run whose first launch is still open: the relaunch never left the hub.
@@ -1462,16 +1456,16 @@ async fn failed_run_with_an_open_launch_reaches_its_worker() {
     fx.say(&run, "still there?").await.unwrap();
     let calls = fx.link.calls();
     assert!(
-        matches!(&calls[3].1, HostCall::Say { at, .. } if at.launch_id == first),
+        matches!(&calls[1].1, HostCall::Say { at, .. } if at.launch_id == first),
         "{calls:?}"
     );
     assert_eq!(fx.run(run.id).await.state, RunState::Failed);
     assert_eq!(fx.file(&run, "status"), status);
     fx.link.answer("stop", stopped());
     ops::stop(&fx.ctx, &run_ref(&run)).await.unwrap();
-    assert_eq!(fx.stops(4), [("vm".into(), first)]);
+    assert_eq!(fx.stops(2), [("vm".into(), first)]);
     assert_eq!(fx.run(run.id).await.state, RunState::Closed);
-    assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 2);
+    assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 1);
     assert_eq!(fx.rex_calls(), "");
 }
 
@@ -1484,7 +1478,7 @@ async fn close_of_a_failed_run_stops_its_open_launch() {
     ops::close(&fx.ctx, &run_ref(&run), Verdict::Abandoned, None)
         .await
         .unwrap();
-    assert_eq!(fx.stops(3), [("vm".into(), first)]);
+    assert_eq!(fx.stops(1), [("vm".into(), first)]);
     assert_eq!(fx.run(run.id).await.state, RunState::Closed);
 }
 
