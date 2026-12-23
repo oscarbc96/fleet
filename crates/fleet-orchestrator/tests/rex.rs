@@ -404,6 +404,7 @@ async fn events_backoff_doubles_and_caps() {
     let cli = fx
         .cli()
         .with_backoff(Duration::from_millis(250), Duration::from_millis(500));
+    let start = std::time::Instant::now();
     let mut rx = cli.events().await.unwrap();
     let mut stamps = Vec::new();
     for _ in 0..6 {
@@ -414,10 +415,17 @@ async fn events_backoff_doubles_and_caps() {
         .windows(2)
         .map(|w| (w[1] - w[0]).as_millis())
         .collect();
-    // first gap ~250 ms (initial), then doubled to the 500 ms cap and held there
-    assert!(gaps[0] >= 240, "{gaps:?}");
-    assert!(gaps[1..].iter().all(|g| *g >= 475), "{gaps:?}");
-    // under load a stamp can be late, which stretches one gap and may shorten the next;
+    // 250 ms (initial), then doubled to the 500 ms cap and held there. A stamp can be late
+    // under load, never early, so bound the time since the start: a single gap may look short
+    // after a late stamp
+    for (n, (stamp, min)) in stamps
+        .iter()
+        .zip([0, 250, 750, 1250, 1750, 2250])
+        .enumerate()
+    {
+        let at = (*stamp - start).as_millis();
+        assert!(at + 25 >= min, "disconnect {n} after {at} ms: {gaps:?}");
+    }
     // without the cap every gap from the third on is 1 s or more, so one gap under 1 s proves it
     assert!(
         gaps[2..].iter().any(|g| *g < 1000),
