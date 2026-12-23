@@ -44,11 +44,11 @@ fn first_word(label: &str) -> &str {
     label.split_whitespace().next().unwrap_or("")
 }
 
-fn matches_record(r: &ResumeRecord, run: &RunRow, launch: &LaunchRow) -> bool {
+pub(crate) fn matches_record(r: &ResumeRecord, run: &RunRow, launch_id: &str) -> bool {
     r.trusted
         && r.chosen
         && r.env.get("FLEET_RUN").map(String::as_str) == Some(run.run_dir.as_str())
-        && r.env.get("FLEET_LAUNCH").map(String::as_str) == Some(launch.id.as_str())
+        && r.env.get("FLEET_LAUNCH").map(String::as_str) == Some(launch_id)
 }
 
 enum Decision {
@@ -277,7 +277,7 @@ fn candidates<'a>(
                 && first_word(&b.label) == run.ticket
                 && records
                     .get(&b.block_id)
-                    .is_some_and(|rs| rs.iter().any(|r| matches_record(r, run, launch)))
+                    .is_some_and(|rs| rs.iter().any(|r| matches_record(r, run, &launch.id)))
         })
         .collect()
 }

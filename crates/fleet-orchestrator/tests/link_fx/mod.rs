@@ -70,6 +70,7 @@ pub struct Fx {
     pub store: Arc<TursoStore>,
     pub ctx: Arc<SpawnCtx>,
     pub notifier: Arc<RecordingNotifier>,
+    pub clock: Arc<FakeClock>,
     accept: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -125,7 +126,7 @@ impl Fx {
                 c.hub.accept = seen.lock().unwrap().clone();
                 c
             }),
-            hub: fleet_orchestrator::events::Hub::new(store.clone(), clock),
+            hub: fleet_orchestrator::events::Hub::new(store.clone(), clock.clone()),
             trust_poll: Duration::from_millis(1),
             tracker_opener: Default::default(),
             run_locks: Default::default(),
@@ -145,6 +146,7 @@ impl Fx {
             store,
             ctx,
             notifier,
+            clock,
             accept,
         }
     }

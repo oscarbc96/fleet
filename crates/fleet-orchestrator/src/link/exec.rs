@@ -15,10 +15,10 @@ use crate::config::{self, HubCfg};
 use crate::events::raise_needs_owner;
 use crate::guard::GuardSpec;
 use crate::link::wire::{
-    HeldLaunch, HostCall, HostReply, LaunchRef, Signal, SignalBody, SignalEnvelope, SpawnSpec,
-    Spawned,
+    HeldLaunch, HostCall, HostReply, LaunchRef, SignalBody, SpawnSpec, Spawned,
 };
-use crate::notify::Notifier;
+use crate::link::worker::{self, known, last_known, links_of, own_key};
+use crate::notify::Quiet;
 use crate::ops;
 use crate::paths::RunKind;
 use crate::project::{self, Project};
@@ -114,8 +114,9 @@ impl Executor {
                 let _g = lock.lock().await;
                 let (_, run) = self.current(&at).await?;
                 self.latest_attempt(&run).await?;
+                let accepted = || self.accepted(&run.project);
                 Ok(HostReply::Said(
-                    ops::say(&self.ctx, &run_ref(&run), &text).await?,
+                    ops::say_guarded(&self.ctx, &run_ref(&run), &text, &accepted).await?,
                 ))
             }
             HostCall::Peek { at, lines } => {
@@ -197,9 +198,10 @@ impl Executor {
             return Err(err(STALE));
         };
         // a launch of this host's own the hub never heard of does not make the hub's one stale
-        let newer = self.newer(at).await?;
+        let mut newer = self.ctx.store.link_launches().await?;
+        newer.retain(|l| l.hub_run == at.run && l.hub_n > at.launch_n);
         for l in &newer {
-            if known(&self.ctx, l).await? {
+            if known(&*self.ctx.store, l).await? {
                 return Err(err(STALE));
             }
         }
@@ -207,7 +209,7 @@ impl Executor {
         let opened = launches.iter().any(|l| l.id == link.launch_id);
         if opened {
             let latest = self.ctx.store.latest_launch(link.local_run).await?;
-            let mut own = links_of(&self.ctx, link.local_run)
+            let mut own = links_of(&*self.ctx.store, link.local_run)
                 .await?
                 .into_iter()
                 .skip_while(|l| l.launch_id != link.launch_id)
@@ -222,21 +224,19 @@ impl Executor {
         Ok((link, run, opened))
     }
 
-    /// The launches of the hub run with a higher number than `at`.
-    async fn newer(&self, at: &LaunchRef) -> Result<Vec<LinkLaunch>> {
-        let mut all = self.ctx.store.link_launches().await?;
-        all.retain(|l| l.hub_run == at.run && l.hub_n > at.launch_n);
-        Ok(all)
-    }
-
-    /// Another launch has this one's number, or a newer one exists: the hub's resend of `at`
-    /// came too late.
+    /// Another launch the hub knows has this one's number, or a newer one: the hub's resend
+    /// of `at` came too late.
     async fn superseded(&self, at: &LaunchRef) -> Result<bool> {
-        let same_number =
-            self.ctx.store.link_launches().await?.iter().any(|l| {
-                l.hub_run == at.run && l.hub_n == at.launch_n && l.launch_id != at.launch_id
-            });
-        Ok(same_number || !self.newer(at).await?.is_empty())
+        for l in self.ctx.store.link_launches().await? {
+            if l.hub_run == at.run
+                && l.hub_n >= at.launch_n
+                && l.launch_id != at.launch_id
+                && known(&*self.ctx.store, &l).await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `ops` finds a run by ticket, so it must be the ticket's latest attempt.
@@ -278,7 +278,7 @@ impl Executor {
         }
         // and the launches after it the hub never heard of: none of them is to start again
         let now = self.ctx.clock.now().as_second();
-        let links = links_of(&self.ctx, run.id).await?;
+        let links = links_of(&*self.ctx.store, run.id).await?;
         for mut l in links
             .into_iter()
             .skip_while(|l| l.launch_id != link.launch_id)
@@ -1118,42 +1118,15 @@ async fn opened(
     })
 }
 
-/// The link rows of one local run, oldest first.
-async fn links_of(ctx: &SpawnCtx, run: RunId) -> Result<Vec<LinkLaunch>> {
-    let mut links = ctx.store.link_launches().await?;
-    links.retain(|l| l.local_run == run);
-    Ok(links)
-}
-
-/// Marks a launch id this host made: the hub knows it only once it is announced.
-fn own_key(launch_id: &str) -> String {
-    format!("link_own:{launch_id}")
-}
-
-/// Whether the hub knows this launch: it gave the id, or it was announced to it.
-async fn known(ctx: &SpawnCtx, l: &LinkLaunch) -> Result<bool> {
-    Ok(l.spawned.is_some() || ctx.store.meta_get(&own_key(&l.launch_id)).await?.is_none())
-}
-
-/// The newest of `links` (oldest first) the hub knows.
-async fn last_known(ctx: &SpawnCtx, links: &[LinkLaunch]) -> Result<Option<LinkLaunch>> {
-    for l in links.iter().rev() {
-        if known(ctx, l).await? {
-            return Ok(Some(l.clone()));
-        }
-    }
-    Ok(None)
-}
-
 pub(crate) async fn is_linked(ctx: &SpawnCtx, run: RunId) -> Result<bool> {
-    Ok(!links_of(ctx, run).await?.is_empty())
+    Ok(!links_of(&*ctx.store, run).await?.is_empty())
 }
 
 /// The launch id of the next launch of `run` this host starts itself, its link row written:
 /// `None` for a run no hub placed. A row that never got a launch keeps its id; any other launch
 /// replaces the last one the hub knows and takes the number after it.
 pub(crate) async fn next_launch(ctx: &SpawnCtx, run: RunId) -> Result<Option<String>> {
-    let links = links_of(ctx, run).await?;
+    let links = links_of(&*ctx.store, run).await?;
     let Some(last) = links.last() else {
         return Ok(None);
     };
@@ -1164,7 +1137,7 @@ pub(crate) async fn next_launch(ctx: &SpawnCtx, run: RunId) -> Result<Option<Str
     if last.spawned.is_none() && launches.iter().all(|l| l.id != last.launch_id) {
         return Ok(Some(last.launch_id.clone()));
     }
-    let hub = last_known(ctx, &links).await?;
+    let hub = last_known(&*ctx.store, &links).await?;
     let hub_n = hub.as_ref().unwrap_or(last).hub_n;
     let hub_n = hub_n
         .checked_add(1)
@@ -1183,34 +1156,14 @@ pub(crate) async fn next_launch(ctx: &SpawnCtx, run: RunId) -> Result<Option<Str
 }
 
 fn signal(ctx: &SpawnCtx, link: &LinkLaunch, body: SignalBody) -> Result<OutboxEntry> {
-    let now = ctx.clock.now();
-    let signal = Signal {
-        uuid: spawn::new_uuid()?,
-        at: LaunchRef {
-            run: link.hub_run,
-            launch_id: link.launch_id.clone(),
-            launch_n: link.hub_n,
-        },
-        ts_ms: now.as_millisecond(),
-        body,
-    };
-    let (uuid, launch_id) = (signal.uuid.clone(), link.launch_id.clone());
-    let body = SignalEnvelope::try_from(signal)
-        .and_then(|e| serde_json::to_string(&e))
-        .map_err(|e| err(e.to_string()))?;
-    Ok(OutboxEntry {
-        uuid,
-        kind: "signal".into(),
-        launch_id,
-        body,
-        created_at: now.as_millisecond(),
-    })
+    let now = ctx.clock.now().as_millisecond();
+    worker::signal_row(spawn::new_uuid()?, link, &body, now)
 }
 
 /// Record the tab of the newest launch of `run` when nothing is stored for it yet, and queue
 /// `Launched` when the hub knows an earlier launch it replaces. The caller holds the run's lock.
 pub(crate) async fn announce(ctx: &SpawnCtx, run: RunId) -> Result<()> {
-    let mut links = links_of(ctx, run).await?;
+    let mut links = links_of(&*ctx.store, run).await?;
     let Some(mut link) = links.pop() else {
         return Ok(());
     };
@@ -1232,7 +1185,7 @@ pub(crate) async fn announce(ctx: &SpawnCtx, run: RunId) -> Result<()> {
     };
     let spawned = opened(ctx, &run, launch, None, title).await?;
     link.spawned = Some(serde_json::to_string(&spawned).map_err(|e| err(e.to_string()))?);
-    match last_known(ctx, &links).await? {
+    match last_known(&*ctx.store, &links).await? {
         Some(old) => {
             let body = SignalBody::Launched {
                 replaces: old.launch_id,
@@ -1245,15 +1198,6 @@ pub(crate) async fn announce(ctx: &SpawnCtx, run: RunId) -> Result<()> {
     }
 }
 
-/// No local notification.
-struct Quiet;
-
-impl Notifier for Quiet {
-    fn notify(&self, _title: &str, _body: &str) -> Result<()> {
-        Ok(())
-    }
-}
-
 /// The relaunch cap of a linked run: the hub is told once, nobody on this host. `false` for a
 /// run no hub placed.
 pub(crate) async fn cap_linked(
@@ -1262,8 +1206,8 @@ pub(crate) async fn cap_linked(
     n: u32,
     window_secs: i64,
 ) -> Result<bool> {
-    let links = links_of(ctx, run.id).await?;
-    let Some(link) = last_known(ctx, &links).await? else {
+    let links = links_of(&*ctx.store, run.id).await?;
+    let Some(link) = last_known(&*ctx.store, &links).await? else {
         return Ok(false);
     };
     let reason = crate::reviewq::Reason::RelaunchCap.as_str();
@@ -1319,6 +1263,12 @@ async fn relaunch_one(ctx: &SpawnCtx, id: RunId) -> Result<()> {
         let _g = lock.lock().await;
         return announce(ctx, id).await;
     }
+    let retry = ctx.store.meta_get(&ops::relaunch_retry_key(id)).await?;
+    if let Some((_, next_at)) = retry.as_deref().and_then(ops::parse_relaunch_retry)
+        && next_at > ctx.clock.now().as_second()
+    {
+        return Ok(());
+    }
     let cfg = (ctx.cfg_for)(&run.project);
     if !crate::placement::accepts(&cfg.hub.accept, &run.project) {
         return refuse(ctx, &run).await;
@@ -1339,25 +1289,7 @@ async fn relaunch_one(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     // deferring: a transient failure holds the run for the next pass. The detached trust
     // watcher needs nothing here
     spawn::launch_locked(ctx, id, Cause::Scheduler, true, &Default::default()).await?;
-    if ctx.store.get_run(id).await?.state == RunState::Failed {
-        // the reason stays here: it can name local paths
-        tell_hub(ctx, id, "the relaunch failed on this host; see its log").await?;
-    }
     Ok(())
-}
-
-/// Queue an owner notice under the last launch the hub knows; its id.
-async fn tell_hub(ctx: &SpawnCtx, run: RunId, text: &str) -> Result<()> {
-    let links = links_of(ctx, run).await?;
-    let Some(link) = last_known(ctx, &links).await? else {
-        return Ok(());
-    };
-    let body = SignalBody::NeedsOwner {
-        reason: "spawn_failed".into(),
-        text: text.into(),
-    };
-    let out = signal(ctx, &link, body)?;
-    ctx.store.link_outbox_push(&out).await.map(drop)
 }
 
 /// The host no longer accepts the run's project: it waits, and the hub is told once per launch.
@@ -1366,15 +1298,19 @@ async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
     ctx.store
         .set_waiting_reason(run.id, Some(text.clone()))
         .await?;
-    let links = links_of(ctx, run.id).await?;
-    let Some(link) = last_known(ctx, &links).await? else {
+    let links = links_of(&*ctx.store, run.id).await?;
+    let Some(link) = last_known(&*ctx.store, &links).await? else {
         return Ok(());
     };
     let key = format!("link_refused:{}", link.launch_id);
     if ctx.store.meta_get(&key).await?.is_some() {
         return Ok(());
     }
-    tell_hub(ctx, run.id, &text).await?;
+    let body = SignalBody::NeedsOwner {
+        reason: "spawn_failed".into(),
+        text,
+    };
+    worker::push_signal(&*ctx.store, &link, body).await?;
     ctx.store.meta_set(&key, "1").await
 }
 

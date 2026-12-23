@@ -16,12 +16,12 @@ use crate::config::{Config, ExecLevel, ExecSpec, Templates, host_allowed};
 use crate::cswap::CswapSource;
 use crate::events::{EventKind, Hub, raise_needs_owner};
 use crate::guard::{GuardSpec, write_run_files};
-use crate::notify::Notifier;
+use crate::notify::{Notifier, Quiet};
 use crate::paths::{Paths, RunKind};
 use crate::project::{Project, validate_ticket};
 use crate::protocol::{SpawnOverrides, SpawnParams, WorktreeReq};
 use crate::queue::Spawner;
-use crate::rex::{OpenWindow, ProcState, Terminal};
+use crate::rex::{OpenWindow, ProcState, RexError, Terminal};
 use crate::state::{Cause, RunState};
 use crate::store::{
     LaunchRow, LinkLaunch, NewLaunch, NewRun, Outcome, RunGate, RunId, RunParams, RunRow, Store,
@@ -696,6 +696,8 @@ struct Progress {
     window: Option<(String, String)>,
     /// The inbox was handed to the launch.
     delivered: bool,
+    /// Rex refused the connection for `window new`: no tab was opened.
+    refused: bool,
     trust: Option<TrustTask>,
 }
 
@@ -925,11 +927,12 @@ pub(crate) async fn launch_locked(
             ctx.store
                 .meta_delete(&crate::liveness::spawn_recovery_key(id))
                 .await?;
+            ctx.store.meta_delete(&open_unknown_key(id)).await?;
             Ok(progress.trust.take())
         }
         Err(e) if defer && cause != Cause::Scheduler && e.is_transient() => {
             tracing::warn!(ticket = %run.ticket, error = %e, "relaunch deferred");
-            undo_launch(ctx, &progress).await;
+            undo_launch(ctx, &run, &progress).await;
             // the worker never started: its messages wait for the launch that does
             // A failure here must not stop the way back: the run would stay `spawning` for good.
             if progress.delivered
@@ -974,14 +977,16 @@ pub(crate) async fn launch_locked(
                 && crate::link::exec::is_linked(ctx, id).await? =>
         {
             tracing::warn!(ticket = %run.ticket, error = %e, "launch held");
-            undo_launch(ctx, &progress).await;
+            undo_launch(ctx, &run, &progress).await;
             // as above: a failure here must not stop the way back to the queue
             if progress.delivered
                 && let Err(e) = redeliver_inbox(Path::new(&run.run_dir))
             {
                 tracing::warn!(ticket = %run.ticket, "messages not put back in the inbox: {e}");
             }
-            hold_launch(ctx, &run, e.to_string()).await?;
+            // a refused connection opened nothing and never fails the run
+            let unknown = progress.launch_id.is_some() && !progress.refused;
+            hold_open(ctx, &run, e.to_string(), unknown).await?;
             Ok(None)
         }
         Err(e) => {
@@ -1018,9 +1023,120 @@ async fn hold_launch(ctx: &SpawnCtx, run: &RunRow, reason: String) -> Result<()>
         .await
 }
 
+/// Meta key of the opens of a run in a row that may have opened a tab.
+fn open_unknown_key(run: RunId) -> String {
+    format!("link_open_unknown:{run}")
+}
+
+/// A linked run's open failed for a passing reason: back to the queue until its backoff is
+/// over. After `relaunch_max` opens in a row with an `unknown` outcome it is `failed`.
+async fn hold_open(ctx: &SpawnCtx, run: &RunRow, reason: String, unknown: bool) -> Result<()> {
+    let retry = crate::ops::relaunch_retry_key(run.id);
+    let attempt = ctx
+        .store
+        .meta_get(&retry)
+        .await?
+        .and_then(|v| crate::ops::parse_relaunch_retry(&v))
+        .map_or(1, |(n, _)| n.saturating_add(1));
+    let key = open_unknown_key(run.id);
+    let mut lost: u32 = ctx
+        .store
+        .meta_get(&key)
+        .await?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if unknown {
+        lost += 1;
+        if lost >= (ctx.cfg_for)(&run.project).liveness.relaunch_max {
+            return fail_launch(ctx, run, Progress::default(), reason).await;
+        }
+        ctx.store.meta_set(&key, &lost.to_string()).await?;
+    }
+    hold_launch(ctx, run, reason).await?;
+    let next_at = ctx.clock.now().as_second() + crate::ops::relaunch_backoff_secs(attempt);
+    ctx.store
+        .meta_set(&retry, &format!("{attempt}:{next_at}"))
+        .await
+}
+
+/// Close the tab a failed launch of a linked run may have left: `window`, else (the reply to
+/// `window new` was lost) every tab of the ticket no other run owns that still reads
+/// `spawning` or resumes this launch. An error: not known to be gone.
+async fn close_left_tab(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    session: &str,
+    launch_id: &str,
+    window: Option<&str>,
+) -> Result<()> {
+    let gone = |e: RexError| Error::Terminal(format!("closing the tab of a failed launch: {e}"));
+    let windows = match window {
+        Some(w) => vec![w.to_owned()],
+        None => {
+            let blocks = match ctx.term.list_blocks(Some(session)).await {
+                Ok(b) => b,
+                Err(RexError::NotFound { .. }) => Vec::new(),
+                Err(e) => return Err(gone(e)),
+            };
+            let mut owned = std::collections::HashSet::new();
+            for other in ctx.store.list_runs(Default::default()).await? {
+                if other.id != run.id
+                    && let Some(l) = ctx.store.latest_launch(other.id).await?
+                    && l.ended_at.is_none()
+                {
+                    owned.extend(l.block_id);
+                }
+            }
+            let fresh = label(&run.ticket, "spawning", "");
+            let mut found = Vec::new();
+            for b in blocks {
+                if owned.contains(&b.block_id)
+                    || b.label.split_whitespace().next() != Some(run.ticket.as_str())
+                {
+                    continue;
+                }
+                let mut ours = b.label.starts_with(&fresh);
+                if !ours {
+                    ours = match ctx.term.resume_records(session, &b.block_id).await {
+                        Ok(rs) => rs
+                            .iter()
+                            .any(|r| crate::reconcile::matches_record(r, run, launch_id)),
+                        Err(e @ RexError::Unreachable(_)) => return Err(gone(e)),
+                        Err(_) => false,
+                    };
+                }
+                if ours {
+                    found.extend(b.window_id);
+                }
+            }
+            found
+        }
+    };
+    for w in windows {
+        match ctx.term.close_window(session, &w).await {
+            Ok(()) | Err(RexError::NotFound { .. }) => {}
+            Err(e) => return Err(gone(e)),
+        }
+    }
+    Ok(())
+}
+
 /// Close what a failed launch had opened: its tab, and its launch row (abandoned).
-async fn undo_launch(ctx: &SpawnCtx, progress: &Progress) {
-    if let Some((session, window)) = &progress.window {
+async fn undo_launch(ctx: &SpawnCtx, run: &RunRow, progress: &Progress) {
+    let linked = crate::link::exec::is_linked(ctx, run.id)
+        .await
+        .unwrap_or(false);
+    let session = run
+        .rex_session
+        .clone()
+        .or_else(|| (ctx.cfg_for)(&run.project).rex_session);
+    if linked && let (Some(l), Some(session)) = (&progress.launch_id, &session) {
+        let window = progress.window.as_ref().map(|w| w.1.as_str());
+        // a tab left open here is closed before the next open (`retire_previous`)
+        if let Err(e) = close_left_tab(ctx, run, session, l, window).await {
+            tracing::warn!(error = %e, ticket = %run.ticket, "the tab may still be open");
+        }
+    } else if let Some((session, window)) = &progress.window {
         let _ = ctx.term.close_window(session, window).await;
     }
     if let Some(l) = &progress.launch_id {
@@ -1055,7 +1171,11 @@ async fn fail_launch(
 ) -> Result<()> {
     let text = format!("spawn failed: {reason}");
     tracing::warn!(ticket = %run.ticket, %text, "launch failed");
-    undo_launch(ctx, &progress).await;
+    ctx.store
+        .meta_delete(&crate::ops::relaunch_retry_key(run.id))
+        .await?;
+    ctx.store.meta_delete(&open_unknown_key(run.id)).await?;
+    undo_launch(ctx, run, &progress).await;
     // `spawning` fails by SpawnFailed, `running` (a late error) by Daemon; anything else was
     // closed meanwhile and stays as it is
     let cause = match ctx.store.get_run(run.id).await?.state {
@@ -1071,14 +1191,15 @@ async fn fail_launch(
         .store
         .transition(run.id, RunState::Failed, cause, Some(text.clone()))
         .await?;
-    raise_needs_owner(
-        &ctx.hub,
-        ctx.notifier.as_ref(),
-        &failed,
-        "spawn_failed",
-        &text,
-    )
-    .await
+    // a run of the hub tells the hub and nobody here; the reason stays on this host, as it can
+    // name local paths
+    let (notifier, text): (&dyn Notifier, &str) =
+        if crate::link::exec::is_linked(ctx, run.id).await? {
+            (&Quiet, "the launch failed on this host; see its log")
+        } else {
+            (ctx.notifier.as_ref(), &text)
+        };
+    raise_needs_owner(&ctx.hub, notifier, &failed, "spawn_failed", text).await
 }
 
 /// The `/goal <condition>` line a worker needs typed again after a blocked or review wait:
@@ -1197,6 +1318,7 @@ async fn retire_previous(
         .into_iter()
         .map(|o| o.launch_id)
         .collect();
+    let linked = crate::link::exec::is_linked(ctx, id).await?;
     for prev in ctx.store.list_launches(id).await? {
         if !unbooked.contains(&prev.id) || booked.contains(&prev.id) {
             continue;
@@ -1228,6 +1350,9 @@ async fn retire_previous(
                     });
                 }
             }
+        }
+        if linked && prev.verdict == Some(Verdict::Abandoned) {
+            close_left_tab(ctx, run, session, &prev.id, prev.window_id.as_deref()).await?;
         }
         let ended = ctx
             .store
@@ -1507,10 +1632,13 @@ async fn launch_inner(
             .await
     }
     .await
-    .map_err(|e| match e {
-        // Rex not there: may pass; any other answer is a refusal
-        crate::rex::RexError::Unreachable(_) => Error::Terminal(e.to_string()),
-        e => err(e.to_string()),
+    .map_err(|e| {
+        progress.refused = e.refused();
+        match e {
+            // Rex not there: may pass; any other answer is a refusal
+            RexError::Unreachable(_) => Error::Terminal(e.to_string()),
+            e => err(e.to_string()),
+        }
     })?;
     progress.window = Some((session.clone(), w.window_id.clone()));
     ctx.store

@@ -70,6 +70,38 @@ pub fn op_lock_seen() {
     OP_LOCK.notify_one();
 }
 
+// ---- which launch the hub knows ----
+
+/// The link rows of one local run, oldest first.
+pub(crate) async fn links_of(store: &dyn Store, run: RunId) -> Result<Vec<LinkLaunch>> {
+    let mut links = store.link_launches().await?;
+    links.retain(|l| l.local_run == run);
+    Ok(links)
+}
+
+/// Marks a launch id this host made: the hub knows it only once it is announced.
+pub(crate) fn own_key(launch_id: &str) -> String {
+    format!("link_own:{launch_id}")
+}
+
+/// Whether the hub knows this launch: it gave the id, or it was announced to it.
+pub(crate) async fn known(store: &dyn Store, l: &LinkLaunch) -> Result<bool> {
+    Ok(l.spawned.is_some() || store.meta_get(&own_key(&l.launch_id)).await?.is_none())
+}
+
+/// The newest of `links` (oldest first) the hub knows.
+pub(crate) async fn last_known(
+    store: &dyn Store,
+    links: &[LinkLaunch],
+) -> Result<Option<LinkLaunch>> {
+    for l in links.iter().rev() {
+        if known(store, l).await? {
+            return Ok(Some(l.clone()));
+        }
+    }
+    Ok(None)
+}
+
 // ---- what goes into the outbox ----
 
 /// The newest link row of a local run; `None` for a run the hub does not know.
@@ -102,7 +134,7 @@ fn row(
     })
 }
 
-fn signal_row(
+pub(crate) fn signal_row(
     uuid: String,
     link: &LinkLaunch,
     body: &SignalBody,
@@ -149,7 +181,9 @@ pub async fn hub_notice(
     reason: &str,
     text: &str,
 ) -> Result<Option<bool>> {
-    let Some(link) = store.link_launch_of_run(run).await? else {
+    // under the newest launch the hub knows: it drops a notice under one it never heard of
+    let links = links_of(store, run).await?;
+    let Some(link) = last_known(store, &links).await? else {
         return Ok(None);
     };
     let body = SignalBody::NeedsOwner {

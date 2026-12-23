@@ -27,6 +27,15 @@ pub enum RexError {
     Call { method: String, msg: String },
 }
 
+impl RexError {
+    /// Rex refused the connection, so the request never reached it. Every other failure to
+    /// reach it (a timeout, a lost reply) may have been carried out.
+    pub fn refused(&self) -> bool {
+        matches!(self, Self::Unreachable(m)
+            if m.contains("connection refused") || m.contains("no Rex server is running"))
+    }
+}
+
 pub type Result<T> = std::result::Result<T, RexError>;
 
 #[derive(Debug, Clone)]
