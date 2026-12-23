@@ -159,6 +159,7 @@ impl Fx {
 
     pub async fn spawn_on(&self, ticket: &str, runtime: Option<&str>) -> RunRow {
         let params = SpawnParams {
+            host: None,
             account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),

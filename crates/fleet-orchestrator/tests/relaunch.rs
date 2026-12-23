@@ -176,6 +176,7 @@ impl Fx {
             root,
         };
         let params = SpawnParams {
+            host: None,
             account: None,
             requires: None,
             project_root: project.root.display().to_string(),

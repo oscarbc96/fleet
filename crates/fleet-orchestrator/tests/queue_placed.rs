@@ -1,0 +1,447 @@
+//! The queue pass with worker hosts.
+
+mod fake_store;
+mod queue_fx;
+mod support;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use fake_store::RecordingNotifier;
+use fleet_orchestrator::clock::Clock;
+use fleet_orchestrator::config::{Config, ExecLevel, HostRole, MaxWorkers};
+use fleet_orchestrator::link::wire::{Beat, OpState};
+use fleet_orchestrator::paths::Paths;
+use fleet_orchestrator::placement::{HostState as WorkerState, WorkerHost};
+use fleet_orchestrator::probe::SystemSample;
+use fleet_orchestrator::project::Project;
+use fleet_orchestrator::protocol::SpawnParams;
+use fleet_orchestrator::queue::{
+    NO_SPAWN_KEY, PassReport, RecentSpawns, live_counts, pass_placed, pass_with,
+};
+use fleet_orchestrator::remote::hostcache::{HostState, NoHosts};
+use fleet_orchestrator::rex::RexCli;
+use fleet_orchestrator::spawn::{self, SpawnCtx};
+use fleet_orchestrator::state::RunState;
+use fleet_orchestrator::store::{RunFilter, Store};
+use queue_fx::*;
+use support::mem_store::MemStore;
+
+fn vm() -> WorkerHost {
+    let mut cfg = vm_cfg(Some(2));
+    cfg.role = HostRole::Worker;
+    cfg.accept = vec!["side-*".into()];
+    let mut s = sample(64.0, 0.0);
+    s.ncpu = 16;
+    WorkerHost {
+        cfg,
+        state: WorkerState::Up,
+        draining: false,
+        beat: Some(Beat {
+            sample: s,
+            live: vec![],
+            lock_used: 0,
+            lock_total: 2,
+            op: OpState::Unlocked,
+            accounts: vec![],
+            runtimes: vec!["claude".into()],
+            version: "0.6.0".into(),
+            link: (1, 0),
+        }),
+        live: 0,
+        light_live: 0,
+        placed_since_beat: 0,
+    }
+}
+
+fn listing(hosts: &'static [&'static str]) -> impl Fn(&str) -> Config + Sync {
+    cfg_with(move |c| {
+        c.requires.hosts = Some(hosts.iter().map(|h| h.to_string()).collect());
+        c.machine.name = Some("mac".into());
+    })
+}
+
+async fn placed(
+    store: &MemStore,
+    mac: SystemSample,
+    sp: &FakeSpawner,
+    cfg_for: &(dyn Fn(&str) -> Config + Sync),
+    workers: &[WorkerHost],
+) -> PassReport {
+    pass_placed(
+        &store.s,
+        &FakeSampler(mac),
+        cfg_for,
+        &clock(),
+        sp,
+        &cfg().capacity,
+        &RecentSpawns::default(),
+        &NoHosts,
+        &|_| None,
+        workers,
+    )
+    .await
+    .unwrap()
+}
+
+async fn queued(store: &MemStore, project: &str, ticket: &str) -> i64 {
+    store
+        .add(project, ticket, RunState::Queued, ExecLevel::Local, 0, 0)
+        .await
+}
+
+#[tokio::test]
+async fn placed_run_starts_when_hub_is_full() {
+    let store = MemStore::new().await;
+    let remote = queued(&store, "side-app", "T-1").await;
+    let local = queued(&store, "work-app", "T-2").await;
+    let sp = FakeSpawner::default();
+    let f = |p: &str| {
+        if p == "side-app" {
+            listing(&["vm"])(p)
+        } else {
+            cfg()
+        }
+    };
+    // no memory on the hub: no local and no light slot
+    placed(&store, sample(1.0, 0.0), &sp, &f, &[vm()]).await;
+    assert_eq!(sp.started(), vec![remote]);
+    let r = store.get(remote).await;
+    assert_eq!(r.host.as_deref(), Some("vm"));
+    assert_eq!(r.state, RunState::Spawning);
+    let l = store.get(local).await;
+    assert_eq!(l.host, None);
+    assert!(l.waiting_reason.unwrap().starts_with("waiting: memory "));
+}
+
+#[tokio::test]
+async fn placed_run_ignores_hub_battery() {
+    let store = MemStore::new().await;
+    let remote = queued(&store, "side-app", "T-1").await;
+    let local = queued(&store, "work-app", "T-2").await;
+    store
+        .s
+        .meta_set(NO_SPAWN_KEY, "battery 10% (no spawn until AC or 25%)")
+        .await
+        .unwrap();
+    let sp = FakeSpawner::default();
+    let f = |p: &str| {
+        if p == "side-app" {
+            listing(&["local", "vm"])(p)
+        } else {
+            cfg()
+        }
+    };
+    placed(&store, roomy(), &sp, &f, &[vm()]).await;
+    assert_eq!(sp.started(), vec![remote]);
+    assert_eq!(
+        store.get(local).await.waiting_reason.as_deref(),
+        Some("battery 10% (no spawn until AC or 25%)")
+    );
+}
+
+#[tokio::test]
+async fn placed_since_beat_counts_within_a_pass() {
+    let store = MemStore::new().await;
+    let a = queued(&store, "side-app", "T-1").await;
+    let b = queued(&store, "side-app", "T-2").await;
+    let mut h = vm();
+    h.cfg.max_runs = Some(1);
+    let sp = FakeSpawner::default();
+    placed(&store, sample(1.0, 0.0), &sp, &listing(&["vm"]), &[h]).await;
+    assert_eq!(sp.started(), vec![a]);
+    assert_eq!(
+        store.get(b).await.waiting_reason.as_deref(),
+        Some("waiting: vm full (1 of 1)")
+    );
+}
+
+#[tokio::test]
+async fn a_placed_run_holds_no_hub_slot() {
+    let store = MemStore::new().await;
+    queued(&store, "side-app", "T-1").await;
+    let sp = FakeSpawner::default();
+    placed(&store, sample(1.0, 0.0), &sp, &listing(&["vm"]), &[vm()]).await;
+    let open = store
+        .s
+        .list_runs(RunFilter {
+            open_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(live_counts(&open), (0, 0));
+}
+
+#[tokio::test]
+async fn project_cap_and_requires_hold_a_placed_run() {
+    let store = MemStore::new().await;
+    store
+        .add("side-app", "T-0", RunState::Running, ExecLevel::Local, 0, 0)
+        .await;
+    let id = queued(&store, "side-app", "T-1").await;
+    let sp = FakeSpawner::default();
+    let capped = |p: &str| {
+        let mut c = listing(&["vm"])(p);
+        c.requires.max_workers = Some(MaxWorkers::Count(1));
+        c
+    };
+    placed(&store, roomy(), &sp, &capped, &[vm()]).await;
+    assert_eq!(
+        store.get(id).await.waiting_reason.as_deref(),
+        Some("project cap 1")
+    );
+    let strict = |p: &str| {
+        let mut c = listing(&["vm"])(p);
+        c.requires.min_free_gb = Some(100.0);
+        c
+    };
+    placed(&store, roomy(), &sp, &strict, &[vm()]).await;
+    let why = store.get(id).await.waiting_reason.unwrap();
+    assert!(why.starts_with("waiting: vm memory"), "{why}");
+    assert!(sp.started().is_empty());
+}
+
+#[tokio::test]
+async fn m2_exec_unchanged() {
+    for workers in [vec![], vec![vm()]] {
+        let store = MemStore::new().await;
+        let id = store
+            .add_remote("side-app", "T-1", RunState::Queued, "builder")
+            .await;
+        let sp = FakeSpawner::default();
+        let f = listing(&["builder"]);
+        let rep = placed(&store, roomy(), &sp, &f, &workers).await;
+        assert_eq!(
+            rep.waiting,
+            vec![(id, "waiting: host builder is not configured".to_string())]
+        );
+        assert_eq!(store.get(id).await.host, None);
+    }
+}
+
+/// One pass over a mixed queue: the report and every run's reason.
+async fn mixed(
+    through_placed: bool,
+    mac: SystemSample,
+    host: HostState,
+) -> (PassReport, Vec<(i64, Option<String>)>) {
+    let store = MemStore::new().await;
+    store
+        .add("capped", "T-0", RunState::Running, ExecLevel::Local, 0, 0)
+        .await;
+    queued(&store, "capped", "T-1").await;
+    queued(&store, "p", "T-2").await;
+    store
+        .add("p", "T-3", RunState::Queued, ExecLevel::Light, 0, 0)
+        .await;
+    store.add_remote("p", "T-4", RunState::Queued, "vm").await;
+    queued(&store, "p", "T-5").await;
+    let f = |p: &str| {
+        let mut c = cfg();
+        if p == "capped" {
+            c.requires.max_workers = Some(MaxWorkers::Count(1));
+        }
+        c
+    };
+    let (s, clk, sp) = (FakeSampler(mac), clock(), FakeSpawner::default());
+    let (machine, recent) = (cfg().capacity, RecentSpawns::default());
+    let probe = FakeHostProbe(host);
+    let hc = |n: &str| (n == "vm").then(|| vm_cfg(None));
+    let report = if through_placed {
+        pass_placed(
+            &store.s,
+            &s,
+            &f,
+            &clk,
+            &sp,
+            &machine,
+            &recent,
+            &probe,
+            &hc,
+            &[],
+        )
+        .await
+    } else {
+        pass_with(&store.s, &s, &f, &clk, &sp, &machine, &recent, &probe, &hc).await
+    }
+    .unwrap();
+    let mut reasons = Vec::new();
+    for r in store.s.list_runs(RunFilter::default()).await.unwrap() {
+        reasons.push((r.id, r.waiting_reason));
+    }
+    (report, reasons)
+}
+
+#[tokio::test]
+async fn pass_with_equals_pass_placed_empty() {
+    for (mac, host) in [
+        (roomy(), host_up(30.0, 100.0)),
+        (sample(1.0, 0.0), host_up(30.0, 100.0)),
+        (sample(7.5, 7.5), HostState::Unknown),
+        (sample(4.5, 0.0), HostState::Unreachable("x".into())),
+    ] {
+        let a = mixed(false, mac.clone(), host.clone()).await;
+        let b = mixed(true, mac, host).await;
+        assert_eq!(a, b);
+    }
+}
+
+struct Spawn {
+    _dir: tempfile::TempDir,
+    ctx: SpawnCtx,
+    store: Arc<fleet_orchestrator::store::turso::TursoStore>,
+    project: Project,
+}
+
+async fn spawn_fx() -> Spawn {
+    let dir = tempfile::TempDir::new().unwrap();
+    let t = dir.path();
+    let state = t.join("state");
+    let root = t.join("side-app");
+    std::fs::create_dir_all(root.join(".fleet/tickets")).unwrap();
+    std::fs::write(
+        root.join(".fleet/tickets/T-1.md"),
+        "---\nid: T-1\ntitle: Do the thing\nstate: ready\n---\n\nDo it.\n",
+    )
+    .unwrap();
+    let (home, state_s) = (t.join("home"), state.display().to_string());
+    let paths = Paths::from_lookup(|k| match k {
+        "FLEET_OPENCODE_BIN" => Some(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/host-fakes/opencode"
+            )
+            .to_string(),
+        ),
+        "HOME" => Some(home.display().to_string()),
+        "FLEET_STATE_DIR" => Some(state_s.clone()),
+        _ => None,
+    });
+    let term = RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
+        .with_env("FAKE_REX_DIR", t.join("rex"));
+    let clk: Arc<fleet_orchestrator::clock::FakeClock> = Arc::new(clock());
+    let store = fake_store::open(&state, clk.clone() as Arc<dyn Clock>).await;
+    let ctx = SpawnCtx {
+        store: store.clone(),
+        term: Arc::new(term),
+        notifier: Arc::new(RecordingNotifier::default()),
+        clock: clk.clone(),
+        paths,
+        cfg_for: Arc::new(|_| cfg()),
+        hub: fleet_orchestrator::events::Hub::new(store.clone(), clk),
+        trust_poll: std::time::Duration::from_millis(1),
+        tracker_opener: Default::default(),
+        run_locks: Default::default(),
+        cswap: Default::default(),
+        link: Default::default(),
+    };
+    Spawn {
+        _dir: dir,
+        ctx,
+        store,
+        project: Project {
+            name: "side-app".into(),
+            root,
+        },
+    }
+}
+
+fn with_host(fx: &Spawn, host: &str) -> SpawnParams {
+    SpawnParams {
+        host: Some(host.into()),
+        account: None,
+        requires: None,
+        project_root: fx.project.root.display().to_string(),
+        ticket: "T-1".into(),
+        runtime: None,
+        persona: None,
+        model: None,
+        effort: None,
+        exec: None,
+        brief_path: None,
+        goal: None,
+        worktree: None,
+        cwd: None,
+        rex_session: Some("S-test".into()),
+        force: false,
+        rounds: None,
+    }
+}
+
+fn hub_cfg(hosts: &[&str]) -> Config {
+    let mut c = cfg();
+    c.requires.hosts = Some(hosts.iter().map(|h| h.to_string()).collect());
+    c.machine.name = Some("mac".into());
+    c.hosts = vec![vm().cfg];
+    c
+}
+
+#[tokio::test]
+async fn cli_host_only_narrows() {
+    let fx = spawn_fx().await;
+    let p = with_host(&fx, "vm");
+    let e = spawn::prepare_run(&fx.ctx, &fx.project, &hub_cfg(&["local"]), &p)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("vm is not in requires.hosts"), "{e}");
+    let e = spawn::prepare_run(&fx.ctx, &fx.project, &cfg(), &p)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("vm is not in requires.hosts"), "{e}");
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &hub_cfg(&["local", "vm"]), &p)
+        .await
+        .unwrap();
+    assert_eq!(run.requires.len(), 1);
+    assert_eq!(run.requires[0].source, "cli");
+    assert_eq!(
+        run.requires[0].requires.hosts.as_deref(),
+        Some(&["vm".to_string()][..])
+    );
+    assert_eq!(run.host, None, "placement is the queue's");
+
+    // no worker hosts: a run asked onto vm waits, it never runs on the hub
+    let sp = FakeSpawner::default();
+    let f = |_: &str| hub_cfg(&["local", "vm"]);
+    let pass = |workers: Vec<WorkerHost>| {
+        let (store, sp) = (fx.store.clone(), &sp);
+        async move {
+            pass_placed(
+                &*store,
+                &FakeSampler(roomy()),
+                &f,
+                &clock(),
+                sp,
+                &cfg().capacity,
+                &RecentSpawns::default(),
+                &NoHosts,
+                &|_| None,
+                &workers,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let rep = pass(vec![]).await;
+    assert_eq!(
+        rep.waiting,
+        vec![(run.id, "waiting: vm is not available".to_string())]
+    );
+    pass(vec![vm()]).await;
+    assert_eq!(sp.started(), vec![run.id]);
+}
+
+#[tokio::test]
+async fn start_refuses_a_placed_run() {
+    let fx = spawn_fx().await;
+    let mut p = with_host(&fx, "vm");
+    p.host = None;
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &cfg(), &p)
+        .await
+        .unwrap();
+    assert!(fx.store.place_run(run.id, Some("vm")).await.unwrap());
+    assert!(fx.store.claim_queued(run.id).await.unwrap());
+    let e = spawn::start(&fx.ctx, run.id).await.unwrap_err();
+    assert!(e.to_string().contains("placed on vm"), "{e}");
+    assert_eq!(fx.store.latest_launch(run.id).await.unwrap(), None);
+}

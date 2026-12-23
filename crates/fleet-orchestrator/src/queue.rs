@@ -13,6 +13,7 @@ use crate::capacity::{self, Capacity};
 use crate::clock::Clock;
 use crate::config::{CapacityCfg, Config, ExecLevel, HostCfg};
 use crate::paths::RunKind;
+use crate::placement::{self, Ask, LocalRoom, Place, WorkerHost};
 use crate::probe::{self, Sampler};
 use crate::remote::hostcache::{HostProbe, HostState};
 use crate::state::RunState;
@@ -254,12 +255,12 @@ pub fn holds_slot(r: &crate::store::RunRow) -> bool {
         || (is_live(r.state) && !(r.kind == RunKind::Work && r.state == RunState::Review))
 }
 
-/// `(local, light)` live worker counts of the open runs; the one definition the queue, the
+/// `(local, light)` live worker counts of the open runs on this machine; the one definition the queue, the
 /// daemon's capacity reply and the `capacity` command share.
 pub fn live_counts(open: &[crate::store::RunRow]) -> (u32, u32) {
     let count = |class| {
         open.iter()
-            .filter(|r| holds_slot(r) && slot_class(r.exec) == class)
+            .filter(|r| r.host.is_none() && holds_slot(r) && slot_class(r.exec) == class)
             .count() as u32
     };
     (count(SlotClass::Local), count(SlotClass::Light))
@@ -325,7 +326,50 @@ fn host_gate(
     }
 }
 
-/// One drain pass. `machine` is the global capacity config; `recent` is owned by the daemon.
+/// Why a run placed on `host` must still wait: the project's and the run's `requires`,
+/// judged on the host's own sample. The project cap counts runs on every machine.
+fn placed_gate(
+    run: &crate::store::RunRow,
+    cfg: &Config,
+    probes: &[Box<dyn probe::Probe>],
+    host: &WorkerHost,
+    zoned: &jiff::ZonedDateTime,
+    live_in_project: u32,
+) -> Option<String> {
+    let sample = &host.beat.as_ref()?.sample;
+    let name = &host.cfg.name;
+    for p in probes {
+        if let Err(r) = p.check(sample, &cfg.requires, zoned.clone(), live_in_project) {
+            return Some(if p.name() == "max_workers" {
+                r
+            } else {
+                format!("waiting: {name} {r}")
+            });
+        }
+    }
+    probe::check_gates(
+        probes,
+        sample,
+        &run.requires,
+        zoned.clone(),
+        live_in_project,
+    )
+    .err()
+    .map(|r| format!("waiting: {name} {r}"))
+}
+
+/// `spawn --host` asked for a machine other than this one, and no candidate is that machine:
+/// the run waits, it never runs here instead.
+fn asked_elsewhere(run: &crate::store::RunRow, machine_name: Option<&str>) -> Option<String> {
+    let list = run
+        .requires
+        .iter()
+        .filter_map(|g| g.requires.hosts.as_ref())
+        .find(|l| !placement::lists_hub(l, machine_name))?;
+    Some(format!("waiting: {} is not available", list.join(", ")))
+}
+
+/// [`pass_placed`] without worker hosts.
 #[allow(clippy::too_many_arguments)]
 pub async fn pass_with(
     store: &dyn Store,
@@ -338,6 +382,39 @@ pub async fn pass_with(
     hosts: &dyn HostProbe,
     host_cfg: &(dyn Fn(&str) -> Option<HostCfg> + Sync),
 ) -> Result<PassReport> {
+    pass_placed(
+        store,
+        sampler,
+        cfg_for,
+        clock,
+        spawner,
+        machine,
+        recent,
+        hosts,
+        host_cfg,
+        &[],
+    )
+    .await
+}
+
+/// One drain pass. `machine` is the global capacity config; `recent` is owned by the daemon.
+/// `workers` are the worker hosts of a coordinator; a run placed on one holds none of this
+/// machine's slots.
+#[allow(clippy::too_many_arguments)]
+pub async fn pass_placed(
+    store: &dyn Store,
+    sampler: &dyn Sampler,
+    cfg_for: &(dyn Fn(&str) -> Config + Sync),
+    clock: &dyn Clock,
+    spawner: &dyn Spawner,
+    machine: &CapacityCfg,
+    recent: &RecentSpawns,
+    hosts: &dyn HostProbe,
+    host_cfg: &(dyn Fn(&str) -> Option<HostCfg> + Sync),
+    workers: &[WorkerHost],
+) -> Result<PassReport> {
+    // placements of this pass are added to the hosts' counts
+    let mut workers = workers.to_vec();
     let mut report = PassReport::default();
     let queued = store
         .list_runs(RunFilter {
@@ -358,11 +435,11 @@ pub async fn pass_with(
     let live_runs: Vec<_> = open.iter().filter(|r| holds_slot(r)).collect();
     let mut live = live_runs
         .iter()
-        .filter(|r| slot_class(r.exec) == SlotClass::Local)
+        .filter(|r| r.host.is_none() && slot_class(r.exec) == SlotClass::Local)
         .count() as u32;
     let mut light_live = live_runs
         .iter()
-        .filter(|r| slot_class(r.exec) == SlotClass::Light)
+        .filter(|r| r.host.is_none() && slot_class(r.exec) == SlotClass::Light)
         .count() as u32;
     let mut live_hosts: HashMap<String, u32> = HashMap::new();
     for r in &live_runs {
@@ -441,11 +518,11 @@ pub async fn pass_with(
         let run = remaining.remove(best);
         let class = slot_class(run.exec);
         let free = |c: SlotClass, l: u32, li: u32| if c == SlotClass::Local { l } else { li };
-        let reason = 'decide: {
+        let cfg = cfg_for(&run.project);
+        let local_reason = 'decide: {
             if free_local == 0 && free_light == 0 {
                 break 'decide Some(slot_reason(class, &cap));
             }
-            let cfg = cfg_for(&run.project);
             let live_in_project = per_project.get(&run.project).copied().unwrap_or(0);
             for p in &probes {
                 if let Err(r) = p.check(&sample, &cfg.requires, zoned.clone(), live_in_project) {
@@ -479,6 +556,55 @@ pub async fn pass_with(
             None
         };
 
+        let target = if workers.is_empty() {
+            Place::Local
+        } else {
+            let mut layers = vec![&cfg.requires];
+            layers.extend(run.requires.iter().map(|g| &g.requires));
+            let ask = Ask {
+                project: &run.project,
+                layers,
+                runtime: run.runtime.as_deref().unwrap_or(&cfg.defaults.runtime),
+                account: run.account.as_deref(),
+                needs_op: run.kind == RunKind::Work || !cfg.guards.secrets_allow.is_empty(),
+                light: run.kind == RunKind::Review || class == SlotClass::Light,
+                prefer: run.host.as_deref(),
+            };
+            let room = LocalRoom {
+                name: cfg.machine.name.as_deref(),
+                free: if local_reason.is_none() {
+                    free(class, free_local, free_light)
+                } else {
+                    0
+                },
+            };
+            placement::place(&ask, &workers, &room, machine)
+        };
+        let (on, reason) = match target {
+            Place::Local => (
+                None,
+                asked_elsewhere(&run, cfg.machine.name.as_deref()).or(local_reason),
+            ),
+            Place::Wait(r) => (None, Some(r)),
+            Place::On(name) => {
+                let at = workers.iter().position(|w| w.cfg.name == name);
+                let live_in_project = per_project.get(&run.project).copied().unwrap_or(0);
+                let why = at
+                    .and_then(|i| {
+                        placed_gate(&run, &cfg, &probes, &workers[i], &zoned, live_in_project)
+                    })
+                    .or_else(|| {
+                        // the build host of a `remote:` run is still this machine's to judge
+                        (run.exec == ExecLevel::Remote)
+                            .then(|| {
+                                host_gate(&run, hosts, host_cfg, machine, &live_hosts, recent, now)
+                            })
+                            .flatten()
+                    });
+                (at.map(|i| (i, name)), why)
+            }
+        };
+
         if let Some(reason) = reason {
             if run.waiting_reason.as_deref() != Some(reason.as_str()) {
                 report.decisions.push(Decision {
@@ -495,6 +621,11 @@ pub async fn pass_with(
             continue;
         }
 
+        // placed before the claim: a `spawning` run is never re-placed
+        let host = on.as_ref().map(|(_, name)| name.as_str());
+        if run.host.as_deref() != host && !store.place_run(run.id, host).await? {
+            continue;
+        }
         if !store.claim_queued(run.id).await? {
             continue;
         }
@@ -503,20 +634,33 @@ pub async fn pass_with(
             *live_hosts.entry(h.clone()).or_default() += 1;
             recent.record_host(now, h);
         }
-        match class {
-            SlotClass::Local => {
-                live += 1;
-                recent_local += 1;
+        match &on {
+            Some((i, _)) => {
+                let w = &mut workers[*i];
+                if run.kind == RunKind::Review || class == SlotClass::Light {
+                    w.light_live += 1;
+                } else {
+                    w.live += 1;
+                }
+                w.placed_since_beat += 1;
             }
-            SlotClass::Light => {
-                light_live += 1;
-                recent_light += 1;
+            None => {
+                match class {
+                    SlotClass::Local => {
+                        live += 1;
+                        recent_local += 1;
+                    }
+                    SlotClass::Light => {
+                        light_live += 1;
+                        recent_light += 1;
+                    }
+                }
+                cap = recompute(live, light_live, recent_local, recent_light);
+                (free_local, free_light) = (cap.slots, cap.light_slots);
+                recent.record(now, class);
             }
         }
-        cap = recompute(live, light_live, recent_local, recent_light);
-        (free_local, free_light) = (cap.slots, cap.light_slots);
         *per_project.entry(run.project.clone()).or_default() += 1;
-        recent.record(now, class);
         let decision = |kind: &str, detail: String| Decision {
             project: run.project.clone(),
             ticket: run.ticket.clone(),
@@ -525,9 +669,13 @@ pub async fn pass_with(
         };
         match spawner.start(run.id).await {
             Ok(()) => {
-                report
-                    .decisions
-                    .push(decision("STARTED", format!("run {}", run.id)));
+                report.decisions.push(decision(
+                    "STARTED",
+                    match &on {
+                        Some((_, h)) => format!("run {} on {h}", run.id),
+                        None => format!("run {}", run.id),
+                    },
+                ));
                 report.started.push(run.id);
             }
             Err(e) => {
