@@ -278,9 +278,6 @@ impl Liveness {
         self
     }
 
-    /// Forget the per-run state of runs that are no longer open, so a long-lived daemon does
-    /// not keep a screen hash, a busy mark, a failed-continue count or a holder window for
-    /// every run it ever judged.
     /// A worker whose `fleet` only writes `<run>/status` never reaches fleetd. A word of the
     /// current launch that still disagrees with the run on the next pass goes through the normal
     /// `set` path, report gate included. A file older than the last state change is refused by
@@ -324,7 +321,6 @@ impl Liveness {
                     if s.done {
                         return Ok(false);
                     }
-                    s.done = true;
                 }
                 _ => {
                     let first = StatusSeen {
@@ -360,8 +356,19 @@ impl Liveness {
             Some(ctx),
         )
         .await?;
+        // only now: a store error leaves this version of the file to the next pass
+        if let Some(s) = self
+            .status_seen
+            .lock()
+            .expect("status_seen lock")
+            .get_mut(&run.id)
+        {
+            s.done = true;
+        }
         match res {
-            ApplyResult::Refused(why) if !why.starts_with("stale op") => {
+            ApplyResult::Refused(why)
+                if !why.starts_with("stale op") && !why.starts_with("stale launch") =>
+            {
                 let text = format!(
                     "the status file says {word} but the run is {}: {why}",
                     run.state.as_str()
@@ -381,6 +388,9 @@ impl Liveness {
         }
     }
 
+    /// Forget the per-run state of runs that are no longer open, so a long-lived daemon does
+    /// not keep a screen hash, a busy mark, a failed-continue count or a holder window for
+    /// every run it ever judged.
     fn prune(&self, open: &HashSet<i64>) {
         self.screens
             .lock()

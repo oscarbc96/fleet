@@ -892,3 +892,55 @@ async fn answering_a_blocked_run_does_not_trigger_the_status_file() {
     assert_eq!(fx.row(run.id).await.state, RunState::Running);
     assert!(refusals(&fx).await.is_empty());
 }
+
+#[tokio::test]
+async fn status_file_survives_a_store_error() {
+    let fx = Fx::new().await;
+    git_init(&fx.project.root);
+    let run = running(&fx).await;
+    report(&fx, "T-1");
+    status_file(&fx, "T-1", "review");
+    fx.pass(&none()).await;
+
+    // the table of applied ops is away for one pass, so the apply fails
+    let other = ::turso::Builder::new_local(&fx.ctx.paths.db_path.to_string_lossy())
+        .build()
+        .await
+        .unwrap();
+    let other = other.connect().unwrap();
+    let rename = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
+    let away = rename("spool_applied", "spool_away");
+    other.execute(away.as_str(), ()).await.unwrap();
+    fx.clock.advance(Duration::from_secs(TICK));
+    fx.pass(&none()).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    let back = rename("spool_away", "spool_applied");
+    other.execute(back.as_str(), ()).await.unwrap();
+
+    fx.run_for(TICK, &none()).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Review);
+}
+
+#[tokio::test]
+async fn status_file_of_a_replaced_launch_is_no_item_for_the_owner() {
+    let fx = Fx::new().await;
+    git_init(&fx.project.root);
+    let run = running(&fx).await;
+    report(&fx, "T-1");
+    status_file(&fx, "T-1", "review");
+    fx.pass(&none()).await;
+
+    // the apply waits for the run's lock; a relaunch books a new launch meanwhile
+    let held = fx.ctx.run_locks.lock_for(run.id).lock_owned().await;
+    let relaunch = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut launch = launch_row(run.id);
+        launch.id = "launch-2".into();
+        fx.store.insert_launch(launch).await.unwrap();
+        drop(held);
+    };
+    let locks = none();
+    tokio::join!(fx.run_for(TICK, &locks), relaunch);
+    assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    assert!(refusals(&fx).await.is_empty(), "{:?}", refusals(&fx).await);
+}
