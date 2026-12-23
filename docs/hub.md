@@ -114,9 +114,9 @@ accept = ["my-project"]
 ```
 
 `addr` is the hub's `hub.addr` when set. Else it is `hub.bind`, or the hub's Tailscale address when
-that is not set, with `hub.port`. `accept` is
-copied from the `[[hosts]]` entry. Clones go to `hub.root`, `~/work` by default. If you add keys
-to `[hub]` on the host, such as `root`, a later `bootstrap` refuses to touch it.
+that is not set, with `hub.port`. `accept` is copied from the `[[hosts]]` entry. Clones go to
+`hub.root`, `~/work` by default. If you add keys to `[hub]` on the host, such as `root`, a later
+`bootstrap` refuses to touch it.
 
 `machine.name` on the worker must be the same as the `name` of its `[[hosts]]` entry on the hub.
 
