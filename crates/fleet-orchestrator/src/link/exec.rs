@@ -20,7 +20,7 @@ use crate::link::wire::{
 use crate::link::worker::{self, known, last_known, links_of, own_key};
 use crate::notify::Quiet;
 use crate::ops;
-use crate::paths::RunKind;
+use crate::paths::{Paths, RunKind};
 use crate::project::{self, Project};
 use crate::protocol::{RunRef, SpawnOverrides, WorktreeReq};
 use crate::remote::doctor::{LocalBins, local_checks};
@@ -287,6 +287,8 @@ impl Executor {
             l.stopped_at = Some(now);
             self.ctx.store.insert_link_launch(&l).await?;
         }
+        // after a stop `ops` skipped too: an error here makes the hub ask again
+        spawn::close_left_tabs(&self.ctx, &self.ctx.store.get_run(run.id).await?).await?;
         let launches = self.ctx.store.list_launches(run.id).await?;
         let Some(launch) = launches.iter().find(|l| l.id == link.launch_id) else {
             return Ok(None);
@@ -391,14 +393,7 @@ impl Executor {
 
     /// Refuse a project `[hub] accept` does not name.
     fn accepted(&self, project: &str) -> Result<()> {
-        if !crate::placement::accepts(&self.hub.accept, project) {
-            let name = config::load(&self.ctx.paths, None, &toml::Table::new())
-                .map_or_else(|_| "local".into(), |(c, _)| c.machine_name());
-            let m = format!("refused: {name} does not accept {}", project.escape_debug());
-            tracing::warn!("{m}");
-            return Err(err(m));
-        }
-        Ok(())
+        accepted(&self.ctx.paths, &self.hub.accept, project)
     }
 
     /// End the launch `from` and start `spec.at` for the same run, in the worktree and run_dir
@@ -1120,6 +1115,18 @@ async fn opened(
 
 pub(crate) async fn is_linked(ctx: &SpawnCtx, run: RunId) -> Result<bool> {
     Ok(!links_of(&*ctx.store, run).await?.is_empty())
+}
+
+/// The refusal of a project `accept` does not name.
+pub(crate) fn accepted(paths: &Paths, accept: &[String], project: &str) -> Result<()> {
+    if !crate::placement::accepts(accept, project) {
+        let name = config::load(paths, None, &toml::Table::new())
+            .map_or_else(|_| "local".into(), |(c, _)| c.machine_name());
+        let m = format!("refused: {name} does not accept {}", project.escape_debug());
+        tracing::warn!("{m}");
+        return Err(err(m));
+    }
+    Ok(())
 }
 
 /// The launch id of the next launch of `run` this host starts itself, its link row written:

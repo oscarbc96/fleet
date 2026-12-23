@@ -632,7 +632,7 @@ pub async fn stop(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
     {
         tracing::warn!(error = %e, ticket = %run.ticket, "label update failed");
     }
-    Ok(())
+    spawn::close_left_tabs(ctx, &run).await
 }
 
 /// Backoff of the `attempt`th (1-based) deferred relaunch: 1, 2, 4 ... minutes, at most 30.
@@ -1096,7 +1096,7 @@ pub async fn close(ctx: &SpawnCtx, r: &RunRef, verdict: Verdict, note: Option<&s
             "closed\n"
         },
     );
-    Ok(())
+    spawn::close_left_tabs(ctx, &closed_run).await
 }
 
 /// The tracker state a closed work run leaves behind: a pass with no PR, or with a merged one,

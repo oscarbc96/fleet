@@ -202,6 +202,7 @@ case "$cmd" in
             fi
             ;;
           program_resume_records)
+            [ -e "$d/fail_records" ] && { echo 'Error: bad input (status=400 code=bad_request)' >&2; exit 1; }
             cat "$d/resume/$b.json" 2>/dev/null || echo '{"records":[]}'
             ;;
           program_status)

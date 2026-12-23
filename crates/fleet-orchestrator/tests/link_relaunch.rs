@@ -10,10 +10,13 @@ use fleet_orchestrator::link::wire::{
     HostCall, HostReply, LaunchRef, Signal, SignalBody, SpawnSpec, Spawned,
 };
 use fleet_orchestrator::liveness::Liveness;
-use fleet_orchestrator::ops::SayOutcome;
+use fleet_orchestrator::ops::{SayOutcome, relaunch_or_fail};
+use fleet_orchestrator::protocol::RunRef;
+use fleet_orchestrator::reconcile::startup;
+use fleet_orchestrator::rex::OpenWindow;
 use fleet_orchestrator::spawn;
 use fleet_orchestrator::state::{Cause, RunState};
-use fleet_orchestrator::store::{LinkLaunch, NewRun, RunRow, Store, Verdict};
+use fleet_orchestrator::store::{LinkLaunch, NewLaunch, NewRun, RunRow, Store, Verdict};
 use link_fx::*;
 
 async fn relaunch(
@@ -925,4 +928,188 @@ async fn an_unannounced_launch_does_not_make_a_resend_stale() {
         .unwrap();
     fx.store.insert_link_launch(&row).await.unwrap();
     relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap();
+}
+
+/// A tab as a launch of this host opens it.
+async fn open_tab(fx: &Fx, label: String) {
+    fx.ctx
+        .term
+        .open_window(OpenWindow {
+            session: "fleet".into(),
+            label,
+            cwd: "/tmp".into(),
+            env: vec![],
+            keep_open: false,
+            argv: vec!["claude".into()],
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_crash_between_open_and_store_leads_to_one_worker() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let run = kill(&fx).await;
+    fx.store.requeue_with_params(run.id, "{}", 0).await.unwrap();
+    assert!(fx.store.claim_queued(run.id).await.unwrap());
+    let mut row = links(&fx).await.remove(0);
+    (row.launch_id, row.hub_n, row.spawned) = (uuid(999), 2, None);
+    let own = format!("link_own:{}", uuid(999));
+    fx.store.meta_set(&own, "1").await.unwrap();
+    fx.store.insert_link_launch(&row).await.unwrap();
+    fx.store
+        .insert_launch(NewLaunch {
+            id: uuid(999),
+            run_id: run.id,
+            account: None,
+            runtime: Some("claude".into()),
+            model: None,
+            claude_home: None,
+        })
+        .await
+        .unwrap();
+    // the tab is open and the daemon dies before it stores the window
+    open_tab(&fx, spawn::label("T-1", "spawning", "x")).await;
+    startup(
+        &fx.ctx.hub,
+        fx.ctx.notifier.as_ref(),
+        fx.ctx.term.as_ref(),
+        fx.ctx.clock.as_ref(),
+    )
+    .await
+    .unwrap();
+    relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap();
+    assert_eq!(workers(&fx), 1);
+}
+
+/// A dead worker whose relaunch opened a tab, lost the reply and could not close the tab.
+async fn left_tab(fx: &Fx) {
+    fx.spawn(spec(7, 1)).await.unwrap();
+    kill(fx).await;
+    fs::write(fx.t().join("rex/lost_new"), "fail_close").unwrap();
+    pass(fx).await;
+    fx.rex("lost_new", false);
+}
+
+#[tokio::test]
+async fn a_hub_stop_closes_the_left_tab_or_fails() {
+    let fx = Fx::new().await;
+    left_tab(&fx).await;
+    assert!(stop(&fx, at(7, 1)).await.is_err());
+    // the hub asks again: still not ok while Rex cannot close it
+    assert!(stop(&fx, at(7, 1)).await.is_err());
+    fx.rex("fail_close", false);
+    stop(&fx, at(7, 1)).await.unwrap();
+    assert_eq!(workers(&fx), 0);
+}
+
+#[tokio::test]
+async fn a_local_close_closes_the_left_tab() {
+    let fx = Fx::new().await;
+    left_tab(&fx).await;
+    fx.rex("fail_close", false);
+    let run = fx.runs().await.remove(0);
+    let r = RunRef {
+        project: run.project,
+        ticket: run.ticket,
+        kind: run.kind,
+    };
+    fleet_orchestrator::ops::close(&fx.ctx, &r, Verdict::Stopped, None)
+        .await
+        .unwrap();
+    assert_eq!(workers(&fx), 0);
+}
+
+#[tokio::test]
+async fn a_hub_stop_closes_the_tab_left_at_the_open_limit() {
+    let fx = Fx::with(&["work-app"], |c| c.liveness.relaunch_max = 1).await;
+    left_tab(&fx).await;
+    assert_eq!(fx.runs().await[0].state, RunState::Failed);
+    assert_eq!(workers(&fx), 1);
+    fx.rex("fail_close", false);
+    stop(&fx, at(7, 1)).await.unwrap();
+    assert_eq!(workers(&fx), 0);
+}
+
+#[tokio::test]
+async fn a_second_failed_episode_is_told() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    kill(&fx).await;
+    fx.rex("fail_new", true);
+    pass(&fx).await;
+    fx.rex("fail_new", false);
+    relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap();
+    kill(&fx).await;
+    fx.rex("fail_new", true);
+    pass(&fx).await;
+    let got = signals(&fx).await;
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!((got[0].at.launch_n, got[1].at.launch_n), (1, 2));
+}
+
+#[tokio::test]
+async fn a_host_side_relaunch_of_an_unaccepted_project_fails_the_run() {
+    let mut fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let run = fx.runs().await.remove(0);
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    fs::remove_file(fx.t().join("rex/alive").join(l.block_id.unwrap())).unwrap();
+    fx.store
+        .transition(run.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    fx.revoke();
+    let r = RunRef {
+        project: run.project,
+        ticket: run.ticket,
+        kind: run.kind,
+    };
+    // what the checks runner does on red CI of a run in review
+    let Err(e) = relaunch_or_fail(&fx.ctx, &r, &Default::default()).await else {
+        panic!("not refused");
+    };
+    assert!(e.to_string().contains("does not accept"), "{e}");
+    assert_eq!(fx.tabs(), 1);
+    assert_eq!(fx.runs().await[0].state, RunState::Failed);
+    assert_eq!(signals(&fx).await.len(), 1);
+    assert_eq!(local_notices(&fx), 0);
+}
+
+#[tokio::test]
+async fn a_left_tab_that_never_closes_is_told_once() {
+    let fx = Fx::new().await;
+    left_tab(&fx).await;
+    for _ in 0..12 {
+        later(&fx);
+        pass(&fx).await;
+    }
+    assert_eq!(fx.runs().await[0].state, RunState::Queued);
+    assert_eq!(fx.tabs(), 2);
+    let got = signals(&fx).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(matches!(got[0].body, SignalBody::NeedsOwner { .. }));
+}
+
+#[tokio::test]
+async fn unreadable_resume_records_hold_the_open() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    kill(&fx).await;
+    // a tab of the ticket whose label alone does not say whose it is
+    open_tab(&fx, "T-1 running x".into()).await;
+    fx.rex("fail_records", true);
+    fx.rex("lost_new", true);
+    pass(&fx).await;
+    let tabs = fx.tabs();
+    fx.rex("lost_new", false);
+    later(&fx);
+    pass(&fx).await;
+    assert_eq!(fx.tabs(), tabs);
+    assert_eq!(fx.runs().await[0].state, RunState::Queued);
+    fx.rex("fail_records", false);
+    later(&fx);
+    pass(&fx).await;
+    assert_eq!(fx.runs().await[0].state, RunState::Running);
 }

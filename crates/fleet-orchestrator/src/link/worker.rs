@@ -102,6 +102,15 @@ pub(crate) async fn last_known(
     Ok(None)
 }
 
+/// `reason` plus the last launch the hub knows: a notice keyed by it goes once per episode.
+pub(crate) async fn episode_key(store: &dyn Store, run: RunId, reason: &str) -> Result<String> {
+    let links = links_of(store, run).await?;
+    Ok(match last_known(store, &links).await? {
+        Some(l) => format!("{reason}/{}", l.launch_id),
+        None => reason.into(),
+    })
+}
+
 // ---- what goes into the outbox ----
 
 /// The newest link row of a local run; `None` for a run the hub does not know.

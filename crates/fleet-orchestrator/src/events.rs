@@ -673,12 +673,14 @@ pub async fn raise_needs_owner(
     ))
     .await?;
     // A run of the hub tells the hub, which notifies; the relaunch cap has its own signal.
-    if reason != crate::reviewq::Reason::RelaunchCap.as_str()
-        && worker::hub_notice(&*hub.store, run.id, reason, reason, text)
+    if reason != crate::reviewq::Reason::RelaunchCap.as_str() {
+        let once = worker::episode_key(&*hub.store, run.id, reason).await?;
+        if worker::hub_notice(&*hub.store, run.id, &once, reason, text)
             .await?
             .is_some()
-    {
-        return Ok(());
+        {
+            return Ok(());
+        }
     }
     if crate::reviewq::is_decision(reason)
         && let Err(e) = crate::reviewq::daemon_item(
