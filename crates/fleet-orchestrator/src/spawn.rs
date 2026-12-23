@@ -712,6 +712,8 @@ pub type TrustTask = tokio::task::JoinHandle<()>;
 #[derive(Default)]
 struct Progress {
     launch_id: Option<String>,
+    /// The session this launch opens its tab in, when not the stored one of the run.
+    session: Option<String>,
     window: Option<(String, String)>,
     /// The inbox was handed to the launch.
     delivered: bool,
@@ -1217,9 +1219,13 @@ async fn undo_launch(ctx: &SpawnCtx, run: &RunRow, progress: &Progress) {
     let linked = crate::link::exec::is_linked(ctx, run.id)
         .await
         .unwrap_or(false);
-    let session = run
-        .rex_session
-        .clone()
+    // the launch may have left the run's stored session: its tab is in the one it resolved
+    let session = progress
+        .window
+        .as_ref()
+        .map(|w| w.0.clone())
+        .or_else(|| progress.session.clone())
+        .or_else(|| run.rex_session.clone())
         .or_else(|| (ctx.cfg_for)(&run.project).rex_session);
     if linked && let (Some(l), Some(session)) = (&progress.launch_id, &session) {
         let window = progress.window.as_ref().map(|w| w.1.as_str());
@@ -1721,6 +1727,7 @@ async fn launch_inner(
     } else {
         session
     };
+    progress.session = Some(session.clone());
     let w = async {
         ctx.term
             .open_window(OpenWindow {

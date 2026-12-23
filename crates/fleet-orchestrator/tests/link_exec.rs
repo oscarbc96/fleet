@@ -810,4 +810,47 @@ async fn a_worker_host_takes_rex_session_from_its_own_config_only() {
     assert!(!fx.read("rex/calls.log").contains("new from-repo"));
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert_eq!(log.matches("rex_session").count(), 1, "{log}");
+    assert!(log.contains(".fleet.toml"), "{log}");
+}
+
+/// The warning about an ignored `rex_session` names the file that sets it.
+#[tokio::test]
+async fn an_ignored_rex_session_names_the_projects_config_file() {
+    let fx = Fx::with(&["work-app"], |c| c.rex_session = Some("theirs".into())).await;
+    fs::create_dir_all(fx.t().join("config/projects")).unwrap();
+    fs::write(
+        fx.t().join("config/projects/work-app.toml"),
+        "rex_session = \"theirs\"\n",
+    )
+    .unwrap();
+    let log = Log::default();
+    let sink = log.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _g = tracing::subscriber::set_default(sub);
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("projects/work-app.toml"), "{log}");
+}
+
+/// A broken global config.toml keeps the session label last read from it.
+#[tokio::test]
+async fn a_broken_global_config_keeps_the_last_loaded_session_label() {
+    let fx = Fx::new().await;
+    let config = fx.t().join("config/config.toml");
+    fs::write(
+        &config,
+        "rex_session = \"host-own\"\n[machine]\nname = \"vm\"\n",
+    )
+    .unwrap();
+    fx.spawn(spec(7, 1)).await.unwrap();
+    fs::write(&config, "rex_session = [\n").unwrap();
+    let mut other = spec(8, 1);
+    other.ticket = "T-2".into();
+    other.worktree.as_mut().unwrap().branch = "feat/t-2".into();
+    let s = fx.spawn(other).await.unwrap();
+    assert_eq!(s.session, "S-host-own");
 }

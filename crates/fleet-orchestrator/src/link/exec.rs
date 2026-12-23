@@ -3,7 +3,7 @@
 //! Everything in a call is remote data: names and ids are validated before they reach a path or
 //! an argv, and git and gh get each value as its own argument, never through a shell.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock};
@@ -681,8 +681,11 @@ impl Executor {
                 if let Some(s) = run.rex_session.as_deref()
                     && !s.starts_with("session:")
                 {
-                    let id = own_session(ctx, s).await?;
-                    if id != s {
+                    let all = ctx.term.sessions().await;
+                    let all = all.map_err(|e| Error::Terminal(e.to_string()))?;
+                    // a label an earlier version stored is never created again
+                    if !all.iter().any(|x| x.id == s) {
+                        let id = own_session(ctx, &host_label(ctx, &spec.project)?).await?;
                         ctx.store.set_run_rex_session(run.id, &id).await?;
                     }
                 }
@@ -810,16 +813,50 @@ async fn own_session(ctx: &SpawnCtx, label: &str) -> Result<String> {
 }
 
 /// The label of the session a hub's runs open in: from this host's global config only, never
-/// from a file that came with the clone.
+/// from a file that came with the clone. A config.toml that no longer loads keeps the label last
+/// read from it, else the one the daemon started with.
 fn host_label(ctx: &SpawnCtx, project: &str) -> Result<String> {
     static TOLD: LazyLock<std::sync::Mutex<HashSet<String>>> = LazyLock::new(Default::default);
-    let global = config::load(&ctx.paths, None, &toml::Table::new())?.0;
-    let own = global.rex_session.unwrap_or_else(|| "fleet".into());
+    static LAST: LazyLock<std::sync::Mutex<HashMap<PathBuf, String>>> =
+        LazyLock::new(Default::default);
+    let file = ctx.paths.config_dir.join("config.toml");
+    let own = match config::load(&ctx.paths, None, &toml::Table::new()) {
+        Ok((global, _)) => {
+            let own = global.rex_session.unwrap_or_else(|| "fleet".into());
+            LAST.lock().expect("last lock").insert(file, own.clone());
+            own
+        }
+        Err(e) => {
+            let last = LAST.lock().expect("last lock").get(&file).cloned();
+            let own = last
+                .or_else(|| (ctx.cfg_for)("").rex_session)
+                .unwrap_or_else(|| "fleet".into());
+            let text = format!("{}: {e}", file.display());
+            if TOLD.lock().expect("told lock").insert(text.clone()) {
+                tracing::warn!(error = %text, "config invalid, keeping the last rex_session");
+            }
+            own
+        }
+    };
     if let Some(theirs) = (ctx.cfg_for)(project).rex_session
         && theirs != own
         && TOLD.lock().expect("told lock").insert(project.to_owned())
     {
-        tracing::warn!(project, ignored = %theirs, "a worker host takes rex_session from its own config");
+        // the host's per-project file, else the one that came with the clone
+        let named = ctx
+            .paths
+            .config_dir
+            .join(format!("projects/{project}.toml"));
+        let sets_it = std::fs::read_to_string(&named)
+            .ok()
+            .and_then(|t| t.parse::<toml::Table>().ok())
+            .is_some_and(|t| t.contains_key("rex_session"));
+        let ignored_file = if sets_it {
+            named.display().to_string()
+        } else {
+            "the project's .fleet.toml".into()
+        };
+        tracing::warn!(project, ignored = %theirs, file = %ignored_file, "a worker host takes rex_session from its own config.toml");
     }
     Ok(own)
 }
