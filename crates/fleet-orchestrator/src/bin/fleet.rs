@@ -1967,6 +1967,7 @@ fn exec_view(h: &fleet_orchestrator::config::HostCfg) -> fleet_orchestrator::hos
         runtimes: Vec::new(),
         version: None,
         link: None,
+        strand_notified_at: None,
         last_beat_age_s: None,
     }
 }

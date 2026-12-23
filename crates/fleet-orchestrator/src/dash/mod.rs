@@ -26,8 +26,9 @@ pub use actions::{
 pub use osc::{Alerts, OscRecord, osc7501, record_for_row};
 
 use crate::capacity::Capacity;
-use crate::hosts::HostView;
+use crate::hosts::{HostView, SKEWED_REASON, STRANDED_REASON, shown};
 use crate::paths::{Paths, RunKind};
+use crate::placement::HostState;
 use crate::protocol::{
     ListParams, PROTOCOL_VERSION, PeekParams, ReviewItemView, ReviewLsParams, ReviewLsReply,
     ReviewSetParams, RunView,
@@ -72,6 +73,8 @@ pub struct Row {
     pub placed_on: Option<String>,
     /// That host's state when it is not up.
     pub host_state: Option<String>,
+    /// A notice about a worker host (the ticket is its name), not a run.
+    pub host_line: bool,
     /// Set for a review queue item (`#<n> <ticket> <kind> <title>`), not a run.
     pub review: Option<ReviewRow>,
 }
@@ -134,6 +137,7 @@ impl Row {
             owner_state: String::new(),
             placed_on: None,
             host_state: None,
+            host_line: false,
             review: None,
         }
     }
@@ -152,6 +156,32 @@ impl Row {
             state: i.state.clone(),
         });
         r
+    }
+
+    /// The NEEDS YOU line of a host that is down with its strand alert claimed, or skewed.
+    fn from_host(h: &HostView) -> Option<Row> {
+        let name = shown(&h.name);
+        let (text, since) = if h.state == HostState::Down.as_str() {
+            let since = h.strand_notified_at?;
+            let text = format!(
+                "host {name} down with open runs: wait, or `fleet relaunch RUN --host local`"
+            );
+            (text, since)
+        } else if h.state == HostState::Skewed.as_str() {
+            let other = h.detail.as_deref().unwrap_or("another link version");
+            let text = format!("host {name} has {}, upgrade fleet there", shown(other));
+            (text, 0)
+        } else {
+            return None;
+        };
+        let mut r = Row::new("fleet", &h.name);
+        r.state = h.state.clone();
+        r.since = since;
+        r.signal = since;
+        r.owner = true;
+        r.text = text;
+        r.host_line = true;
+        Some(r)
     }
 
     fn from_view(v: &RunView) -> Row {
@@ -209,6 +239,7 @@ impl Row {
             },
             placed_on: v.placed_on.clone(),
             host_state: v.host_state.clone(),
+            host_line: false,
             review: None,
         }
     }
@@ -332,6 +363,15 @@ impl Model {
         sort_needs(&mut self.needs_you);
     }
 
+    /// Replace the worker hosts, and with them the host lines of NEEDS YOU.
+    pub fn set_workers(&mut self, workers: Vec<HostView>) {
+        self.needs_you.retain(|r| !r.host_line);
+        self.needs_you
+            .extend(workers.iter().filter_map(Row::from_host));
+        sort_needs(&mut self.needs_you);
+        self.workers = workers;
+    }
+
     /// 1 when the FYI line takes the first selection slot.
     fn fyi_slots(&self) -> usize {
         usize::from(self.fyi > 0)
@@ -382,8 +422,12 @@ impl Model {
             fyi: old.fyi,
             ..Model::default()
         };
-        m.needs_you
-            .extend(old.needs_you.iter().filter(|r| r.review.is_some()).cloned());
+        m.needs_you.extend(
+            old.needs_you
+                .iter()
+                .filter(|r| r.review.is_some() || r.host_line)
+                .cloned(),
+        );
         for v in views {
             let mut row = Row::from_view(v);
             let section = if row.owner {
@@ -461,6 +505,7 @@ impl Model {
         let probes: [&dyn Fn(&Row) -> bool; 2] = [
             &|r| {
                 r.review.is_none()
+                    && !r.host_line
                     && match run_id {
                         Some(id) => r.run_id == id,
                         None => r.ticket == ticket && r.project == project,
@@ -503,6 +548,17 @@ impl Model {
         let Some(ticket) = ev.ticket.as_deref() else {
             return false;
         };
+        // A host's notice has no run and no row of its own: the resync reads the host list.
+        if ev.kind == "NEEDS_OWNER"
+            && ev.run_id.is_none()
+            && detail(ev.payload.as_ref()).is_some_and(|d| {
+                [STRANDED_REASON, SKEWED_REASON]
+                    .iter()
+                    .any(|r| d.split(": ").next() == Some(r))
+            })
+        {
+            return true;
+        }
         let project = ev.project.clone().unwrap_or_default();
         let (state, section) = match ev.kind.as_str() {
             "BLOCKED" => ("blocked".to_string(), Section::Needs),
@@ -741,6 +797,15 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
                 format!("{text}  {}", age(model.now, r.since)),
                 idx == sel,
             ));
+            idx += 1;
+            continue;
+        }
+        if r.host_line {
+            let since = match r.since {
+                0 => String::new(),
+                since => format!("  {}", age(model.now, since)),
+            };
+            lines.push(row_line(format!("{}{since}", r.text), idx == sel));
             idx += 1;
             continue;
         }
@@ -1279,7 +1344,7 @@ fn resync(paths: &Paths, model: &mut Model) -> Sync {
     let workers = client.call::<_, Vec<HostView>>("hosts.ls", &json!({})).ok();
     let mut fresh = Model::from_runs(&views, model);
     if let Some(w) = workers {
-        fresh.workers = w;
+        fresh.set_workers(w);
     }
     if let Some(r) = review {
         fresh.set_review(&r.items);
@@ -1562,14 +1627,17 @@ where
                 Msg::Workers(found) => {
                     asking_workers = false;
                     if let Some(found) = found {
-                        // a host that changed state changes the run list too
+                        // a host that changed state changes the run list too, and a
+                        // claimed strand alert is a new line to announce
                         let states = |w: &[HostView]| {
-                            w.iter().map(|h| h.state.clone()).collect::<Vec<_>>()
+                            w.iter()
+                                .map(|h| (h.state.clone(), h.strand_notified_at))
+                                .collect::<Vec<_>>()
                         };
                         if states(&found) != states(&model.workers) {
                             resync_due = Some(tokio::time::Instant::now());
                         }
-                        model.workers = found;
+                        model.set_workers(found);
                     }
                 }
                 Msg::Outcomes(Ok(list)) => {

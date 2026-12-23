@@ -27,7 +27,7 @@ use crate::link::wire::{
     Ack, Beat, Compat, HelloParams, HelloReply, HostCall, HostReply, LINK_VERSION, compat,
     is_beat_name,
 };
-use crate::notify::Notifier;
+use crate::notify::{Handoff, Notifier};
 use crate::placement::{HostState, WorkerHost};
 use crate::project::validate_ticket;
 use crate::remote::RemoteHost;
@@ -113,8 +113,6 @@ pub struct Coordinator {
     hosts: Mutex<HashMap<String, Host>>,
     /// Held over each read, change and write of a row.
     writer: tokio::sync::Mutex<()>,
-    /// Strand alerts that are claimed and told, whose event is not stored yet, by host.
-    unstored: Mutex<HashMap<String, String>>,
 }
 
 /// The inbound side of one connection of one host.
@@ -239,7 +237,6 @@ impl Coordinator {
             deps,
             hosts: Mutex::new(hosts),
             writer: Default::default(),
-            unstored: Default::default(),
         }))
     }
 
@@ -365,10 +362,6 @@ impl Coordinator {
 
     /// Tell the owner, once per down period, of the open runs on a host that stays down.
     async fn strand(&self, name: &str) -> Result<()> {
-        let unstored = self.unstored().get(name).cloned();
-        if let Some(text) = unstored {
-            return self.store_strand(name, text).await;
-        }
         let down = HostState::Down.as_str();
         let seen_down = self
             .lock()
@@ -408,37 +401,20 @@ impl Coordinator {
             return Ok(());
         }
         runs.sort_by_key(|r| r.0);
-        if !self.deps.store.claim_strand_alert(name, now).await? {
+        let text = hosts::strand_text(name, age, &runs);
+        let event = EventKind::NeedsOwner.new_event(None, None, Some(name), &text);
+        // one transaction: a claimed alert always has its event
+        if !self.deps.store.claim_strand_alert(name, now, event).await? {
             return Ok(());
         }
-        let text = hosts::strand_text(name, age, &runs);
-        // the notice needs no store: the owner hears of it even if the event cannot be kept
+        self.deps.hub.wake_followers();
         self.send(Some(Notice::NeedsOwner {
             host: name.to_owned(),
             reason: STRANDED_REASON,
             title: format!("fleet: host {name} needs you"),
-            text: text.clone(),
-        }));
-        self.store_strand(name, text).await
-    }
-
-    fn unstored(&self) -> MutexGuard<'_, HashMap<String, String>> {
-        self.unstored.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Store the event of a claimed strand alert; one that fails is tried again each tick.
-    async fn store_strand(&self, name: &str, text: String) -> Result<()> {
-        let event = EventKind::NeedsOwner.new_event(None, None, Some(name), &text);
-        match self.deps.hub.emit(event).await {
-            Ok(_) => {
-                self.unstored().remove(name);
-                Ok(())
-            }
-            Err(e) => {
-                self.unstored().insert(name.to_owned(), text);
-                Err(e)
-            }
-        }
+            text,
+        }))
+        .await
     }
 
     async fn stored(&self, name: &str) -> Result<Option<HostRow>> {
@@ -454,8 +430,7 @@ impl Coordinator {
         };
         let notice = self.save(old.clone(), old, false).await;
         drop(writer);
-        self.send(notice?);
-        Ok(())
+        self.send(notice?).await
     }
 
     /// Change the row of a host that said something on connection `generation`. `change`
@@ -510,7 +485,9 @@ impl Coordinator {
         }
         let notice = self.save(old, new, true).await;
         drop(writer);
-        self.send(notice.map_err(|e| internal(name, e))?);
+        self.send(notice.map_err(|e| internal(name, e))?)
+            .await
+            .map_err(|e| internal(name, e))?;
         Ok(())
     }
 
@@ -590,7 +567,7 @@ impl Coordinator {
     }
 
     /// Outside the writer: the notifier runs a command and must not hold up the other hosts.
-    fn send(&self, notice: Option<Notice>) {
+    async fn send(&self, notice: Option<Notice>) -> Result<()> {
         match notice {
             Some(Notice::Clear(host)) => {
                 let _ = self.deps.notifier.clear(&host, SKEWED_REASON);
@@ -600,14 +577,19 @@ impl Coordinator {
                 reason,
                 title,
                 text,
-            }) => {
-                let sent = self.deps.notifier.needs_owner(&host, reason, &title, &text);
-                if sent.is_err() {
-                    tracing::warn!(host, "notification failed");
+            }) => match self.deps.notifier.host_notice(&host, reason, &title, &text) {
+                Ok(Handoff::Delivered) => {}
+                Ok(Handoff::Undelivered) => {
+                    let detail =
+                        format!("{reason}: no dash attached and macOS notifications are off");
+                    let event = EventKind::Undelivered.new_event(None, None, Some(&host), &detail);
+                    self.deps.hub.emit(event).await?;
                 }
-            }
+                Err(_) => tracing::warn!(host, "notification failed"),
+            },
             None => {}
         }
+        Ok(())
     }
 
     async fn inbound(

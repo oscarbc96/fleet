@@ -2402,6 +2402,7 @@ fn host_view(name: &str, state: &str) -> HostView {
         runtimes: Vec::new(),
         version: Some("0.6.0".into()),
         link: Some((1, 0)),
+        strand_notified_at: None,
         last_beat_age_s: Some(7),
     }
 }
@@ -2765,4 +2766,76 @@ fn rows_take_their_host_mark_from_the_hosts_list() {
     assert!(line("T-2").contains("@vm2 "), "{s}");
     assert!(!line("T-2").contains("down"), "{s}");
     assert!(line("T-3").contains("@gone unknown "), "{s}");
+}
+
+fn stranded(name: &str) -> HostView {
+    let mut h = host_view(name, "down");
+    h.strand_notified_at = Some(400);
+    h
+}
+
+fn host_lines(m: &Model) -> Vec<String> {
+    m.needs_you
+        .iter()
+        .filter(|r| r.host_line)
+        .map(|r| format!("{} {}", r.ticket, r.text))
+        .collect()
+}
+
+#[test]
+fn host_notices_are_needs_you_lines_until_the_host_is_back() {
+    let mut m = Model {
+        now: 1000,
+        ..Model::default()
+    };
+    let mut skewed = host_view("vm2", "skewed");
+    skewed.detail = Some("link 2.0\u{1b}[31m".into());
+    m.set_workers(vec![
+        stranded("vm"),
+        skewed,
+        host_view("vm3", "down"),
+        host_view("vm4", "up"),
+    ]);
+    let lines = host_lines(&m);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let all = lines.join("\n");
+    assert!(all.contains("vm host vm down"), "{all}");
+    assert!(all.contains("fleet relaunch RUN --host local"), "{all}");
+    assert!(all.contains("link 2.0[31m"), "{all}");
+    let screen = draw(&m, 0);
+    assert!(screen.contains("NEEDS YOU (2)"), "{screen}");
+    assert!(screen.contains("host vm down"), "{screen}");
+    assert!(!screen.contains("[no tab]"), "{screen}");
+
+    let mut a = Alerts::new(Vec::<u8>::new());
+    a.sync(&m).unwrap();
+    let announced = a.into_inner();
+    let mut a = Alerts::new(Vec::<u8>::new());
+    a.sync(&m).unwrap();
+    // neither the event nor a resync adds a row or clears the line
+    let event = EventRow {
+        project: None,
+        run_id: None,
+        ..ev(
+            "NEEDS_OWNER",
+            "vm",
+            5,
+            json!({"detail": "host_stranded: host vm down"}),
+        )
+    };
+    assert!(m.apply(&event), "a resync is due");
+    assert_eq!(m.needs_you.len(), 2, "{:?}", m.needs_you);
+    a.sync(&m).unwrap();
+    m = Model::from_runs(&[], &m);
+    assert_eq!(host_lines(&m).len(), 2);
+    a.sync(&m).unwrap();
+    assert_eq!(a.into_inner(), announced, "no clear while shown");
+
+    let mut a = Alerts::new(Vec::<u8>::new());
+    a.sync(&m).unwrap();
+    m.set_workers(vec![host_view("vm", "up"), host_view("vm2", "up")]);
+    assert!(m.needs_you.is_empty(), "{:?}", m.needs_you);
+    a.sync(&m).unwrap();
+    let out = String::from_utf8(a.into_inner()).unwrap();
+    assert!(out.len() > announced.len(), "{out}");
 }

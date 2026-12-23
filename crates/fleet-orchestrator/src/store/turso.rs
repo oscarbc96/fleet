@@ -1735,7 +1735,12 @@ impl Store for TursoStore {
             params.push(Value::Text(p));
             let n = params.len();
             conds.push(if f.with_global {
-                format!("(project = ?{n} OR (project IS NULL AND kind IN ('NO_SPAWN','NO_SPAWN_CLEARED')))")
+                // and the notices of the hosts that hold open runs of the project
+                format!(
+                    "(project = ?{n} OR (project IS NULL AND (kind IN ('NO_SPAWN','NO_SPAWN_CLEARED') \
+                     OR (kind = 'NEEDS_OWNER' AND run_id IS NULL AND ticket IN \
+                     (SELECT host FROM runs WHERE project = ?{n} AND state <> 'closed' AND host IS NOT NULL)))))"
+                )
             } else {
                 format!("project = ?{n}")
             });
@@ -2035,7 +2040,7 @@ impl Store for TursoStore {
         finish(&c, r).await
     }
 
-    async fn claim_strand_alert(&self, name: &str, now: i64) -> Result<bool> {
+    async fn claim_strand_alert(&self, name: &str, now: i64, event: NewEvent) -> Result<bool> {
         let c = self.begin().await?;
         let r = exec(
             &c,
@@ -2043,8 +2048,12 @@ impl Store for TursoStore {
              WHERE name=?2 AND state='down' AND strand_notified_at IS NULL",
             vec![Value::Integer(now), Value::Text(name.into())],
         )
-        .await
-        .map(|n| n > 0);
+        .await;
+        let r = match r {
+            Ok(0) => Ok(false),
+            Ok(_) => insert_event_on(&c, now, &event).await.map(|_| true),
+            Err(e) => Err(e),
+        };
         finish(&c, r).await
     }
 

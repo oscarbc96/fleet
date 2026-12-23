@@ -219,6 +219,9 @@ pub struct HostView {
     pub version: Option<String>,
     pub link: Option<(u32, u32)>,
     pub last_beat_age_s: Option<u64>,
+    /// When the strand alert of this down period was claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strand_notified_at: Option<i64>,
 }
 
 /// The `hosts.ls` reply: every configured worker host, in config order.
@@ -247,6 +250,7 @@ pub fn views(cfgs: &[HostCfg], rows: &[HostRow], open: &[RunRow], now: i64) -> V
                 runtimes: beat.map(|b| b.runtimes.clone()).unwrap_or_default(),
                 version: row.and_then(|r| r.version.clone()),
                 link: row.and_then(link_of),
+                strand_notified_at: row.and_then(|r| r.strand_notified_at),
                 last_beat_age_s: row
                     .and_then(|r| r.last_beat)
                     .map(|t| u64::try_from(now.saturating_sub(t)).unwrap_or(0)),
@@ -459,7 +463,7 @@ const STRAND_NAMED: usize = 10;
 const STRAND_NAME_MAX: usize = 64;
 
 /// Text of a host made safe to show: no control characters, secrets redacted, cut.
-fn shown(s: &str) -> String {
+pub(crate) fn shown(s: &str) -> String {
     let plain: String = s.chars().filter(|c| !c.is_control()).collect();
     redact(&plain).chars().take(STRAND_NAME_MAX).collect()
 }

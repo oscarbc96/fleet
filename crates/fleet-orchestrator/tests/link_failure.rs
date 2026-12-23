@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,12 +18,12 @@ use fleet_orchestrator::link::conn::Inbound;
 use fleet_orchestrator::link::coordinator::{Coordinator, Deps, Prober};
 use fleet_orchestrator::link::tailnet::Tailnet;
 use fleet_orchestrator::link::wire::{HeldLaunch, LaunchRef};
-use fleet_orchestrator::notify::Notifier;
+use fleet_orchestrator::notify::{Handoff, Notifier};
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::secrets::{SecretError, SecretSource};
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{NewRun, PlacedRow, RunId, Store};
+use fleet_orchestrator::store::{EventFilter, NewRun, PlacedRow, RunId, Store};
 
 // ---- the table ----
 
@@ -477,18 +478,33 @@ impl Prober for Probe {
 }
 
 #[derive(Default)]
-struct Notes(Mutex<Vec<String>>);
+struct Notes {
+    lines: Mutex<Vec<String>>,
+    /// Hosts and reasons of the notices sent as host notices.
+    hosts: Mutex<Vec<(String, String)>>,
+    /// Nobody can be reached.
+    unreachable: AtomicBool,
+}
 impl Notifier for Notes {
+    fn host_notice(&self, host: &str, reason: &str, title: &str, body: &str) -> Result<Handoff> {
+        self.hosts
+            .lock()
+            .unwrap()
+            .push((host.into(), reason.into()));
+        if self.unreachable.load(Ordering::SeqCst) {
+            return Ok(Handoff::Undelivered);
+        }
+        self.notify(title, body).map(|()| Handoff::Delivered)
+    }
+
     fn notify(&self, title: &str, body: &str) -> Result<()> {
-        self.0.lock().unwrap().push(format!("{title} | {body}"));
+        self.lines.lock().unwrap().push(format!("{title} | {body}"));
         Ok(())
     }
 }
 
 struct Rig {
     store: Arc<TursoStore>,
-    /// Where the events go; apart, so that a test can break it.
-    events: Arc<TursoStore>,
     clock: Arc<FakeClock>,
     notes: Arc<Notes>,
     coord: Arc<Coordinator>,
@@ -497,7 +513,6 @@ struct Rig {
 
 async fn load(
     store: &Arc<TursoStore>,
-    events: &Arc<TursoStore>,
     clock: &Arc<FakeClock>,
     notes: &Arc<Notes>,
 ) -> Arc<Coordinator> {
@@ -508,7 +523,7 @@ async fn load(
     .unwrap();
     Coordinator::load(Deps {
         store: store.clone(),
-        hub: Hub::new(events.clone(), clock.clone()),
+        hub: Hub::new(store.clone(), clock.clone()),
         notifier: notes.clone(),
         clock: clock.clone(),
         hosts: vec![host],
@@ -524,19 +539,15 @@ async fn load(
 async fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(FakeClock::new(jiff::Timestamp::from_second(T0).unwrap()));
-    let open = async |name: &str| {
-        Arc::new(
-            TursoStore::open(&dir.path().join(name), clock.clone())
-                .await
-                .unwrap(),
-        )
-    };
-    let (store, events) = (open("fleet.db").await, open("events.db").await);
+    let store = Arc::new(
+        TursoStore::open(&dir.path().join("fleet.db"), clock.clone())
+            .await
+            .unwrap(),
+    );
     let notes = Arc::new(Notes::default());
-    let coord = load(&store, &events, &clock, &notes).await;
+    let coord = load(&store, &clock, &notes).await;
     Rig {
         store,
-        events,
         clock,
         notes,
         coord,
@@ -612,7 +623,7 @@ impl Rig {
     }
 
     async fn alerts(&self) -> Vec<String> {
-        let events = needs_owner(&self.events).await;
+        let events = needs_owner(&self.store).await;
         events
             .into_iter()
             .filter(|t| t.contains("fleet relaunch"))
@@ -620,7 +631,7 @@ impl Rig {
     }
 
     fn notes(&self) -> Vec<String> {
-        let notes = self.notes.0.lock().unwrap();
+        let notes = self.notes.lines.lock().unwrap();
         notes
             .iter()
             .filter(|n| n.contains("fleet relaunch"))
@@ -722,7 +733,7 @@ async fn strand_alert_survives_hub_restart() {
     r.advance(STRAND);
     r.tick().await;
     assert_eq!(r.notes().len(), 1);
-    r.coord = load(&r.store, &r.events, &r.clock, &r.notes).await;
+    r.coord = load(&r.store, &r.clock, &r.notes).await;
     r.advance(60);
     r.tick().await;
     r.tick().await;
@@ -763,11 +774,11 @@ async fn strand_alert_lists_ten_runs_with_clean_labels() {
 }
 
 #[tokio::test]
-async fn strand_alert_is_stored_later_when_the_store_fails() {
+async fn strand_claim_and_event_are_written_together() {
     let r = rig().await;
     r.run("T-1", Some("vm")).await;
     r.go_down().await;
-    let sql = turso::Builder::new_local(&r.dir.path().join("events.db").to_string_lossy())
+    let sql = turso::Builder::new_local(&r.dir.path().join("fleet.db").to_string_lossy())
         .build()
         .await
         .unwrap()
@@ -778,8 +789,12 @@ async fn strand_alert_is_stored_later_when_the_store_fails() {
         .unwrap();
     r.advance(STRAND);
     r.tick().await;
-    // the owner is told although nothing could be stored
-    assert_eq!(r.notes().len(), 1);
+    // no event, so no claim and no notice yet
+    assert_eq!(
+        r.store.list_hosts().await.unwrap()[0].strand_notified_at,
+        None
+    );
+    assert_eq!(r.notes(), Vec::<String>::new());
     sql.execute("ALTER TABLE events_away RENAME TO events", ())
         .await
         .unwrap();
@@ -787,6 +802,51 @@ async fn strand_alert_is_stored_later_when_the_store_fails() {
     r.tick().await;
     assert_eq!(r.alerts().await.len(), 1);
     assert_eq!(r.notes().len(), 1);
+    let sent = r.notes.hosts.lock().unwrap().clone();
+    assert_eq!(sent, [("vm".to_owned(), "host_stranded".to_owned())]);
+}
+
+#[tokio::test]
+async fn host_notice_nobody_got_is_recorded() {
+    let r = rig().await;
+    r.run("T-1", Some("vm")).await;
+    r.go_down().await;
+    r.notes.unreachable.store(true, Ordering::SeqCst);
+    r.advance(STRAND);
+    r.tick().await;
+    let events = r
+        .store
+        .events_after(0, Default::default(), 1000)
+        .await
+        .unwrap();
+    let lost: Vec<_> = events.iter().filter(|e| e.kind == "undelivered").collect();
+    assert_eq!(lost.len(), 1, "{events:?}");
+    assert_eq!(lost[0].ticket.as_deref(), Some("vm"));
+}
+
+#[tokio::test]
+async fn project_feed_gets_the_hosts_of_its_open_runs() {
+    let r = rig().await;
+    let id = r.run("T-1", Some("vm")).await;
+    r.go_down().await;
+    r.advance(STRAND);
+    r.tick().await;
+    let feed = async |project: &str| {
+        let filter = EventFilter {
+            project: Some(project.into()),
+            with_global: true,
+            ..Default::default()
+        };
+        let events = r.store.events_after(0, filter, 1000).await.unwrap();
+        events.iter().filter(|e| e.kind == "NEEDS_OWNER").count()
+    };
+    assert_eq!(feed("side-app").await, 1);
+    assert_eq!(feed("other-app").await, 0);
+    r.store
+        .transition(id, RunState::Closed, Cause::Cancel, None)
+        .await
+        .unwrap();
+    assert_eq!(feed("side-app").await, 0);
 }
 
 #[tokio::test]
