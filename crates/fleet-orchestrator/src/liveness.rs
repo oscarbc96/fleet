@@ -1017,6 +1017,8 @@ impl Liveness {
                                 .await?;
                         }
                         report.relaunched.push(run.id);
+                    } else if crate::link::exec::cap_linked(ctx, &run, n, window).await? {
+                        report.capped.push(run.id);
                     } else {
                         raise_needs_owner(
                             &ctx.hub,
@@ -1034,6 +1036,10 @@ impl Liveness {
                 }
                 _ => {}
             }
+        }
+        // a worker host has no queue pass: its linked runs are placed here
+        if let Err(e) = crate::link::exec::relaunch_linked(ctx).await {
+            tracing::warn!(error = %e, "relaunching linked runs failed");
         }
         self.holder_pass(ctx, &holders, &waiters, reset_at, now, &ps)
             .await?;

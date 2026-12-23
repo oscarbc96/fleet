@@ -186,6 +186,27 @@ impl Terminal for RexCli {
             .collect())
     }
 
+    async fn ensure_session(&self, name: &str) -> Result<()> {
+        if name.starts_with('-') {
+            return Err(bad("new", "session name must not start with '-'"));
+        }
+        let v = self.api(None, "session.list", json!({})).await?;
+        let known = v
+            .get("sessions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|s| {
+                ["session_id", "label"]
+                    .iter()
+                    .any(|k| str_field(s, k).as_deref() == Some(name))
+            });
+        if !known {
+            self.run("new", &["new".into(), name.into()]).await?;
+        }
+        Ok(())
+    }
+
     async fn open_window(&self, w: OpenWindow) -> Result<WindowRef> {
         if w.label.starts_with('-') {
             return Err(bad("window.new", "label must not start with '-'"));

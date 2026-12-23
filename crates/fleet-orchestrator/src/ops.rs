@@ -262,22 +262,40 @@ async fn cancel_review(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
 }
 
 pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
-    say_inner(ctx, r, text, true).await
+    say_inner(ctx, r, text, true, &|| Ok(())).await
+}
+
+/// [`say`] that asks `may_relaunch` before a worker that is not there gets the message or a
+/// new launch: its refusal leaves the inbox and the run alone.
+pub(crate) async fn say_guarded(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    text: &str,
+    may_relaunch: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<SayResult> {
+    say_inner(ctx, r, text, true, may_relaunch).await
 }
 
 /// [`say`] for a message already in the inbox: a busy worker is left alone, so a retry every
 /// poll does not pile up copies.
 pub(crate) async fn say_retry(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
-    say_inner(ctx, r, text, false).await
+    say_inner(ctx, r, text, false, &|| Ok(())).await
 }
 
-async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result<SayResult> {
+async fn say_inner(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    text: &str,
+    keep: bool,
+    may_relaunch: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<SayResult> {
     let run = find(ctx, r).await?;
     let dir = PathBuf::from(&run.run_dir);
     let res = |outcome, message: String| SayResult { outcome, message };
     match run.state {
         RunState::Closed => return Err(closed(&run.ticket)),
         RunState::Queued => {
+            may_relaunch()?;
             append(&dir.join("inbox.md"), &entry(ctx, text))?;
             return Ok(res(
                 SayOutcome::QueuedInbox,
@@ -292,6 +310,7 @@ async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result
         None => false,
     };
     let Some((session, launch)) = tgt.filter(|_| live) else {
+        may_relaunch()?;
         append(&dir.join("inbox.md"), &entry(ctx, text))?;
         // The liveness check, the decision and the launch are one step under the run's lock: a
         // relaunch that raced in is seen as the live worker and is never retired by this one.
@@ -321,6 +340,8 @@ async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result
         };
         return match cause {
             Some(c) => {
+                // again at the moment of the launch
+                may_relaunch()?;
                 // the trust watcher runs detached
                 spawn::launch_locked(ctx, run.id, c, false, &SpawnOverrides::default()).await?;
                 Ok(res(
@@ -617,7 +638,7 @@ pub async fn stop(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
     {
         tracing::warn!(error = %e, ticket = %run.ticket, "label update failed");
     }
-    Ok(())
+    spawn::close_left_tabs(ctx, &run).await
 }
 
 /// Backoff of the `attempt`th (1-based) deferred relaunch: 1, 2, 4 ... minutes, at most 30.
@@ -1090,6 +1111,7 @@ pub async fn close(
             "closed\n"
         },
     );
+    spawn::close_left_tabs(ctx, &closed_run).await?;
     Ok(tab_open)
 }
 

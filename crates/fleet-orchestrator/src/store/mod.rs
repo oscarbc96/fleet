@@ -781,6 +781,14 @@ pub trait Store: Send + Sync {
     /// Insert by `launch_id` and point `link_runs` at its run pair. For a known launch only
     /// `spawned` and `stopped_at` are written, and `None` keeps what is stored.
     async fn insert_link_launch(&self, l: &LinkLaunch) -> Result<()>;
+    /// [`Store::insert_run`] and [`Store::insert_link_launch`] of the new run in one
+    /// transaction; `local_run` of `l` is ignored.
+    async fn insert_linked_run(&self, run: NewRun, l: &LinkLaunch) -> Result<RunRow>;
+    /// Store `spawned` of a known launch and queue `out` in the same transaction, only when
+    /// none was stored before.
+    async fn record_link_launch(&self, l: &LinkLaunch, out: &OutboxEntry) -> Result<()>;
+    /// Mark a dead-worker run `relaunch_cap` and queue `out`, once, in one transaction.
+    async fn cap_link_run(&self, run: RunId, out: &OutboxEntry) -> Result<()>;
     /// [`Store::apply_spool_at`] that also queues `out` in the same transaction, only when
     /// the op is applied now. A uuid of `out` that is already queued is an error.
     async fn apply_spool_linked(

@@ -27,6 +27,15 @@ pub enum RexError {
     Call { method: String, msg: String },
 }
 
+impl RexError {
+    /// Rex refused the connection, so the request never reached it. Every other failure to
+    /// reach it (a timeout, a lost reply) may have been carried out.
+    pub fn refused(&self) -> bool {
+        matches!(self, Self::Unreachable(m)
+            if m.contains("connection refused") || m.contains("no Rex server is running"))
+    }
+}
+
 pub type Result<T> = std::result::Result<T, RexError>;
 
 #[derive(Debug, Clone)]
@@ -208,6 +217,10 @@ pub enum RexEvent {
 /// the session explicitly because rex calls need it.
 #[async_trait]
 pub trait Terminal: Send + Sync {
+    /// Create the session `name` when Rex has none with that id or label.
+    async fn ensure_session(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
     /// Session id of the calling shell.
     async fn whoami(&self) -> Result<String>;
     async fn sessions(&self) -> Result<Vec<SessionInfo>>;
