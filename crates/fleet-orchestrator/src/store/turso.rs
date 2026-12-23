@@ -611,7 +611,20 @@ async fn apply_op(
     .map(|r| r.s(0))
     .transpose()?
     .unwrap_or_default();
-    if current != *launch_id {
+    // while a host has not answered its newest launch, the one before it still works
+    let kept = current != *launch_id
+        && one(
+            c,
+            "SELECT k.id FROM launches k JOIN launches n ON k.run_id=n.run_id AND k.host=n.host \
+             WHERE n.id=?1 AND n.block_id IS NULL AND n.ended_at IS NULL AND k.id<>n.id \
+             AND k.block_id IS NOT NULL AND k.ended_at IS NULL ORDER BY k.n DESC LIMIT 1",
+            vec![Value::Text(current.clone())],
+        )
+        .await?
+        .map(|r| r.s(0))
+        .transpose()?
+        .is_some_and(|k| k == *launch_id);
+    if current != *launch_id && !kept {
         return refuse(format!("stale launch {launch_id}, current {current}"));
     }
     // A replayed op older than the run's last state change describes a past the run has left
@@ -1964,7 +1977,8 @@ impl Store for TursoStore {
             if run.state != RunState::Queued {
                 let latest = one(
                     &c,
-                    "SELECT ended_at FROM launches WHERE run_id=?1 ORDER BY n DESC LIMIT 1",
+                    "SELECT ended_at FROM launches WHERE run_id=?1 ORDER BY n DESC, \
+                     (host IS NOT NULL AND block_id IS NULL AND verdict IS 'abandoned') ASC LIMIT 1",
                     vec![Value::Integer(id)],
                 )
                 .await?;
@@ -2944,7 +2958,11 @@ impl Store for TursoStore {
         let c = self.lock().await?;
         let row = one(
             &c,
-            &format!("SELECT {LAUNCH_COLS} FROM launches WHERE run_id=?1 ORDER BY n DESC LIMIT 1"),
+            // of two launches with one number, the one a host refused and never opened loses
+            &format!(
+                "SELECT {LAUNCH_COLS} FROM launches WHERE run_id=?1 ORDER BY n DESC, \
+                 (host IS NOT NULL AND block_id IS NULL AND verdict IS 'abandoned') ASC LIMIT 1"
+            ),
             vec![Value::Integer(run)],
         )
         .await?;
