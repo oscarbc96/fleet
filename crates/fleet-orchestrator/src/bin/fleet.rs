@@ -647,6 +647,9 @@ enum HostsCmd {
         /// Version to install (default: this CLI's).
         #[arg(long, value_name = "VERSION")]
         to: Option<String>,
+        /// Allow a version older than the host's. An older build refuses a newer database.
+        #[arg(long)]
+        allow_downgrade: bool,
     },
 }
 
@@ -1852,17 +1855,23 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
                 let addr =
                     bootstrap::hub_addr(&cfg, &fleet_orchestrator::link::tailnet::TailscaleCli)
                         .await?;
-                let plan = bootstrap::plan(&host, h, &addr, env!("CARGO_PKG_VERSION")).await?;
+                let limits = bootstrap::Limits::current();
+                let version = env!("CARGO_PKG_VERSION");
+                let plan = bootstrap::plan(&host, h, &addr, version, &limits).await?;
                 let diff = plan.diff();
                 if diff.is_empty() {
                     println!("{name}: no changes to the config files");
                 } else {
                     print!("{diff}");
-                    if !yes && !confirmed(&name)? {
-                        fail("nothing written");
-                    }
                 }
-                bootstrap::apply(&host, &plan, &mut std::io::stdout()).await?;
+                println!(
+                    "{name}: this runs `mise install`, applies the fleetd service and will \
+                     restart fleetd"
+                );
+                if !yes && !confirmed(&name)? {
+                    fail("nothing done");
+                }
+                bootstrap::apply(&host, &plan, &limits, &mut std::io::stdout()).await?;
                 anyhow::Ok(())
             })?;
             println!(
@@ -1870,7 +1879,11 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
                 h.key_ref.as_deref().unwrap_or_default()
             );
         }
-        HostsCmd::Upgrade { names, to } => {
+        HostsCmd::Upgrade {
+            names,
+            to,
+            allow_downgrade,
+        } => {
             let version = to.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
             bootstrap::check_version(&version)?;
             need_hub();
@@ -1886,13 +1899,11 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
                     .map_err(|e| fleet_orchestrator::Error::Other(e.to_string()))?;
                 Ok(views.into_iter().find(|v| v.name == name))
             };
-            let scaled =
-                |secs| fleet_orchestrator::hosts::scaled(std::time::Duration::from_secs(secs));
             runtime()?.block_on(bootstrap::upgrade(
                 &chosen,
                 &version,
-                scaled(180),
-                scaled(2),
+                allow_downgrade,
+                &bootstrap::Limits::current(),
                 view,
                 &mut std::io::stdout(),
             ))?;
@@ -1915,9 +1926,9 @@ fn unknown_host(name: &str, what: &str, known: &[&fleet_orchestrator::config::Ho
 fn confirmed(name: &str) -> anyhow::Result<bool> {
     use std::io::{IsTerminal, Write};
     if !std::io::stdin().is_terminal() {
-        fail("not a terminal: nothing written; pass --yes to write these changes");
+        fail("not a terminal: nothing done; pass --yes to go ahead");
     }
-    print!("write these changes to {name}? [y/N] ");
+    print!("go ahead on {name}? [y/N] ");
     std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;

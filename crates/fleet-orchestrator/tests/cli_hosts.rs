@@ -8,16 +8,10 @@ use std::process::{Command, Output, Stdio};
 
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{HostRow, Store};
-use support::TestEnv;
+use support::{TestEnv, script};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const NODE: &str = "vm.example.ts.net";
-
-fn script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
 
 struct Fx {
     env: TestEnv,
@@ -34,20 +28,11 @@ impl Fx {
         }
         fs::write(t.join("tailscale/ip"), "100.101.102.103\n").unwrap();
         let log = t.join("host.log");
+        support::host_tools(&bin, &log);
         script(
-            &bin.join("mise"),
-            &format!(
-                "[ \"$1\" = exec ] && {{ shift; [ \"$1\" = -- ] && shift; exec \"$@\"; }}\n\
-                 echo \"mise $*\" >> '{}'\n",
-                log.display()
-            ),
+            &bin.join("op"),
+            &format!("echo \"op $*\" >> '{}'\n", log.display()),
         );
-        for name in ["fleet", "op"] {
-            script(
-                &bin.join(name),
-                &format!("echo \"{name} $*\" >> '{}'\n", log.display()),
-            );
-        }
         Fx { env, bin }
     }
 
@@ -254,7 +239,14 @@ fn bootstrap_twice_changes_nothing() {
     fx.hub();
     fx.ok(&["hosts", "bootstrap", "vm", "--yes"]);
     let before = (fx.read_home(MISE), fx.read_home(FLEET));
-    let out = fx.ok(&["hosts", "bootstrap", "vm"]);
+    // nothing to write still restarts fleetd, so it asks
+    let out = fx.run(&["hosts", "bootstrap", "vm"]);
+    assert!(!out.status.success());
+    let t = text(&out);
+    for word in ["no changes", "mise install", "restart fleetd", "--yes"] {
+        assert!(t.contains(word), "{word}: {t}");
+    }
+    let out = fx.ok(&["hosts", "bootstrap", "vm", "--yes"]);
     assert!(out.contains("no changes"), "{out}");
     assert_eq!((fx.read_home(MISE), fx.read_home(FLEET)), before);
     assert_eq!(fx.read_home(&format!("{MISE}.bak")), "");
@@ -355,4 +347,31 @@ async fn doctor_flags_version_skew() {
     assert_eq!(skew.len(), 1, "{out}");
     assert!(skew[0].contains("vm") && !skew[0].contains("vm2"), "{out}");
     assert!(skew[0].contains(VERSION), "{out}");
+}
+
+#[test]
+fn upgrade_help_warns_about_downgrades() {
+    let out = Fx::new().ok(&["hosts", "upgrade", "--help"]);
+    assert!(out.contains("--allow-downgrade"), "{out}");
+    assert!(out.contains("refuses a newer database"), "{out}");
+}
+
+#[test]
+fn doctor_asks_fleetd_about_a_worker() {
+    use fleet_orchestrator::rpc::client::Client;
+    let fx = Fx::new();
+    fx.hub();
+    let _d = fx.fleetd();
+    let mut client = Client::connect(&fx.env.paths()).unwrap();
+    for (name, want) in [("vm", "vm"), ("nope", "nope")] {
+        let e = client
+            .call::<_, serde_json::Value>("hosts.doctor", &serde_json::json!({"name": name}))
+            .unwrap_err();
+        assert!(e.to_string().contains(want), "{e}");
+    }
+    let t = text(&fx.run(&["hosts", "doctor", "vm"]));
+    assert!(
+        t.contains("as fleetd on vm sees it:") && t.contains("FAIL link"),
+        "{t}"
+    );
 }

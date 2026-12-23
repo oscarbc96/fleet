@@ -189,58 +189,76 @@ pub fn local_checks(bins: &LocalBins, min_disk_gb: f64) -> Vec<Check> {
         Check::new(name, ok, if ok { good } else { bad })
     };
     let passes = |bin: &Path, args: &[&str]| run(bin, args).is_some_and(|(ok, _)| ok);
-    let disk = run(Path::new("df"), &["-k", &bins.home.to_string_lossy()])
-        .filter(|(ok, _)| *ok)
-        .and_then(|(_, out)| {
-            let kb: f64 = out
-                .lines()
-                .nth(1)?
-                .split_whitespace()
-                .nth(3)?
-                .parse()
-                .ok()?;
-            Some(kb / 1_048_576.0)
-        });
-    vec![
+    // at the same time: the caller waits 15 s and each command alone may take 8 s
+    let disk = || {
+        let gb = run(Path::new("df"), &["-k", &bins.home.to_string_lossy()])
+            .filter(|(ok, _)| *ok)
+            .and_then(|(_, out)| {
+                let kb: f64 = out
+                    .lines()
+                    .nth(1)?
+                    .split_whitespace()
+                    .nth(3)?
+                    .parse()
+                    .ok()?;
+                Some(kb / 1_048_576.0)
+            });
+        check(
+            "disk",
+            gb.is_some_and(|gb| gb >= min_disk_gb),
+            "enough free space",
+            "low or unknown free space",
+        )
+    };
+    let op = || {
         check(
             "op",
             passes(&bins.op, &["whoami"]),
             "signed in",
             "not signed in",
-        ),
+        )
+    };
+    let gh = || {
         check(
             "gh",
             passes(&bins.gh, &["auth", "status"]),
             "authenticated",
             "not authenticated",
-        ),
+        )
+    };
+    let git = || {
         check(
             "git",
             passes(&bins.git, &["--version"]),
             "installed",
             "not working",
-        ),
+        )
+    };
+    let signing = || {
+        let key = run(
+            &bins.git,
+            &["config", "--global", "--get", "user.signingkey"],
+        );
         check(
             "signing",
-            run(
-                &bins.git,
-                &["config", "--global", "--get", "user.signingkey"],
-            )
-            .is_some_and(|(ok, key)| ok && !key.is_empty()),
+            key.is_some_and(|(ok, key)| ok && !key.is_empty()),
             "signing key configured",
             "no signing key configured",
-        ),
+        )
+    };
+    let tailscale = || {
         check(
             "tailscale",
             passes(&bins.tailscale, &["ip"]),
             "connected",
             "not connected",
-        ),
-        check(
-            "disk",
-            disk.is_some_and(|gb| gb >= min_disk_gb),
-            "enough free space",
-            "low or unknown free space",
-        ),
-    ]
+        )
+    };
+    let all: [&(dyn Fn() -> Check + Sync); 6] = [&op, &gh, &git, &signing, &tailscale, &disk];
+    std::thread::scope(|s| {
+        all.map(|f| s.spawn(f))
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    })
 }

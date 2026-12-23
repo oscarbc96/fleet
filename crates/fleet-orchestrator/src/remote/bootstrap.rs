@@ -23,6 +23,31 @@ const QUICK: Duration = Duration::from_secs(60);
 /// Limit of `mise install`, which downloads the release.
 const INSTALL: Duration = Duration::from_secs(600);
 
+/// How long the remote steps may take. The CLI uses [`Limits::current`].
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// One `rex cp`.
+    pub copy: Duration,
+    /// How long `fleet daemon restart` and `status` are retried.
+    pub retry: Duration,
+    /// Between two tries, and between two looks for a beat.
+    pub every: Duration,
+    /// How long an upgrade waits for the beat.
+    pub beat_wait: Duration,
+}
+
+impl Limits {
+    pub fn current() -> Limits {
+        let s = |secs| crate::hosts::scaled(Duration::from_secs(secs));
+        Limits {
+            copy: s(60),
+            retry: s(60),
+            every: s(2),
+            beat_wait: s(180),
+        }
+    }
+}
+
 fn err(msg: impl Into<String>) -> Error {
     Error::Other(msg.into())
 }
@@ -87,11 +112,13 @@ pub fn merge_mise(current: &str, version: &str, home: &str) -> Result<String> {
     match tools.get_mut(TOOL) {
         Some(entry) => {
             put_version(entry, version)?;
-            if let Some(v) = entry.as_str().map(str::to_owned) {
+            if let Some(old) = entry.as_value().filter(|v| v.is_str()) {
                 let mut new = InlineTable::new();
-                new.insert("version", v.into());
+                new.insert("version", version.into());
                 new.insert("postinstall", POSTINSTALL.into());
-                *entry = value(new);
+                let mut new = toml_edit::Value::InlineTable(new);
+                *new.decor_mut() = old.decor().clone();
+                *entry = Item::Value(new);
             } else if let Some(t) = entry.as_table_like_mut()
                 && !t.contains_key("postinstall")
             {
@@ -252,7 +279,15 @@ fn marker<'a>(out: &'a str, key: &str) -> Option<&'a str> {
 async fn remote_home(host: &RemoteHost) -> Result<String> {
     const SCRIPT: &str = r#"command -v mise >/dev/null 2>&1 && echo fleet-mise=yes
 printf '\nfleet-home=%s\n' "$HOME""#;
-    let (_, out) = sh(host, SCRIPT, &[]).await?;
+    let (code, out) = sh(host, SCRIPT, &[]).await?;
+    if marker(&out, "home").is_none() {
+        // the output may quote the config, which may hold secrets
+        return Err(err(format!(
+            "{}: `mise exec` failed with exit {code} before the command ran: the mise config \
+             on the host may be invalid (check it with `mise config ls` there)",
+            host.name
+        )));
+    }
     if marker(&out, "mise") != Some("yes") {
         return Err(err(format!(
             "{}: mise is not installed on the host",
@@ -277,9 +312,10 @@ fn fleet_path(home: &str) -> String {
 }
 
 /// A file of the host, `None` when there is none. A symlink is refused: writing would replace
-/// the link with a file.
-async fn read_remote(host: &RemoteHost, path: &str) -> Result<Option<String>> {
-    const SCRIPT: &str = r#"if [ -L "$1" ]; then echo fleet-file=link
+/// the link with a file. Copies left by a write that was cut off are removed.
+async fn read_remote(host: &RemoteHost, path: &str, limits: &Limits) -> Result<Option<String>> {
+    const SCRIPT: &str = r#"rm -f "$1.fleet-new" "$1.fleet-old" "$1.fleet-tmp"
+if [ -L "$1" ]; then echo fleet-file=link
 elif [ -e "$1" ]; then echo fleet-file=yes
 else echo fleet-file=no; fi"#;
     let (_, out) = sh(host, SCRIPT, &[path]).await?;
@@ -287,7 +323,8 @@ else echo fleet-file=no; fi"#;
         Some("no") => Ok(None),
         Some("yes") => {
             let local = tempfile::NamedTempFile::new().map_err(io)?;
-            host.get(path, local.path())
+            host.within(limits.copy)
+                .get(path, local.path())
                 .map_err(|e| err(e.to_string()))?;
             std::fs::read_to_string(local.path())
                 .map(Some)
@@ -305,9 +342,11 @@ else echo fleet-file=no; fi"#;
 const SWAP: &str = r#"set -eu
 trap 'rm -f "$2" "$3" "$1.fleet-tmp"' EXIT
 if [ -L "$1" ]; then echo fleet-write=changed; exit 0; fi
+chmod 600 "$2"
 if [ "$4" = 1 ]; then
   cmp -s "$1" "$3" || { echo fleet-write=changed; exit 0; }
-  cp -p "$1" "$1.bak"
+  rm -f "$1.bak"
+  (umask 077; cat "$1" > "$1.bak")
   cp -p "$1" "$1.fleet-tmp"
   cat "$2" > "$1.fleet-tmp"
   mv "$1.fleet-tmp" "$1"
@@ -317,6 +356,14 @@ else
 fi
 echo fleet-write=ok"#;
 
+/// The dir of `$1` and two empty private files for the copies to land in.
+const PREPARE: &str = r#"set -eu
+mkdir -p "$(dirname "$1")"
+rm -f "$1.fleet-new" "$1.fleet-old" "$1.fleet-tmp"
+umask 077
+: > "$1.fleet-new"
+: > "$1.fleet-old""#;
+
 /// Replace `path` on the host by rename, keeping the old content as `<path>.bak`. Nothing is
 /// written when the file is no longer the `expected` one.
 pub async fn write_remote(
@@ -324,20 +371,19 @@ pub async fn write_remote(
     path: &str,
     expected: Option<&str>,
     new: &str,
+    limits: &Limits,
 ) -> Result<()> {
-    let (code, _) = sh(host, r#"mkdir -p "$(dirname "$1")""#, &[path]).await?;
+    let (code, _) = sh(host, PREPARE, &[path]).await?;
     if code != 0 {
-        return Err(err(format!(
-            "{}: cannot create the dir of {path}",
-            host.name
-        )));
+        return Err(err(format!("{}: cannot write {path}", host.name)));
     }
     let (new_path, old_path) = (format!("{path}.fleet-new"), format!("{path}.fleet-old"));
     for (content, remote) in [(Some(new), &new_path), (expected, &old_path)] {
         let Some(content) = content else { continue };
         let mut local = tempfile::NamedTempFile::new().map_err(io)?;
         local.write_all(content.as_bytes()).map_err(io)?;
-        host.put(local.path(), remote)
+        host.within(limits.copy)
+            .put(local.path(), remote)
             .map_err(|e| err(e.to_string()))?;
     }
     let existed = if expected.is_some() { "1" } else { "0" };
@@ -409,54 +455,147 @@ impl FileChange {
 
 /// What [`apply`] will write. Nothing on the host has changed yet.
 pub struct Plan {
-    files: [FileChange; 2],
+    fleet: FileChange,
+    mise: FileChange,
 }
 
 impl Plan {
     /// The changed lines of both files; empty when there is nothing to write.
     pub fn diff(&self) -> String {
-        self.files
-            .iter()
+        [&self.fleet, &self.mise]
+            .into_iter()
             .map(|f| diff(&f.path, f.old(), &f.new))
             .collect()
     }
 }
 
 /// Read both files of the host and work out the new ones.
-pub async fn plan(host: &RemoteHost, cfg: &HostCfg, hub_addr: &str, version: &str) -> Result<Plan> {
+pub async fn plan(
+    host: &RemoteHost,
+    cfg: &HostCfg,
+    hub_addr: &str,
+    version: &str,
+    limits: &Limits,
+) -> Result<Plan> {
     let home = remote_home(host).await?;
     let (mise, fleet) = (mise_path(&home), fleet_path(&home));
-    let old_mise = read_remote(host, &mise).await?;
-    let old_fleet = read_remote(host, &fleet).await?;
+    let old_mise = read_remote(host, &mise, limits).await?;
+    let old_fleet = read_remote(host, &fleet, limits).await?;
     let new_mise = merge_mise(old_mise.as_deref().unwrap_or_default(), version, &home)?;
     let new_fleet = worker_config(old_fleet.as_deref().unwrap_or_default(), cfg, hub_addr)?;
     Ok(Plan {
-        files: [
-            FileChange {
-                path: mise,
-                old: old_mise,
-                new: new_mise,
-            },
-            FileChange {
-                path: fleet,
-                old: old_fleet,
-                new: new_fleet,
-            },
-        ],
+        fleet: FileChange {
+            path: fleet,
+            old: old_fleet,
+            new: new_fleet,
+        },
+        mise: FileChange {
+            path: mise,
+            old: old_mise,
+            new: new_mise,
+        },
     })
 }
 
-/// Write the files that change, install and start the service.
-pub async fn apply(host: &RemoteHost, plan: &Plan, out: &mut dyn Write) -> Result<()> {
-    for f in &plan.files {
-        if f.old() != f.new {
-            write_remote(host, &f.path, f.old.as_deref(), &f.new).await?;
+/// Retry `argv` for a bounded time: the `mise install` hook restarts fleetd, so its socket can
+/// be down for a moment. Only the last output is written.
+async fn retried(
+    host: &RemoteHost,
+    argv: &[&str],
+    limits: &Limits,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let start = tokio::time::Instant::now();
+    loop {
+        let mut text = Vec::new();
+        match step(host, argv, QUICK, &mut text).await {
+            Err(_) if start.elapsed() < limits.retry => tokio::time::sleep(limits.every).await,
+            done => {
+                out.write_all(&text).map_err(io)?;
+                return done;
+            }
         }
     }
-    step(host, &["mise", "install"], INSTALL, out).await?;
-    let services = ["mise", "bootstrap", "services", "apply"];
+}
+
+/// `mise install`. When it fails, the mise file goes back from `new` to `old`.
+async fn install(
+    host: &RemoteHost,
+    path: &str,
+    old: Option<&str>,
+    new: &str,
+    limits: &Limits,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let Err(e) = step(host, &["mise", "install"], INSTALL, out).await else {
+        return Ok(());
+    };
+    if old == Some(new) {
+        return Err(err(format!("{e}; the mise config was not changed")));
+    }
+    let back = match old {
+        Some(old) => write_remote(host, path, Some(new), old, limits).await,
+        // there was none before
+        None => match sh(host, r#"rm -f "$1""#, &[path]).await {
+            Ok((0, _)) => Ok(()),
+            Ok(_) => Err(err("rm failed")),
+            Err(e) => Err(e),
+        },
+    };
+    Err(err(match back {
+        Ok(()) => format!("{e}; the mise config was put back as it was"),
+        Err(b) => format!("{e}; the old mise config could NOT be put back ({b}): see {path}"),
+    }))
+}
+
+/// Write the files that change, install, start the service and restart fleetd. Every step runs
+/// again on a rerun, so a run that was cut off is repaired by running it again.
+pub async fn apply(
+    host: &RemoteHost,
+    plan: &Plan,
+    limits: &Limits,
+    out: &mut dyn Write,
+) -> Result<()> {
+    // the fleet config first: the install hook restarts fleetd, which must find it
+    for f in [&plan.fleet, &plan.mise] {
+        if f.old() != f.new {
+            write_remote(host, &f.path, f.old.as_deref(), &f.new, limits).await?;
+        }
+    }
+    let mise = &plan.mise;
+    install(
+        host,
+        &mise.path,
+        mise.old.as_deref(),
+        &mise.new,
+        limits,
+        out,
+    )
+    .await?;
+    let services = ["mise", "bootstrap", "services", "apply", "--yes"];
     step(host, &services, QUICK * 2, out).await?;
-    step(host, &["fleet", "daemon", "status"], QUICK, out).await
+    retried(host, &["fleet", "daemon", "restart"], limits, out).await?;
+    retried(host, &["fleet", "daemon", "status"], limits, out).await
+}
+
+/// The version the mise config pins, when it is one.
+fn pinned(current: &str) -> Option<String> {
+    let t: toml::Table = current.parse().ok()?;
+    let entry = t.get("tools")?.get(TOOL)?;
+    let version = entry.get("version").unwrap_or(entry);
+    version.as_str().map(str::to_owned)
+}
+
+/// Refuse to go below the version the host runs, or pins when it has not said.
+fn check_downgrade(host: &str, have: Option<String>, want: &str) -> Result<()> {
+    let parse = |v: &str| semver::Version::parse(v).ok();
+    match (have.as_deref().and_then(parse), parse(want)) {
+        (Some(have), Some(want)) if want < have => Err(err(format!(
+            "{host} is on {have}, newer than {want}: an older build refuses a newer database; \
+             pass --allow-downgrade to do it anyway"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Move the hosts to `version`, one at a time. The next one is not touched until this one sends
@@ -464,8 +603,8 @@ pub async fn apply(host: &RemoteHost, plan: &Plan, out: &mut dyn Write) -> Resul
 pub async fn upgrade(
     hosts: &[RemoteHost],
     version: &str,
-    wait: Duration,
-    every: Duration,
+    allow_downgrade: bool,
+    limits: &Limits,
     mut view: impl FnMut(&str) -> Result<Option<HostView>>,
     out: &mut dyn Write,
 ) -> Result<()> {
@@ -473,34 +612,39 @@ pub async fn upgrade(
     for host in hosts {
         writeln!(out, "{}: upgrading to {version}", host.name).map_err(io)?;
         let path = mise_path(&remote_home(host).await?);
-        let old = read_remote(host, &path)
+        let old = read_remote(host, &path, limits)
             .await?
             .ok_or_else(|| err(format!("{}: no mise config: run bootstrap", host.name)))?;
         let new = set_version(&old, version).map_err(|e| err(format!("{}: {e}", host.name)))?;
-        if new != old {
-            write_remote(host, &path, Some(&old), &new).await?;
+        if !allow_downgrade {
+            let have = view(&host.name)?.and_then(|v| v.version);
+            check_downgrade(&host.name, have.or_else(|| pinned(&old)), version)?;
         }
-        step(host, &["mise", "install"], INSTALL, out).await?;
+        if new != old {
+            write_remote(host, &path, Some(&old), &new, limits).await?;
+        }
+        install(host, &path, Some(&old), &new, limits, out).await?;
+        retried(host, &["fleet", "daemon", "restart"], limits, out).await?;
         let restarted = Instant::now();
-        step(host, &["fleet", "daemon", "restart"], QUICK, out).await?;
         loop {
-            // a beat older than the restart says nothing about the new fleetd
+            // ages are whole seconds: only an age under the whole seconds since the restart
+            // is surely a beat received after it
             let beaten = view(&host.name)?.is_some_and(|v| {
                 v.version.as_deref() == Some(version)
                     && v.last_beat_age_s
-                        .is_some_and(|age| age <= restarted.elapsed().as_secs() + 1)
+                        .is_some_and(|age| age < restarted.elapsed().as_secs())
             });
             if beaten {
                 break;
             }
-            if restarted.elapsed() >= wait {
+            if restarted.elapsed() >= limits.beat_wait {
                 return Err(err(format!(
                     "{}: no beat with version {version} after {}s",
                     host.name,
-                    wait.as_secs()
+                    limits.beat_wait.as_secs()
                 )));
             }
-            tokio::time::sleep(every).await;
+            tokio::time::sleep(limits.every).await;
         }
         writeln!(out, "{}: up on {version}", host.name).map_err(io)?;
     }

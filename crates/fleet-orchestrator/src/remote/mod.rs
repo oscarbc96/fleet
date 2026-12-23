@@ -195,20 +195,28 @@ impl RemoteHost {
 
     /// Runs `argv` in the home directory of the host with the host's own tools, its installed
     /// `fleet` included, and returns the exit code and the output. Gives up after `timeout`.
+    ///
+    /// mise installs nothing on the way in: a pin that cannot be installed must not stop the
+    /// commands that repair it.
     pub async fn control(&self, argv: &[&str], timeout: Duration) -> crate::Result<(i32, String)> {
-        let host = RemoteHost {
-            deadline: Some(Instant::now() + timeout),
-            ..self.clone()
-        };
+        let host = self.within(timeout);
         let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
         let done = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
-            let code = host.run_with("~", &argv, "", &mut out)?;
+            let code = host.run_with("~", &argv, "MISE_EXEC_AUTO_INSTALL=0", &mut out)?;
             Ok::<_, RemoteError>((code, String::from_utf8_lossy(&out).into_owned()))
         })
         .await
         .map_err(|e| crate::Error::Other(e.to_string()))?;
         done.map_err(|e| crate::Error::Other(e.to_string()))
+    }
+
+    /// This host with every `rex` child killed `timeout` from now.
+    pub(crate) fn within(&self, timeout: Duration) -> RemoteHost {
+        RemoteHost {
+            deadline: Some(Instant::now() + timeout),
+            ..self.clone()
+        }
     }
 
     /// [`run`](Self::run) with extra assignments for the `export` of the remote script.
@@ -305,7 +313,7 @@ impl RemoteHost {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|e| RemoteError::Io(e.to_string()))?;
+            .map_err(|e| RemoteError::Io(format!("cp failed on {}: {e}", self.name)))?;
         if st.success() {
             Ok(())
         } else {
