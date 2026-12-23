@@ -101,20 +101,27 @@ impl Replayer {
 }
 
 /// Review flow after an applied worker `set` (live or replayed): queue the reviewer, record a
-/// verdict. Failures are logged; the set itself already applied.
-struct ReviewHook(Arc<SpawnCtx>);
+/// verdict. Failures are logged; the set itself already applied. A worker host runs no review
+/// flow: the hub does.
+struct ReviewHook {
+    ctx: Arc<SpawnCtx>,
+    worker: bool,
+}
 
 #[async_trait::async_trait]
 impl crate::spool::SetHook for ReviewHook {
     async fn after_status(&self, p: &crate::protocol::HookStatusParams) {
-        crate::failover::after_status(&self.0, p).await;
+        crate::failover::after_status(&self.ctx, p).await;
         if p.state == "idle" {
-            crate::opencode::driver::on_idle(&self.0, p).await;
+            crate::opencode::driver::on_idle(&self.ctx, p).await;
         }
     }
 
     async fn after_set(&self, p: &crate::protocol::SetParams, was: crate::state::RunState) -> bool {
-        let ctx = &self.0;
+        if self.worker {
+            return true;
+        }
+        let ctx = &self.ctx;
         let project = match ctx.store.run_by_dir(&p.run_dir).await {
             Ok(Some(r)) => r.project,
             Ok(None) => return true,
@@ -131,6 +138,11 @@ impl crate::spool::SetHook for ReviewHook {
         }
         true
     }
+}
+
+/// Whether this machine only runs what a hub sends it.
+fn is_worker(cfg: &Config) -> bool {
+    cfg.link_role() == Some(config::HubRole::Worker)
 }
 
 /// On start: review runs left in `closing` (a crash mid-close) are finished. One with a
@@ -309,6 +321,9 @@ impl Handler for DaemonHandler {
     }
 
     async fn handle(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if matches!(method, "spawn" | "adopt" | "auto_start.run") && is_worker(&self.sched.global) {
+            return Err(bad("this machine is a worker host: spawn on the hub"));
+        }
         match method {
             "shutdown" => {
                 let p: ShutdownParams = serde_json::from_value(params).map_err(bad)?;
@@ -533,7 +548,10 @@ impl Handler for DaemonHandler {
                 Ok(view)
             }
             "set" | "ask" | "report" | "hook_status" | "opencode.event" => {
-                let hook = ReviewHook(self.spawn.clone());
+                let hook = ReviewHook {
+                    ctx: self.spawn.clone(),
+                    worker: is_worker(&self.sched.global),
+                };
                 crate::worker::handle_rpc_gated(
                     &*self.store,
                     method,
@@ -1006,6 +1024,11 @@ impl Sched {
 
     async fn pass_report(&self) -> crate::Result<queue::PassReport> {
         let _one_at_a_time = self.gate.lock().await;
+        // the hub places work on a worker host: nothing queued here is started
+        if is_worker(&self.global) {
+            self.sync_caffeinate().await;
+            return Ok(queue::PassReport::default());
+        }
         let mut per_project: HashMap<String, Config> = HashMap::new();
         match self.store.list_projects().await {
             Ok(projects) => {
@@ -1169,6 +1192,9 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let roots: Roots = Arc::default();
     let cfg_roots = roots.clone();
+    let worker = is_worker(&global);
+    // a worker adopts nothing and runs no queue pass to learn roots: a project is under `hub.root`
+    let hub_root = worker.then(|| crate::link::exec::hub_root(&global.hub, &paths.home));
     let cfg_cache = Arc::new(crate::cfgcache::ProjectCfgCache::new(
         paths.clone(),
         global.clone(),
@@ -1183,6 +1209,14 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         paths: paths.clone(),
         cfg_for: Arc::new(move |name| {
             let root = cfg_roots.lock().expect("roots lock").get(name).cloned();
+            let root = root.or_else(|| {
+                let plain = !name.is_empty() && !name.starts_with('.') && !name.contains('/');
+                hub_root
+                    .as_ref()
+                    .filter(|_| plain)
+                    .map(|r| r.join(name))
+                    .filter(|dir| dir.is_dir())
+            });
             cfg_cache.get(name, root)
         }),
         trust_poll: Duration::from_secs(1),
@@ -1228,7 +1262,10 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     let replayer = Arc::new(Replayer {
         store: store.clone(),
         paths: paths.clone(),
-        hook: ReviewHook(spawn_ctx.clone()),
+        hook: ReviewHook {
+            ctx: spawn_ctx.clone(),
+            worker,
+        },
         gate: tokio::sync::Mutex::new(()),
     });
     // Reconcile with Rex once, then follow its events (which reconcile again on reconnect).
@@ -1328,7 +1365,9 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     let replay_task = {
         let (ctx, replayer, mut stop) = (spawn_ctx.clone(), replayer.clone(), stop_rx.clone());
         tokio::spawn(async move {
-            finish_closing_reviews(&ctx).await;
+            if !worker {
+                finish_closing_reviews(&ctx).await;
+            }
             replayer.run().await;
             let mut tick = tokio::time::interval(replay_every);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1400,43 +1439,46 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                 }
                 sched.power_tick().await;
                 sched.pass().await;
-                {
-                    let (r, c) = (checks_runner.clone(), ctx.clone());
-                    tokio::spawn(async move { r.run_once(&c).await });
-                }
-                {
-                    let (r, c, o) = (sync_runner.clone(), ctx.clone(), tracker_opener.clone());
-                    tokio::spawn(async move {
-                        let net = tokio::task::spawn_blocking(|| {
-                            crate::power::network_up(&crate::power::route_bin())
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                        r.tick(&c, &*o, net).await;
-                        if let Err(e) = crate::tracker::outbox::tick(&c, &*o, net, 50).await {
-                            tracing::warn!(error = %e, "tracker outbox drain failed");
-                        }
-                    });
-                }
-                {
-                    // auto start reads the mirror the sync keeps; its own task, never the tick
-                    let s = sched.clone();
-                    tokio::spawn(async move { s.auto_start_tick().await });
-                }
-                {
-                    // reads the store and may open a tab: its own task, never the tick
-                    let c = ctx.clone();
-                    let gate = manage_gate.clone();
-                    tokio::spawn(async move {
-                        // one pass at a time: a slow Rex must not stack passes
-                        let Ok(_one) = gate.try_lock_owned() else {
-                            return;
-                        };
-                        if let Err(e) = crate::automanage::pass(&c).await {
-                            tracing::warn!(error = %e, "auto manage pass failed");
-                        }
-                    });
+                // checks, tracker sync and automation belong to the hub
+                if !worker {
+                    {
+                        let (r, c) = (checks_runner.clone(), ctx.clone());
+                        tokio::spawn(async move { r.run_once(&c).await });
+                    }
+                    {
+                        let (r, c, o) = (sync_runner.clone(), ctx.clone(), tracker_opener.clone());
+                        tokio::spawn(async move {
+                            let net = tokio::task::spawn_blocking(|| {
+                                crate::power::network_up(&crate::power::route_bin())
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            r.tick(&c, &*o, net).await;
+                            if let Err(e) = crate::tracker::outbox::tick(&c, &*o, net, 50).await {
+                                tracing::warn!(error = %e, "tracker outbox drain failed");
+                            }
+                        });
+                    }
+                    {
+                        // auto start reads the mirror the sync keeps; its own task, never the tick
+                        let s = sched.clone();
+                        tokio::spawn(async move { s.auto_start_tick().await });
+                    }
+                    {
+                        // reads the store and may open a tab: its own task, never the tick
+                        let c = ctx.clone();
+                        let gate = manage_gate.clone();
+                        tokio::spawn(async move {
+                            // one pass at a time: a slow Rex must not stack passes
+                            let Ok(_one) = gate.try_lock_owned() else {
+                                return;
+                            };
+                            if let Err(e) = crate::automanage::pass(&c).await {
+                                tracing::warn!(error = %e, "auto manage pass failed");
+                            }
+                        });
+                    }
                 }
                 {
                     // once a day: archive old closed runs, trim drain logs

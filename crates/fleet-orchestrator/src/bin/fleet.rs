@@ -941,6 +941,7 @@ fn main() -> anyhow::Result<()> {
                         account: None,
                         unpinned: false,
                         resume_session: None,
+                        launch_id: None,
                         runtime,
                         persona,
                         model,

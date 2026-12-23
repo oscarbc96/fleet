@@ -24,3 +24,11 @@ pub struct WorkerHost {
     pub light_live: u32,
     pub placed_since_beat: u32,
 }
+
+/// Whether a host with these `accept` globs takes work for `project`. An empty list takes none;
+/// the whole name must match.
+pub fn accepts(globs: &[String], project: &str) -> bool {
+    globs
+        .iter()
+        .any(|g| globset::Glob::new(g).is_ok_and(|g| g.compile_matcher().is_match(project)))
+}

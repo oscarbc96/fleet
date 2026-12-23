@@ -1,0 +1,7 @@
+#!/bin/sh
+# Fake GitHub CLI. `gh repo clone <owner/name> <dest>` clones the bare repository
+# <dest>/../../remotes/<owner/name>.git and appends the argv to <dest>/../../gh.log.
+top=$(dirname "$(dirname "$4")")
+echo "$*" >> "$top/gh.log"
+[ "$1 $2" = "repo clone" ] || exit 2
+GIT_CONFIG_GLOBAL=/dev/null exec git clone -q "$top/remotes/$3.git" "$4"

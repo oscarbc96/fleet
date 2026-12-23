@@ -236,7 +236,7 @@ fn prompt_is_empty(screen: &str) -> bool {
 /// The manager asked a `review` run for changes: back to `running`, and the open reviewer of
 /// the ticket is abandoned, so the next `review` gets a fresh one (the worker `set` path does
 /// the same through `review::after_set`).
-async fn resume_from_review(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+pub(crate) async fn resume_from_review(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
     ctx.store
         .transition(run.id, RunState::Running, Cause::ChangesAsked, None)
         .await?;
