@@ -185,14 +185,23 @@ impl Executor {
         let Some(link) = link.filter(|l| l.hub_run == at.run && l.hub_n == at.launch_n) else {
             return Err(err(STALE));
         };
-        if self.newer_known(at).await? {
-            return Err(err(STALE));
+        // a launch of this host's own the hub never heard of does not make the hub's one stale
+        let newer = self.newer(at).await?;
+        for l in &newer {
+            if known(&self.ctx, l).await? {
+                return Err(err(STALE));
+            }
         }
         let launches = self.ctx.store.list_launches(link.local_run).await?;
         let opened = launches.iter().any(|l| l.id == link.launch_id);
         if opened {
             let latest = self.ctx.store.latest_launch(link.local_run).await?;
-            if latest.is_none_or(|l| l.id != link.launch_id) {
+            let mut own = links_of(&self.ctx, link.local_run)
+                .await?
+                .into_iter()
+                .skip_while(|l| l.launch_id != link.launch_id)
+                .skip(1);
+            if latest.is_none_or(|l| l.id != link.launch_id && !own.any(|o| o.launch_id == l.id)) {
                 return Err(err(STALE));
             }
         } else if link.spawned.is_some() {
@@ -202,14 +211,21 @@ impl Executor {
         Ok((link, run, opened))
     }
 
-    async fn newer_known(&self, at: &LaunchRef) -> Result<bool> {
-        Ok(self
-            .ctx
-            .store
-            .link_launches()
-            .await?
-            .iter()
-            .any(|l| l.hub_run == at.run && l.hub_n > at.launch_n))
+    /// The launches of the hub run with a higher number than `at`.
+    async fn newer(&self, at: &LaunchRef) -> Result<Vec<LinkLaunch>> {
+        let mut all = self.ctx.store.link_launches().await?;
+        all.retain(|l| l.hub_run == at.run && l.hub_n > at.launch_n);
+        Ok(all)
+    }
+
+    /// Another launch has this one's number, or a newer one exists: the hub's resend of `at`
+    /// came too late.
+    async fn superseded(&self, at: &LaunchRef) -> Result<bool> {
+        let same_number =
+            self.ctx.store.link_launches().await?.iter().any(|l| {
+                l.hub_run == at.run && l.hub_n == at.launch_n && l.launch_id != at.launch_id
+            });
+        Ok(same_number || !self.newer(at).await?.is_empty())
     }
 
     /// `ops` finds a run by ticket, so it must be the ticket's latest attempt.
@@ -228,7 +244,7 @@ impl Executor {
     ) -> Result<Option<Tokens>> {
         let lock = HUB_RUNS.lock_for(at.run);
         let _g = lock.lock().await;
-        let (mut link, run, _) = self.linked(at).await?;
+        let (link, run, _) = self.linked(at).await?;
         // superseded by a later attempt on this ticket: nothing left to stop
         if ops::find(&self.ctx, &run_ref(&run)).await?.id == run.id {
             let r = run_ref(&run);
@@ -249,9 +265,16 @@ impl Executor {
                 (None, _) => ops::stop(&self.ctx, &r).await?,
             }
         }
-        if link.stopped_at.is_none() {
-            link.stopped_at = Some(self.ctx.clock.now().as_second());
-            self.ctx.store.insert_link_launch(&link).await?;
+        // and the launches after it the hub never heard of: none of them is to start again
+        let now = self.ctx.clock.now().as_second();
+        let links = links_of(&self.ctx, run.id).await?;
+        for mut l in links
+            .into_iter()
+            .skip_while(|l| l.launch_id != link.launch_id)
+            .filter(|l| l.stopped_at.is_none())
+        {
+            l.stopped_at = Some(now);
+            self.ctx.store.insert_link_launch(&l).await?;
         }
         let launches = self.ctx.store.list_launches(run.id).await?;
         let Some(launch) = launches.iter().find(|l| l.id == link.launch_id) else {
@@ -286,16 +309,7 @@ impl Executor {
     }
 
     async fn spawn(&self, spec: SpawnSpec) -> Result<Spawned> {
-        if !crate::placement::accepts(&self.hub.accept, &spec.project) {
-            let name = config::load(&self.ctx.paths, None, &toml::Table::new())
-                .map_or_else(|_| "local".into(), |(c, _)| c.machine_name());
-            let m = format!(
-                "refused: {name} does not accept {}",
-                spec.project.escape_debug()
-            );
-            tracing::warn!("{m}");
-            return Err(err(m));
-        }
+        self.accepted(&spec.project)?;
         validate(&spec).await?;
         let lock = HUB_RUNS.lock_for(spec.at.run);
         let _g = lock.lock().await;
@@ -306,11 +320,7 @@ impl Executor {
         {
             return Ok(s);
         }
-        let same_number =
-            self.ctx.store.link_launches().await?.iter().any(|l| {
-                l.hub_run == at.run && l.hub_n == at.launch_n && l.launch_id != at.launch_id
-            });
-        if same_number || self.newer_known(at).await? {
+        if self.superseded(at).await? {
             return Err(err(STALE));
         }
 
@@ -368,10 +378,23 @@ impl Executor {
         self.record(link.clone(), spec, &run).await.map(Some)
     }
 
+    /// Refuse a project `[hub] accept` does not name.
+    fn accepted(&self, project: &str) -> Result<()> {
+        if !crate::placement::accepts(&self.hub.accept, project) {
+            let name = config::load(&self.ctx.paths, None, &toml::Table::new())
+                .map_or_else(|_| "local".into(), |(c, _)| c.machine_name());
+            let m = format!("refused: {name} does not accept {}", project.escape_debug());
+            tracing::warn!("{m}");
+            return Err(err(m));
+        }
+        Ok(())
+    }
+
     /// End the launch `from` and start `spec.at` for the same run, in the worktree and run_dir
     /// this host already has.
     async fn relaunch(&self, from: &LaunchRef, spec: SpawnSpec) -> Result<Spawned> {
         validate(&spec).await?;
+        self.accepted(&spec.project)?;
         if from.run != spec.at.run || spec.at.launch_n <= from.launch_n {
             return Err(err("refused: not a later launch of the same run"));
         }
@@ -379,27 +402,33 @@ impl Executor {
         let _g = lock.lock().await;
         let at = &spec.at;
         let known = self.ctx.store.link_launch(&at.launch_id).await?;
-        let (link, run) = match known {
+        let link = match known {
             Some(link) => {
                 if let Some(s) = self.repeated(&link, &spec).await? {
                     return Ok(s);
                 }
-                let run = self.ctx.store.get_run(link.local_run).await?;
-                (link, run)
+                // a late resend of a launch that never opened replaces nothing newer
+                if self.superseded(at).await? {
+                    return Err(err(STALE));
+                }
+                link
             }
             None => {
                 let (_, run, _) = self.linked(from).await?;
-                let link = LinkLaunch {
+                LinkLaunch {
                     launch_id: at.launch_id.clone(),
                     local_run: run.id,
                     hub_run: at.run,
                     hub_n: at.launch_n,
                     spawned: None,
                     stopped_at: None,
-                };
-                (link, run)
+                }
             }
         };
+        // nothing of the run changes under another launch of it
+        let run_lock = self.ctx.run_locks.lock_for(link.local_run);
+        let _r = run_lock.lock().await;
+        let run = self.ctx.store.get_run(link.local_run).await?;
         if run.project != spec.project || run.ticket != spec.ticket || run.kind != spec.kind {
             return Err(err("the hub run changed its project, ticket or kind"));
         }
@@ -415,6 +444,20 @@ impl Executor {
             goal: spec.goal.clone(),
             ..spawn_file(&run)?
         };
+        // a held account must not cost the live worker its tab
+        if spawn::live_launch(&self.ctx, &run).await?.is_some() {
+            let runtime = spec.runtime.as_deref().or(run.runtime.as_deref());
+            let runtime = runtime.unwrap_or(&cfg.defaults.runtime);
+            let requested = spec
+                .account
+                .as_deref()
+                .or_else(|| spawn::sticky_account(&cfg, runtime, run.account.as_deref()));
+            let picked =
+                spawn::pick_account(&self.ctx, &cfg, &run.project, runtime, requested).await?;
+            if let Pick::Hold(reason) = picked {
+                return Err(err(format!("not relaunched: {reason}")));
+            }
+        }
         spawn::write_run_dir(&self.ctx, Path::new(&run.run_dir), &spec.brief, &guard, &sf)?;
         self.apply(&spec, run.id, &guard, spec.model.clone())
             .await?;
@@ -424,7 +467,7 @@ impl Executor {
         if !spec.inbox.is_empty() {
             append_inbox(Path::new(&run.run_dir), &spec.inbox)?;
         }
-        let run = self.launch(&spec, run.id).await?;
+        let run = self.launch_held(&spec, run.id).await?;
         self.record(link, &spec, &run).await
     }
 
@@ -686,9 +729,14 @@ impl Executor {
 
     /// Open the tab of the local run with the hub's launch id.
     async fn launch(&self, spec: &SpawnSpec, id: RunId) -> Result<RunRow> {
-        let ctx = &self.ctx;
-        let lock = ctx.run_locks.lock_for(id);
+        let lock = self.ctx.run_locks.lock_for(id);
         let _g = lock.lock().await;
+        self.launch_held(spec, id).await
+    }
+
+    /// `launch` with the run's lock held by the caller.
+    async fn launch_held(&self, spec: &SpawnSpec, id: RunId) -> Result<RunRow> {
+        let ctx = &self.ctx;
         let run = ctx.store.get_run(id).await?;
         let cause = match run.state {
             RunState::Queued | RunState::Spawning => Cause::Scheduler,
@@ -807,6 +855,10 @@ async fn is_branch(b: &str) -> bool {
 
 async fn validate(s: &SpawnSpec) -> Result<()> {
     let bad = |what: &str| Err(err(format!("refused: bad {what}")));
+    // the launch this host starts next takes the number after it
+    if s.at.launch_n == u32::MAX {
+        return bad("launch number");
+    }
     if !is_uuid(&s.at.launch_id) {
         return bad("launch id");
     }
@@ -1062,29 +1114,58 @@ async fn links_of(ctx: &SpawnCtx, run: RunId) -> Result<Vec<LinkLaunch>> {
     Ok(links)
 }
 
+/// Marks a launch id this host made: the hub knows it only once it is announced.
+fn own_key(launch_id: &str) -> String {
+    format!("link_own:{launch_id}")
+}
+
+/// Whether the hub knows this launch: it gave the id, or it was announced to it.
+async fn known(ctx: &SpawnCtx, l: &LinkLaunch) -> Result<bool> {
+    Ok(l.spawned.is_some() || ctx.store.meta_get(&own_key(&l.launch_id)).await?.is_none())
+}
+
+/// The newest of `links` (oldest first) the hub knows.
+async fn last_known(ctx: &SpawnCtx, links: &[LinkLaunch]) -> Result<Option<LinkLaunch>> {
+    for l in links.iter().rev() {
+        if known(ctx, l).await? {
+            return Ok(Some(l.clone()));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) async fn is_linked(ctx: &SpawnCtx, run: RunId) -> Result<bool> {
+    Ok(!links_of(ctx, run).await?.is_empty())
+}
+
 /// The launch id of the next launch of `run` this host starts itself, its link row written:
-/// `None` for a run no hub placed. A row that never got a launch keeps its id, and one whose
-/// launch never opened a tab hands its number on: the hub never heard of it.
+/// `None` for a run no hub placed. A row that never got a launch keeps its id; any other launch
+/// replaces the last one the hub knows and takes the number after it.
 pub(crate) async fn next_launch(ctx: &SpawnCtx, run: RunId) -> Result<Option<String>> {
-    let Some(last) = links_of(ctx, run).await?.pop() else {
+    let links = links_of(ctx, run).await?;
+    let Some(last) = links.last() else {
         return Ok(None);
     };
     if last.stopped_at.is_some() {
         return Ok(None);
     }
     let launches = ctx.store.list_launches(run).await?;
-    let launch = launches.iter().find(|l| l.id == last.launch_id);
-    let unopened = last.spawned.is_none() && launch.is_none_or(|l| l.window_id.is_none());
-    if unopened && launch.is_none() {
-        return Ok(Some(last.launch_id));
+    if last.spawned.is_none() && launches.iter().all(|l| l.id != last.launch_id) {
+        return Ok(Some(last.launch_id.clone()));
     }
+    let hub = last_known(ctx, &links).await?;
+    let hub_n = hub.as_ref().unwrap_or(last).hub_n;
+    let hub_n = hub_n
+        .checked_add(1)
+        .ok_or_else(|| err("refused: the launch number is at its limit"))?;
     let launch_id = spawn::new_uuid()?;
+    ctx.store.meta_set(&own_key(&launch_id), "1").await?;
     ctx.store
         .insert_link_launch(&LinkLaunch {
             launch_id: launch_id.clone(),
-            hub_n: last.hub_n + u32::from(!unopened),
+            hub_n,
             spawned: None,
-            ..last
+            ..last.clone()
         })
         .await?;
     Ok(Some(launch_id))
@@ -1140,7 +1221,7 @@ pub(crate) async fn announce(ctx: &SpawnCtx, run: RunId) -> Result<()> {
     };
     let spawned = opened(ctx, &run, launch, None, title).await?;
     link.spawned = Some(serde_json::to_string(&spawned).map_err(|e| err(e.to_string()))?);
-    match links.into_iter().rev().find(|l| l.spawned.is_some()) {
+    match last_known(ctx, &links).await? {
         Some(old) => {
             let body = SignalBody::Launched {
                 replaces: old.launch_id,
@@ -1171,12 +1252,7 @@ pub(crate) async fn cap_linked(
     window_secs: i64,
 ) -> Result<bool> {
     let links = links_of(ctx, run.id).await?;
-    let Some(link) = links
-        .iter()
-        .rev()
-        .find(|l| l.spawned.is_some())
-        .or(links.last())
-    else {
+    let Some(link) = last_known(ctx, &links).await? else {
         return Ok(false);
     };
     let reason = crate::reviewq::Reason::RelaunchCap.as_str();
@@ -1187,7 +1263,7 @@ pub(crate) async fn cap_linked(
         reason: reason.into(),
         text,
     };
-    let out = signal(ctx, link, body)?;
+    let out = signal(ctx, &link, body)?;
     ctx.store.cap_link_run(run.id, &out).await?;
     Ok(true)
 }
@@ -1206,7 +1282,13 @@ pub(crate) async fn relaunch_linked(ctx: &SpawnCtx) -> Result<()> {
         if link.stopped_at.is_some() {
             continue;
         }
-        let queued = ctx.store.get_run(id).await?.state == RunState::Queued;
+        let queued = match ctx.store.get_run(id).await {
+            Ok(run) => run.state == RunState::Queued,
+            Err(e) => {
+                tracing::warn!(error = %e, run = id, "reading a linked run failed");
+                continue;
+            }
+        };
         if !queued && link.spawned.is_some() {
             continue;
         }
@@ -1226,8 +1308,14 @@ async fn relaunch_one(ctx: &SpawnCtx, id: RunId) -> Result<()> {
         let _g = lock.lock().await;
         return announce(ctx, id).await;
     }
-    // asked first, so that a held run is not claimed and put back on every pass
     let cfg = (ctx.cfg_for)(&run.project);
+    if !crate::placement::accepts(&cfg.hub.accept, &run.project) {
+        return refuse(ctx, &run).await;
+    }
+    // asked first, so that a held run is not claimed and put back on every pass
+    if let Err(e) = ctx.term.list_blocks(None).await {
+        return ctx.store.set_waiting_reason(id, Some(e.to_string())).await;
+    }
     let runtime = run.runtime.as_deref().unwrap_or(&cfg.defaults.runtime);
     let sticky = spawn::sticky_account(&cfg, runtime, run.account.as_deref());
     if let Pick::Hold(reason) =
@@ -1235,8 +1323,48 @@ async fn relaunch_one(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     {
         return ctx.store.set_waiting_reason(id, Some(reason)).await;
     }
-    // the detached trust watcher needs nothing here
-    spawn::launch(ctx, id, Cause::Scheduler).await.map(drop)
+    let lock = ctx.run_locks.lock_for(id);
+    let _g = lock.lock().await;
+    // deferring: a transient failure holds the run for the next pass. The detached trust
+    // watcher needs nothing here
+    spawn::launch_locked(ctx, id, Cause::Scheduler, true, &Default::default()).await?;
+    if ctx.store.get_run(id).await?.state == RunState::Failed {
+        // the reason stays here: it can name local paths
+        tell_hub(ctx, id, "the relaunch failed on this host; see its log").await?;
+    }
+    Ok(())
+}
+
+/// Queue an owner notice under the last launch the hub knows; its id.
+async fn tell_hub(ctx: &SpawnCtx, run: RunId, text: &str) -> Result<()> {
+    let links = links_of(ctx, run).await?;
+    let Some(link) = last_known(ctx, &links).await? else {
+        return Ok(());
+    };
+    let body = SignalBody::NeedsOwner {
+        reason: "spawn_failed".into(),
+        text: text.into(),
+    };
+    let out = signal(ctx, &link, body)?;
+    ctx.store.link_outbox_push(&out).await.map(drop)
+}
+
+/// The host no longer accepts the run's project: it waits, and the hub is told once per launch.
+async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+    let text = format!("this host does not accept {}", run.project);
+    ctx.store
+        .set_waiting_reason(run.id, Some(text.clone()))
+        .await?;
+    let links = links_of(ctx, run.id).await?;
+    let Some(link) = last_known(ctx, &links).await? else {
+        return Ok(());
+    };
+    let key = format!("link_refused:{}", link.launch_id);
+    if ctx.store.meta_get(&key).await?.is_some() {
+        return Ok(());
+    }
+    tell_hub(ctx, run.id, &text).await?;
+    ctx.store.meta_set(&key, "1").await
 }
 
 #[cfg(test)]

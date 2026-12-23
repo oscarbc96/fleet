@@ -13,7 +13,7 @@ use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::ops::SayOutcome;
 use fleet_orchestrator::spawn;
 use fleet_orchestrator::state::{Cause, RunState};
-use fleet_orchestrator::store::{LinkLaunch, NewRun, RunRow, Store};
+use fleet_orchestrator::store::{LinkLaunch, NewRun, RunRow, Store, Verdict};
 use link_fx::*;
 
 async fn relaunch(
@@ -108,6 +108,7 @@ async fn hub_relaunch_starts_next_launch() {
     );
     assert_eq!(fx.tabs(), 2);
     assert!(signals(&fx).await.is_empty());
+    assert_eq!(links(&fx).await.pop().unwrap().hub_n, 2);
 }
 
 #[tokio::test]
@@ -343,4 +344,415 @@ async fn run_and_link_rows_are_atomic() {
     assert!(links(&fx).await.is_empty());
     fx.spawn(spec(7, 1)).await.unwrap();
     assert_eq!(fx.tabs(), 1);
+}
+
+async fn stop(fx: &Fx, at: LaunchRef) -> fleet_orchestrator::Result<HostReply> {
+    fx.call(HostCall::Stop {
+        at,
+        close: None,
+        note: None,
+    })
+    .await
+}
+
+/// Stop and close: the tab goes too.
+async fn close(fx: &Fx, at: LaunchRef) -> fleet_orchestrator::Result<HostReply> {
+    fx.call(HostCall::Stop {
+        at,
+        close: Some(Verdict::Stopped),
+        note: None,
+    })
+    .await
+}
+
+fn needs_owner(s: &Signal) -> &str {
+    match &s.body {
+        SignalBody::NeedsOwner { reason, .. } => reason,
+        other => panic!("not NeedsOwner: {other:?}"),
+    }
+}
+
+/// No tab of a closed run is left with a live worker.
+async fn no_worker_on_a_closed_run(fx: &Fx) {
+    for run in fx.runs().await {
+        if run.state != RunState::Closed {
+            continue;
+        }
+        for l in fx.store.list_launches(run.id).await.unwrap() {
+            let alive = l
+                .block_id
+                .is_some_and(|b| fx.t().join("rex/alive").join(b).exists());
+            assert!(!alive, "{} still has a worker", run.ticket);
+        }
+    }
+}
+
+#[tokio::test]
+async fn relaunch_of_an_unaccepted_project_is_refused() {
+    let mut fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    fx.revoke();
+    let mut s = spec(7, 2);
+    s.brief = "again".into();
+    let e = relaunch(&fx, at(7, 1), s).await.unwrap_err().to_string();
+    assert!(e.contains("does not accept work-app"), "{e}");
+    let run = fx.runs().await.remove(0);
+    let brief = fs::read_to_string(format!("{}/brief.md", run.run_dir)).unwrap();
+    assert_eq!((brief.as_str(), fx.tabs()), ("do it", 1));
+    assert!(fx.t().join("rex/alive/b1").exists());
+    assert_eq!(links(&fx).await.len(), 1);
+    stop(&fx, at(7, 1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn sweep_leaves_an_unaccepted_project_and_tells_the_hub_once() {
+    let mut fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    kill(&fx).await;
+    fx.revoke();
+    for _ in 0..3 {
+        pass(&fx).await;
+    }
+    assert_eq!(fx.tabs(), 1);
+    assert_eq!(links(&fx).await.len(), 1);
+    let got = signals(&fx).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].at, at(7, 1));
+    needs_owner(&got[0]);
+    stop(&fx, at(7, 1)).await.unwrap();
+    assert_eq!(fx.runs().await[0].state, RunState::Closed);
+}
+
+/// The state `enqueue_run` leaves when writing the run dir fails.
+async fn half_spawned(fx: &Fx) -> RunRow {
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let first = fx.runs().await.remove(0);
+    stop(fx, at(7, 1)).await.unwrap();
+    let new = NewRun {
+        requires: Vec::new(),
+        project: first.project.clone(),
+        ticket: "T-2".into(),
+        kind: first.kind,
+        parent_run: None,
+        exec: first.exec,
+        exec_host: None,
+        runtime: None,
+        persona: None,
+        model: None,
+        effort: None,
+        cwd: None,
+        rex_session: first.rex_session.clone(),
+        run_dir: fx.t().join("state/half"),
+        priority: 0,
+        review_sha: None,
+        rounds: None,
+        oc_session: None,
+    };
+    let link = LinkLaunch {
+        launch_id: at(8, 1).launch_id,
+        local_run: 0,
+        hub_run: 8,
+        hub_n: 1,
+        spawned: None,
+        stopped_at: None,
+    };
+    let run = fx.store.insert_linked_run(new, &link).await.unwrap();
+    fx.store
+        .transition(run.id, RunState::Closed, Cause::Cancel, None)
+        .await
+        .unwrap();
+    run
+}
+
+#[tokio::test]
+async fn resend_after_a_failed_run_dir_rebinds_the_launch() {
+    let fx = Fx::new().await;
+    let dead = half_spawned(&fx).await;
+    let mut s = spec(8, 1);
+    s.ticket = "T-2".into();
+    s.worktree = None;
+    fx.spawn(s).await.unwrap();
+    let link = links(&fx).await.pop().unwrap();
+    assert_ne!(link.local_run, dead.id);
+    close(&fx, at(8, 1)).await.unwrap();
+    assert!(!fx.t().join("rex/alive/b2").exists());
+}
+
+#[tokio::test]
+async fn a_launched_run_is_never_rebound() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let first = links(&fx).await.remove(0);
+    stop(&fx, at(7, 1)).await.unwrap();
+    let mut other = first.clone();
+    other.local_run = first.local_run + 50;
+    fx.store.insert_link_launch(&other).await.unwrap();
+    assert_eq!(links(&fx).await[0].local_run, first.local_run);
+}
+
+/// The hub's launch is 1; the host's next one got a tab and was never announced.
+async fn unannounced(fx: &Fx) {
+    fx.spawn(spec(7, 1)).await.unwrap();
+    kill(fx).await;
+    fx.store.fail_next_linked_before_commit();
+    pass(fx).await;
+    assert_eq!(fx.tabs(), 2);
+    assert!(signals(fx).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_announce_is_sent_by_the_next_pass() {
+    let fx = Fx::new().await;
+    unannounced(&fx).await;
+    pass(&fx).await;
+    pass(&fx).await;
+    let got = signals(&fx).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        (got[0].at.launch_n, launched(&got[0]).0),
+        (2, at(7, 1).launch_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn an_unannounced_launch_does_not_skip_a_number() {
+    let fx = Fx::new().await;
+    unannounced(&fx).await;
+    kill(&fx).await;
+    pass(&fx).await;
+    let got = signals(&fx).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        (got[0].at.launch_n, launched(&got[0]).0),
+        (2, at(7, 1).launch_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn host_relaunch_after_a_failed_hub_one_takes_the_next_number() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    fx.rex("fail_new", true);
+    relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap_err();
+    fx.rex("fail_new", false);
+    fx.call(HostCall::Say {
+        at: at(7, 2),
+        text: "hi".into(),
+    })
+    .await
+    .unwrap();
+    let got = signals(&fx).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        (got[0].at.launch_n, launched(&got[0]).0),
+        (3, at(7, 2).launch_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn the_last_launch_number_is_refused() {
+    let fx = Fx::new().await;
+    let mut s = spec(7, 1);
+    s.at.launch_n = u32::MAX;
+    let e = fx.err(s).await;
+    assert!(e.contains("refused"), "{e}");
+    assert!(fx.runs().await.is_empty());
+}
+
+#[tokio::test]
+async fn rex_outage_holds_the_relaunch_and_costs_no_cap() {
+    let fx = Fx::with(&["work-app"], |c| c.liveness.relaunch_max = 1).await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    kill(&fx).await;
+    fx.rex("down_new", true);
+    for _ in 0..3 {
+        pass(&fx).await;
+    }
+    let run = fx.runs().await.remove(0);
+    assert_eq!(run.state, RunState::Queued);
+    assert!(run.waiting_reason.is_some());
+    assert!(signals(&fx).await.is_empty());
+    fx.rex("down_new", false);
+    pass(&fx).await;
+    assert_eq!(fx.runs().await[0].state, RunState::Running);
+    let got = signals(&fx).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        (got[0].at.launch_n, launched(&got[0]).0),
+        (2, at(7, 1).launch_id.as_str())
+    );
+    // the one dead-worker relaunch of the window is used now, and only now
+    kill(&fx).await;
+    pass(&fx).await;
+    assert_eq!(fx.runs().await[0].state, RunState::Failed);
+    needs_owner(&signals(&fx).await[1]);
+}
+
+#[tokio::test]
+async fn hub_can_stop_a_held_relaunch() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    kill(&fx).await;
+    fx.rex("down_new", true);
+    pass(&fx).await;
+    fx.rex("down_new", false);
+    stop(&fx, at(7, 1)).await.unwrap();
+    pass(&fx).await;
+    assert_eq!(fx.runs().await[0].state, RunState::Closed);
+    assert_eq!(fx.tabs(), 1 + 1);
+    assert!(signals(&fx).await.is_empty());
+    no_worker_on_a_closed_run(&fx).await;
+}
+
+#[tokio::test]
+async fn a_failed_host_relaunch_tells_the_hub_once() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    kill(&fx).await;
+    fx.rex("fail_new", true);
+    for _ in 0..3 {
+        pass(&fx).await;
+    }
+    assert_eq!(fx.runs().await[0].state, RunState::Failed);
+    let got = signals(&fx).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].at, at(7, 1));
+    assert_eq!(needs_owner(&got[0]), "spawn_failed");
+}
+
+#[tokio::test]
+async fn late_resend_does_not_replace_a_newer_launch() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    // the state a crash leaves: the row of launch 2, no launch and no tab
+    let mut row = links(&fx).await.remove(0);
+    (row.launch_id, row.hub_n, row.spawned) = (at(7, 2).launch_id, 2, None);
+    fx.store.insert_link_launch(&row).await.unwrap();
+    relaunch(&fx, at(7, 2), spec(7, 3)).await.unwrap();
+    let tabs = fx.tabs();
+    let e = relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap_err();
+    assert_eq!(fx.tabs(), tabs, "{e}");
+    assert_eq!(fx.exec.held().await.unwrap()[0].at, at(7, 3));
+}
+
+#[tokio::test]
+async fn relaunch_with_a_held_account_keeps_the_worker() {
+    let fx = Fx::with(&["work-app"], |c| {
+        c.accounts.insert(
+            "a".into(),
+            fleet_orchestrator::config::AccountCfg {
+                runtime: "claude".into(),
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let mut s = spec(7, 2);
+    s.account = Some("gone".into());
+    s.brief = "again".into();
+    relaunch(&fx, at(7, 1), s).await.unwrap_err();
+    let run = fx.runs().await.remove(0);
+    assert_eq!(run.state, RunState::Running);
+    let brief = fs::read_to_string(format!("{}/brief.md", run.run_dir)).unwrap();
+    assert_eq!(brief, "do it");
+    assert!(fx.t().join("rex/alive/b1").exists());
+    assert_eq!(links(&fx).await.len(), 1);
+}
+
+#[tokio::test]
+async fn relaunch_writes_nothing_while_the_run_is_locked() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let run = fx.runs().await.remove(0);
+    let lock = fx.ctx.run_locks.lock_for(run.id);
+    let held = lock.lock().await;
+    let mut s = spec(7, 2);
+    s.brief = "again".into();
+    let brief = || fs::read_to_string(format!("{}/brief.md", run.run_dir)).unwrap();
+    let mut call = std::pin::pin!(relaunch(&fx, at(7, 1), s));
+    let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut call).await;
+    assert!(early.is_err());
+    assert_eq!(brief(), "do it");
+    drop(held);
+    call.await.unwrap();
+    assert_eq!(brief(), "again");
+}
+
+#[tokio::test]
+async fn one_unreadable_run_does_not_stop_the_sweep() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    kill(&fx).await;
+    // a link whose run is gone sorts before every real one
+    let mut lost = links(&fx).await.remove(0);
+    (lost.launch_id, lost.local_run, lost.hub_run) = (uuid(998), -1, 99);
+    fx.store.insert_link_launch(&lost).await.unwrap();
+    pass(&fx).await;
+    assert_eq!(fx.tabs(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_cap_is_told_by_the_next_pass() {
+    let fx = Fx::with(&["work-app"], |c| c.liveness.relaunch_max = 1).await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    kill(&fx).await;
+    pass(&fx).await;
+    kill(&fx).await;
+    fx.store.fail_next_linked_before_commit();
+    let _ = Liveness::new().pass(&fx.ctx, &HashSet::new()).await;
+    assert_eq!(signals(&fx).await.len(), 1);
+    pass(&fx).await;
+    pass(&fx).await;
+    let got = signals(&fx).await;
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(needs_owner(&got[1]), "relaunch_cap");
+}
+
+#[tokio::test]
+async fn stop_racing_a_relaunch_and_the_sweep_leaves_no_worker() {
+    for order in 0..3 {
+        let fx = Fx::new().await;
+        fx.spawn(spec(7, 1)).await.unwrap();
+        if order == 2 {
+            kill(&fx).await;
+        }
+        let (a, b) = (close(&fx, at(7, 1)), relaunch(&fx, at(7, 1), spec(7, 2)));
+        let _ = match order {
+            0 => tokio::join!(a, b, pass(&fx)),
+            _ => {
+                let (b, a, p) = tokio::join!(b, a, pass(&fx));
+                (a, b, p)
+            }
+        };
+        // whichever won, a stop of the launch the hub now holds ends everything
+        let at_now = links(&fx).await.pop().unwrap().hub_n;
+        let _ = close(&fx, at(7, at_now)).await;
+        pass(&fx).await;
+        assert_eq!(fx.runs().await[0].state, RunState::Closed, "order {order}");
+        no_worker_on_a_closed_run(&fx).await;
+    }
+}
+
+#[tokio::test]
+async fn resend_of_a_held_first_spawn_answers_with_the_launched_run() {
+    let fx = Fx::with(&["work-app"], |c| {
+        c.accounts.insert(
+            "a".into(),
+            fleet_orchestrator::config::AccountCfg {
+                runtime: "claude".into(),
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+    fx.store.set_account_paused("a", true, 0).await.unwrap();
+    fx.err(spec(7, 1)).await;
+    assert_eq!(fx.runs().await[0].state, RunState::Queued);
+    fx.store.set_account_paused("a", false, 0).await.unwrap();
+    pass(&fx).await;
+    let spawned = fx.spawn(spec(7, 1)).await.unwrap();
+    assert_eq!(spawned.window_id, "w1");
+    assert_eq!((fx.runs().await.len(), fx.tabs()), (1, 1));
+    assert!(signals(&fx).await.is_empty());
 }

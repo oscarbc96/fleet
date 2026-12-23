@@ -70,6 +70,7 @@ pub struct Fx {
     pub store: Arc<TursoStore>,
     pub ctx: Arc<SpawnCtx>,
     pub notifier: Arc<RecordingNotifier>,
+    accept: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Fx {
@@ -110,13 +111,20 @@ impl Fx {
             RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
                 .with_env("FAKE_REX_DIR", t.join("rex"));
         let notifier = Arc::new(RecordingNotifier::default());
+        let accept: Vec<String> = accept.iter().map(|s| (*s).to_owned()).collect();
+        let accept = Arc::new(std::sync::Mutex::new(accept));
+        let seen = accept.clone();
         let ctx = Arc::new(SpawnCtx {
             store: store.clone(),
             term: Arc::new(term),
             notifier: notifier.clone(),
             clock: clock.clone(),
             paths,
-            cfg_for: Arc::new(move |_| cfg.clone()),
+            cfg_for: Arc::new(move |_| {
+                let mut c = cfg.clone();
+                c.hub.accept = seen.lock().unwrap().clone();
+                c
+            }),
             hub: fleet_orchestrator::events::Hub::new(store.clone(), clock),
             trust_poll: Duration::from_millis(1),
             tracker_opener: Default::default(),
@@ -125,7 +133,7 @@ impl Fx {
             link: Default::default(),
         });
         let hub = HubCfg {
-            accept: accept.iter().map(|s| (*s).to_owned()).collect(),
+            accept: seen_now(&accept),
             root: Some(t.join("work").display().to_string()),
             ..Default::default()
         };
@@ -137,6 +145,27 @@ impl Fx {
             store,
             ctx,
             notifier,
+            accept,
+        }
+    }
+
+    /// The host owner removes every project from `[hub] accept`.
+    pub fn revoke(&mut self) {
+        self.accept.lock().unwrap().clear();
+        let hub = HubCfg {
+            root: Some(self.t().join("work").display().to_string()),
+            ..Default::default()
+        };
+        self.exec = Executor::new(self.ctx.clone(), hub);
+    }
+
+    /// Touch or remove a switch of the fake rex.
+    pub fn rex(&self, file: &str, on: bool) {
+        let p = self.t().join("rex").join(file);
+        if on {
+            fs::write(p, "").unwrap();
+        } else {
+            fs::remove_file(p).unwrap();
         }
     }
 
@@ -173,6 +202,10 @@ impl Fx {
     pub async fn err(&self, s: SpawnSpec) -> String {
         self.spawn(s).await.unwrap_err().to_string()
     }
+}
+
+fn seen_now(a: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+    a.lock().unwrap().clone()
 }
 
 pub fn at(run: i64, n: u32) -> LaunchRef {

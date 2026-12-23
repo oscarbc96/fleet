@@ -894,7 +894,22 @@ async fn insert_link_on(c: &Conn, l: &LinkLaunch) -> Result<()> {
     )
     .await?;
     if known {
-        return Ok(());
+        // A run that was closed before any launch (its files failed) gives its launch id up to
+        // the run a resend creates; a run that launched keeps it for good.
+        let moved = exec(
+            c,
+            "UPDATE link_launches SET local_run=?2 WHERE launch_id=?1 AND local_run<>?2 \
+             AND local_run IN (SELECT id FROM runs WHERE state='closed') \
+             AND local_run NOT IN (SELECT run_id FROM launches)",
+            vec![
+                Value::Text(l.launch_id.clone()),
+                Value::Integer(l.local_run),
+            ],
+        )
+        .await?;
+        if moved == 0 {
+            return Ok(());
+        }
     }
     // The pair is one to one; the newest launch names it.
     exec(
@@ -3129,7 +3144,8 @@ impl Store for TursoStore {
         let n = one(
             &c,
             "SELECT count(*) FROM launches WHERE run_id=?1 AND n>1 AND started_at>=?2 \
-             AND cause='scheduler'",
+             AND cause='scheduler' AND NOT (coalesce(verdict,'')='abandoned' \
+             AND id IN (SELECT launch_id FROM link_launches))",
             vec![Value::Integer(run), Value::Integer(since)],
         )
         .await?

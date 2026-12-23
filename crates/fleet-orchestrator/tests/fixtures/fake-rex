@@ -65,6 +65,14 @@ if [ -e "$d/fail" ]; then # content: 1 (bad_request) or 3 (not_found)
   esac
 fi
 
+# only opening a tab fails: `down_new` as unreachable, `fail_new` as a bad request
+case "$*" in
+  *"window new"*)
+    [ -e "$d/down_new" ] && { echo "Error: cannot reach the Rex server" >&2; exit 4; }
+    [ -e "$d/fail_new" ] && { echo 'Error: bad input (status=400 code=bad_request)' >&2; exit 1; }
+    ;;
+esac
+
 field() { # field NAME JSON -> string value of "NAME":"..."
   printf '%s' "$2" | sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p"
 }

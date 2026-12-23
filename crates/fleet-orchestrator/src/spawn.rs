@@ -837,6 +837,15 @@ pub(crate) async fn launch_locked(
             Ok(Claim::Adopt(run, live)) => return adopt_live(ctx, *run, *live).await,
             Ok(Claim::Launch(run)) => *run,
             Ok(Claim::Nothing) => return Ok(None),
+            // a worker host that cannot tell (Rex unreachable) asks again, as for the launch
+            Err(e)
+                if defer && e.is_transient() && crate::link::exec::is_linked(ctx, id).await? =>
+            {
+                if let Ok(run) = ctx.store.get_run(id).await {
+                    hold_launch(ctx, &run, e.to_string()).await?;
+                }
+                return Ok(None);
+            }
             Err(e) => {
                 // the queue had claimed the run: it must not stay `spawning`
                 if let Ok(run) = ctx.store.get_run(id).await
@@ -950,6 +959,24 @@ pub(crate) async fn launch_locked(
                     .await?;
             }
             Err(e)
+        }
+        // no queue retries a linked run's failed launch: a transient error holds it
+        Err(e)
+            if defer
+                && cause == Cause::Scheduler
+                && e.is_transient()
+                && crate::link::exec::is_linked(ctx, id).await? =>
+        {
+            tracing::warn!(ticket = %run.ticket, error = %e, "launch held");
+            undo_launch(ctx, &progress).await;
+            // as above: a failure here must not stop the way back to the queue
+            if progress.delivered
+                && let Err(e) = redeliver_inbox(Path::new(&run.run_dir))
+            {
+                tracing::warn!(ticket = %run.ticket, "messages not put back in the inbox: {e}");
+            }
+            hold_launch(ctx, &run, e.to_string()).await?;
+            Ok(None)
         }
         Err(e) => {
             let reason = e.to_string();
