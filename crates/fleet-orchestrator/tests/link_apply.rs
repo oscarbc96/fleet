@@ -1459,7 +1459,7 @@ async fn a_replayed_batch_does_not_apply_a_superseded_signal() {
     fx.sweep().await;
     assert_eq!(fx.send(batch).await.acked.len(), 2);
     assert_eq!(fx.state_of(id).await, RunState::Running);
-    let events = fake_store::events(&fx.store).await;
+    let events = fake_store::all_events(&fx.store).await;
     let reviewed = |e: &fleet_orchestrator::store::EventRow| {
         e.run_id == Some(id)
             && e.payload
