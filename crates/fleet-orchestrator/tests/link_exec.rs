@@ -693,7 +693,12 @@ async fn hung_or_failed_clone_is_killed_and_cleared() {
 /// The session a worker host stores is its own Rex's id for the configured label.
 #[tokio::test]
 async fn spawn_resolves_the_configured_session_label_on_this_host() {
-    let fx = Fx::with(&["work-app"], |c| c.rex_session = Some("test".into())).await;
+    let fx = Fx::with(&["work-app"], |_| {}).await;
+    fs::write(
+        fx.t().join("config/config.toml"),
+        "rex_session = \"test\"\n[machine]\nname = \"vm\"\n",
+    )
+    .unwrap();
     let s = fx.spawn(spec(7, 1)).await.unwrap();
     assert_eq!(s.session, "S-test");
     assert_eq!(fx.runs().await[0].rex_session.as_deref(), Some("S-test"));
@@ -751,4 +756,101 @@ async fn a_stored_session_label_is_resolved_on_reuse() {
     fx.store.set_run_rex_session(run.id, "fleet").await.unwrap();
     let s = fx.spawn(spec(7, 2)).await.unwrap();
     assert_eq!(s.session, "S-fleet");
+}
+
+#[tokio::test]
+async fn two_first_spawns_create_one_session() {
+    let fx = Fx::new().await;
+    let hold = fx.t().join("rex/hold.session.list");
+    fs::write(&hold, "").unwrap();
+    let mut other = spec(8, 1);
+    other.ticket = "T-2".into();
+    other.worktree.as_mut().unwrap().branch = "feat/t-2".into();
+    let release = async {
+        while fx.read("rex/held.session.list").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // long enough for the other run to reach its own listing
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        fs::remove_file(&hold).unwrap();
+    };
+    let (a, b, ()) = tokio::join!(fx.spawn(spec(7, 1)), fx.spawn(other), release);
+    assert_eq!(a.unwrap().session, "S-fleet");
+    assert_eq!(b.unwrap().session, "S-fleet");
+    let calls = fx.read("rex/calls.log");
+    let new = calls.lines().filter(|l| l.contains("=false new ")).count();
+    assert_eq!(new, 1, "{calls}");
+}
+
+#[tokio::test]
+async fn a_worker_host_takes_rex_session_from_its_own_config_only() {
+    let fx = Fx::with(&["work-app"], |c| c.rex_session = Some("from-repo".into())).await;
+    fs::write(
+        fx.t().join("config/config.toml"),
+        "rex_session = \"host-own\"\n[machine]\nname = \"vm\"\n",
+    )
+    .unwrap();
+    let log = Log::default();
+    let sink = log.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _g = tracing::subscriber::set_default(sub);
+    let a = fx.spawn(spec(7, 1)).await.unwrap();
+    let mut other = spec(8, 1);
+    other.ticket = "T-2".into();
+    other.worktree.as_mut().unwrap().branch = "feat/t-2".into();
+    let b = fx.spawn(other).await.unwrap();
+    assert_eq!(
+        (a.session.as_str(), b.session.as_str()),
+        ("S-host-own", "S-host-own")
+    );
+    assert!(!fx.read("rex/calls.log").contains("new from-repo"));
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.matches("rex_session").count(), 1, "{log}");
+    assert!(log.contains(".fleet.toml"), "{log}");
+}
+
+/// The warning about an ignored `rex_session` names the file that sets it.
+#[tokio::test]
+async fn an_ignored_rex_session_names_the_projects_config_file() {
+    let fx = Fx::with(&["work-app"], |c| c.rex_session = Some("theirs".into())).await;
+    fs::create_dir_all(fx.t().join("config/projects")).unwrap();
+    fs::write(
+        fx.t().join("config/projects/work-app.toml"),
+        "rex_session = \"theirs\"\n",
+    )
+    .unwrap();
+    let log = Log::default();
+    let sink = log.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _g = tracing::subscriber::set_default(sub);
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("projects/work-app.toml"), "{log}");
+}
+
+/// A broken global config.toml keeps the session label last read from it.
+#[tokio::test]
+async fn a_broken_global_config_keeps_the_last_loaded_session_label() {
+    let fx = Fx::new().await;
+    let config = fx.t().join("config/config.toml");
+    fs::write(
+        &config,
+        "rex_session = \"host-own\"\n[machine]\nname = \"vm\"\n",
+    )
+    .unwrap();
+    fx.spawn(spec(7, 1)).await.unwrap();
+    fs::write(&config, "rex_session = [\n").unwrap();
+    let mut other = spec(8, 1);
+    other.ticket = "T-2".into();
+    other.worktree.as_mut().unwrap().branch = "feat/t-2".into();
+    let s = fx.spawn(other).await.unwrap();
+    assert_eq!(s.session, "S-host-own");
 }

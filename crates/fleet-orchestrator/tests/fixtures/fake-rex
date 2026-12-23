@@ -93,6 +93,18 @@ fi
 
 if [ -e "$d/hang" ]; then exec sleep 5; fi
 
+# `strict_ids`: 404 for a session Rex does not have
+need_session() {
+  [ -e "$d/strict_ids" ] || return 0
+  if [ -e "$d/sessions.json" ]; then
+    grep -qF "\"session_id\":\"$1\"" "$d/sessions.json" && return 0
+  elif [ "$1" = S-test ] || { [ "${1#S-}" != "$1" ] && [ -e "$d/sessions/${1#S-}" ]; }; then
+    return 0
+  fi
+  echo "Error: session $1 not found (status=404 code=not_found)" >&2
+  exit 3
+}
+
 hold() { # hold NAME: block while $d/hold.NAME exists
   [ -e "$d/hold.$1" ] && echo $$ >> "$d/held.$1"
   while [ -e "$d/hold.$1" ]; do sleep 0.02; done
@@ -115,14 +127,18 @@ case "$cmd" in
     [ "${1:-}" = new ] || { echo "unsupported window cmd" >&2; exit 2; }
     shift
     label=""
+    sid=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --) shift; break ;;
-        -s|-c|--env) shift 2 ;;
+        -s) sid="$2"; shift 2 ;;
+        -c|--env) shift 2 ;;
         -*) shift ;;
         *) [ -z "$label" ] && label="$1"; shift ;;
       esac
     done
+    # `strict_ids`: a tab opens only in a session Rex has
+    [ -z "$sid" ] || need_session "$sid"
     n=$(( $(cat "$d/n" 2>/dev/null || echo 0) + 1 ))
     echo "$n" > "$d/n"
     printf '%s\n' "$*" > "$d/win.w$n"
@@ -153,6 +169,11 @@ case "$cmd" in
       esac
     done
     hold "$method"
+    case "$method" in
+      session.close_window|session.list_blocks)
+        for s in "$sess" "$(field session_id "$args")"; do [ -z "$s" ] || need_session "$s"; done
+        ;;
+    esac
     case "$method" in
       session.set_window_label)
         w=$(field window_id "$args")

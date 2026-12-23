@@ -5,6 +5,7 @@ mod support;
 
 use std::collections::HashSet;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 use fleet_orchestrator::link::wire::{
     HostCall, HostReply, LaunchRef, Signal, SignalBody, SpawnSpec, Spawned,
@@ -935,7 +936,7 @@ async fn open_tab(fx: &Fx, label: String) {
     fx.ctx
         .term
         .open_window(OpenWindow {
-            session: "fleet".into(),
+            session: "S-fleet".into(),
             label,
             cwd: "/tmp".into(),
             env: vec![],
@@ -1113,4 +1114,111 @@ async fn unreadable_resume_records_hold_the_open() {
     later(&fx);
     pass(&fx).await;
     assert_eq!(fx.runs().await[0].state, RunState::Running);
+}
+
+/// A run of the hub whose Rex session is gone gets the configured one, never a session labelled
+/// with the old id.
+#[tokio::test]
+async fn relaunch_after_the_session_is_gone_resolves_the_label_again() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let run = fx.runs().await.remove(0);
+    fx.store
+        .set_run_rex_session(run.id, "session:gone")
+        .await
+        .unwrap();
+    fs::remove_file(fx.t().join("rex/sessions/fleet")).unwrap();
+    fs::write(fx.t().join("rex/calls.log"), "").unwrap();
+
+    let s = relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap();
+
+    let calls = fx.read("rex/calls.log");
+    let new: Vec<&str> = calls
+        .lines()
+        .filter_map(|l| l.split_once("=false new ").map(|(_, name)| name))
+        .collect();
+    assert_eq!(new, ["fleet"], "{calls}");
+    assert_eq!(s.session, "S-fleet");
+    assert_eq!(fx.runs().await[0].rex_session.as_deref(), Some("S-fleet"));
+}
+
+/// Rex loses the run's session, its tabs included: the next launch takes another one.
+async fn lose_session(fx: &Fx) {
+    let run = fx.runs().await.remove(0);
+    fx.store
+        .set_run_rex_session(run.id, "session:gone")
+        .await
+        .unwrap();
+    fs::remove_file(fx.t().join("rex/sessions/fleet")).unwrap();
+    fs::remove_file(fx.t().join("rex/alive/b1")).unwrap();
+}
+
+/// A relaunch whose `window new` reply is lost.
+async fn lost_reply_relaunch(gone: bool) {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    if gone {
+        lose_session(&fx).await;
+    }
+    fx.rex("lost_new", true);
+    relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap_err();
+    assert_eq!(fx.runs().await[0].state, RunState::Failed);
+    assert_eq!(workers(&fx), 0, "{}", fx.read("rex/calls.log"));
+}
+
+/// A relaunch that fails after the new tab's window id is known.
+async fn late_failure_relaunch(gone: bool) {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    if gone {
+        lose_session(&fx).await;
+    }
+    // `meta.json` cannot be written once the tab is open
+    let meta = std::path::Path::new(&fx.runs().await[0].run_dir).join("meta.json");
+    let hook = fx.t().join("rex/on_window");
+    let script = format!("#!/bin/sh\nrm -f '{0}'\nmkdir -p '{0}'\n", meta.display());
+    fs::write(&hook, script).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap_err();
+
+    assert_eq!(fx.runs().await[0].state, RunState::Failed);
+    let calls = fx.read("rex/calls.log");
+    assert_eq!(fx.tabs(), 2, "{calls}");
+    assert_eq!(workers(&fx), 0, "{calls}");
+}
+
+#[tokio::test]
+async fn a_lost_open_reply_in_a_replaced_session_leaves_no_worker() {
+    lost_reply_relaunch(true).await;
+}
+
+#[tokio::test]
+async fn a_late_failure_in_a_replaced_session_closes_the_new_tab() {
+    late_failure_relaunch(true).await;
+}
+
+#[tokio::test]
+async fn a_failed_relaunch_in_the_stored_session_leaves_no_worker() {
+    lost_reply_relaunch(false).await;
+    late_failure_relaunch(false).await;
+}
+
+/// A label stored by an earlier version is replaced by the host's one, never created.
+#[tokio::test]
+async fn a_stored_session_label_is_replaced_by_the_hosts_own() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let run = kill(&fx).await;
+    fx.store
+        .set_run_rex_session(run.id, "stale-label")
+        .await
+        .unwrap();
+
+    let s = fx.spawn(spec(7, 2)).await.unwrap();
+
+    let calls = fx.read("rex/calls.log");
+    assert!(!calls.contains("new stale-label"), "{calls}");
+    assert_eq!(s.session, "S-fleet");
+    assert_eq!(fx.runs().await[0].rex_session.as_deref(), Some("S-fleet"));
 }

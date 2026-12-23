@@ -806,6 +806,8 @@ pub type TrustTask = tokio::task::JoinHandle<()>;
 #[derive(Default)]
 struct Progress {
     launch_id: Option<String>,
+    /// The session this launch opens its tab in, when not the stored one of the run.
+    session: Option<String>,
     window: Option<(String, String)>,
     /// The inbox was handed to the launch.
     delivered: bool,
@@ -1319,9 +1321,13 @@ async fn undo_launch(ctx: &SpawnCtx, run: &RunRow, progress: &Progress) {
     let linked = crate::link::exec::is_linked(ctx, run.id)
         .await
         .unwrap_or(false);
-    let session = run
-        .rex_session
-        .clone()
+    // the launch may have left the run's stored session: its tab is in the one it resolved
+    let session = progress
+        .window
+        .as_ref()
+        .map(|w| w.0.clone())
+        .or_else(|| progress.session.clone())
+        .or_else(|| run.rex_session.clone())
         .or_else(|| (ctx.cfg_for)(&run.project).rex_session);
     if linked && let (Some(l), Some(session)) = (&progress.launch_id, &session) {
         let window = progress.window.as_ref().map(|w| w.1.as_str());
@@ -1852,12 +1858,16 @@ async fn launch_inner(
     if let (ExecLevel::Remote, Some(h)) = (run.exec, &run.exec_host) {
         env.push(("FLEET_HOST".into(), h.clone()));
     }
+    // a worker host opens the session nobody is there to create
+    let session = if placed {
+        crate::link::exec::host_session(ctx, run, session)
+            .await
+            .inspect_err(|_| progress.refused = true)?
+    } else {
+        session
+    };
+    progress.session = Some(session.clone());
     let w = async {
-        // a worker host opens the session nobody is there to create
-        if placed && let Err(e) = ctx.term.ensure_session(&session).await {
-            // the window below says whether the launch can go on
-            tracing::warn!(error = %e, session = %session, "creating the Rex session failed");
-        }
         ctx.term
             .open_window(OpenWindow {
                 session: session.clone(),
