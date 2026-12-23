@@ -846,7 +846,6 @@ async fn owner_follow_says_the_host_of_a_review_run_is_away() {
 }
 
 #[tokio::test]
-#[ignore = "needs 10b"]
 async fn a_second_follow_sends_once_the_host_is_back() {
     let fx = Fx::new().await;
     let run = untrusted_in_review(&fx).await;
@@ -1252,9 +1251,17 @@ async fn a_note_of_a_run_that_moved_to_the_hub_is_still_kept_in_step() {
     block(&fx, &run).await;
     let d = second_comment(&fx, &run).await;
     round(&fx, &run, &[c, d]).await;
+    // a hub run's note points at the file, which holds the comments
+    let pointer = "read pr-feedback-1.md";
     let text = inbox(&fx, &run);
-    assert_eq!((times(&text, A), times(&text, B)), (1, 1), "{text}");
+    assert_eq!((times(&text, A), times(&text, pointer)), (0, 1), "{text}");
+    let doc = file(&fx, &run, "pr-feedback-1.md");
+    assert_eq!((times(&doc, A), times(&doc, B)), (1, 1), "{doc}");
     prloop::dismiss(&fx.ctx, &params("ic:1")).await.unwrap();
     let text = inbox(&fx, &run);
-    assert_eq!((times(&text, A), times(&text, B)), (0, 1), "{text}");
+    assert_eq!((times(&text, A), times(&text, pointer)), (0, 1), "{text}");
+    let doc = file(&fx, &run, "pr-feedback-1.md");
+    assert_eq!((times(&doc, A), times(&doc, B)), (0, 1), "{doc}");
+    prloop::dismiss(&fx.ctx, &params("ic:2")).await.unwrap();
+    assert_eq!(times(&inbox(&fx, &run), pointer), 0);
 }

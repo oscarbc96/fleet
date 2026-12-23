@@ -719,7 +719,7 @@ impl Fx {
         run
     }
 
-    async fn from_review(&self, id: RunId) -> Option<String> {
+    async fn launch_from_review(&self, id: RunId) -> Option<String> {
         let key = format!("launch_from_review:{id}");
         self.store.meta_get(&key).await.unwrap()
     }
@@ -734,12 +734,12 @@ async fn a_late_refusal_returns_the_run_to_review() {
         .await
         .unwrap();
     fx.calls(2).await;
-    assert!(fx.from_review(run.id).await.is_some());
+    assert!(fx.launch_from_review(run.id).await.is_some());
     fx.link.answer("stop", stopped());
     assert!(answer.send(refusal()).is_ok());
     fx.state(run.id, RunState::Review).await;
     fx.calls(3).await;
-    assert_eq!(fx.from_review(run.id).await, None);
+    assert_eq!(fx.launch_from_review(run.id).await, None);
 }
 
 #[tokio::test]
@@ -901,7 +901,7 @@ async fn a_move_to_the_hub_stops_every_old_launch() {
     assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 2);
     // the host still signals for it: told to stop
     let reply = fx.send("vm", vec![program(&at)]).await;
-    assert_eq!(reply.stop, [at.launch_id.clone()]);
+    assert_eq!(reply.stop, std::slice::from_ref(&at.launch_id));
     let reply = fx
         .send("vm", vec![launched(run.id, &at, HOSTS_OWN, 2)])
         .await;

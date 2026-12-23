@@ -196,7 +196,6 @@ async fn idle_of_a_placed_opencode_run_is_ignored() {
 }
 
 #[tokio::test]
-#[ignore = "needs 10b"]
 async fn placed_relaunch_retry_still_runs() {
     let fx = Fx::new().await;
     let run = fx.placed("T-1").await;
