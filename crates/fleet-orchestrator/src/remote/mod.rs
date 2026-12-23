@@ -41,7 +41,8 @@ pub struct RemoteHost {
     root: String,
     /// When set, every `rex` child that is still running at this instant is killed.
     deadline: Option<Instant>,
-    /// When set, a missing session is an error that names this command, and none is opened.
+    /// When set, the host is only looked at: nothing is installed, and a missing session is an
+    /// error that ends with these words instead of being opened.
     session_fix: Option<String>,
 }
 
@@ -77,15 +78,11 @@ impl TimedCmd {
         let mut child = self.cmd.spawn()?;
         wait_deadline(&mut child, self.deadline)
     }
-    /// stdout is read after exit: only used for the short `ls` listing.
+    /// Only used for the short `ls` listing. The deadline bounds the reading of stdout too.
     fn output(mut self) -> std::io::Result<Output> {
         self.cmd.stdout(Stdio::piped());
         let mut child = self.cmd.spawn()?;
-        let status = wait_deadline(&mut child, self.deadline)?;
-        let mut stdout = Vec::new();
-        if let Some(mut o) = child.stdout.take() {
-            std::io::Read::read_to_end(&mut o, &mut stdout)?;
-        }
+        let (status, stdout) = crate::doctor::wait_reading(&mut child, self.deadline)?;
         Ok(Output {
             status,
             stdout,
@@ -152,7 +149,7 @@ impl RemoteHost {
     }
 
     /// This host, looked at without being changed: a missing session is not opened, and the
-    /// error says to run `fix`.
+    /// error ends with `fix`, the words that say how to open it.
     pub fn reporting_only(self, fix: String) -> RemoteHost {
         RemoteHost {
             session_fix: Some(fix),
@@ -204,7 +201,7 @@ impl RemoteHost {
                 Ok(())
             } else {
                 Err(RemoteError::Unreachable(format!(
-                    "no session {} on {}; run `{fix}`",
+                    "no session {} on {}; {fix}",
                     self.session, self.rex
                 )))
             };
@@ -231,7 +228,12 @@ impl RemoteHost {
     /// Runs `argv` in `dir` on the host; output goes to `out`, the remote exit code is returned.
     pub fn run(&self, dir: &str, argv: &[String], out: &mut dyn Write) -> Result<i32, RemoteError> {
         // a command on the host must not pick up the `fleet` of the synced tree
-        self.run_with(dir, argv, "MISE_DISABLE_TOOLS=github:oscarbc96/fleet", out)
+        let mut env = "MISE_DISABLE_TOOLS=github:oscarbc96/fleet".to_owned();
+        // a host that is only looked at gets no tools installed on the way in
+        if self.session_fix.is_some() {
+            env.push_str(" MISE_EXEC_AUTO_INSTALL=0");
+        }
+        self.run_with(dir, argv, &env, out)
     }
 
     /// Runs `argv` in the home directory of the host with the host's own tools, its installed

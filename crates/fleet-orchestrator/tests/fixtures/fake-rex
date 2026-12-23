@@ -19,6 +19,8 @@ if [ "${1:-}" = "-S" ]; then
   [ "$hcmd" = run ] && [ -e "$h/stallrun" ] && exec sleep 20
   case "$hcmd" in
     ls)
+      # `lshold` leaves a helper behind that keeps stdout open
+      [ -e "$h/lshold" ] && { sleep 30 2>/dev/null & }
       echo "NAME WINDOWS"
       for f in "$h"/sessions/*; do [ -e "$f" ] && echo "$(basename "$f") 1"; done
       exit 0

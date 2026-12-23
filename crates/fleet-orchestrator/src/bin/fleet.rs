@@ -1820,9 +1820,12 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
             let worker_of_this_hub = coordinator && h.role == HostRole::Worker;
             // doctor changes nothing: it names the command that opens a missing session
             let fix = if worker_of_this_hub {
-                format!("fleet hosts bootstrap {name}")
+                format!("run `fleet hosts bootstrap {name}`")
             } else {
-                format!("fleet vm doctor --host {name}")
+                format!(
+                    "run `fleet vm doctor --host {name}` outside a project whose `requires` \
+                     excludes {name}"
+                )
             };
             let host = remote(h).reporting_only(fix).within(doctor_limit());
             let checks =

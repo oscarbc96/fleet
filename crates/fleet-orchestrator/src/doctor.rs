@@ -4,7 +4,7 @@
 use std::io::{ErrorKind, Read};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
@@ -85,7 +85,19 @@ pub(crate) fn run(
     }
     let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + Duration::from_secs(8);
-    let mut pipe = child.stdout.take()?;
+    let (status, out) = wait_reading(&mut child, Some(deadline)).ok()?;
+    let out = String::from_utf8(out).unwrap_or_default();
+    Some((status.success(), out.trim().to_string()))
+}
+
+/// Waits for `child` while reading its piped stdout. A child still running at the deadline is
+/// killed and the result is `TimedOut`. A helper it leaves behind may hold stdout open: reading
+/// stops at the deadline too, and what arrived is returned.
+pub(crate) fn wait_reading(
+    child: &mut Child,
+    deadline: Option<Instant>,
+) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+    let mut pipe = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
     // SAFETY: fcntl on a descriptor that `pipe` owns and keeps open
     let nonblocking = unsafe {
         let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
@@ -95,7 +107,7 @@ pub(crate) fn run(
     let (mut status, mut eof) = (None, !nonblocking);
     loop {
         if status.is_none() {
-            status = child.try_wait().ok()?;
+            status = child.try_wait()?;
         }
         let mut more = false;
         if !eof {
@@ -109,16 +121,13 @@ pub(crate) fn run(
                 Err(_) => eof = true,
             }
         }
-        let late = Instant::now() >= deadline;
+        let late = deadline.is_some_and(|d| Instant::now() >= d);
         match status {
-            Some(st) if eof || late => {
-                let out = String::from_utf8(out).unwrap_or_default();
-                return Some((st.success(), out.trim().to_string()));
-            }
+            Some(st) if eof || late => return Ok((st, out)),
             None if late => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(ErrorKind::TimedOut.into());
             }
             _ if !more => std::thread::sleep(Duration::from_millis(10)),
             _ => {}

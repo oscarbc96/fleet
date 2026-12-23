@@ -409,17 +409,16 @@ fn doctor_gives_up_on_a_stalled_rex_and_still_asks_fleetd() {
     for stall in ["stall", "stallrun"] {
         let fx = Fx::new();
         fx.hub();
-        let _d = fx.fleetd();
+        worker_answers(&fx);
         fx.session("vm");
         fs::write(fx.rex_host("vm").join(stall), "").unwrap();
         let (out, took) = doctor_within(&fx, "vm");
         let t = text(&out);
         assert!(took < std::time::Duration::from_secs(10), "{took:?}: {t}");
         assert!(t.contains("FAIL rex timeout"), "{stall}: {t}");
-        assert!(
-            t.contains("as fleetd on vm sees it:") && t.contains("FAIL link"),
-            "{stall}: {t}"
-        );
+        let at = |s: &str| t.find(s).unwrap_or_else(|| panic!("{stall}: {s}: {t}"));
+        assert!(at("FAIL rex timeout") < at("as fleetd on vm sees it:"));
+        assert!(at("as fleetd on vm sees it:") < at("ok op signed in"));
         assert_eq!(out.status.code(), Some(1), "{t}");
     }
 }
@@ -453,6 +452,11 @@ fn doctor_reports_a_missing_session_and_does_not_create_it() {
     assert_eq!(out.status.code(), Some(1), "{t}");
     assert!(t.contains("FAIL rex no session fleet on box"), "{t}");
     assert!(t.contains("`fleet vm doctor --host box`"), "{t}");
+    // `vm` refuses a host that the project's `requires` excludes
+    assert!(
+        t.contains("outside a project whose `requires` excludes box"),
+        "{t}"
+    );
     assert!(!fx.rex_log().contains(" new "), "{}", fx.rex_log());
     // the named command does create it
     fx.run(&["vm", "doctor", "--host", "box"]);
@@ -469,4 +473,71 @@ fn doctor_names_bootstrap_for_a_worker_without_a_session() {
     // the named command does create it
     fx.ok(&["hosts", "bootstrap", "vm", "--yes"]);
     assert!(fx.rex_host("vm").join("sessions/fleet").exists());
+}
+
+/// A fleetd that only answers: `hello`, and one worker check for `hosts.doctor`.
+fn worker_answers(fx: &Fx) {
+    use std::io::{BufRead, BufReader, Write};
+    let socket = fx.env.socket_path();
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().map_while(Result::ok) {
+            let mut out = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let ask: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let result = match ask["method"].as_str() {
+                    Some("hello") => serde_json::json!({
+                        "daemon_version": VERSION,
+                        "protocol": fleet_orchestrator::protocol::PROTOCOL_VERSION,
+                        "pid": 1,
+                        "socket": "",
+                    }),
+                    Some("hosts.doctor") => serde_json::json!(
+                        [{"name": "op", "ok": true, "detail": "signed in"}]
+                    ),
+                    _ => serde_json::Value::Null,
+                };
+                let reply =
+                    serde_json::json!({"jsonrpc": "2.0", "id": ask["id"], "result": result});
+                writeln!(out, "{reply}").unwrap();
+            }
+        }
+    });
+}
+
+#[test]
+fn doctor_installs_nothing_on_the_host() {
+    const OFF: &str = "MISE_EXEC_AUTO_INSTALL=0";
+    let fx = Fx::new();
+    fx.standalone();
+    fx.session("box");
+    fx.run(&["hosts", "doctor", "box"]);
+    assert!(fx.rex_log().contains(OFF), "{}", fx.rex_log());
+    for args in [
+        &["vm", "doctor", "--host", "box"][..],
+        &["vm", "run", "--host", "box", "-C", "/tmp", "--", "true"],
+    ] {
+        fs::write(fx.path("rexstate/calls.log"), "").unwrap();
+        fx.run(args);
+        let log = fx.rex_log();
+        assert!(log.contains("mise exec"), "{args:?}: {log}");
+        assert!(!log.contains(OFF), "{args:?}: {log}");
+    }
+}
+
+#[test]
+fn doctor_ends_when_a_helper_of_rex_ls_keeps_stdout_open() {
+    let fx = Fx::new();
+    fx.hub();
+    worker_answers(&fx);
+    fx.session("vm");
+    fs::write(fx.rex_host("vm").join("lshold"), "").unwrap();
+    let (out, took) = doctor_within(&fx, "vm");
+    let t = text(&out);
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}: {t}");
+    assert!(
+        t.contains("as fleetd on vm sees it:") && t.contains("ok op signed in"),
+        "{t}"
+    );
 }
