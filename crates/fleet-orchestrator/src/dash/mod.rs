@@ -5,6 +5,7 @@ pub mod osc;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ratatui::Frame;
@@ -30,7 +31,7 @@ use crate::protocol::{
     ListParams, PROTOCOL_VERSION, ReviewItemView, ReviewLsParams, ReviewLsReply, ReviewSetParams,
     RunView,
 };
-use crate::rex::Terminal;
+use crate::rex::{RexError, Terminal};
 use crate::rpc::client::Client;
 use crate::store::EventRow;
 
@@ -283,6 +284,27 @@ pub enum Target<'a> {
 }
 
 impl Model {
+    /// The window of every row that has a tab.
+    pub fn window_ids(&self) -> HashSet<String> {
+        self.rows().filter_map(|r| r.window_id.clone()).collect()
+    }
+
+    /// Unset the tab of every row whose window is in `closed`. Only the dash's copy changes:
+    /// the stored launch keeps its window for recovery.
+    pub fn unset_tabs(&mut self, closed: &HashSet<String>) {
+        for r in self
+            .needs_you
+            .iter_mut()
+            .chain(&mut self.running)
+            .chain(&mut self.queue)
+        {
+            if r.window_id.as_ref().is_some_and(|w| closed.contains(w)) {
+                r.window_id = None;
+                r.block_id = None;
+            }
+        }
+    }
+
     /// Replace the review rows with the items of a `review.ls`: pending and changes items
     /// join NEEDS YOU (after the runs, oldest first), FYI items are only counted.
     pub fn set_review(&mut self, items: &[ReviewItemView]) {
@@ -660,17 +682,10 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
     let mut lines: Vec<Line> = Vec::new();
     // the line the selection is on, to scroll it into view
     let mut sel_line = 0;
-    if let Some(n) = &model.notice {
-        lines.push(Line::from(Span::styled(
-            n.clone(),
-            Style::default().fg(Color::Red),
-        )));
-    } else if model.down {
-        lines.push(Line::from(Span::styled(
-            "fleetd down (retrying every 2s)",
-            Style::default().fg(Color::Red),
-        )));
-    }
+    let notice = model
+        .notice
+        .as_deref()
+        .or_else(|| model.down.then_some("fleetd down (retrying every 2s)"));
     let mut idx = 0usize;
     lines.push(header(&format!("NEEDS YOU ({})", model.needs_you.len())));
     if model.fyi > 0 {
@@ -778,9 +793,18 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
         .iter()
         .map(|&h| Line::from(Span::styled(h, Style::default().fg(Color::DarkGray))))
         .collect();
-    let [list, bottom] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(help.len() as u16)])
-            .areas(frame.area());
+    // the notice and the key help stay put; the last line is free for the footer overlays
+    let [top, list, bottom, _footer] = Layout::vertical([
+        Constraint::Length(u16::from(notice.is_some())),
+        Constraint::Min(0),
+        Constraint::Length(help.len() as u16),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+    if let Some(n) = notice {
+        let line = Span::styled(n, Style::default().fg(Color::Red));
+        frame.render_widget(Paragraph::new(Line::from(line)), top);
+    }
     let scroll = (sel_line + 1).saturating_sub(list.height.into());
     frame.render_widget(
         Paragraph::new(lines).scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
@@ -813,66 +837,66 @@ pub fn render_popup(frame: &mut Frame, title: &str, text: &str) {
 }
 
 /// Session id that owns `window_id`, found through the terminal.
-async fn session_of(term: &dyn Terminal, row: &Row, window_id: &str) -> Option<String> {
+async fn session_of(term: &dyn Terminal, row: &Row, window_id: &str) -> crate::rex::Result<String> {
     if let Some(s) = &row.session {
-        return Some(s.clone());
+        return Ok(s.clone());
     }
-    let blocks = term.list_blocks(None).await.ok()?;
-    blocks
+    term.list_blocks(None)
+        .await?
         .into_iter()
         .find(|b| b.window_id.as_deref() == Some(window_id))
         .map(|b| b.session)
+        .ok_or_else(|| RexError::NotFound {
+            method: "session.list_blocks".into(),
+            msg: window_id.into(),
+        })
+}
+
+/// Focus the tab of the selected row; `None` when it has none.
+async fn focus(model: &Model, sel: usize, term: &dyn Terminal) -> Option<crate::rex::Result<()>> {
+    let row = model.selected(sel)?;
+    let window = row.window_id.as_deref()?;
+    Some(match session_of(term, row, window).await {
+        Ok(session) => term.focus(&session, window).await,
+        Err(e) => Err(e),
+    })
 }
 
 /// `enter`: jump to the selected run's tab.
 pub async fn focus_selected(model: &Model, sel: usize, term: &dyn Terminal) -> bool {
-    let Some(row) = model.selected(sel) else {
-        return false;
-    };
-    let Some(window) = row.window_id.clone() else {
-        return false;
-    };
-    let Some(session) = session_of(term, row, &window).await else {
-        return false;
-    };
-    term.focus(&session, &window).await.is_ok()
+    matches!(focus(model, sel, term).await, Some(Ok(())))
 }
 
-/// `enter` on a run row: jump to its tab, or say so in the footer when the tab is gone.
+/// `enter` on a run row: jump to its tab, or say in the footer why it could not.
 pub async fn jump(model: &Model, sel: usize, term: &dyn Terminal, ui: &mut Ui) {
-    let has_tab = model.selected(sel).is_some_and(|r| r.window_id.is_some());
-    if !focus_selected(model, sel, term).await && has_tab {
-        ui.flash = Some("tab is gone".into());
+    match focus(model, sel, term).await {
+        Some(Err(RexError::NotFound { .. })) => ui.flash = Some("tab is gone".into()),
+        Some(Err(_)) => ui.flash = Some("rex unreachable".into()),
+        _ => {}
     }
 }
 
-/// Unset the tab of every row whose window Rex no longer has. Only the dash's copy changes:
-/// the stored launch keeps its window for recovery.
-pub async fn drop_closed_tabs(model: &mut Model, term: &dyn Terminal) {
-    // no answer from Rex says nothing about any tab
-    let Ok(Ok(blocks)) = tokio::time::timeout(LIST_BLOCKS_TIMEOUT, term.list_blocks(None)).await
-    else {
-        return;
-    };
-    let open: HashSet<String> = blocks.into_iter().filter_map(|b| b.window_id).collect();
-    for r in model
-        .needs_you
-        .iter_mut()
-        .chain(&mut model.running)
-        .chain(&mut model.queue)
-    {
-        if r.window_id.as_ref().is_some_and(|w| !open.contains(w)) {
-            r.window_id = None;
-            r.block_id = None;
-        }
+/// Which of the `shown` windows Rex no longer has; `None` when it does not answer, which says
+/// nothing about any tab. A window opened after `shown` was taken is never in the result.
+pub async fn closed_windows(
+    mut shown: HashSet<String>,
+    term: &dyn Terminal,
+) -> Option<HashSet<String>> {
+    let blocks = tokio::time::timeout(LIST_BLOCKS_TIMEOUT, term.list_blocks(None))
+        .await
+        .ok()?
+        .ok()?;
+    for w in blocks.iter().filter_map(|b| b.window_id.as_ref()) {
+        shown.remove(w);
     }
+    Some(shown)
 }
 
 /// `p`: the last screen lines of the selected run's block.
 pub async fn peek_selected(model: &Model, sel: usize, term: &dyn Terminal) -> Option<String> {
     let row = model.selected(sel)?;
     let (window, block) = (row.window_id.clone()?, row.block_id.clone()?);
-    let session = session_of(term, row, &window).await?;
+    let session = session_of(term, row, &window).await.ok()?;
     let screen = term.capture(&session, &block, u32::MAX).await.ok()?;
     Some(crate::ops::tail_redacted(&screen, 40))
 }
@@ -1062,6 +1086,8 @@ enum Msg {
     Restart,
     /// A background resync finished.
     Synced(Sync, Box<Model>),
+    /// A background window listing finished: see [`closed_windows`].
+    Closed(Option<HashSet<String>>),
     /// A `review.set` from a key finished.
     ReviewSet(Result<(), String>),
     /// A run call (say, relaunch, close) finished: its label and result.
@@ -1196,196 +1222,253 @@ fn start_resync(paths: &Paths, model: &Model, tx: &mpsc::UnboundedSender<Msg>) {
     });
 }
 
+/// Ask Rex in the background which of the `shown` windows are gone.
+fn start_listing(
+    term: &Arc<dyn Terminal>,
+    shown: HashSet<String>,
+    tx: &mpsc::UnboundedSender<Msg>,
+) {
+    let (term, tx) = (term.clone(), tx.clone());
+    tokio::spawn(async move {
+        let _ = tx.send(Msg::Closed(closed_windows(shown, term.as_ref()).await));
+    });
+}
+
 const DEBOUNCE: Duration = Duration::from_millis(250);
 const LIST_BLOCKS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Run the dashboard until `q`. Alerts go to stdout (the dash's own terminal).
-pub fn run(paths: &Paths, term: &dyn Terminal) -> anyhow::Result<()> {
+pub fn run(paths: &Paths, term: Arc<dyn Terminal>) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
-        let keys = tx.clone();
+        let (keys, key_rx) = mpsc::unbounded_channel::<KeyCode>();
         std::thread::spawn(move || {
             while let Ok(ev) = event::read() {
                 if let Event::Key(k) = ev
                     && k.kind == KeyEventKind::Press
-                    && keys.send(Msg::Key(key_code(&k))).is_err()
+                    && keys.send(key_code(&k)).is_err()
                 {
                     return;
                 }
             }
         });
 
-        let mut terminal = ratatui::init();
-        let mut alerts = Alerts::new(std::io::stdout());
-        let mut model = Model {
-            auto_review: crate::config::load(paths, None, &toml::Table::new())
-                .map(|(c, _)| c.review.auto)
-                .unwrap_or(true),
-            ..Model::default()
-        };
-        let mut sel = 0usize;
-        let mut popup: Option<(String, String)> = None;
-        let mut review_input = ReviewInput::default();
-        let mut ui = Ui::default();
-        let mut outcomes: Vec<crate::protocol::OutcomeView> = Vec::new();
-        let mut outcomes_err: Option<String> = None;
-        let mut connected = false;
-        let mut resync_due: Option<tokio::time::Instant> = None;
-        let mut inflight = false;
-        let mut pending: Vec<EventRow> = Vec::new();
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        let mut screen = ratatui::init();
+        let result = run_loop(paths, term, &mut screen, std::io::stdout(), key_rx).await;
+        ratatui::restore();
+        result
+    })
+}
 
-        let result: anyhow::Result<()> = async {
-            loop {
-                model.now = jiff::Timestamp::now().as_second();
-                model.down = !connected;
-                let view = model.filtered(&ui.filter);
-                sel = sel.min(view.len().saturating_sub(1));
-                terminal.draw(|f| {
-                    if ui.outcomes {
-                        render_outcomes(f, &outcomes, outcomes_err.as_deref());
-                    } else {
-                        render(f, &view, sel);
+/// The event loop of [`run`]: draws on `terminal`, writes alerts to `alerts_out` and takes
+/// its keys from `keys`. Returns on `q`.
+pub async fn run_loop<B>(
+    paths: &Paths,
+    term: Arc<dyn Terminal>,
+    terminal: &mut ratatui::Terminal<B>,
+    alerts_out: impl Write,
+    mut keys: mpsc::UnboundedReceiver<KeyCode>,
+) -> anyhow::Result<()>
+where
+    B: ratatui::backend::Backend,
+    B::Error: std::error::Error + Send + std::marker::Sync + 'static,
+{
+    let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
+    let key_tx = tx.clone();
+    tokio::spawn(async move {
+        while let Some(code) = keys.recv().await {
+            if key_tx.send(Msg::Key(code)).is_err() {
+                return;
+            }
+        }
+    });
+    let mut alerts = Alerts::new(alerts_out);
+    let mut model = Model {
+        auto_review: crate::config::load(paths, None, &toml::Table::new())
+            .map(|(c, _)| c.review.auto)
+            .unwrap_or(true),
+        ..Model::default()
+    };
+    let mut sel = 0usize;
+    let mut popup: Option<(String, String)> = None;
+    let mut review_input = ReviewInput::default();
+    let mut ui = Ui::default();
+    let mut outcomes: Vec<crate::protocol::OutcomeView> = Vec::new();
+    let mut outcomes_err: Option<String> = None;
+    let mut connected = false;
+    let mut resync_due: Option<tokio::time::Instant> = None;
+    let mut inflight = false;
+    let mut pending: Vec<EventRow> = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    // Windows of the last sync, the ones of them Rex no longer has, and the one listing
+    // that may be in flight (`relist`: a sync arrived meanwhile). One at a time keeps
+    // the results in order.
+    let mut shown = HashSet::new();
+    let mut closed = HashSet::new();
+    let (mut listing, mut relist) = (false, false);
+
+    loop {
+        model.now = jiff::Timestamp::now().as_second();
+        model.down = !connected;
+        let view = model.filtered(&ui.filter);
+        sel = sel.min(view.len().saturating_sub(1));
+        terminal.draw(|f| {
+            if ui.outcomes {
+                render_outcomes(f, &outcomes, outcomes_err.as_deref());
+            } else {
+                render(f, &view, sel);
+            }
+            if let Some((t, body)) = &popup {
+                render_popup(f, t, body);
+            }
+            render_ui(f, &view, sel, &ui);
+            if let Some(p) = &review_input.prompt {
+                render_prompt(f, p);
+            }
+        })?;
+        let due = resync_due;
+        tokio::select! {
+            _ = tick.tick() => {
+                if !connected && !inflight {
+                    inflight = true;
+                    pending.clear();
+                    start_resync(paths, &model, &tx);
+                }
+            }
+            _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
+                resync_due = None;
+                if !inflight {
+                    inflight = true;
+                    pending.clear();
+                    start_resync(paths, &model, &tx);
+                } else {
+                    resync_due = Some(tokio::time::Instant::now() + DEBOUNCE);
+                }
+            }
+            Some(msg) = rx.recv() => match msg {
+                Msg::ReviewSet(Ok(())) => resync_due = Some(tokio::time::Instant::now()),
+                Msg::ReviewSet(Err(e)) => model.notice = Some(format!("review: {e}")),
+                Msg::RunCall(label, res) => {
+                    ui.flash = call_footer(label, &res);
+                    if res.is_ok() {
+                        resync_due = Some(tokio::time::Instant::now());
                     }
-                    if let Some((t, body)) = &popup {
-                        render_popup(f, t, body);
-                    }
-                    render_ui(f, &view, sel, &ui);
-                    if let Some(p) = &review_input.prompt {
-                        render_prompt(f, p);
-                    }
-                })?;
-                let due = resync_due;
-                tokio::select! {
-                    _ = tick.tick() => {
-                        if !connected && !inflight {
-                            inflight = true;
+                }
+                Msg::Outcomes(Ok(list)) => {
+                    outcomes = list;
+                    outcomes_err = None;
+                }
+                Msg::Outcomes(Err(e)) => outcomes_err = Some(e),
+                Msg::Synced(status, fresh) => {
+                    inflight = false;
+                    let keep = model.filtered(&ui.filter).sel_key(sel);
+                    match status {
+                        Sync::Ok => {
+                            model = Model::merge_resync(*fresh, &pending);
                             pending.clear();
-                            start_resync(paths, &model, &tx);
-                        }
-                    }
-                    _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
-                        resync_due = None;
-                        if !inflight {
-                            inflight = true;
-                            pending.clear();
-                            start_resync(paths, &model, &tx);
-                        } else {
-                            resync_due = Some(tokio::time::Instant::now() + DEBOUNCE);
-                        }
-                    }
-                    Some(msg) = rx.recv() => match msg {
-                        Msg::ReviewSet(Ok(())) => resync_due = Some(tokio::time::Instant::now()),
-                        Msg::ReviewSet(Err(e)) => model.notice = Some(format!("review: {e}")),
-                        Msg::RunCall(label, res) => {
-                            ui.flash = call_footer(label, &res);
-                            if res.is_ok() {
-                                resync_due = Some(tokio::time::Instant::now());
+                            shown = model.window_ids();
+                            model.unset_tabs(&closed);
+                            if listing {
+                                relist = true;
+                            } else {
+                                listing = true;
+                                start_listing(&term, shown.clone(), &tx);
                             }
-                        }
-                        Msg::Outcomes(Ok(list)) => {
-                            outcomes = list;
-                            outcomes_err = None;
-                        }
-                        Msg::Outcomes(Err(e)) => outcomes_err = Some(e),
-                        Msg::Synced(status, fresh) => {
-                            inflight = false;
-                            let keep = model.filtered(&ui.filter).sel_key(sel);
-                            match status {
-                                Sync::Ok => {
-                                    model = Model::merge_resync(*fresh, &pending);
-                                    pending.clear();
-                                    drop_closed_tabs(&mut model, term).await;
-                                    model.notice = None;
-                                    if !connected {
-                                        connected = true;
-                                        spawn_subscription(paths, tx.clone());
-                                    }
-                                    // Vanished items get their `clear` here.
-                                    alerts.sync(&model)?;
-                                    if let Some(i) = keep.and_then(|k| model.filtered(&ui.filter).index_of(&k)) {
-                                        sel = i;
-                                    }
-                                }
-                                Sync::Restart => model.notice = Some("restart fleetd".into()),
-                                Sync::Down => {}
+                            model.notice = None;
+                            if !connected {
+                                connected = true;
+                                spawn_subscription(paths, tx.clone());
                             }
-                        }
-                        Msg::Disconnected => connected = false,
-                        Msg::Restart => {
-                            connected = false;
-                            model.notice = Some("restart fleetd".into());
-                        }
-                        Msg::Line(l) => {
-                            let keep = model.filtered(&ui.filter).sel_key(sel);
-                            if handle_line(&l, &mut model, &mut alerts, inflight.then_some(&mut pending))
-                                && resync_due.is_none() {
-                                resync_due = Some(tokio::time::Instant::now() + DEBOUNCE);
-                            }
+                            // Vanished items get their `clear` here.
+                            alerts.sync(&model)?;
                             if let Some(i) = keep.and_then(|k| model.filtered(&ui.filter).index_of(&k)) {
                                 sel = i;
                             }
                         }
-                        Msg::Key(code) => match if popup.is_none() {
-                            ui.flash = None;
-                            handle_key(&view, sel, code, &mut ui, &mut review_input, &open_url)
-                        } else {
-                            Keyed::No
-                        } {
-                            Keyed::Yes => {}
-                            Keyed::Outcomes(on) => {
-                                if on {
-                                    let (p, tx) = (paths.clone(), tx.clone());
-                                    tokio::task::spawn_blocking(move || {
-                                        let _ = tx.send(Msg::Outcomes(fetch_outcomes(&p, None)));
-                                    });
-                                }
-                            }
-                            Keyed::Review(call) => {
-                                let (p, tx) = (paths.clone(), tx.clone());
-                                tokio::task::spawn_blocking(move || {
-                                    let _ = tx.send(Msg::ReviewSet(run_review_call(&p, &call)));
-                                });
-                            }
-                            Keyed::Run(RunCall::Focus) => jump(&view, sel, term, &mut ui).await,
-                            Keyed::Run(RunCall::Peek) => {
-                                if let Some(text) = peek_selected(&view, sel, term).await {
-                                    let t = view.selected(sel).map(|r| r.ticket.clone()).unwrap_or_default();
-                                    popup = Some((t, text));
-                                }
-                            }
-                            Keyed::Run(call) => {
-                                let (p, tx) = (paths.clone(), tx.clone());
-                                tokio::task::spawn_blocking(move || {
-                                    let label = call.label();
-                                    let _ = tx.send(Msg::RunCall(label, run_run_call(&p, &call)));
-                                });
-                            }
-                            Keyed::No => match action_for(code, popup.is_some()) {
-                            Action::Quit => break,
-                            Action::Up => sel = sel.saturating_sub(1),
-                            Action::Down => sel += 1,
-                            Action::ClosePopup => popup = None,
-                            Action::Focus => jump(&view, sel, term, &mut ui).await,
-                            Action::Peek => {
-                                if let Some(text) = peek_selected(&view, sel, term).await {
-                                    let t = view.selected(sel).map(|r| r.ticket.clone()).unwrap_or_default();
-                                    popup = Some((t, text));
-                                }
-                            }
-                            Action::None => {}
-                            },
-                        },
-                    },
+                        Sync::Restart => model.notice = Some("restart fleetd".into()),
+                        Sync::Down => {}
+                    }
                 }
-            }
-            Ok(())
+                Msg::Closed(found) => {
+                    if let Some(c) = found {
+                        closed = c;
+                        model.unset_tabs(&closed);
+                    }
+                    listing = relist;
+                    if relist {
+                        relist = false;
+                        start_listing(&term, shown.clone(), &tx);
+                    }
+                }
+                Msg::Disconnected => connected = false,
+                Msg::Restart => {
+                    connected = false;
+                    model.notice = Some("restart fleetd".into());
+                }
+                Msg::Line(l) => {
+                    let keep = model.filtered(&ui.filter).sel_key(sel);
+                    if handle_line(&l, &mut model, &mut alerts, inflight.then_some(&mut pending))
+                        && resync_due.is_none() {
+                        resync_due = Some(tokio::time::Instant::now() + DEBOUNCE);
+                    }
+                    if let Some(i) = keep.and_then(|k| model.filtered(&ui.filter).index_of(&k)) {
+                        sel = i;
+                    }
+                }
+                Msg::Key(code) => match if popup.is_none() {
+                    ui.flash = None;
+                    handle_key(&view, sel, code, &mut ui, &mut review_input, &open_url)
+                } else {
+                    Keyed::No
+                } {
+                    Keyed::Yes => {}
+                    Keyed::Outcomes(on) => {
+                        if on {
+                            let (p, tx) = (paths.clone(), tx.clone());
+                            tokio::task::spawn_blocking(move || {
+                                let _ = tx.send(Msg::Outcomes(fetch_outcomes(&p, None)));
+                            });
+                        }
+                    }
+                    Keyed::Review(call) => {
+                        let (p, tx) = (paths.clone(), tx.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let _ = tx.send(Msg::ReviewSet(run_review_call(&p, &call)));
+                        });
+                    }
+                    Keyed::Run(RunCall::Focus) => jump(&view, sel, term.as_ref(), &mut ui).await,
+                    Keyed::Run(RunCall::Peek) => {
+                        if let Some(text) = peek_selected(&view, sel, term.as_ref()).await {
+                            let t = view.selected(sel).map(|r| r.ticket.clone()).unwrap_or_default();
+                            popup = Some((t, text));
+                        }
+                    }
+                    Keyed::Run(call) => {
+                        let (p, tx) = (paths.clone(), tx.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let label = call.label();
+                            let _ = tx.send(Msg::RunCall(label, run_run_call(&p, &call)));
+                        });
+                    }
+                    Keyed::No => match action_for(code, popup.is_some()) {
+                    Action::Quit => break,
+                    Action::Up => sel = sel.saturating_sub(1),
+                    Action::Down => sel += 1,
+                    Action::ClosePopup => popup = None,
+                    Action::Focus => jump(&view, sel, term.as_ref(), &mut ui).await,
+                    Action::Peek => {
+                        if let Some(text) = peek_selected(&view, sel, term.as_ref()).await {
+                            let t = view.selected(sel).map(|r| r.ticket.clone()).unwrap_or_default();
+                            popup = Some((t, text));
+                        }
+                    }
+                    Action::None => {}
+                    },
+                },
+            },
         }
-        .await;
-        ratatui::restore();
-        result
-    })
+    }
+    Ok(())
 }

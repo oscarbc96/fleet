@@ -76,6 +76,8 @@ if [ -e "$d/down" ]; then # the hook may take Rex away mid-call
   exit 4
 fi
 
+if [ -e "$d/hang" ]; then exec sleep 5; fi
+
 cmd="${1:-}"
 shift || true
 case "$cmd" in

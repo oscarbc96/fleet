@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use fleet_orchestrator::capacity::Capacity;
 use fleet_orchestrator::dash::{
     Alerts, Handled, Model, OscRecord, ReviewCall, ReviewInput, ReviewRow, Row, SelKey,
-    drop_closed_tabs, focus_selected, handle_line, handle_review_key, jump, osc7501,
-    record_for_row, render,
+    closed_windows, focus_selected, handle_line, handle_review_key, jump, osc7501, record_for_row,
+    render, run_loop,
 };
+use fleet_orchestrator::paths::Paths;
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::protocol::ReviewItemView;
 use fleet_orchestrator::protocol::RunView;
@@ -18,6 +19,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::KeyCode;
 use serde_json::json;
 use std::cell::RefCell;
+use std::sync::Arc;
 
 fn row(ticket: &str, state: &str, since: i64, text: &str) -> Row {
     let mut r = Row::new("demo", ticket);
@@ -1615,40 +1617,209 @@ async fn rows_whose_tab_was_closed_are_marked() {
         r.block_id = Some("b9".into());
     }
     m.queue[0].window_id = Some("w8".into());
-    drop_closed_tabs(&mut m, &fx.cli()).await;
+    let closed = closed_windows(m.window_ids(), &fx.cli()).await.unwrap();
+    // a run launched after the snapshot was taken is not in the answer
+    let mut late = row("T-6", "queued", 999, "");
+    late.window_id = Some("w7".into());
+    m.queue.push(late);
+    m.unset_tabs(&closed);
     assert_eq!(m.needs_you[0].window_id, None);
     assert_eq!(m.running[0].window_id.as_deref(), Some("w1"));
     assert_eq!(m.queue[0].window_id, None);
+    assert_eq!(m.queue[1].window_id.as_deref(), Some("w7"));
     let (k, flash, _) = press_enter(m.needs_you[0].clone());
     assert_eq!(k, Keyed::Yes);
     assert_eq!(flash.as_deref(), Some("no tab for this run"));
 }
 
 #[tokio::test]
-async fn an_unreachable_rex_keeps_the_tabs() {
+async fn an_unreachable_rex_says_nothing_about_tabs() {
     let fx = one_window_rex();
     fs::write(fx.dir.path().join("down"), "").unwrap();
-    let mut m = sample();
-    m.running[0].window_id = Some("w1".into());
-    drop_closed_tabs(&mut m, &fx.cli()).await;
-    assert_eq!(m.running[0].window_id.as_deref(), Some("w1"));
+    let shown = ["w1".to_string()].into();
+    assert_eq!(closed_windows(shown, &fx.cli()).await, None);
 }
 
 #[tokio::test]
-async fn enter_says_when_the_tab_is_gone() {
+async fn enter_says_why_it_could_not_jump() {
     let fx = one_window_rex();
     let mut m = sample();
     m.running[0].window_id = Some("w9".into());
     m.running[0].session = Some("S-test".into());
-    fs::write(fx.dir.path().join("fail"), "3").unwrap();
-    let mut ui = Ui::default();
-    jump(&m, 1, &fx.cli(), &mut ui).await;
-    assert_eq!(ui.flash.as_deref(), Some("tab is gone"));
+    for (file, body, said) in [
+        ("fail", "3", "tab is gone"),
+        ("down", "", "rex unreachable"),
+    ] {
+        fs::write(fx.dir.path().join(file), body).unwrap();
+        let mut ui = Ui::default();
+        jump(&m, 1, &fx.cli(), &mut ui).await;
+        assert_eq!(ui.flash.as_deref(), Some(said));
+    }
     // a line with no tab at all (the FYI count, a queued row) says nothing about one
     m.fyi = 2;
     let mut ui = Ui::default();
     jump(&m, 0, &fx.cli(), &mut ui).await;
     assert_eq!(ui.flash, None);
+}
+
+/// The dashboard with its footer overlays, as the loop draws it.
+fn screen(m: &Model, sel: usize, ui: &Ui) -> Vec<String> {
+    let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    t.draw(|f| {
+        render(f, m, sel);
+        render_ui(f, m, sel, ui);
+    })
+    .unwrap();
+    t.backend()
+        .buffer()
+        .content()
+        .chunks(100)
+        .map(|r| r.iter().map(|c| c.symbol()).collect())
+        .collect()
+}
+
+fn forty_items() -> Model {
+    let items: Vec<_> = (1..=40)
+        .map(|i| item(i, &format!("R-{i}"), "pending", i))
+        .collect();
+    let mut m = Model::default();
+    m.set_review(&items);
+    m
+}
+
+#[test]
+fn the_notice_stays_above_a_scrolled_list() {
+    let mut m = forty_items();
+    m.notice = Some("review: boom".into());
+    let s = screen(&m, 39, &Ui::default());
+    assert!(s[0].contains("review: boom"), "{s:#?}");
+}
+
+#[test]
+fn the_palette_names_its_row() {
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    press(&m, 1, KeyCode::Char(':'), &mut ui, &mut ri);
+    let s = screen(&m, 1, &ui);
+    assert!(
+        s.iter().any(|l| l.contains("T-2: type to filter")),
+        "{s:#?}"
+    );
+}
+
+#[test]
+fn an_active_filter_keeps_the_key_help() {
+    let m = forty_items();
+    let ui = Ui {
+        filter: "R-".into(),
+        ..Ui::default()
+    };
+    let s = screen(&m, 39, &ui);
+    assert!(s.iter().any(|l| l.contains("d done")), "{s:#?}");
+    assert!(s.last().unwrap().contains("filter: R-"), "{s:#?}");
+}
+
+/// A fleetd with one running run, T-1. Events are live only, as in the real one: 200 ms
+/// after the first sync's last reply it blocks T-1 and tells whoever is subscribed then.
+fn fake_fleetd(sock: &Path) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let listener = UnixListener::bind(sock).unwrap();
+    let subs: Arc<Mutex<Vec<UnixStream>>> = Arc::default();
+    let blocked = Arc::new(AtomicBool::new(false));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let (subs, blocked) = (subs.clone(), blocked.clone());
+            std::thread::spawn(move || {
+                let mut out = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let method = req["method"].as_str().unwrap_or_default().to_string();
+                    let result = match method.as_str() {
+                        "hello" => json!({"daemon_version": "0", "protocol": [1, 5],
+                            "pid": 1, "socket": ""}),
+                        "ls" => {
+                            let state = if blocked.load(Ordering::SeqCst) {
+                                "blocked"
+                            } else {
+                                "running"
+                            };
+                            json!([{"id": 1, "project": "demo", "ticket": "T-1",
+                                "kind": "work", "attempt": 1, "state": state,
+                                "exec": "local", "runtime": "claude", "launch_n": 1,
+                                "window_id": "w1", "block_id": "b1", "run_dir": "/nowhere",
+                                "updated_at": 1}])
+                        }
+                        "capacity" => json!({"slots": 1, "light_slots": 1, "limit": null,
+                            "light_limit": null, "live": 1, "light_live": 0, "free_gb": 1.0}),
+                        "review.ls" => json!({"items": []}),
+                        _ => json!({}),
+                    };
+                    let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                    let _ = writeln!(out, "{reply}");
+                    if method == "subscribe" {
+                        subs.lock().unwrap().push(out.try_clone().unwrap());
+                    }
+                    if method == "review.ls" && !blocked.load(Ordering::SeqCst) {
+                        let (subs, blocked) = (subs.clone(), blocked.clone());
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            blocked.store(true, Ordering::SeqCst);
+                            let event = json!({"jsonrpc": "2.0", "method": "event",
+                            "params": ev("state_changed", "T-1", 2, json!({"to": "blocked"}))});
+                            for s in subs.lock().unwrap().iter_mut() {
+                                let _ = writeln!(s, "{event}");
+                            }
+                        });
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_hung_rex_delays_no_key_and_loses_no_event() {
+    let fx = one_window_rex();
+    fs::write(fx.dir.path().join("hang"), "").unwrap();
+    let t = fx.dir.path().to_path_buf();
+    let paths = Paths::from_lookup(|k| match k {
+        "HOME" => Some(t.join("home").display().to_string()),
+        "FLEET_STATE_DIR" => Some(t.join("state").display().to_string()),
+        "FLEET_CLAUDE_HOME" => Some(t.join("claude").display().to_string()),
+        "FLEET_OPENCODE_BIN" => Some("/nonexistent".into()),
+        _ => None,
+    });
+    fs::create_dir_all(paths.socket_path.parent().unwrap()).unwrap();
+    fake_fleetd(&paths.socket_path);
+    let (keys, key_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut screen = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let dash = run_loop(&paths, Arc::new(fx.cli()), &mut screen, Vec::new(), key_rx);
+    let quit = async {
+        // the first tick syncs at once; by now it is applied and Rex is still being asked
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        keys.send(KeyCode::Char('q')).unwrap();
+        std::time::Instant::now()
+    };
+    let (done, sent) = tokio::join!(dash, quit);
+    done.unwrap();
+    let waited = sent.elapsed();
+    assert!(waited.as_millis() < 500, "q took {waited:?}");
+    let s: String = screen
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        s.contains("blocked"),
+        "the event after the sync is lost: {s}"
+    );
 }
 
 #[test]
@@ -1658,7 +1829,8 @@ fn long_lists_scroll_to_the_selection_and_keep_the_key_help() {
         .collect();
     let mut m = Model::default();
     m.set_review(&items);
-    let last_line = |s: &str| s.lines().last().unwrap().to_owned();
+    // the very last line is the footer's
+    let help_line = |s: &str| s.lines().rev().nth(1).unwrap().to_owned();
     for sel in [0, 20, 38, 39, 20, 0] {
         let s = draw(&m, sel);
         let id = sel + 1;
@@ -1667,7 +1839,7 @@ fn long_lists_scroll_to_the_selection_and_keep_the_key_help() {
                 .any(|l| l.starts_with('>') && l.contains(&format!("#{id} R-{id} "))),
             "sel {sel} not visible:\n{s}"
         );
-        assert!(last_line(&s).contains("d done"), "sel {sel}:\n{s}");
+        assert!(help_line(&s).contains("d done"), "sel {sel}:\n{s}");
     }
     assert!(draw(&m, 0).starts_with("NEEDS YOU (40)"));
 }

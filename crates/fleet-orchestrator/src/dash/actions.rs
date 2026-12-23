@@ -637,7 +637,8 @@ pub fn render_ui(frame: &mut Frame, model: &Model, sel: usize, ui: &Ui) {
     let area = frame.area();
     let bottom = |n: u16| Rect::new(area.x, area.bottom().saturating_sub(n), area.width, 1);
     if let Some(p) = &ui.palette {
-        let items = palette_items(model, palette_sel(model, sel, p).unwrap_or(sel), &p.filter);
+        let at = palette_sel(model, sel, p).unwrap_or(sel);
+        let items = palette_items(model, at, &p.filter);
         let h = (items.len() as u16 + 2).min(area.height);
         let r = Rect::new(area.x, area.bottom().saturating_sub(h), area.width, h);
         let mut lines: Vec<Line> = items
@@ -652,8 +653,11 @@ pub fn render_ui(frame: &mut Frame, model: &Model, sel: usize, ui: &Ui) {
                 Line::from(Span::styled(format!("  {}", a.title), style))
             })
             .collect();
+        let row = model
+            .selected(at)
+            .map_or_else(String::new, |r| format!("{}: ", r.ticket));
         lines.push(Line::from(format!(
-            ": {}_  (type to filter, enter run, esc close)",
+            ": {}_  ({row}type to filter, enter run, esc close)",
             p.filter
         )));
         frame.render_widget(Clear, r);

@@ -1305,7 +1305,7 @@ fn main() -> anyhow::Result<()> {
         Some(Cmd::Dash) => {
             let paths = paths_from_env();
             let term = fleet_orchestrator::rex::RexCli::new(paths.rex_bin.clone());
-            fleet_orchestrator::dash::run(&paths, &term)?;
+            fleet_orchestrator::dash::run(&paths, std::sync::Arc::new(term))?;
         }
         None => {}
     }
