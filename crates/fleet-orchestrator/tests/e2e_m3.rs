@@ -809,7 +809,10 @@ fn m3_end_to_end() {
     .into_iter()
     .map(str::to_owned)
     .collect();
-    assert_eq!(seen(&rig.gh_server), expected_gh);
+    let mut gh_seen = seen(&rig.gh_server);
+    // the review sync may poll this pull request when its first run is late
+    gh_seen.remove("GET /repos/example-org/demo/pulls/9");
+    assert_eq!(gh_seen, expected_gh);
     assert_eq!(
         seen(&rig.ntfy_server),
         BTreeSet::from([format!("POST /{TOPIC}")])
