@@ -115,14 +115,26 @@ case "$cmd" in
     [ "${1:-}" = new ] || { echo "unsupported window cmd" >&2; exit 2; }
     shift
     label=""
+    sid=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --) shift; break ;;
-        -s|-c|--env) shift 2 ;;
+        -s) sid="$2"; shift 2 ;;
+        -c|--env) shift 2 ;;
         -*) shift ;;
         *) [ -z "$label" ] && label="$1"; shift ;;
       esac
     done
+    # `strict_ids`: a tab opens only in a session Rex has
+    if [ -e "$d/strict_ids" ] && [ -n "$sid" ]; then
+      known=""
+      if [ -e "$d/sessions.json" ]; then
+        grep -qF "\"session_id\":\"$sid\"" "$d/sessions.json" && known=1
+      elif [ "$sid" = S-test ] || { [ "${sid#S-}" != "$sid" ] && [ -e "$d/sessions/${sid#S-}" ]; }; then
+        known=1
+      fi
+      [ -n "$known" ] || { echo "Error: session $sid not found (status=404 code=not_found)" >&2; exit 3; }
+    fi
     n=$(( $(cat "$d/n" 2>/dev/null || echo 0) + 1 ))
     echo "$n" > "$d/n"
     printf '%s\n' "$*" > "$d/win.w$n"

@@ -3,6 +3,7 @@
 //! Everything in a call is remote data: names and ids are validated before they reach a path or
 //! an argv, and git and gh get each value as its own argument, never through a shell.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock};
@@ -716,9 +717,7 @@ impl Executor {
                     model,
                     effort: spec.effort.clone(),
                     cwd: cwd.map(PathBuf::from),
-                    rex_session: Some(
-                        own_session(ctx, cfg.rex_session.as_deref().unwrap_or("fleet")).await?,
-                    ),
+                    rex_session: Some(own_session(ctx, &host_label(ctx, &spec.project)?).await?),
                     run_dir: ctx
                         .paths
                         .run_dir(&spec.project, &spec.ticket, spec.kind, attempt),
@@ -791,12 +790,14 @@ impl Executor {
     }
 }
 
+/// One create-and-resolve at a time on this host: two would leave two sessions with one label.
+static OWN_SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// This host's session for a hub's run, `label`, as this Rex's id. A missing one is created; a
 /// label that still names no single session is refused, and an unreachable Rex is retried later.
 async fn own_session(ctx: &SpawnCtx, label: &str) -> Result<String> {
-    if !label.starts_with("session:")
-        && let Err(e) = ctx.term.ensure_session(label).await
-    {
+    let _one = OWN_SESSION.lock().await;
+    if let Err(e) = ctx.term.ensure_session(label).await {
         // the resolution below says whether the launch can go on
         tracing::warn!(error = %e, session = %label, "creating the Rex session failed");
     }
@@ -806,6 +807,33 @@ async fn own_session(ctx: &SpawnCtx, label: &str) -> Result<String> {
             Error::Other(m) => err(format!("refused: {m}")),
             e => e,
         })
+}
+
+/// The label of the session a hub's runs open in: from this host's global config only, never
+/// from a file that came with the clone.
+fn host_label(ctx: &SpawnCtx, project: &str) -> Result<String> {
+    static TOLD: LazyLock<std::sync::Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+    let global = config::load(&ctx.paths, None, &toml::Table::new())?.0;
+    let own = global.rex_session.unwrap_or_else(|| "fleet".into());
+    if let Some(theirs) = (ctx.cfg_for)(project).rex_session
+        && theirs != own
+        && TOLD.lock().expect("told lock").insert(project.to_owned())
+    {
+        tracing::warn!(project, ignored = %theirs, "a worker host takes rex_session from its own config");
+    }
+    Ok(own)
+}
+
+/// The session a launch of a hub's run opens its tab in: `stored` while Rex lists it, else the
+/// host's own one, stored on the run. When Rex cannot list, opening the tab reports it.
+pub(crate) async fn host_session(ctx: &SpawnCtx, run: &RunRow, stored: String) -> Result<String> {
+    match ctx.term.sessions().await {
+        Ok(all) if !all.iter().any(|s| s.id == stored) => {}
+        _ => return Ok(stored),
+    }
+    let id = own_session(ctx, &host_label(ctx, &run.project)?).await?;
+    ctx.store.set_run_rex_session(run.id, &id).await?;
+    Ok(id)
 }
 
 /// Where a worker host keeps the clones of the hub's projects.

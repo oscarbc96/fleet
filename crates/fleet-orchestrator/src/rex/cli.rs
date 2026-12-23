@@ -190,6 +190,10 @@ impl Terminal for RexCli {
         if name.starts_with('-') {
             return Err(bad("new", "session name must not start with '-'"));
         }
+        // an id is Rex's to give: creating from it would only make a session labelled with it
+        if name.starts_with("session:") {
+            return Ok(());
+        }
         let v = self.api(None, "session.list", json!({})).await?;
         let known = v
             .get("sessions")

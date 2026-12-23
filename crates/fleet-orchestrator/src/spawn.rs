@@ -1713,12 +1713,15 @@ async fn launch_inner(
     if let (ExecLevel::Remote, Some(h)) = (run.exec, &run.exec_host) {
         env.push(("FLEET_HOST".into(), h.clone()));
     }
+    // a worker host opens the session nobody is there to create
+    let session = if placed {
+        crate::link::exec::host_session(ctx, run, session)
+            .await
+            .inspect_err(|_| progress.refused = true)?
+    } else {
+        session
+    };
     let w = async {
-        // a worker host opens the session nobody is there to create
-        if placed && let Err(e) = ctx.term.ensure_session(&session).await {
-            // the window below says whether the launch can go on
-            tracing::warn!(error = %e, session = %session, "creating the Rex session failed");
-        }
         ctx.term
             .open_window(OpenWindow {
                 session: session.clone(),

@@ -935,7 +935,7 @@ async fn open_tab(fx: &Fx, label: String) {
     fx.ctx
         .term
         .open_window(OpenWindow {
-            session: "fleet".into(),
+            session: "S-fleet".into(),
             label,
             cwd: "/tmp".into(),
             env: vec![],
@@ -1113,4 +1113,30 @@ async fn unreadable_resume_records_hold_the_open() {
     later(&fx);
     pass(&fx).await;
     assert_eq!(fx.runs().await[0].state, RunState::Running);
+}
+
+/// A run of the hub whose Rex session is gone gets the configured one, never a session labelled
+/// with the old id.
+#[tokio::test]
+async fn relaunch_after_the_session_is_gone_resolves_the_label_again() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let run = fx.runs().await.remove(0);
+    fx.store
+        .set_run_rex_session(run.id, "session:gone")
+        .await
+        .unwrap();
+    fs::remove_file(fx.t().join("rex/sessions/fleet")).unwrap();
+    fs::write(fx.t().join("rex/calls.log"), "").unwrap();
+
+    let s = relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap();
+
+    let calls = fx.read("rex/calls.log");
+    let new: Vec<&str> = calls
+        .lines()
+        .filter_map(|l| l.split_once("=false new ").map(|(_, name)| name))
+        .collect();
+    assert_eq!(new, ["fleet"], "{calls}");
+    assert_eq!(s.session, "S-fleet");
+    assert_eq!(fx.runs().await[0].rex_session.as_deref(), Some("S-fleet"));
 }
