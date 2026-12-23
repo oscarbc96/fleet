@@ -194,6 +194,24 @@ pub fn fill_host_state(views: &mut [RunView], hosts: &[WorkerHost]) {
     }
 }
 
+/// Name the host of each placed run, and its state when it is not up, in front of its reason,
+/// for the text of `fleet ls`. Runs of this machine are left as they are.
+pub fn mark_hosts(views: &mut [RunView]) {
+    for v in views {
+        let Some(host) = v.placed_on.as_deref().map(shown) else {
+            continue;
+        };
+        let mut mark = format!("@{host}");
+        if let Some(state) = &v.host_state {
+            mark = format!("{mark} host {host} {}", shown(state));
+        }
+        if let Some(reason) = v.waiting_reason.as_ref().or(v.question.as_ref()) {
+            mark = format!("{mark} {reason}");
+        }
+        v.waiting_reason = Some(mark);
+    }
+}
+
 /// Params of `hosts.drain` and `hosts.undrain`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostName {
@@ -210,6 +228,9 @@ pub struct HostView {
     pub detail: Option<String>,
     /// Runs holding a slot there.
     pub runs: u32,
+    /// Open runs placed there, holding a slot or not.
+    #[serde(default)]
+    pub open_runs: u32,
     pub max_runs: u32,
     pub free_gb: Option<f64>,
     pub disk_free_gb: Option<f64>,
@@ -242,6 +263,10 @@ pub fn views(cfgs: &[HostCfg], rows: &[HostRow], open: &[RunRow], now: i64) -> V
                 draining: w.draining,
                 detail: row.and_then(|r| r.detail.clone()),
                 runs: w.live + w.light_live,
+                open_runs: open
+                    .iter()
+                    .filter(|r| r.host.as_deref() == Some(cfg.name.as_str()))
+                    .count() as u32,
                 max_runs: cfg.max_runs.unwrap_or(cfg.slots),
                 free_gb: beat.map(|b| b.sample.free_gb),
                 disk_free_gb: beat.map(|b| b.sample.disk_free_gb),

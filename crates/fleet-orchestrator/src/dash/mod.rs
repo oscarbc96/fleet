@@ -158,12 +158,15 @@ impl Row {
         r
     }
 
-    /// The NEEDS YOU line of a host that is down or stale with its strand alert claimed, or skewed.
+    /// The NEEDS YOU line of a host that is down or stale with its strand alert claimed and runs
+    /// still open there, or skewed.
     fn from_host(h: &HostView) -> Option<Row> {
         let name = shown(&h.name);
         // a link that answers over Rex but stays down flaps to `stale`: same outage
         let down = h.state == HostState::Down.as_str() || h.state == HostState::Stale.as_str();
-        let (text, since) = if let Some(since) = h.strand_notified_at.filter(|_| down) {
+        // once its runs are closed or moved there is nothing left to act on
+        let stranded = h.strand_notified_at.filter(|_| down && h.open_runs > 0);
+        let (text, since) = if let Some(since) = stranded {
             let text = format!(
                 "host {name} down with open runs: wait, or `fleet relaunch RUN --host local`"
             );

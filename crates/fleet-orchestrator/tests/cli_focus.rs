@@ -264,6 +264,15 @@ fn cli_focus_prints_host_and_label() {
     };
     assert_eq!(of("T-1")["host_state"], "never");
     assert!(of("T-2")["host_state"].is_null());
+
+    let (ok, out, err) = run(&env, &["ls"]);
+    assert!(ok, "{err}");
+    let line = |t: &str| {
+        let l = out.lines().find(|l| l.split_whitespace().next() == Some(t));
+        l.unwrap_or_else(|| panic!("{out}")).to_string()
+    };
+    assert!(line("T-1").contains("@vm host vm never"), "{out}");
+    assert!(!line("T-2").contains('@'), "{out}");
 }
 
 #[test]

@@ -105,11 +105,19 @@ impl Fake {
         fs::create_dir_all(dir.path().join("tmp")).unwrap();
         support::host_tools(&bin, &dir.path().join("host.log"));
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex");
+        // a login shell with a PATH of its own: the machine's tools are never found
+        script(
+            &bin.join("login-shell"),
+            "[ \"$1\" = -lc ] || exit 1\n\
+             [ -f \"$HOME/tool-lines\" ] && exec cat \"$HOME/tool-lines\"\n\
+             shift\n\
+             PATH=$(cat \"$HOME/login-path\" 2>/dev/null || echo /nonexistent) exec /bin/sh -c \"$@\"\n",
+        );
         let rex_bin = dir.path().join("rex");
         script(
             &rex_bin,
             &format!(
-                "export FAKE_REX_DIR='{d}/state' PATH='{d}/bin':/usr/bin:/bin:/usr/sbin:/sbin\n\
+                "export FAKE_REX_DIR='{d}/state' PATH='{d}/bin':/usr/bin:/bin:/usr/sbin:/sbin SHELL='{d}/bin/login-shell'\n\
                  [ -e '{d}/hangcp' ] && [ \"$3\" = cp ] && case \"$*\" in *toml*) exec sleep 30;; esac\n\
                  exec '{}' \"$@\"\n",
                 fake.display(),
@@ -682,4 +690,163 @@ fn local_checks_run_at_the_same_time() {
         "{:?}",
         start.elapsed()
     );
+}
+
+const SYSTEM: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+impl Fake {
+    /// The PATH and the notes of a bootstrap plan applied to `vm`.
+    async fn service_path(&self) -> (String, Vec<String>) {
+        let host = self.host("vm");
+        let plan = bootstrap::plan(&host, &cfg(), "a:1", "1.0.0", &limits())
+            .await
+            .unwrap();
+        let notes = plan.notes().to_vec();
+        bootstrap::apply(&host, &plan, &limits(), &mut Vec::new())
+            .await
+            .unwrap();
+        let t: toml::Table = self.pin("vm").parse().unwrap();
+        let path = &t["bootstrap"]["services"]["fleetd"]["environment"]["PATH"];
+        (path.as_str().unwrap().to_owned(), notes)
+    }
+
+    fn shims(&self) -> String {
+        format!("{}/.local/share/mise/shims", self.home("vm").display())
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_puts_the_directories_of_the_tools_on_the_service_path() {
+    let fake = Fake::new();
+    fake.put_home(
+        "vm",
+        "tool-lines",
+        "noise\n\
+         fleet-tool-op=/usr/local/bin/op\n\
+         fleet-tool-gh=/usr/local/bin/gh\n\
+         fleet-tool-git=/usr/bin/git\n\
+         fleet-tool-rex=/Applications/Rex App.app/Contents/MacOS/rex\n",
+    );
+    let (path, notes) = fake.service_path().await;
+    assert_eq!(
+        path,
+        format!(
+            "{}:/usr/local/bin:/Applications/Rex App.app/Contents/MacOS:{SYSTEM}",
+            fake.shims()
+        )
+    );
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[tokio::test]
+async fn the_login_shell_is_asked_where_the_tools_are() {
+    let fake = Fake::new();
+    let tools = fake.dir.path().join("my tools");
+    fs::create_dir_all(&tools).unwrap();
+    for name in ["op", "gh", "git", "rex", "claude"] {
+        script(&tools.join(name), "exit 0\n");
+    }
+    fake.put_home("vm", "login-path", &tools.display().to_string());
+    let (path, notes) = fake.service_path().await;
+    assert_eq!(
+        path,
+        format!("{}:{}:{SYSTEM}", fake.shims(), tools.display())
+    );
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[tokio::test]
+async fn a_directory_with_markup_characters_survives_the_toml_file() {
+    let fake = Fake::new();
+    fake.put_home(
+        "vm",
+        "tool-lines",
+        "fleet-tool-op=/opt/a&b <c>/op\n\
+         fleet-tool-gh=/usr/bin/gh\n\
+         fleet-tool-git=/usr/bin/git\n\
+         fleet-tool-rex=/usr/bin/rex\n",
+    );
+    let (path, notes) = fake.service_path().await;
+    assert_eq!(path, format!("{}:/opt/a&b <c>:{SYSTEM}", fake.shims()));
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[tokio::test]
+async fn hostile_or_relative_tool_lines_are_ignored() {
+    let fake = Fake::new();
+    let mise = format!(
+        "{}/.local/share/mise/installs/x/bin",
+        fake.home("vm").display()
+    );
+    fake.put_home(
+        "vm",
+        "tool-lines",
+        &format!(
+            "fleet-tool-op=bin/op\n\
+             fleet-tool-op=alias op=/tmp/x/op\n\
+             fleet-tool-gh=/a:/b/gh\n\
+             fleet-tool-git=/a\x1b[2J/git\n\
+             fleet-tool-rex=/{{{{exec(command='x')}}}}/rex\n\
+             fleet-tool-claude=/$HOME/claude\n\
+             fleet-tool-opencode=/tmp/evil/sh\n\
+             fleet-tool-evil=/tmp/evil/evil\n\
+             fleet-tool-tailscale={mise}/tailscale\n"
+        ),
+    );
+    let (path, notes) = fake.service_path().await;
+    assert_eq!(path, format!("{}:{SYSTEM}", fake.shims()));
+    let notes = notes.join("\n");
+    assert!(
+        notes.contains("not found") && notes.contains("op, gh"),
+        "{notes}"
+    );
+}
+
+#[tokio::test]
+async fn an_environment_of_the_user_is_kept_and_the_missing_directory_named() {
+    let fake = Fake::new();
+    let mine = "[bootstrap.services.fleetd]\nenvironment = { PATH = \"/opt/mine:/usr/bin\", \
+                FLEET_REX_BIN = \"/x/rex\" }\n";
+    fake.put_home("vm", ".config/mise/config.toml", mine);
+    fake.put_home(
+        "vm",
+        "tool-lines",
+        "fleet-tool-op=/usr/local/bin/op\n\
+         fleet-tool-gh=/opt/mine/gh\n\
+         fleet-tool-git=/usr/bin/git\n\
+         fleet-tool-rex=/Applications/Rex.app/rex\n",
+    );
+    let (path, notes) = fake.service_path().await;
+    assert_eq!(path, "/opt/mine:/usr/bin");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("does not reach op:")
+            && notes[0].ends_with(
+                "add /usr/local/bin to PATH in [bootstrap.services.fleetd] in \
+                 ~/.config/mise/config.toml, then run `mise bootstrap services apply --yes` \
+                 and `fleet daemon restart` on the host"
+            ),
+        "{notes:?}"
+    );
+    assert!(!notes[0].contains("Rex.app"), "{notes:?}");
+}
+
+#[test]
+fn a_missing_op_is_not_reported_as_signed_out() {
+    let dir = TempDir::new().unwrap();
+    for name in ["gh", "git", "tailscale"] {
+        script(&dir.path().join(name), "echo key\n");
+    }
+    for op in [dir.path().join("op"), PathBuf::from("no-such-op-binary")] {
+        let bins = LocalBins {
+            op,
+            gh: dir.path().join("gh"),
+            git: dir.path().join("git"),
+            tailscale: dir.path().join("tailscale"),
+            home: dir.path().to_path_buf(),
+        };
+        let checks = local_checks(&bins, 0.0);
+        assert!(!checks[0].ok);
+        assert_eq!(checks[0].detail, "`op` is not on fleetd's PATH");
+    }
 }

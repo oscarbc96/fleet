@@ -1915,6 +1915,9 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
                 } else {
                     print!("{diff}");
                 }
+                for note in plan.notes() {
+                    println!("{}", printable(note));
+                }
                 println!(
                     "{name}: this runs `mise install` for fleet, applies the fleetd service and will \
                      restart fleetd"
@@ -1994,6 +1997,7 @@ fn exec_view(h: &fleet_orchestrator::config::HostCfg) -> fleet_orchestrator::hos
         draining: false,
         detail: None,
         runs: 0,
+        open_runs: 0,
         max_runs: h.max_runs.unwrap_or(h.slots),
         free_gb: None,
         disk_free_gb: None,
@@ -2727,11 +2731,14 @@ fn worker_env() -> WorkerEnv {
     })
 }
 
-/// The same text `ops::format_ls` renders, so the exec tag (`remote:vm`) and `stalled` show.
+/// The text of `ops::format_ls`, so the exec tag (`remote:vm`) and `stalled` show, with the host
+/// of a placed run.
 fn print_rows(views: &[RunView]) {
+    let mut views = views.to_vec();
+    fleet_orchestrator::hosts::mark_hosts(&mut views);
     print!(
         "{}",
-        fleet_orchestrator::ops::format_ls(views, jiff::Timestamp::now().as_second())
+        fleet_orchestrator::ops::format_ls(&views, jiff::Timestamp::now().as_second())
     );
 }
 

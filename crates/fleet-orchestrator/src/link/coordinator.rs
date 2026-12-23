@@ -770,6 +770,7 @@ impl HostKeys for Coordinator {
                 }
                 Ok(Err(_)) => "too short",
                 Err(SecretError::Locked) => "1Password is locked",
+                Err(SecretError::OpMissing) => crate::secrets::OP_NOT_FOUND,
                 Err(SecretError::Missing(_)) => "not found",
                 Err(SecretError::NotARef(_)) => "not an op reference",
                 Err(SecretError::Io(_)) => "lookup failed",

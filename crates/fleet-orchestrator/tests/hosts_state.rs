@@ -260,6 +260,7 @@ async fn view_lists_every_worker_host() {
     assert_eq!(vm.runtimes, ["claude"]);
     assert_eq!(vm.link, Some((1, 0)));
     let never = &views[1];
+    assert_eq!((vm.open_runs, never.open_runs), (0, 0));
     assert_eq!(
         (never.name.as_str(), never.state.as_str()),
         ("box", "never")
@@ -330,4 +331,47 @@ fn only_a_placed_run_on_a_host_that_is_not_up_has_a_host_state() {
     let got: Vec<_> = views.iter().map(|v| v.host_state.as_deref()).collect();
     // "gone" is not in the config
     assert_eq!(got, [Some("down"), None, None, Some("unknown")]);
+}
+
+#[tokio::test]
+async fn view_counts_the_open_runs_of_a_host_whatever_their_state() {
+    let cfg: HostCfg = toml::from_str("name='vm'\nrex='vm'\nrole='worker'").unwrap();
+    let store = MemStore::new().await;
+    let mut open = Vec::new();
+    for (ticket, host, state) in [
+        ("A-1", "vm", RunState::Running),
+        ("A-2", "vm", RunState::Blocked),
+        ("A-3", "vm", RunState::Review),
+        ("A-4", "box", RunState::Running),
+    ] {
+        let (kind, exec) = (RunKind::Work, ExecLevel::Local);
+        open.push(placed_run(&store, ticket, kind, exec, state, Some(host)).await);
+    }
+    let views = hosts::views(&[cfg], &[], &open, T0);
+    assert_eq!(views[0].open_runs, 3);
+}
+
+#[test]
+fn ls_text_names_the_host_of_a_placed_run_as_clean_text() {
+    let view = |placed: Option<&str>, state: Option<&str>, question: Option<&str>| {
+        serde_json::from_value::<fleet_orchestrator::protocol::RunView>(serde_json::json!({
+            "id": 1, "project": "demo", "ticket": "T-1", "kind": "work", "attempt": 1,
+            "state": "running", "exec": "local", "runtime": "claude", "launch_n": 1,
+            "run_dir": "/r", "updated_at": 1, "placed_on": placed, "host_state": state,
+            "question": question,
+        }))
+        .unwrap()
+    };
+    let mut views = [
+        view(Some("vm"), Some("down"), Some("which port?")),
+        view(Some("v\u{1b}m"), None, None),
+        view(None, None, Some("why?")),
+    ];
+    hosts::mark_hosts(&mut views);
+    assert_eq!(
+        views[0].waiting_reason.as_deref(),
+        Some("@vm host vm down which port?")
+    );
+    assert_eq!(views[1].waiting_reason.as_deref(), Some("@vm"));
+    assert_eq!(views[2].waiting_reason, None);
 }

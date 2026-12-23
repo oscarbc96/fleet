@@ -2394,6 +2394,7 @@ fn host_view(name: &str, state: &str) -> HostView {
         draining: false,
         detail: None,
         runs: 1,
+        open_runs: 1,
         max_runs: 4,
         free_gb: Some(12.5),
         disk_free_gb: Some(100.0),
@@ -2840,6 +2841,45 @@ fn host_notices_are_needs_you_lines_until_the_host_is_back() {
     a.sync(&m).unwrap();
     let out = String::from_utf8(a.into_inner()).unwrap();
     assert!(out.len() > announced.len(), "{out}");
+}
+
+#[test]
+fn the_stranded_line_goes_with_the_last_open_run() {
+    let mut m = Model::default();
+    m.set_workers(vec![stranded("vm")]);
+    assert_eq!(host_lines(&m).len(), 1);
+    // every run there was closed or moved: nothing is left to act on
+    let mut h = stranded("vm");
+    h.runs = 0;
+    h.open_runs = 0;
+    m.set_workers(vec![h]);
+    assert!(m.needs_you.is_empty(), "{:?}", m.needs_you);
+    // an open run that holds no slot keeps the line
+    let mut h = stranded("vm");
+    h.runs = 0;
+    m.set_workers(vec![h]);
+    assert_eq!(host_lines(&m).len(), 1);
+}
+
+#[test]
+fn enter_on_a_host_line_points_at_the_hosts_view() {
+    let mut m = Model::default();
+    m.set_workers(vec![stranded("vm")]);
+    let mut ui = Ui::default();
+    let open = |_: &str| true;
+    let k = handle_key(
+        &m,
+        0,
+        KeyCode::Enter,
+        &mut ui,
+        &mut ReviewInput::default(),
+        &open,
+    );
+    assert_eq!(k, Keyed::Yes);
+    assert_eq!(
+        ui.flash.as_deref(),
+        Some("a host line has no tab: H shows the hosts")
+    );
 }
 
 #[test]

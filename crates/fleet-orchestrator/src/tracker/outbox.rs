@@ -226,7 +226,7 @@ enum Step {
     Retry,
     Failed,
     Dropped,
-    /// 1Password is locked: stop this pass (the sync's alert already covers it).
+    /// 1Password is locked or `op` is missing: stop this pass (the sync's alert covers it).
     Stop,
 }
 
@@ -346,7 +346,7 @@ async fn deliver(
         Err(e) => e,
     };
     match e {
-        TrackerError::Locked => Ok(Step::Stop),
+        TrackerError::Locked | TrackerError::OpMissing => Ok(Step::Stop),
         TrackerError::NotFound(_) => {
             finish_row(ctx, row, now, Some("ticket not in tracker")).await?;
             Ok(Step::Dropped)

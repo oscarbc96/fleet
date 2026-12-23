@@ -69,6 +69,8 @@ Tokens are `op://` references read through 1Password. For GitHub the order is
 `FLEET_GITHUB_TOKEN`, then `tracker.auth.token`, then the global `[github] token`, then
 `gh auth token`. A read token is cached for ten minutes. A locked 1Password raises one
 `NEEDS_OWNER op_locked` alert and pauses the sync; unlocking clears it and the sync resumes.
+When `op` is not on fleetd's PATH the sync pauses the same way, the alert is `op_missing`, and the next
+answer from `op` clears it. Queued writes wait in both cases.
 
 ## `[orgs]` and `init --auto`
 
