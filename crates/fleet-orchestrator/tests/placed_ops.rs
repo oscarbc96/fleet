@@ -191,7 +191,7 @@ impl Fx {
             goal: Some("ship it".into()),
             worktree: None,
             cwd: None,
-            rex_session: Some("S-test".into()),
+            rex_session: Some("session:S-test".into()),
             force: false,
             rounds: None,
         };
