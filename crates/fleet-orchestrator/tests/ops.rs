@@ -1743,3 +1743,91 @@ async fn close_reports_no_tab_for_a_host_launch() {
     let calls = fs::read_to_string(fx.rex().join("calls.log")).unwrap_or_default();
     assert!(!calls.contains("close_window"), "{calls}");
 }
+
+fn window_news(fx: &Fx) -> Vec<String> {
+    let calls = fx.calls();
+    calls
+        .lines()
+        .filter(|l| l.contains(" window new "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The worker host is dropped from `requires.hosts` while the run is queued: the launch still
+/// resolves the label spawn left alone, and Rex never sees it.
+#[tokio::test]
+async fn a_label_left_at_spawn_is_resolved_after_a_config_change() {
+    for given in [None, Some("test")] {
+        let mut fx = vm_or_local("test").await;
+        fs::write(fx.rex().join("strict_ids"), "").unwrap();
+        let mut p = fx.params("T-1");
+        p.rex_session = given.map(str::to_owned);
+        let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+            .await
+            .unwrap();
+        assert_eq!(run.rex_session.as_deref(), given);
+        let mut cfg = fx.cfg.clone();
+        cfg.requires.hosts = None;
+        cfg.hosts.clear();
+        fx.ctx.cfg_for = Arc::new(move |_| cfg.clone());
+        spawn::start(&fx.ctx, run.id).await.unwrap();
+        let got = fx.store.get_run(run.id).await.unwrap();
+        assert_eq!(got.state, RunState::Running);
+        assert_eq!(got.rex_session.as_deref(), Some("S-test"), "{given:?}");
+        let opened = window_news(&fx);
+        assert_eq!(opened.len(), 1);
+        assert!(opened[0].contains("window new -s S-test "), "{opened:?}");
+        let left = ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Pass, None)
+            .await
+            .unwrap();
+        assert_eq!(left, None, "{given:?}");
+    }
+}
+
+/// Once a run was launched here its session is known: a relaunch looks nothing up.
+#[tokio::test]
+async fn a_relaunch_here_does_not_look_the_session_up_again() {
+    let fx = vm_or_local("test").await;
+    let mut p = fx.params("T-1");
+    p.rex_session = None;
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+        .await
+        .unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let lookups = || fx.calls().matches("session.list {}").count();
+    assert_eq!(lookups(), 1);
+    if let Some(t) = ops::relaunch(&fx.ctx, &fx.r("T-1"), true, false, &Default::default())
+        .await
+        .unwrap()
+    {
+        t.await.unwrap();
+    }
+    assert_eq!(window_news(&fx).len(), 2);
+    assert_eq!(lookups(), 1);
+}
+
+/// A refused project label is not kept: the relaunch follows the corrected config.
+#[tokio::test]
+async fn a_refused_config_label_does_not_stick_to_the_run() {
+    let mut fx = vm_or_local("hub-only").await;
+    let mut p = fx.params("T-1");
+    p.rex_session = None;
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+        .await
+        .unwrap();
+    let _ = spawn::start(&fx.ctx, run.id).await;
+    let got = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!((got.state, got.rex_session), (RunState::Failed, None));
+    assert_eq!(window_news(&fx).len(), 0);
+    let mut cfg = fx.cfg.clone();
+    cfg.rex_session = Some("test".into());
+    fx.ctx.cfg_for = Arc::new(move |_| cfg.clone());
+    if let Some(t) = ops::relaunch(&fx.ctx, &fx.r("T-1"), false, false, &Default::default())
+        .await
+        .unwrap()
+    {
+        t.await.unwrap();
+    }
+    let got = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(got.rex_session.as_deref(), Some("S-test"));
+}

@@ -322,6 +322,9 @@ pub async fn on_worker_review(
         .map(|s| s.title.clone())
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| work.ticket.clone());
+    // the session comes from the work run: none when that is on a host
+    let session_unresolved =
+        work.host.is_some() || sf_work.as_ref().is_some_and(|s| s.session_unresolved);
     let project_root = sf_work.map(|s| s.project_root).unwrap_or_default();
 
     let verdict_cmd = "$FLEET_BIN set done --verdict pass|fail \"<one line>\"";
@@ -371,6 +374,7 @@ pub async fn on_worker_review(
         )),
         project_root,
         worktree: None,
+        session_unresolved,
     };
     let requires = match &cwd {
         Some(cwd) => unpushed_gate(cfg, cwd, &sha).await,

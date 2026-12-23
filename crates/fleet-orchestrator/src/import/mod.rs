@@ -606,6 +606,7 @@ fn finish_queued_dir(
         goal: None,
         project_root: root.map(|p| p.display().to_string()).unwrap_or_default(),
         worktree: None,
+        session_unresolved: false,
     };
     let spec = guard_spec(cfg, exec, None);
     write_run_dir(ctx, run_dir, brief, &spec, &sf)

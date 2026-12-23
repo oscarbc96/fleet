@@ -55,6 +55,26 @@ async fn placed_review_uses_placed_head() {
     assert_eq!(fx.rex_calls(), "");
 }
 
+/// The review of a placed run has no session of its own; launched here it resolves the
+/// project's label, also when no worker host is a candidate any more.
+#[tokio::test]
+async fn a_review_of_a_placed_run_resolves_the_label_here() {
+    let mut fx = Fx::new().await;
+    let sessions = r#"{"sessions":[{"session_id":"S-test","label":"test"}]}"#;
+    fs::write(fx.dir.path().join("rex/sessions.json"), sessions).unwrap();
+    fx.cfg.rex_session = Some("test".into());
+    let cfg = fx.cfg.clone();
+    fx.ctx.cfg_for = std::sync::Arc::new(move |_| cfg.clone());
+    let work = fx.placed("T-1").await;
+    let work = fx.to_review(&work).await;
+    let id = review::on_worker_review(&fx.ctx, &fx.cfg, work.id)
+        .await
+        .unwrap()
+        .expect("a review run");
+    fleet_orchestrator::spawn::start(&fx.ctx, id).await.unwrap();
+    assert_eq!(fx.run(id).await.rex_session.as_deref(), Some("S-test"));
+}
+
 #[tokio::test]
 async fn placed_review_without_head_raises_needs_owner() {
     let fx = Fx::new().await;

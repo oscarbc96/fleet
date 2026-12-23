@@ -130,6 +130,10 @@ pub(crate) struct SpawnFile {
     pub(crate) project_root: String,
     #[serde(default)]
     pub(crate) worktree: Option<WorktreeReq>,
+    /// The session was stored as given, not looked up: the first launch here resolves it,
+    /// whatever the config says by then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) session_unresolved: bool,
 }
 
 /// Window label: `"<ticket> <state> <title>"`. Rex truncates it (`Terminal::set_label`).
@@ -464,6 +468,7 @@ pub async fn prepare_run_warned(
         goal: p.goal.clone(),
         project_root: project.root.display().to_string(),
         worktree: p.worktree.clone(),
+        session_unresolved: may_leave,
     };
     let mut run = enqueue_run(ctx, new, None, &brief, &spec, &sf).await?;
     // the requested account is the run's own from the start: a held run keeps asking for it
@@ -1575,9 +1580,18 @@ async fn launch_inner(
         .clone()
         .or_else(|| cfg.rex_session.clone())
         .ok_or_else(|| err("no rex session: the caller must send one"))?;
-    // a run that could have gone to a worker host was stored with its label as given; a run
+    // a run that could have gone to a worker host was stored with its label as given (the
+    // config may have dropped the host since); one launched here before has its id, and a run
     // here for another machine has its session from `link::exec`
-    if crate::placement::may_leave(&cfg, &run.requires)
+    let unresolved = crate::placement::may_leave(&cfg, &run.requires)
+        || crate::link::exec::spawn_file(run).is_ok_and(|s| s.session_unresolved);
+    if unresolved
+        && !ctx
+            .store
+            .list_launches(id)
+            .await?
+            .iter()
+            .any(|l| l.on_hub())
         && !crate::link::exec::is_linked(ctx, id).await?
     {
         let found = crate::rex::resolve_session(&*ctx.term, &session).await?;
