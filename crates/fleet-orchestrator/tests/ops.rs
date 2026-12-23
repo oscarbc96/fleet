@@ -86,6 +86,7 @@ impl Fx {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            link: Default::default(),
         };
         Fx {
             dir,
@@ -1028,6 +1029,11 @@ fn vm_host() -> config::HostCfg {
         session: "fleet".into(),
         tmp: "/tmp".into(),
         run_gb: 4.0,
+        role: Default::default(),
+        key_ref: None,
+        key_ref_next: None,
+        tailnet: None,
+        accept: Vec::new(),
     }
 }
 

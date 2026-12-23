@@ -239,6 +239,8 @@ pub fn run_view(r: RunRow, launch: Option<crate::store::LaunchRow>) -> RunView {
         updated_at: r.updated_at.unwrap_or(0),
         stalled: r.stalled_at.is_some(),
         host: r.exec_host,
+        placed_on: None,
+        host_state: None,
         review_auto: true,
         badge: badge_name(r.prog_state.as_deref(), r.prog_kind.as_deref()),
         fail_kind: r.fail_kind,
@@ -1187,6 +1189,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        link: Default::default(),
     });
     let cswap = Arc::new(crate::cswap::CommandSource::new(clock.clone()));
     let _ = spawn_ctx.cswap.set(cswap.clone());
@@ -1297,6 +1300,9 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     // served from its own task and the periodic work from two more. Each of those loops runs
     // its passes one at a time, and a pass that overruns delays its next tick (never bursts).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    if let Err(e) = crate::link::start(&spawn_ctx, stop_rx.clone()).await {
+        tracing::warn!(error = %e, "link start failed");
+    }
     let mut server_task = {
         let paths = paths.clone();
         tokio::spawn(async move { server::serve_bound(&paths, bound, handler).await })

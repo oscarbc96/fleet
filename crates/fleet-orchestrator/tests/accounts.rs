@@ -510,6 +510,7 @@ async fn rpc_bodies_pin_pause_and_resume() {
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        link: Default::default(),
     };
     let named = |n: &str| AccountNameParams { name: n.into() };
     let pin = |n: Option<&str>, p: Option<&str>| AccountUseParams {

@@ -5,7 +5,7 @@ use std::path::Path;
 use super::{RemoteHost, quote_path};
 use crate::config::HostCfg;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Check {
     pub name: String,
     pub ok: bool,

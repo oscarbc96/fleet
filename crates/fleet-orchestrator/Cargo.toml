@@ -48,6 +48,13 @@ cynic = "3.14"
 regex = "1.13.2"
 toml_edit = "0.25.22"
 tempfile = "3.27.0"
+globset = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2.6"
+zeroize = "1"
+getrandom = "0.3"
+hex = "0.4"
 
 [build-dependencies]
 cynic-codegen = "3.14"

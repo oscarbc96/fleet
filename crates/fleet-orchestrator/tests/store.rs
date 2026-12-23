@@ -2140,7 +2140,7 @@ fn review_enums_round_trip() {
 
 #[test]
 fn protocol_is_1_5() {
-    assert_eq!(fleet_orchestrator::protocol::PROTOCOL_VERSION, (1, 5));
+    assert_eq!(fleet_orchestrator::protocol::PROTOCOL_VERSION, (1, 6));
 }
 
 #[tokio::test]

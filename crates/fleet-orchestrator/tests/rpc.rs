@@ -120,7 +120,7 @@ fn nc_style_line() {
         &d.socket,
         r#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"client_version":"nc","protocol":[1,0]}}"#,
     );
-    assert_eq!(v["result"]["protocol"], json!([1, 5]));
+    assert_eq!(v["result"]["protocol"], json!([1, 6]));
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn wire_shapes_are_pinned() {
     let mut keys: Vec<_> = r.keys().cloned().collect();
     keys.sort();
     assert_eq!(keys, ["daemon_version", "pid", "protocol", "socket"]);
-    assert_eq!(r["protocol"], json!([1, 5]));
+    assert_eq!(r["protocol"], json!([1, 6]));
     assert_eq!(
         serde_json::to_value(ShutdownParams { restart: true }).unwrap(),
         json!({"restart": true})

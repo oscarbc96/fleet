@@ -66,6 +66,8 @@ pub struct SpawnCtx {
     pub run_locks: RunLocks,
     /// The cached cswap reading. Set once by the daemon when it has one.
     pub cswap: std::sync::OnceLock<Arc<dyn CswapSource>>,
+    /// The worker hosts of a coordinator. Set once by the link; empty in standalone.
+    pub link: std::sync::OnceLock<Arc<dyn crate::link::HostLink>>,
 }
 
 impl SpawnCtx {

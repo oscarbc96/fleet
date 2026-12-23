@@ -116,6 +116,7 @@ async fn fleetd_watches_pr_and_says_on_red() {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            link: Default::default(),
         };
         let project = Project {
             name: "demo".into(),
@@ -395,6 +396,7 @@ async fn review_sync_runs_without_open_run_and_is_throttled() {
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        link: Default::default(),
     };
     let runner = Runner::new();
     async fn calls(gh: &MockServer) -> usize {
@@ -470,6 +472,7 @@ async fn poll_calls_per_pr_pinned() {
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        link: Default::default(),
     };
     let project = Project {
         name: "demo".into(),

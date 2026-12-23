@@ -443,6 +443,8 @@ fn view(id: i64, ticket: &str, kind: RunKind, state: RunState) -> RunView {
         merged: false,
         stalled: false,
         host: None,
+        placed_on: None,
+        host_state: None,
         review_auto: false,
         badge: None,
         fail_kind: None,

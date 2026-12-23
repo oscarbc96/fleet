@@ -7,7 +7,7 @@ use crate::state::{RunState, WorkerState};
 use crate::store::{Uuid, Verdict};
 
 /// (major, minor). A major mismatch is refused by `hello`.
-pub const PROTOCOL_VERSION: (u32, u32) = (1, 5);
+pub const PROTOCOL_VERSION: (u32, u32) = (1, 6);
 
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
@@ -117,7 +117,7 @@ pub struct ShutdownParams {
     pub restart: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeReq {
     pub branch: String,
     pub base: Option<String>,
@@ -473,6 +473,12 @@ pub struct RunView {
     /// The remote host of a `remote` run.
     #[serde(default)]
     pub host: Option<String>,
+    /// The worker host a hub placed the run on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed_on: Option<String>,
+    /// State of that host as the hub sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_state: Option<String>,
     /// `review.auto` of the run's project.
     #[serde(default = "yes")]
     pub review_auto: bool,

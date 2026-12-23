@@ -65,6 +65,8 @@ mod top_health_stats {
             updated_at: now - 125,
             stalled: false,
             host: None,
+            placed_on: None,
+            host_state: None,
             review_auto: true,
             badge: None,
             fail_kind: None,

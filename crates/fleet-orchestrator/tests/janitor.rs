@@ -1054,6 +1054,7 @@ mod daemon_side {
                 tracker_opener: Default::default(),
                 run_locks: Default::default(),
                 cswap: Default::default(),
+                link: Default::default(),
             };
             Rx {
                 _t: t,
@@ -1340,6 +1341,7 @@ mod daemon_side {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            link: Default::default(),
         });
         let running = Arc::new(AtomicBool::new(false));
         let free: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(|| 10.0);
