@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use fleet_orchestrator::capacity::Capacity;
 use fleet_orchestrator::dash::{
     Alerts, Handled, Model, OscRecord, ReviewCall, ReviewInput, ReviewRow, Row, SelKey,
-    focus_selected, handle_line, handle_review_key, osc7501, record_for_row, render,
+    closed_windows, focus_selected, handle_line, handle_review_key, jump, osc7501, record_for_row,
+    render, run_loop,
 };
+use fleet_orchestrator::paths::Paths;
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::protocol::ReviewItemView;
 use fleet_orchestrator::protocol::RunView;
@@ -17,6 +19,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::KeyCode;
 use serde_json::json;
 use std::cell::RefCell;
+use std::sync::Arc;
 
 fn row(ticket: &str, state: &str, since: i64, text: &str) -> Row {
     let mut r = Row::new("demo", ticket);
@@ -902,10 +905,10 @@ fn pending_items_in_needs_you() {
     assert!(s.contains("#7 T-9 pr title 7"), "{s}");
     assert!(s.contains("#8 T-10 pr title 8"), "{s}");
     assert!(!s.contains("T-11"), "{s}");
-    // sorted by age with the run row: #7 (800) before T-1 (900) before #8 (950)
+    // the run row first, then the review items by age
     let (a, b, c) = (
-        s.find("#7").unwrap(),
         s.find("T-1 ").unwrap(),
+        s.find("#7").unwrap(),
         s.find("#8").unwrap(),
     );
     assert!(a < b && b < c, "{s}");
@@ -925,14 +928,14 @@ fn fyi_count_line() {
 fn d_marks_done() {
     let m = review_model();
     let (opened, mut input) = (RefCell::default(), ReviewInput::default());
-    // slot 0 is the FYI line, 1 is #7
+    // slot 0 is the FYI line, 1 is T-1, 2 is #7
     assert_eq!(
-        key(&m, 1, KeyCode::Char('d'), &mut input, &opened),
+        key(&m, 2, KeyCode::Char('d'), &mut input, &opened),
         set("done", Some("#7"), None)
     );
     // a run row is not ours
     assert_eq!(
-        key(&m, 2, KeyCode::Char('d'), &mut input, &opened),
+        key(&m, 1, KeyCode::Char('d'), &mut input, &opened),
         Handled::No
     );
 }
@@ -941,23 +944,23 @@ fn d_marks_done() {
 fn c_prompts_and_sends_note() {
     let m = review_model();
     let (opened, mut input) = (RefCell::default(), ReviewInput::default());
-    key(&m, 1, KeyCode::Char('c'), &mut input, &opened);
+    key(&m, 2, KeyCode::Char('c'), &mut input, &opened);
     assert!(input.prompt.is_some());
     // empty note: the prompt stays open
     assert_eq!(
-        key(&m, 1, KeyCode::Enter, &mut input, &opened),
+        key(&m, 2, KeyCode::Enter, &mut input, &opened),
         Handled::Yes
     );
     assert!(input.prompt.is_some());
     // while prompting, `d` is text, not done
     for c in "fix d".chars() {
         assert_eq!(
-            key(&m, 1, KeyCode::Char(c), &mut input, &opened),
+            key(&m, 2, KeyCode::Char(c), &mut input, &opened),
             Handled::Yes
         );
     }
     assert_eq!(
-        key(&m, 1, KeyCode::Enter, &mut input, &opened),
+        key(&m, 2, KeyCode::Enter, &mut input, &opened),
         set("changes", Some("#7"), Some("fix d"))
     );
     assert!(input.prompt.is_none());
@@ -967,9 +970,9 @@ fn c_prompts_and_sends_note() {
 fn esc_cancels_prompt() {
     let m = review_model();
     let (opened, mut input) = (RefCell::default(), ReviewInput::default());
-    key(&m, 1, KeyCode::Char('c'), &mut input, &opened);
-    key(&m, 1, KeyCode::Char('x'), &mut input, &opened);
-    assert_eq!(key(&m, 1, KeyCode::Esc, &mut input, &opened), Handled::Yes);
+    key(&m, 2, KeyCode::Char('c'), &mut input, &opened);
+    key(&m, 2, KeyCode::Char('x'), &mut input, &opened);
+    assert_eq!(key(&m, 2, KeyCode::Esc, &mut input, &opened), Handled::Yes);
     assert!(input.prompt.is_none());
 }
 
@@ -977,7 +980,7 @@ fn esc_cancels_prompt() {
 fn o_opens_url() {
     let m = review_model();
     let (opened, mut input) = (RefCell::default(), ReviewInput::default());
-    key(&m, 1, KeyCode::Char('o'), &mut input, &opened);
+    key(&m, 2, KeyCode::Char('o'), &mut input, &opened);
     assert_eq!(opened.borrow().as_slice(), ["https://example.test/pr/7"]);
 }
 
@@ -990,7 +993,7 @@ fn shift_s_on_fyi_line_seen_all() {
         set("seen_all", None, None)
     );
     assert_eq!(
-        key(&m, 1, KeyCode::Char('S'), &mut input, &opened),
+        key(&m, 2, KeyCode::Char('S'), &mut input, &opened),
         set("seen", Some("#7"), None)
     );
 }
@@ -1023,10 +1026,10 @@ fn review_events_schedule_a_resync_and_close_clears() {
 fn selection_follows_identity_when_fyi_line_appears() {
     let mut m = sample();
     m.set_review(&[item(7, "T-9", "pending", 800)]);
-    let key = m.sel_key(0).unwrap();
+    let key = m.sel_key(1).unwrap();
     assert_eq!(key, SelKey::Review(7));
     m.set_review(&[item(7, "T-9", "pending", 800), item(9, "T-11", "fyi", 700)]);
-    assert_eq!(m.index_of(&key), Some(1));
+    assert_eq!(m.index_of(&key), Some(2));
     m.set_review(&[]);
     assert_eq!(m.index_of(&key), None);
 }
@@ -1157,14 +1160,14 @@ fn palette_runs_peek() {
     // a review row gets the review actions, not the run ones
     let mut r = run_model();
     r.set_review(&[item(7, "T-9", "pending", 800)]);
-    let ids: Vec<_> = palette_items(&r, 0, "").iter().map(|a| a.id).collect();
+    let ids: Vec<_> = palette_items(&r, 1, "").iter().map(|a| a.id).collect();
     assert!(
         ids.contains(&"review-done") && !ids.contains(&"peek"),
         "{ids:?}"
     );
-    press(&r, 0, KeyCode::Char(':'), &mut ui, &mut ri);
-    type_str(&r, 0, "review: done", &mut ui, &mut ri);
-    match press(&r, 0, KeyCode::Enter, &mut ui, &mut ri) {
+    press(&r, 1, KeyCode::Char(':'), &mut ui, &mut ri);
+    type_str(&r, 1, "review: done", &mut ui, &mut ri);
+    match press(&r, 1, KeyCode::Enter, &mut ui, &mut ri) {
         Keyed::Review(c) => assert_eq!((c.op, c.reference.as_deref()), ("done", Some("#7"))),
         k => panic!("{k:?}"),
     }
@@ -1199,7 +1202,7 @@ fn s_prompts_and_says() {
     let mut r = run_model();
     r.set_review(&[item(7, "T-9", "pending", 800)]);
     assert_eq!(
-        press(&r, 0, KeyCode::Char('s'), &mut ui, &mut ri),
+        press(&r, 1, KeyCode::Char('s'), &mut ui, &mut ri),
         Keyed::No
     );
 }
@@ -1563,4 +1566,353 @@ fn palette_focus_flashes_the_same_hint_as_enter() {
     }
     assert_eq!(press(KeyCode::Enter), Keyed::Yes);
     assert_eq!(ui.flash.as_deref(), Some("no tab for this run"));
+}
+
+#[test]
+fn blocked_and_failed_runs_come_before_old_review_items() {
+    let mut m = Model::default();
+    m.set_review(&[item(7, "T-9", "pending", 10)]);
+    m.apply(&ev("BLOCKED", "T-1", 900, json!({"detail": "b"})));
+    m.apply(&ev("NEEDS_OWNER", "T-2", 950, json!({"detail": "f"})));
+    let order: Vec<_> = m.needs_you.iter().map(|r| r.ticket.as_str()).collect();
+    assert_eq!(order, ["T-1", "T-2", "T-9"]);
+    // a later review.ls keeps the order
+    m.set_review(&[item(7, "T-9", "pending", 10)]);
+    let order: Vec<_> = m.needs_you.iter().map(|r| r.ticket.as_str()).collect();
+    assert_eq!(order, ["T-1", "T-2", "T-9"]);
+}
+
+#[test]
+fn rows_without_a_tab_are_marked() {
+    let mut tabbed = row("T-5", "running", 950, "");
+    tabbed.window_id = Some("w1".into());
+    let mut m = sample();
+    m.running.push(tabbed);
+    m.set_review(&[item(7, "T-9", "pending", 800)]);
+    let s = draw(&m, 0);
+    let line = |t: &str| s.lines().find(|l| l.contains(t)).unwrap().to_owned();
+    for t in ["T-1 ", "T-2 ", "T-4 "] {
+        assert!(line(t).contains("[no tab]"), "{s}");
+    }
+    // a review item has no tab to miss: enter opens its URL
+    for t in ["#7 T-9", "T-5 "] {
+        assert!(!line(t).contains("[no tab]"), "{s}");
+    }
+}
+
+/// A rex with one window, `w1`.
+fn one_window_rex() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    for sub in ["labels", "alive"] {
+        fs::create_dir_all(dir.path().join(sub)).unwrap();
+    }
+    fs::write(dir.path().join("alive/b1"), "").unwrap();
+    Fx { dir }
+}
+
+#[tokio::test]
+async fn rows_whose_tab_was_closed_are_marked() {
+    let fx = one_window_rex();
+    let mut m = sample();
+    for (r, w) in [(&mut m.needs_you[0], "w9"), (&mut m.running[0], "w1")] {
+        r.window_id = Some(w.into());
+        r.block_id = Some("b9".into());
+    }
+    m.queue[0].window_id = Some("w8".into());
+    let closed = closed_windows(m.window_ids(), &fx.cli()).await.unwrap();
+    // a run launched after the snapshot was taken is not in the answer
+    let mut late = row("T-6", "queued", 999, "");
+    late.window_id = Some("w7".into());
+    m.queue.push(late);
+    m.unset_tabs(&closed);
+    assert_eq!(m.needs_you[0].window_id, None);
+    assert_eq!(m.running[0].window_id.as_deref(), Some("w1"));
+    assert_eq!(m.queue[0].window_id, None);
+    assert_eq!(m.queue[1].window_id.as_deref(), Some("w7"));
+    let (k, flash, _) = press_enter(m.needs_you[0].clone());
+    assert_eq!(k, Keyed::Yes);
+    assert_eq!(flash.as_deref(), Some("no tab for this run"));
+}
+
+#[tokio::test]
+async fn an_unreachable_rex_says_nothing_about_tabs() {
+    let fx = one_window_rex();
+    fs::write(fx.dir.path().join("down"), "").unwrap();
+    let shown = ["w1".to_string()].into();
+    assert_eq!(closed_windows(shown, &fx.cli()).await, None);
+}
+
+#[tokio::test]
+async fn enter_says_why_it_could_not_jump() {
+    let fx = one_window_rex();
+    let mut m = sample();
+    m.running[0].window_id = Some("w9".into());
+    m.running[0].session = Some("S-test".into());
+    for (file, body, said) in [
+        ("fail", "3", "tab is gone"),
+        ("down", "", "rex unreachable"),
+    ] {
+        fs::write(fx.dir.path().join(file), body).unwrap();
+        let mut ui = Ui::default();
+        jump(&m, 1, &fx.cli(), &mut ui).await;
+        assert_eq!(ui.flash.as_deref(), Some(said));
+    }
+    // a line with no tab at all (the FYI count, a queued row) says nothing about one
+    m.fyi = 2;
+    let mut ui = Ui::default();
+    jump(&m, 0, &fx.cli(), &mut ui).await;
+    assert_eq!(ui.flash, None);
+}
+
+/// The dashboard with its footer overlays, as the loop draws it.
+fn screen(m: &Model, sel: usize, ui: &Ui) -> Vec<String> {
+    let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    t.draw(|f| {
+        render(f, m, sel);
+        render_ui(f, m, sel, ui);
+    })
+    .unwrap();
+    t.backend()
+        .buffer()
+        .content()
+        .chunks(100)
+        .map(|r| r.iter().map(|c| c.symbol()).collect())
+        .collect()
+}
+
+fn forty_items() -> Model {
+    let items: Vec<_> = (1..=40)
+        .map(|i| item(i, &format!("R-{i}"), "pending", i))
+        .collect();
+    let mut m = Model::default();
+    m.set_review(&items);
+    m
+}
+
+#[test]
+fn the_notice_stays_above_a_scrolled_list() {
+    let mut m = forty_items();
+    m.notice = Some("review: boom".into());
+    let s = screen(&m, 39, &Ui::default());
+    assert!(s[0].contains("review: boom"), "{s:#?}");
+}
+
+#[test]
+fn the_palette_names_its_row() {
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    press(&m, 1, KeyCode::Char(':'), &mut ui, &mut ri);
+    let s = screen(&m, 1, &ui);
+    assert!(
+        s.iter().any(|l| l.contains("T-2: type to filter")),
+        "{s:#?}"
+    );
+}
+
+#[test]
+fn an_active_filter_keeps_the_key_help() {
+    let m = forty_items();
+    let ui = Ui {
+        filter: "R-".into(),
+        ..Ui::default()
+    };
+    let s = screen(&m, 39, &ui);
+    assert!(s.iter().any(|l| l.contains("d done")), "{s:#?}");
+    assert!(s.last().unwrap().contains("filter: R-"), "{s:#?}");
+}
+
+/// A fleetd with one running run, T-1. Events are live only, as in the real one: 200 ms
+/// after the dash subscribes it blocks T-1 and tells whoever is subscribed then. `appears` is
+/// a file written before the second sync is answered.
+fn fake_fleetd(sock: &Path, appears: Option<PathBuf>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let listener = UnixListener::bind(sock).unwrap();
+    let subs: Arc<Mutex<Vec<UnixStream>>> = Arc::default();
+    let blocked = Arc::new(AtomicBool::new(false));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let (subs, blocked) = (subs.clone(), blocked.clone());
+            let appears = appears.clone();
+            std::thread::spawn(move || {
+                let mut out = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let method = req["method"].as_str().unwrap_or_default().to_string();
+                    let result = match method.as_str() {
+                        "hello" => json!({"daemon_version": "0", "protocol": [1, 5],
+                            "pid": 1, "socket": ""}),
+                        "ls" => {
+                            if blocked.load(Ordering::SeqCst)
+                                && let Some(f) = &appears
+                            {
+                                // long enough for the first listing to have answered
+                                std::thread::sleep(std::time::Duration::from_millis(500));
+                                fs::write(f, "").unwrap();
+                            }
+                            let state = if blocked.load(Ordering::SeqCst) {
+                                "blocked"
+                            } else {
+                                "running"
+                            };
+                            json!([{"id": 1, "project": "demo", "ticket": "T-1",
+                                "kind": "work", "attempt": 1, "state": state,
+                                "exec": "local", "runtime": "claude", "launch_n": 1,
+                                "window_id": "w1", "block_id": "b1", "run_dir": "/nowhere",
+                                "updated_at": 1}])
+                        }
+                        "capacity" => json!({"slots": 1, "light_slots": 1, "limit": null,
+                            "light_limit": null, "live": 1, "light_live": 0, "free_gb": 1.0}),
+                        "review.ls" => json!({"items": []}),
+                        _ => json!({}),
+                    };
+                    let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                    let _ = writeln!(out, "{reply}");
+                    if method == "subscribe" {
+                        subs.lock().unwrap().push(out.try_clone().unwrap());
+                    }
+                    if method == "subscribe" && !blocked.load(Ordering::SeqCst) {
+                        let (subs, blocked) = (subs.clone(), blocked.clone());
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            blocked.store(true, Ordering::SeqCst);
+                            let event = json!({"jsonrpc": "2.0", "method": "event",
+                            "params": ev("state_changed", "T-1", 2, json!({"to": "blocked"}))});
+                            for s in subs.lock().unwrap().iter_mut() {
+                                let _ = writeln!(s, "{event}");
+                            }
+                        });
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_hung_rex_delays_no_key_and_loses_no_event() {
+    let fx = one_window_rex();
+    fs::write(fx.dir.path().join("hang"), "").unwrap();
+    let t = fx.dir.path().to_path_buf();
+    let paths = Paths::from_lookup(|k| match k {
+        "HOME" => Some(t.join("home").display().to_string()),
+        "FLEET_STATE_DIR" => Some(t.join("state").display().to_string()),
+        "FLEET_CLAUDE_HOME" => Some(t.join("claude").display().to_string()),
+        "FLEET_OPENCODE_BIN" => Some("/nonexistent".into()),
+        _ => None,
+    });
+    fs::create_dir_all(paths.socket_path.parent().unwrap()).unwrap();
+    fake_fleetd(&paths.socket_path, None);
+    let (keys, key_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut screen = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let dash = run_loop(&paths, Arc::new(fx.cli()), &mut screen, Vec::new(), key_rx);
+    let quit = async {
+        // the first tick syncs at once; by now it is applied and Rex is still being asked
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        keys.send(KeyCode::Char('q')).unwrap();
+        std::time::Instant::now()
+    };
+    let (done, sent) = tokio::join!(dash, quit);
+    done.unwrap();
+    let waited = sent.elapsed();
+    assert!(waited.as_millis() < 500, "q took {waited:?}");
+    let s: String = screen
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        s.contains("blocked"),
+        "the event after the sync is lost: {s}"
+    );
+}
+
+#[tokio::test]
+async fn a_window_one_listing_misses_is_unmarked_by_the_next() {
+    let fx = one_window_rex();
+    let window = fx.dir.path().join("alive/b1");
+    fs::remove_file(&window).unwrap();
+    let t = fx.dir.path().to_path_buf();
+    let paths = Paths::from_lookup(|k| match k {
+        "HOME" => Some(t.join("home").display().to_string()),
+        "FLEET_STATE_DIR" => Some(t.join("state").display().to_string()),
+        "FLEET_CLAUDE_HOME" => Some(t.join("claude").display().to_string()),
+        "FLEET_OPENCODE_BIN" => Some("/nonexistent".into()),
+        _ => None,
+    });
+    fs::create_dir_all(paths.socket_path.parent().unwrap()).unwrap();
+    fake_fleetd(&paths.socket_path, Some(window));
+    let (keys, key_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut screen = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let dash = run_loop(&paths, Arc::new(fx.cli()), &mut screen, Vec::new(), key_rx);
+    let quit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+        keys.send(KeyCode::Char('q')).unwrap();
+    };
+    let (done, ()) = tokio::join!(dash, quit);
+    done.unwrap();
+    let s = screen
+        .backend()
+        .buffer()
+        .content()
+        .chunks(100)
+        .map(|r| r.iter().map(|c| c.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let line = s.lines().find(|l| l.contains("T-1")).unwrap();
+    assert!(line.contains("blocked"), "{s}");
+    assert!(!line.contains("[no tab]"), "{s}");
+}
+
+#[test]
+fn long_lists_scroll_to_the_selection_and_keep_the_key_help() {
+    let items: Vec<_> = (1..=40)
+        .map(|i| item(i, &format!("R-{i}"), "pending", i))
+        .collect();
+    let mut m = Model::default();
+    m.set_review(&items);
+    // the very last line is the footer's
+    let help_line = |s: &str| s.lines().rev().nth(1).unwrap().to_owned();
+    for sel in [0, 20, 38, 39, 20, 0] {
+        let s = draw(&m, sel);
+        let id = sel + 1;
+        assert!(
+            s.lines()
+                .any(|l| l.starts_with('>') && l.contains(&format!("#{id} R-{id} "))),
+            "sel {sel} not visible:\n{s}"
+        );
+        assert!(help_line(&s).contains("d done"), "sel {sel}:\n{s}");
+    }
+    assert!(draw(&m, 0).starts_with("NEEDS YOU (40)"));
+}
+
+#[test]
+fn ctrl_c_quits_from_any_state() {
+    use fleet_orchestrator::dash::{Action, action_for, key_code};
+    use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+    let code = key_code(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(action_for(code, false), Action::Quit);
+    assert_eq!(action_for(code, true), Action::Quit);
+    // no prompt or view swallows it
+    let m = run_model();
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    press(&m, 1, KeyCode::Char('s'), &mut ui, &mut ri);
+    assert_eq!(press(&m, 1, code, &mut ui, &mut ri), Keyed::No);
+    let mut ui = Ui {
+        outcomes: true,
+        ..Ui::default()
+    };
+    assert_eq!(press(&m, 1, code, &mut ui, &mut ri), Keyed::No);
+    let mut r = run_model();
+    r.set_review(&[item(7, "T-9", "pending", 800)]);
+    let mut ui = Ui::default();
+    press(&r, 1, KeyCode::Char('c'), &mut ui, &mut ri);
+    assert!(ri.prompt.is_some());
+    assert_eq!(press(&r, 1, code, &mut ui, &mut ri), Keyed::No);
 }

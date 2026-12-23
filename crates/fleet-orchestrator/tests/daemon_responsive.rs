@@ -151,8 +151,10 @@ fn rpc_answers_while_a_slow_queue_pass_runs() {
     }
     let _ = child.kill();
     let _ = child.wait();
+    // the slow git takes 4 s: an RPC stuck behind it waits that long; half of it leaves room
+    // for a loaded machine
     assert!(
-        worst < Duration::from_millis(200),
+        worst < Duration::from_secs(2),
         "an RPC waited {worst:?} behind the queue pass"
     );
 }

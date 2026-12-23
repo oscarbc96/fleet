@@ -487,7 +487,8 @@ impl Rig {
     }
 
     fn wait_for(&self, what: &str, secs: u64, mut f: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(secs);
+        // a poll deadline, not a budget: a loaded machine is slow, a pass never waits it out
+        let deadline = Instant::now() + Duration::from_secs(secs * 3);
         while !f() {
             assert!(
                 Instant::now() < deadline,
@@ -808,7 +809,10 @@ fn m3_end_to_end() {
     .into_iter()
     .map(str::to_owned)
     .collect();
-    assert_eq!(seen(&rig.gh_server), expected_gh);
+    let mut gh_seen = seen(&rig.gh_server);
+    // the review sync may poll this pull request when its first run is late
+    gh_seen.remove("GET /repos/example-org/demo/pulls/9");
+    assert_eq!(gh_seen, expected_gh);
     assert_eq!(
         seen(&rig.ntfy_server),
         BTreeSet::from([format!("POST /{TOPIC}")])

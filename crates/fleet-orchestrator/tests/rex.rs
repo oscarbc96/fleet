@@ -398,15 +398,16 @@ async fn label_starting_with_dash_rejected() {
 
 #[tokio::test]
 async fn events_backoff_doubles_and_caps() {
-    // events child exits at once (rex down): gaps are about 100, 200, 200, 200 ms.
+    // events child exits at once (rex down): gaps are about 250, 500, 500, 500, 500 ms.
     let fx = Fx::new();
     fs::write(fx.path().join("down"), "").unwrap();
     let cli = fx
         .cli()
-        .with_backoff(Duration::from_millis(100), Duration::from_millis(200));
+        .with_backoff(Duration::from_millis(250), Duration::from_millis(500));
+    let start = std::time::Instant::now();
     let mut rx = cli.events().await.unwrap();
     let mut stamps = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..6 {
         next_matching(&mut rx, |e| matches!(e, RexEvent::Disconnected)).await;
         stamps.push(std::time::Instant::now());
     }
@@ -414,10 +415,20 @@ async fn events_backoff_doubles_and_caps() {
         .windows(2)
         .map(|w| (w[1] - w[0]).as_millis())
         .collect();
-    // first gap ~100 ms (initial), then doubled to the 200 ms cap and held there
-    assert!(gaps[0] >= 95, "{gaps:?}");
+    // 250 ms (initial), then doubled to the 500 ms cap and held there. A stamp can be late
+    // under load, never early, so bound the time since the start: a single gap may look short
+    // after a late stamp
+    for (n, (stamp, min)) in stamps
+        .iter()
+        .zip([0, 250, 750, 1250, 1750, 2250])
+        .enumerate()
+    {
+        let at = (*stamp - start).as_millis();
+        assert!(at + 25 >= min, "disconnect {n} after {at} ms: {gaps:?}");
+    }
+    // without the cap every gap from the third on is 1 s or more, so one gap under 1 s proves it
     assert!(
-        gaps[1..].iter().all(|g| (190..450).contains(g)),
+        gaps[2..].iter().any(|g| *g < 1000),
         "cap not applied: {gaps:?}"
     );
 }

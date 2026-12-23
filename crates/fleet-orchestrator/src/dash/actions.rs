@@ -23,10 +23,15 @@ use crate::store::Verdict;
 /// The key code a ctrl+p press is delivered as (a control character no text key sends).
 pub const CTRL_P: KeyCode = KeyCode::Char('\u{10}');
 
-/// The dashboard's key code for a key event: ctrl+p becomes [`CTRL_P`].
+/// The key code a ctrl+c press is delivered as: quit, whatever owns the keyboard.
+pub const CTRL_C: KeyCode = KeyCode::Char('\u{3}');
+
+/// The dashboard's key code for a key event: ctrl+p and ctrl+c become [`CTRL_P`] and
+/// [`CTRL_C`].
 pub fn key_code(k: &KeyEvent) -> KeyCode {
     match k.code {
         KeyCode::Char('p') if k.modifiers.contains(KeyModifiers::CONTROL) => CTRL_P,
+        KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => CTRL_C,
         // other ctrl chords must not reach the plain letter keys
         KeyCode::Char(_) if k.modifiers.contains(KeyModifiers::CONTROL) => KeyCode::Null,
         c => c,
@@ -197,6 +202,9 @@ pub fn handle_key(
     review: &mut ReviewInput,
     open: &dyn Fn(&str) -> bool,
 ) -> Keyed {
+    if code == CTRL_C {
+        return Keyed::No;
+    }
     // the review note prompt owns the keyboard
     if review.prompt.is_some() {
         return keyed(super::handle_review_key(model, sel, code, review, open));
@@ -629,7 +637,8 @@ pub fn render_ui(frame: &mut Frame, model: &Model, sel: usize, ui: &Ui) {
     let area = frame.area();
     let bottom = |n: u16| Rect::new(area.x, area.bottom().saturating_sub(n), area.width, 1);
     if let Some(p) = &ui.palette {
-        let items = palette_items(model, palette_sel(model, sel, p).unwrap_or(sel), &p.filter);
+        let at = palette_sel(model, sel, p).unwrap_or(sel);
+        let items = palette_items(model, at, &p.filter);
         let h = (items.len() as u16 + 2).min(area.height);
         let r = Rect::new(area.x, area.bottom().saturating_sub(h), area.width, h);
         let mut lines: Vec<Line> = items
@@ -644,8 +653,11 @@ pub fn render_ui(frame: &mut Frame, model: &Model, sel: usize, ui: &Ui) {
                 Line::from(Span::styled(format!("  {}", a.title), style))
             })
             .collect();
+        let row = model
+            .selected(at)
+            .map_or_else(String::new, |r| format!("{}: ", r.ticket));
         lines.push(Line::from(format!(
-            ": {}_  (type to filter, enter run, esc close)",
+            ": {}_  ({row}type to filter, enter run, esc close)",
             p.filter
         )));
         frame.render_widget(Clear, r);
