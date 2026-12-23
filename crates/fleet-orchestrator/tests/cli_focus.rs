@@ -43,6 +43,9 @@ impl HostLink for Fake {
             Answer::Hang => std::future::pending().await,
         }
     }
+    async fn ready(&self, _: &str) -> fleet_orchestrator::Result<()> {
+        Ok(())
+    }
     fn hosts(&self) -> Vec<WorkerHost> {
         Vec::new()
     }
@@ -184,6 +187,7 @@ fn seed(env: &TestEnv) {
                     runtime: Some("claude".into()),
                     model: None,
                     claude_home: None,
+                    host: host.map(Into::into),
                 })
                 .await
                 .unwrap();
