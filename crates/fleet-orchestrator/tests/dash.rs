@@ -1720,8 +1720,9 @@ fn an_active_filter_keeps_the_key_help() {
 }
 
 /// A fleetd with one running run, T-1. Events are live only, as in the real one: 200 ms
-/// after the first sync's last reply it blocks T-1 and tells whoever is subscribed then.
-fn fake_fleetd(sock: &Path) {
+/// after the dash subscribes it blocks T-1 and tells whoever is subscribed then. `appears` is
+/// a file written before the second sync is answered.
+fn fake_fleetd(sock: &Path, appears: Option<PathBuf>) {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1734,6 +1735,7 @@ fn fake_fleetd(sock: &Path) {
         for stream in listener.incoming() {
             let stream = stream.unwrap();
             let (subs, blocked) = (subs.clone(), blocked.clone());
+            let appears = appears.clone();
             std::thread::spawn(move || {
                 let mut out = stream.try_clone().unwrap();
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
@@ -1743,6 +1745,13 @@ fn fake_fleetd(sock: &Path) {
                         "hello" => json!({"daemon_version": "0", "protocol": [1, 5],
                             "pid": 1, "socket": ""}),
                         "ls" => {
+                            if blocked.load(Ordering::SeqCst)
+                                && let Some(f) = &appears
+                            {
+                                // long enough for the first listing to have answered
+                                std::thread::sleep(std::time::Duration::from_millis(500));
+                                fs::write(f, "").unwrap();
+                            }
                             let state = if blocked.load(Ordering::SeqCst) {
                                 "blocked"
                             } else {
@@ -1764,7 +1773,7 @@ fn fake_fleetd(sock: &Path) {
                     if method == "subscribe" {
                         subs.lock().unwrap().push(out.try_clone().unwrap());
                     }
-                    if method == "review.ls" && !blocked.load(Ordering::SeqCst) {
+                    if method == "subscribe" && !blocked.load(Ordering::SeqCst) {
                         let (subs, blocked) = (subs.clone(), blocked.clone());
                         std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1795,7 +1804,7 @@ async fn a_hung_rex_delays_no_key_and_loses_no_event() {
         _ => None,
     });
     fs::create_dir_all(paths.socket_path.parent().unwrap()).unwrap();
-    fake_fleetd(&paths.socket_path);
+    fake_fleetd(&paths.socket_path, None);
     let (keys, key_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut screen = Terminal::new(TestBackend::new(100, 30)).unwrap();
     let dash = run_loop(&paths, Arc::new(fx.cli()), &mut screen, Vec::new(), key_rx);
@@ -1820,6 +1829,43 @@ async fn a_hung_rex_delays_no_key_and_loses_no_event() {
         s.contains("blocked"),
         "the event after the sync is lost: {s}"
     );
+}
+
+#[tokio::test]
+async fn a_window_one_listing_misses_is_unmarked_by_the_next() {
+    let fx = one_window_rex();
+    let window = fx.dir.path().join("alive/b1");
+    fs::remove_file(&window).unwrap();
+    let t = fx.dir.path().to_path_buf();
+    let paths = Paths::from_lookup(|k| match k {
+        "HOME" => Some(t.join("home").display().to_string()),
+        "FLEET_STATE_DIR" => Some(t.join("state").display().to_string()),
+        "FLEET_CLAUDE_HOME" => Some(t.join("claude").display().to_string()),
+        "FLEET_OPENCODE_BIN" => Some("/nonexistent".into()),
+        _ => None,
+    });
+    fs::create_dir_all(paths.socket_path.parent().unwrap()).unwrap();
+    fake_fleetd(&paths.socket_path, Some(window));
+    let (keys, key_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut screen = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let dash = run_loop(&paths, Arc::new(fx.cli()), &mut screen, Vec::new(), key_rx);
+    let quit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+        keys.send(KeyCode::Char('q')).unwrap();
+    };
+    let (done, ()) = tokio::join!(dash, quit);
+    done.unwrap();
+    let s = screen
+        .backend()
+        .buffer()
+        .content()
+        .chunks(100)
+        .map(|r| r.iter().map(|c| c.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let line = s.lines().find(|l| l.contains("T-1")).unwrap();
+    assert!(line.contains("blocked"), "{s}");
+    assert!(!line.contains("[no tab]"), "{s}");
 }
 
 #[test]

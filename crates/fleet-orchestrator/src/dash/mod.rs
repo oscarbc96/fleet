@@ -289,8 +289,8 @@ impl Model {
         self.rows().filter_map(|r| r.window_id.clone()).collect()
     }
 
-    /// Unset the tab of every row whose window is in `closed`. Only the dash's copy changes:
-    /// the stored launch keeps its window for recovery.
+    /// Unset the tab of every row whose window is in `closed`. The dash applies it to each
+    /// frame's view only, so a later listing that finds the window shows the tab again.
     pub fn unset_tabs(&mut self, closed: &HashSet<String>) {
         for r in self
             .needs_you
@@ -1312,7 +1312,8 @@ where
     loop {
         model.now = jiff::Timestamp::now().as_second();
         model.down = !connected;
-        let view = model.filtered(&ui.filter);
+        let mut view = model.filtered(&ui.filter);
+        view.unset_tabs(&closed);
         sel = sel.min(view.len().saturating_sub(1));
         terminal.draw(|f| {
             if ui.outcomes {
@@ -1369,7 +1370,6 @@ where
                             model = Model::merge_resync(*fresh, &pending);
                             pending.clear();
                             shown = model.window_ids();
-                            model.unset_tabs(&closed);
                             if listing {
                                 relist = true;
                             } else {
@@ -1394,7 +1394,6 @@ where
                 Msg::Closed(found) => {
                     if let Some(c) = found {
                         closed = c;
-                        model.unset_tabs(&closed);
                     }
                     listing = relist;
                     if relist {
