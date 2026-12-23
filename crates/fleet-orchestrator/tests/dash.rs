@@ -2543,7 +2543,8 @@ fn drain_from_dash_confirms() {
 }
 
 /// A fleetd with one placed run, T-1 on `vm`, and one worker host. Every call is logged to
-/// `calls`; a `focus` waits while the file `hold` exists next to the socket.
+/// `calls`; a `focus` waits while the file `hold` exists next to the socket. A `focus` or
+/// `peek` that finds the file `hang` there is never answered.
 fn hub_fleetd(sock: &Path, focus: serde_json::Value) {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
@@ -2565,6 +2566,13 @@ fn hub_fleetd(sock: &Path, focus: serde_json::Value) {
                         .open(&calls)
                         .unwrap();
                     writeln!(log, "{method} {}", req["params"]).unwrap();
+                    if matches!(method.as_str(), "focus" | "peek")
+                        && calls.with_extension("hang").exists()
+                    {
+                        loop {
+                            std::thread::park();
+                        }
+                    }
                     let result = match method.as_str() {
                         "hello" => json!({"daemon_version": "0", "protocol": [1, 6],
                             "pid": 1, "socket": ""}),
@@ -2666,7 +2674,8 @@ async fn a_held_focus_delays_no_key() {
         let hold = dash_paths(&d.dir).socket_path.with_extension("hold");
         fs::write(&hold, "").unwrap();
         d.press(KeyCode::Enter);
-        d.until("the wait", |s| s.contains("jump: waiting")).await;
+        d.until("the wait", |s| s.contains("jump: waiting for vm"))
+            .await;
         d.press(KeyCode::Char('/'));
         d.until("the filter", |s| s.contains("enter keep")).await;
         d.press(KeyCode::Esc);
@@ -2703,4 +2712,57 @@ async fn hosts_view_drains_over_rpc() {
         );
     })
     .await;
+}
+
+/// `q` while a host is not answering: the process must not wait for the call to time out.
+#[test]
+fn quitting_waits_for_no_host() {
+    for (code, method, footer) in [
+        (KeyCode::Enter, "focus", "jump: waiting for vm"),
+        (KeyCode::Char('p'), "peek", "peek: waiting for vm"),
+    ] {
+        let pressed = std::cell::Cell::new(None);
+        fleet_orchestrator::dash::block_on_then_leave(async {
+            drive_hub(json!({}), async |d| {
+                let hang = dash_paths(&d.dir).socket_path.with_extension("hang");
+                fs::write(hang, "").unwrap();
+                d.press(code);
+                d.until(footer, |s| s.contains(footer)).await;
+                let sent = format!("{method} {{");
+                while !hub_calls(d).contains(&sent) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                pressed.set(Some(std::time::Instant::now()));
+            })
+            .await;
+            Ok(())
+        })
+        .unwrap();
+        let took = pressed.get().unwrap().elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{method}: {took:?}"
+        );
+    }
+}
+
+#[test]
+fn rows_take_their_host_mark_from_the_hosts_list() {
+    let mut a = view(1, "T-1", RunKind::Work, RunState::Running);
+    a.placed_on = Some("vm".into());
+    let mut b = view(2, "T-2", RunKind::Work, RunState::Running);
+    b.placed_on = Some("vm2".into());
+    b.host_state = Some("down".into());
+    let mut c = view(3, "T-3", RunKind::Work, RunState::Running);
+    c.placed_on = Some("gone".into());
+    c.host_state = Some("unknown".into());
+    let mut m = Model::from_runs(&[a, b, c], &Model::default());
+    // fetched after the run list: vm went down and vm2 came back
+    m.workers = vec![host_view("vm", "down"), host_view("vm2", "up")];
+    let s = draw(&m, 0);
+    let line = |t: &str| s.lines().find(|l| l.contains(t)).unwrap().to_string();
+    assert!(line("T-1").contains("@vm down "), "{s}");
+    assert!(line("T-2").contains("@vm2 "), "{s}");
+    assert!(!line("T-2").contains("down"), "{s}");
+    assert!(line("T-3").contains("@gone unknown "), "{s}");
 }

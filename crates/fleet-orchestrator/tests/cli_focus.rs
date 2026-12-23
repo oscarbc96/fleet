@@ -14,10 +14,11 @@ use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::placement::WorkerHost;
 use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::FocusReply;
+use fleet_orchestrator::rpc::client::Client;
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{NewLaunch, NewRun, PlacedRow, Store};
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::TestEnv;
 
 #[derive(Clone, Copy)]
@@ -259,4 +260,67 @@ fn cli_focus_prints_host_and_label() {
     };
     assert_eq!(of("T-1")["host_state"], "never");
     assert!(of("T-2")["host_state"].is_null());
+}
+
+#[test]
+fn a_placed_run_without_a_link_has_an_unknown_host() {
+    let env = TestEnv::new();
+    seed(&env);
+    // no longer a hub: the link does not start
+    std::fs::write(env.temp.path().join("config/config.toml"), "").unwrap();
+    let _d = env.start_fleetd();
+    let (ok, out, err) = run(&env, &["ls", "--json"]);
+    assert!(ok, "{err}");
+    let runs: Value = serde_json::from_str(&out).unwrap();
+    let states: Vec<_> = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["ticket"].clone(), r["host_state"].clone()))
+        .collect();
+    assert!(states.contains(&("T-1".into(), "unknown".into())), "{out}");
+    assert!(states.contains(&("T-2".into(), Value::Null)), "{out}");
+}
+
+/// `focus` of a run of this machine selects its tab in the local Rex.
+#[test]
+fn focus_rpc_selects_a_local_tab() {
+    let env = TestEnv::new();
+    seed(&env);
+    let rex = env.temp.path().join("fake-rex");
+    let mut child = env
+        .fleetd_command()
+        .env(
+            "FLEET_REX_BIN",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-rex"),
+        )
+        .env("FAKE_REX_DIR", &rex)
+        .env("PATH", std::env::var("PATH").unwrap())
+        .spawn()
+        .map(support::ChildGuard)
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::os::unix::net::UnixStream::connect(env.socket_path()).is_err() {
+        assert!(std::time::Instant::now() < deadline, "fleetd did not start");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut client = Client::connect(&env.paths()).unwrap();
+    let focus =
+        |ticket: &str| json!({"run": {"project": "demo", "ticket": ticket, "kind": "work"}});
+    let reply: FocusReply = client.call("focus", &focus("T-2")).unwrap();
+    assert_eq!(
+        reply,
+        FocusReply {
+            selected: true,
+            host: None,
+            session: "sess-1".into(),
+            label: "T-2".into(),
+        }
+    );
+    let sent = std::fs::read_to_string(rex.join("sent.log")).unwrap();
+    assert!(
+        sent.contains("session.focus_window") && sent.contains("win-7"),
+        "{sent}"
+    );
+    let _ = child.kill();
 }

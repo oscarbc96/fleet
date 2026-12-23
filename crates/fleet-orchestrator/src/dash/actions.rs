@@ -135,6 +135,8 @@ pub struct Ui {
     pub flash: Option<String>,
     /// The Rex call in flight (`jump` or `peek`), shown in the footer until it answers.
     pub waiting: Option<&'static str>,
+    /// The worker host that call is about, for a placed run; else it is Rex.
+    pub waiting_on: Option<String>,
     /// `x` waiting for a verdict: the run and the highlighted verdict.
     pub verdict: Option<(RunRef, usize)>,
     /// `/` is being typed.
@@ -850,7 +852,10 @@ pub fn render_ui(frame: &mut Frame, model: &Model, sel: usize, ui: &Ui) {
     } else if ui.filtering {
         format!("/{}_  (enter keep, esc clear)", ui.filter)
     } else if let Some(w) = ui.waiting {
-        format!("{w}: waiting for rex")
+        format!(
+            "{w}: waiting for {}",
+            ui.waiting_on.as_deref().unwrap_or("rex")
+        )
     } else if let Some(f) = &ui.flash {
         f.clone()
     } else if !ui.filter.is_empty() {

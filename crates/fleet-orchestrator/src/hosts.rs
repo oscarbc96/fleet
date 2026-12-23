@@ -175,16 +175,18 @@ pub fn fill(
     }
 }
 
-/// Set `host_state` on the placed runs whose host is not up. `hosts` is the coordinator's
-/// memory: no I/O.
+/// Set `host_state` on the placed runs whose host is not up, `unknown` for a host `hosts`
+/// does not list (gone from the config, or no link). `hosts` is the coordinator's memory: no
+/// I/O.
 pub fn fill_host_state(views: &mut [RunView], hosts: &[WorkerHost]) {
     for v in views {
-        v.host_state = v
-            .placed_on
-            .as_deref()
-            .and_then(|name| hosts.iter().find(|h| h.cfg.name == name))
-            .filter(|h| h.state != HostState::Up)
-            .map(|h| h.state.as_str().into());
+        v.host_state = v.placed_on.as_deref().and_then(|name| {
+            match hosts.iter().find(|h| h.cfg.name == name) {
+                Some(h) if h.state == HostState::Up => None,
+                Some(h) => Some(h.state.as_str().into()),
+                None => Some("unknown".into()),
+            }
+        });
     }
 }
 

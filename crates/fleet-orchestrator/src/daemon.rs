@@ -788,10 +788,9 @@ impl Handler for DaemonHandler {
 
 impl DaemonHandler {
     fn fill_host_state(&self, views: &mut [RunView]) {
-        if let Some(link) = self.spawn.link.get()
-            && views.iter().any(|v| v.placed_on.is_some())
-        {
-            crate::hosts::fill_host_state(views, &link.hosts());
+        if views.iter().any(|v| v.placed_on.is_some()) {
+            let hosts = self.spawn.link.get().map(|l| l.hosts());
+            crate::hosts::fill_host_state(views, &hosts.unwrap_or_default());
         }
     }
 

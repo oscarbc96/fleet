@@ -316,8 +316,14 @@ fn only_a_placed_run_on_a_host_that_is_not_up_has_a_host_state() {
     vm2.cfg.name = "vm2".into();
     vm2.state = HostState::Up;
     let name = vm.cfg.name.clone();
-    let mut views = vec![run(Some(&name)), run(Some("vm2")), run(None)];
+    let mut views = vec![
+        run(Some(&name)),
+        run(Some("vm2")),
+        run(None),
+        run(Some("gone")),
+    ];
     fleet_orchestrator::hosts::fill_host_state(&mut views, &[vm, vm2]);
     let got: Vec<_> = views.iter().map(|v| v.host_state.as_deref()).collect();
-    assert_eq!(got, [Some("down"), None, None]);
+    // "gone" is not in the config
+    assert_eq!(got, [Some("down"), None, None, Some("unknown")]);
 }

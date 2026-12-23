@@ -675,21 +675,29 @@ fn state_col(r: &Row) -> String {
 }
 
 /// Worker column text: the worker, with its non-local exec tag.
-fn worker_col(r: &Row) -> String {
+fn worker_col(r: &Row, workers: &[HostView]) -> String {
     let worker = if r.exec.is_empty() {
         r.worker.clone()
     } else {
         format!("{} {}", r.worker, r.exec)
     };
-    format!("{worker}{}", host_mark(r))
+    format!("{worker}{}", host_mark(r, workers))
 }
 
-/// ` @vm` for a placed run, with the host's state when it is not up.
-fn host_mark(r: &Row) -> String {
-    match (&r.placed_on, &r.host_state) {
-        (Some(h), Some(s)) => format!(" @{h} {s}"),
-        (Some(h), None) => format!(" @{h}"),
-        _ => String::new(),
+/// ` @vm` for a placed run, with the host's state when it is not up. The state is the one of
+/// the hosts list, so a row and the `H` view cannot disagree; a host not listed there keeps
+/// what the run list said.
+fn host_mark(r: &Row, workers: &[HostView]) -> String {
+    let Some(host) = &r.placed_on else {
+        return String::new();
+    };
+    let state = match workers.iter().find(|w| w.name == *host) {
+        Some(w) => Some(w.state.as_str()).filter(|s| *s != "up"),
+        None => r.host_state.as_deref(),
+    };
+    match state {
+        Some(s) => format!(" @{host} {s}"),
+        None => format!(" @{host}"),
     }
 }
 
@@ -742,7 +750,7 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
                 tab_mark(r),
                 r.project,
                 r.ticket,
-                worker_col(r),
+                worker_col(r, &model.workers),
                 state_col(r),
                 age(model.now, r.since),
                 r.checks,
@@ -785,7 +793,7 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
                 tab_mark(r),
                 r.project,
                 r.ticket,
-                worker_col(r),
+                worker_col(r, &model.workers),
                 state_col(r),
                 age(model.now, r.signal),
                 r.checks,
@@ -806,7 +814,7 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
                 tab_mark(r),
                 r.project,
                 r.ticket,
-                host_mark(r),
+                host_mark(r, &model.workers),
                 r.text
             ),
             idx == sel,
@@ -1173,6 +1181,8 @@ struct Pending {
     /// The row it was asked for, and its ticket.
     key: SelKey,
     ticket: String,
+    /// The worker host asked, for a placed run.
+    host: Option<String>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1206,7 +1216,7 @@ fn start_rex(
     {
         return;
     }
-    let ticket = row.ticket.clone();
+    let (ticket, host) = (row.ticket.clone(), row.placed_on.clone());
     *last_id += 1;
     let id = *last_id;
     let (view, term, tx, paths) = (view.clone(), term.clone(), tx.clone(), paths.clone());
@@ -1235,6 +1245,7 @@ fn start_rex(
         action,
         key,
         ticket,
+        host,
         task,
     });
 }
@@ -1395,10 +1406,7 @@ const LIST_BLOCKS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Run the dashboard until `q`. Alerts go to stdout (the dash's own terminal).
 pub fn run(paths: &Paths, term: Arc<dyn Terminal>) -> anyhow::Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
+    block_on_then_leave(async {
         let (keys, key_rx) = mpsc::unbounded_channel::<KeyCode>();
         std::thread::spawn(move || {
             while let Ok(ev) = event::read() {
@@ -1416,6 +1424,18 @@ pub fn run(paths: &Paths, term: Arc<dyn Terminal>) -> anyhow::Result<()> {
         ratatui::restore();
         result
     })
+}
+
+/// Run the dashboard's future `dash` to its end, then return without waiting for what it
+/// left behind: dropping the runtime would wait for a call to a hung host, on its blocking
+/// thread, until that call timed out.
+pub fn block_on_then_leave<T>(dash: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = rt.block_on(dash);
+    rt.shutdown_background();
+    result
 }
 
 /// The event loop of [`run`]: draws on `terminal`, writes alerts to `alerts_out` and takes
@@ -1490,6 +1510,7 @@ where
             RexAction::Jump => "jump",
             RexAction::Peek => "peek",
         });
+        ui.waiting_on = asked.as_ref().and_then(|p| p.host.clone());
         terminal.draw(|f| {
             if let Some(h) = &ui.hosts {
                 render_hosts(f, &view, h);
