@@ -116,7 +116,7 @@ impl Tailnet for TailscaleCli {
 }
 
 /// In `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, the ranges Tailscale assigns from.
-fn in_tailscale_range(ip: &IpAddr) -> bool {
+pub(crate) fn in_tailscale_range(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();

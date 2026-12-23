@@ -71,6 +71,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo nextest run --workspace --locked
       - run: cargo build --locked --bin fleet
+      - name: A plain fleetd has no link test seam
+        run: |
+          cargo build --locked --bin fleetd
+          # grep: 1 = no match (pass), 0 = the seam is in (fail), 2 = error (fail)
+          code=0
+          grep -a -q FLEET_TEST_LINK target/debug/fleetd || code=$?
+          test "$code" -eq 1
       - run: bun install --frozen-lockfile
         working-directory: plugins/fleet-opencode
       - name: Plugin tests against the real fleet
