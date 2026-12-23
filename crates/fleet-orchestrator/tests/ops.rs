@@ -883,7 +883,6 @@ async fn unknown_run_is_not_found() {
 
 // ---- through the CLI and a real fleetd, with the fake rex ----
 
-use std::os::unix::net::UnixStream;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use support::{Fleetd, TestEnv};
@@ -897,14 +896,7 @@ fn start_fleetd(env: &TestEnv, rexdir: &Path) -> Fleetd {
         )
         .env("FAKE_REX_DIR", rexdir)
         .stderr(Stdio::null());
-    let child = cmd.spawn().expect("spawn fleetd");
-    let socket = env.socket_path();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while UnixStream::connect(&socket).is_err() {
-        assert!(Instant::now() < deadline, "fleetd did not start");
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    Fleetd { child, socket }
+    support::start_daemon(cmd, env.socket_path(), Duration::from_secs(10))
 }
 
 fn git_project(env: &TestEnv) -> PathBuf {
