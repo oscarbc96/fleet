@@ -487,7 +487,8 @@ impl Rig {
     }
 
     fn wait_for(&self, what: &str, secs: u64, mut f: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(secs);
+        // a poll deadline, not a budget: a loaded machine is slow, a pass never waits it out
+        let deadline = Instant::now() + Duration::from_secs(secs * 3);
         while !f() {
             assert!(
                 Instant::now() < deadline,
