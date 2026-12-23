@@ -2068,7 +2068,9 @@ async fn fail_placed(
         "spawn_failed",
         &text,
     )
-    .await
+    .await?;
+    crate::link::apply::settle_kept(ctx, run.id);
+    Ok(())
 }
 
 /// Stop a launch on a host without waiting for it.
@@ -2302,6 +2304,7 @@ impl Sent {
         ctx.store
             .transition(id, RunState::Running, Cause::SpawnOk, None)
             .await?;
+        crate::link::apply::settle_kept(ctx, id);
         Ok(())
     }
 

@@ -22,13 +22,13 @@ use fleet_orchestrator::link::wire::{
 use fleet_orchestrator::paths::Paths;
 use fleet_orchestrator::placement::{HostState as WorkerState, WorkerHost};
 use fleet_orchestrator::project::Project;
-use fleet_orchestrator::protocol::{AskParams, RunRef, SpawnOverrides, SpawnParams};
+use fleet_orchestrator::protocol::{AskParams, RunRef, SetParams, SpawnOverrides, SpawnParams};
 use fleet_orchestrator::queue::{RecentSpawns, pass_placed};
 use fleet_orchestrator::remote::hostcache::NoHosts;
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::spool::SpoolOp;
-use fleet_orchestrator::state::{Cause, RunState};
+use fleet_orchestrator::state::{Cause, RunState, WorkerState as SetState};
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{LaunchRow, NewLaunch, RunId, RunRow, Store, Verdict};
 use fleet_orchestrator::{Error, ops};
@@ -683,19 +683,122 @@ async fn an_unanswered_relaunch_does_not_hold_other_runs_back() {
     let answer = fx.link.hold("relaunch");
     fx.replace(&run).await;
     fx.calls(3).await;
-    let ask = asks(&at);
-    let signals = vec![ask.clone(), program(&other_at), asks(&other_at)];
-    let theirs = [signals[1].uuid.clone(), signals[2].uuid.clone()];
+    let signals = vec![asks(&at), program(&other_at), asks(&other_at)];
+    let all: Vec<String> = signals.iter().map(|s| s.uuid.clone()).collect();
     let reply = fx.send("vm", signals).await;
     assert!(reply.stop.is_empty(), "{:?}", reply.stop);
-    assert_eq!(reply.acked, theirs);
+    assert_eq!(reply.acked, all);
     assert_eq!(fx.run(other.id).await.state, RunState::Blocked);
+    assert_eq!(fx.run(run.id).await.state, RunState::Spawning);
     fx.link.answer("stop", stopped());
     assert!(answer.send(refusal()).is_ok());
-    fx.state(run.id, RunState::Running).await;
-    let reply = fx.send("vm", vec![ask]).await;
+    fx.state(run.id, RunState::Blocked).await;
+}
+
+// --- N1, N4: a signal for a run that cannot take it yet is stored, never held
+
+impl Fx {
+    async fn kept(&self, at: &LaunchRef) -> bool {
+        let key = format!("kept_signal:{}", at.launch_id);
+        self.store.meta_get(&key).await.unwrap().is_some()
+    }
+
+    /// Wait until the stored signal of a launch is applied or dropped.
+    async fn settled(&self, at: &LaunchRef) {
+        for _ in 0..500 {
+            if !self.kept(at).await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the signal of {} is still stored", at.launch_id);
+    }
+
+    async fn asked(&self) -> usize {
+        let all = self.needs_owner().await;
+        all.iter().filter(|n| n.contains("why?")).count()
+    }
+}
+
+fn sets_review(at: &LaunchRef) -> SignalEnvelope {
+    let op = SpoolOp::Set(SetParams {
+        run_dir: "/host/run".into(),
+        launch_id: "host-launch".into(),
+        state: SetState::Review,
+        note: None,
+        verdict: None,
+        entry: uuid::Uuid::new_v4().to_string(),
+    });
+    signal(at, SignalBody::Spool { op, git: None })
+}
+
+#[tokio::test]
+async fn an_ask_and_its_launched_in_one_batch_are_both_acked() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.link
+        .answer("spawn", Err(Error::HostUnclear("vm".into())));
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let at = spec(&fx.calls(1).await[0].1).at.clone();
+    let batch = vec![asks(&at), launched(run.id, &at, HOSTS_OWN, 2)];
+    let reply = fx.send("vm", batch).await;
+    assert_eq!((reply.acked.len(), reply.stop.len()), (2, 0));
+    // another launch took over: what the first one asked is dropped
+    fx.settled(&at).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+    assert_eq!(fx.asked().await, 1);
+}
+
+#[tokio::test]
+async fn an_ask_while_queued_blocks_after_a_refused_relaunch_and_a_restart() {
+    let mut fx = Fx::new().await;
+    let (run, at) = fx.running().await;
+    fx.link
+        .answer("relaunch", Err(Error::HostAway("vm down".into())));
+    fx.replace(&run).await;
+    fx.state(run.id, RunState::Queued).await;
+    let reply = fx.send("vm", vec![asks(&at), asks(&at)]).await;
+    assert_eq!((reply.acked.len(), reply.stop.len()), (2, 0));
+    assert_eq!(fx.run(run.id).await.state, RunState::Queued);
+    assert_eq!(fx.asked().await, 1);
+    fx.restart();
+    fx.link.answer("relaunch", refusal());
+    fx.link.answer("stop", stopped());
+    fx.pass_on(&["vm"], &[worker("vm")]).await;
+    fx.state(run.id, RunState::Blocked).await;
+    fx.settled(&at).await;
+    assert_eq!(fx.asked().await, 1);
+}
+
+#[tokio::test]
+async fn a_review_set_while_spawning_applies_after_a_refusal() {
+    let fx = Fx::new().await;
+    let (run, at) = fx.running().await;
+    let answer = fx.link.hold("relaunch");
+    fx.replace(&run).await;
+    fx.calls(2).await;
+    fs::write(fx.file(&run, "report.md"), "Result: ok\n- `true` -> ok\n").unwrap();
+    let reply = fx.send("vm", vec![sets_review(&at)]).await;
     assert_eq!(reply.acked.len(), 1);
-    assert_eq!(fx.run(run.id).await.state, RunState::Blocked);
+    assert_eq!(fx.run(run.id).await.state, RunState::Spawning);
+    fx.link.answer("stop", stopped());
+    assert!(answer.send(refusal()).is_ok());
+    fx.state(run.id, RunState::Review).await;
+}
+
+#[tokio::test]
+async fn a_stored_ask_is_dropped_when_the_relaunch_opens() {
+    let fx = Fx::new().await;
+    let (run, at) = fx.running().await;
+    let answer = fx.link.hold("relaunch");
+    fx.replace(&run).await;
+    fx.calls(2).await;
+    fx.send("vm", vec![asks(&at)]).await;
+    assert!(fx.kept(&at).await);
+    assert!(answer.send(ok()).is_ok());
+    fx.state(run.id, RunState::Running).await;
+    fx.settled(&at).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
 }
 
 // --- "was in review" is kept in the store
