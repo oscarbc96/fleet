@@ -24,7 +24,8 @@ use crate::queue::Spawner;
 use crate::rex::{OpenWindow, ProcState, Terminal};
 use crate::state::{Cause, RunState};
 use crate::store::{
-    LaunchRow, NewLaunch, NewRun, Outcome, RunGate, RunId, RunParams, RunRow, Store, Verdict,
+    LaunchRow, LinkLaunch, NewLaunch, NewRun, Outcome, RunGate, RunId, RunParams, RunRow, Store,
+    Verdict,
 };
 use crate::tracker::{LocalTracker, Tracker};
 use crate::{Error, Result};
@@ -440,7 +441,7 @@ pub async fn prepare_run_warned(
         project_root: project.root.display().to_string(),
         worktree: p.worktree.clone(),
     };
-    let mut run = enqueue_run(ctx, new, &brief, &spec, &sf).await?;
+    let mut run = enqueue_run(ctx, new, None, &brief, &spec, &sf).await?;
     // the requested account is the run's own from the start: a held run keeps asking for it
     if let Some(account) = &p.account {
         ctx.store.set_run_account(run.id, Some(account)).await?;
@@ -510,12 +511,16 @@ fn unreadable(why: &str) -> Error {
 pub(crate) async fn enqueue_run(
     ctx: &SpawnCtx,
     new: NewRun,
+    link: Option<&LinkLaunch>,
     brief: &str,
     spec: &GuardSpec,
     sf: &SpawnFile,
 ) -> Result<RunRow> {
     let run_dir = new.run_dir.clone();
-    let run = ctx.store.insert_run(new).await?;
+    let run = match link {
+        Some(l) => ctx.store.insert_linked_run(new, l).await?,
+        None => ctx.store.insert_run(new).await?,
+    };
     if let Err(e) = write_run_dir(ctx, &run_dir, brief, spec, sf) {
         // never leave an orphan dir or a run that can never start
         let _ = std::fs::remove_dir_all(&run_dir);
@@ -1289,8 +1294,14 @@ async fn launch_inner(
         }
     }
 
-    let launch_id = match &o.launch_id {
-        Some(l) => l.clone(),
+    // a launch of a run the hub placed is recorded for it before the tab opens
+    let linked = match &o.launch_id {
+        Some(l) => Some(l.clone()),
+        None => crate::link::exec::next_launch(ctx, id).await?,
+    };
+    let placed = linked.is_some();
+    let launch_id = match linked {
+        Some(l) => l,
         None => new_uuid()?,
     };
     let launch = ctx
@@ -1435,22 +1446,29 @@ async fn launch_inner(
     if let (ExecLevel::Remote, Some(h)) = (run.exec, &run.exec_host) {
         env.push(("FLEET_HOST".into(), h.clone()));
     }
-    let w = ctx
-        .term
-        .open_window(OpenWindow {
-            session: session.clone(),
-            label: label(&run.ticket, "spawning", &title),
-            cwd,
-            env,
-            keep_open: false,
-            argv,
-        })
-        .await
-        .map_err(|e| match e {
-            // Rex not there: may pass; any other answer is a refusal
-            crate::rex::RexError::Unreachable(_) => Error::Terminal(e.to_string()),
-            e => err(e.to_string()),
-        })?;
+    let w = async {
+        // a worker host opens the session nobody is there to create
+        if placed && let Err(e) = ctx.term.ensure_session(&session).await {
+            // the window below says whether the launch can go on
+            tracing::warn!(error = %e, session = %session, "creating the Rex session failed");
+        }
+        ctx.term
+            .open_window(OpenWindow {
+                session: session.clone(),
+                label: label(&run.ticket, "spawning", &title),
+                cwd,
+                env,
+                keep_open: false,
+                argv,
+            })
+            .await
+    }
+    .await
+    .map_err(|e| match e {
+        // Rex not there: may pass; any other answer is a refusal
+        crate::rex::RexError::Unreachable(_) => Error::Terminal(e.to_string()),
+        e => err(e.to_string()),
+    })?;
     progress.window = Some((session.clone(), w.window_id.clone()));
     ctx.store
         .set_launch_rex(&launch_id, Some(&w.window_id), &w.block_id)
@@ -1473,6 +1491,12 @@ async fn launch_inner(
         .transition(id, RunState::Running, Cause::SpawnOk, None)
         .await?;
     write_meta(run, &launch_id, &started, Some((&w.window_id, &w.block_id)))?;
+    // a launch this host started itself; the liveness pass tries again when this fails
+    if o.launch_id.is_none()
+        && let Err(e) = crate::link::exec::announce(ctx, id).await
+    {
+        tracing::warn!(error = %e, ticket = %run.ticket, "telling the hub about the launch failed");
+    }
     // the queue pass must not wait for the trust prompt: watch it in its own task
     let (term, poll) = (ctx.term.clone(), ctx.trust_poll);
     let (block, ticket) = (w.block_id.clone(), run.ticket.clone());

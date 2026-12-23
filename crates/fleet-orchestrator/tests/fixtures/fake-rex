@@ -81,6 +81,11 @@ if [ -e "$d/hang" ]; then exec sleep 5; fi
 cmd="${1:-}"
 shift || true
 case "$cmd" in
+  new)
+    mkdir -p "$d/sessions"
+    touch "$d/sessions/$1"
+    echo "S-$1"
+    ;;
   whoami)
     echo '{"session_id":"S-test"}'
     ;;
@@ -138,7 +143,13 @@ case "$cmd" in
         if [ -e "$d/clients.json" ]; then cat "$d/clients.json"; else echo '{"clients":[{"client_id":"client:fake","info":{"kind":"app"},"principal":{"kind":"peer","transport":"unix","display":"uid 1"},"connected_at":"2026-01-01T00:00:00Z","connection_state":"connected","session_ids":["S-test"]}]}'; fi
         ;;
       session.list)
-        echo '{"sessions":[{"session_id":"S-test","label":"test"}]}'
+        out='{"session_id":"S-test","label":"test"}'
+        for f in "$d"/sessions/*; do
+          [ -e "$f" ] || continue
+          l=$(basename "$f")
+          out="$out,{\"session_id\":\"S-$l\",\"label\":\"$l\"}"
+        done
+        echo "{\"sessions\":[$out]}"
         ;;
       session.list_blocks)
         out=""

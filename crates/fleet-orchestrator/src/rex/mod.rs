@@ -170,6 +170,10 @@ pub enum RexEvent {
 /// the session explicitly because rex calls need it.
 #[async_trait]
 pub trait Terminal: Send + Sync {
+    /// Create the session `name` when Rex has none with that id or label.
+    async fn ensure_session(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
     /// Session id of the calling shell.
     async fn whoami(&self) -> Result<String>;
     async fn open_window(&self, w: OpenWindow) -> Result<WindowRef>;
