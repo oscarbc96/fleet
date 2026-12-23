@@ -31,7 +31,7 @@ Personas are agent definitions written once under `[persona.<name>]` and rendere
 
 - Standalone users change nothing. Without `[machine] mode = "hub"`, fleet opens no port and works as before.
 - New: hub mode places runs on other Macs over the tailnet ([docs/hub.md](docs/hub.md)).
-- The state database moves to schema v9. Before migrating, fleet copies it to `<state dir>/fleet.db.v8.bak`. To go back to 0.5.2: stop `fleetd` (`launchctl bootout gui/$(id -u)/dev.mise.fleetd`), delete `<state dir>/fleet.db-wal` and `<state dir>/fleet.db-shm`, copy `<state dir>/fleet.db.v8.bak` over `<state dir>/fleet.db`, pin 0.5.2, run `mise install`, then `mise bootstrap services apply`. Changes made since the upgrade are lost. `<state dir>` is `~/Library/Application Support/fleet`.
+- The state database moves to schema v9. Before migrating, fleet copies it to `<state dir>/fleet.db.v8.bak`. To go back to 0.5.2 or 0.5.3 (both use schema v8): first remove the `[machine]` and `[hub]` tables from the fleet config, which older builds refuse. Then stop `fleetd` (`launchctl bootout gui/$(id -u)/dev.mise.fleetd`), delete `<state dir>/fleet.db-wal` and `<state dir>/fleet.db-shm`, copy `<state dir>/fleet.db.v8.bak` over `<state dir>/fleet.db`, pin 0.5.2 or 0.5.3, run `mise install`, then `mise bootstrap services apply`. Changes made since the upgrade are lost. `<state dir>` is `~/Library/Application Support/fleet`.
 - In hub mode, upgrade the worker hosts first, then the hub.
 
 ### Upgrading to 0.5.2

@@ -84,6 +84,21 @@ of the hub's CLI, applies the service and restarts fleetd. The previous files st
 copies. It does not copy the key. It ends by naming the 1Password item that the host must be able
 to read. It does not replace a different `[machine]` or `[hub]` that the host already has.
 
+The fleetd service gets its own `PATH`. Bootstrap asks the login shell of the host where `op`,
+`gh`, `git`, `rex`, `claude`, `opencode` and `tailscale` are, and writes the mise shims, then
+those directories, then the system ones. An `environment` that the service already has is not
+changed: bootstrap names the directory to add when a tool is not reachable through it. It also
+names `op`, `gh`, `git` or `rex` when the login shell does not find it.
+
+A tool that you install later in a new directory is not on that `PATH`, also after a new
+bootstrap. Run `fleet hosts bootstrap vm` to see the directory, add it to `PATH` under
+`[bootstrap.services.fleetd]` in the host's mise config, and run these on the host:
+
+```sh
+mise bootstrap services apply --yes
+fleet daemon restart
+```
+
 The host's global config looks like this:
 
 ```toml
@@ -98,7 +113,8 @@ key_ref = "op://Vault/item/field"
 accept = ["my-project"]
 ```
 
-`addr` is the hub's `hub.addr` when set, else its Tailscale address and `hub.port`. `accept` is
+`addr` is the hub's `hub.addr` when set. Else it is `hub.bind`, or the hub's Tailscale address when
+that is not set, with `hub.port`. `accept` is
 copied from the `[[hosts]]` entry. Clones go to `hub.root`, `~/work` by default. If you add keys
 to `[hub]` on the host, such as `root`, a later `bootstrap` refuses to touch it.
 
@@ -161,12 +177,12 @@ not up its state, `host vm down`. The dashboard marks the row `@vm down`.
 
 | State | Meaning | What to do |
 | --- | --- | --- |
-| `never` | The host has not connected yet. | Check the service on the host, the ACL, `hub.addr`, the key and `tailnet`. Read the fleetd logs for `refused`. |
+| `never` | The host has not connected yet. | Check the service on the host, the ACL, `hub.addr`, the key and `tailnet`. Check that `op` is in a directory of the service's `PATH`. Read the fleetd logs for `refused`. |
 | `up` | A beat arrived in the last 45 s. | Nothing. |
 | `locked` | The host is connected, but `op` there is locked. Runs that sign or need secrets wait. | Unlock 1Password on the host. |
 | `stale` | No beat for 45 s. No new runs go there. | Wait. If `fleet hosts ls --json` has the detail `fleetd answers, link is down`, check the ACL and the key. |
 | `down` | No beat for 2 min, and fleetd does not answer over Rex. | Check that the Mac is awake and the service runs. Wait, or move the runs. |
-| `skewed` | The host's link version has another major. No new runs go there. Its workers keep running and their signals wait. | `fleet hosts upgrade vm`. |
+| `skewed` | The host's link version has another major. No new runs go there. Its workers keep running and their signals wait. | Upgrade the older side: `fleet hosts upgrade vm` if the host is older, else upgrade the hub. |
 
 To stop new runs on a host, without touching the running ones:
 
@@ -224,8 +240,8 @@ fleet hosts upgrade vm --to <version>
 Without names it upgrades every worker host, one at a time, and stops at the first failure. It
 waits for each host to send a beat on the new version. Without `--to` it uses the version of the
 hub's CLI, so pass `--to` when the hub is still on the old version. A version older than the
-host's is refused unless you pass `--allow-downgrade`. Restarting fleetd does not close tabs. `fleet doctor` flags a host whose version
-differs from the hub's.
+host's is refused unless you pass `--allow-downgrade`. Restarting fleetd does not close tabs.
+`fleet doctor` flags a host whose version differs from the hub's.
 
 ## Keys
 

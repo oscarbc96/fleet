@@ -48,7 +48,8 @@ In hub mode, a worker host's `name` must be lower case letters, digits and `-`, 
   version and last beat.
 - `fleet hosts doctor <name>` checks a host over Rex. For a connected worker host it also checks
   `op`, `gh`, `git`, signing, Tailscale and disk as its fleetd sees them.
-- `fleet hosts drain <name>` and `undrain <name>` stop and allow new runs on a host.
+- `fleet hosts drain <name>` and `undrain <name>` stop and allow new runs on a worker host. Run
+  them on the hub.
 - `fleet hosts bootstrap <name> [--yes]` sets up a worker host.
 - `fleet hosts upgrade [<name>..] [--to <version>]` upgrades worker hosts, one at a time.
 
