@@ -149,6 +149,8 @@ pub enum CswapState {
     Ok(Vec<CswapAccount>),
     /// The last good reading, older than it should be.
     Stale(Vec<CswapAccount>),
+    /// No read has finished yet: nothing is known to be wrong.
+    NotRead,
     Unavailable(String),
 }
 
@@ -162,7 +164,7 @@ pub(crate) struct NotRead;
 
 impl CswapSource for NotRead {
     fn snapshot(&self) -> CswapState {
-        CswapState::Unavailable("not read yet".into())
+        CswapState::NotRead
     }
 }
 
@@ -291,13 +293,13 @@ impl CswapSource for CommandSource {
             Some((at, accounts)) if now - at <= 2 * STALE_SECS => {
                 CswapState::Stale(accounts.clone())
             }
-            good => CswapState::Unavailable(reading.error.clone().unwrap_or_else(|| {
-                if good.is_some() {
-                    "no recent reading".into()
-                } else {
-                    "not read yet".into()
-                }
-            })),
+            None if reading.error.is_none() => CswapState::NotRead,
+            _ => CswapState::Unavailable(
+                reading
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "no recent reading".into()),
+            ),
         }
     }
 }

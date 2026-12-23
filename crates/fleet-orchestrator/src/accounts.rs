@@ -156,6 +156,8 @@ pub enum CswapStatus {
     ApiKey,
     /// The login is dead: `cswap login` this selector.
     NeedsLogin(String),
+    /// Nothing read from cswap yet.
+    NotRead,
     Unavailable(String),
 }
 
@@ -169,6 +171,7 @@ pub(crate) fn cswap_statuses(
         .filter_map(|(name, a)| {
             let sel = a.cswap.as_deref()?;
             let status = match &state {
+                CswapState::NotRead => CswapStatus::NotRead,
                 CswapState::Unavailable(why) => CswapStatus::Unavailable(why.clone()),
                 CswapState::Ok(list) | CswapState::Stale(list) => {
                     match crate::cswap::find(list, sel) {
@@ -223,6 +226,7 @@ fn cswap_text(status: &CswapStatus) -> String {
         CswapStatus::NoUsage(status) => format!("cswap usage unknown ({status})"),
         CswapStatus::ApiKey => "cswap: API key account".into(),
         CswapStatus::NeedsLogin(sel) => format!("cswap: needs cswap login {sel}"),
+        CswapStatus::NotRead => "cswap: usage not read yet".into(),
         CswapStatus::Unavailable(_) => "cswap: unavailable".into(),
     }
 }
@@ -360,6 +364,7 @@ fn block(
             CswapStatus::ApiKey => Some(Block::Cswap(format!(
                 "waiting: account {name} is an API key account in cswap; cswap run cannot launch it"
             ))),
+            CswapStatus::NotRead => Some(Block::Cswap("waiting: cswap usage not read yet".into())),
             CswapStatus::Unavailable(why) => {
                 Some(Block::Cswap(format!("waiting: cswap unavailable: {why}")))
             }

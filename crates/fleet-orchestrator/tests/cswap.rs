@@ -393,10 +393,7 @@ async fn command_source_times_out_keeps_last() {
 async fn command_source_reports_why_it_has_nothing() {
     let (_tmp, bin, dir) = fake_bin();
     let (_clock, src) = source();
-    assert_eq!(
-        src.snapshot(),
-        CswapState::Unavailable("not read yet".into())
-    );
+    assert_eq!(src.snapshot(), CswapState::NotRead);
     src.refresh("/no/such/cswap").await;
     assert_eq!(
         src.snapshot(),
@@ -453,4 +450,28 @@ async fn slow_list_is_left_running_and_not_doubled() {
         fs::read_to_string(dir.join("calls")).unwrap(),
         "list --json\n"
     );
+}
+
+/// `account ls` before the first poll says the usage was not read yet; "unavailable" is for a
+/// read that failed.
+#[tokio::test]
+async fn account_ls_tells_not_read_yet_from_unavailable() {
+    let c = cfg(&[("b", cswap_account("2"))]);
+    let paths =
+        fleet_orchestrator::paths::Paths::from_lookup(|k| (k == "HOME").then(|| "/x".to_owned()));
+    let (_clock, src) = source();
+    let rows = accounts::ls_rows(None, &c, &paths, Some(&src), NOW)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].cswap.as_deref(), Some("cswap: usage not read yet"));
+    let v = view_of(&c, CswapState::NotRead).await;
+    assert_eq!(
+        go(&c, &v, None),
+        Pick::Hold("waiting: cswap usage not read yet".into())
+    );
+    src.refresh("/no/such/cswap").await;
+    let rows = accounts::ls_rows(None, &c, &paths, Some(&src), NOW)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].cswap.as_deref(), Some("cswap: unavailable"));
 }

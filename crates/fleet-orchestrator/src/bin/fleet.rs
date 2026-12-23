@@ -1465,6 +1465,7 @@ fn account_import_cswap(paths: &Paths) -> anyhow::Result<()> {
         .block_on(source.refresh(&cfg.cswap.bin));
     let accts = match source.snapshot() {
         CswapState::Ok(list) | CswapState::Stale(list) => list,
+        CswapState::NotRead => fail("cswap list did not finish"),
         CswapState::Unavailable(why) => fail(&why),
     };
     let (api_keys, accts): (Vec<_>, Vec<_>) = accts.into_iter().partition(|a| a.api_key);
