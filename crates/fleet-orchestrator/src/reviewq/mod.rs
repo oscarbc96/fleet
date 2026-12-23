@@ -492,6 +492,17 @@ pub async fn daemon_item(
     Ok(id)
 }
 
+/// The review item of a notice a worker host sent for its run. Standalone fleet files these two
+/// kinds where it raises them; a host has no review queue of its own.
+pub(crate) async fn file_notice(hub: &Hub, run: &RunRow, reason: &str, text: &str) -> Result<()> {
+    let kind = match reason.split_once('/') {
+        Some((k @ ("refusal" | "claude-login"), _)) => k,
+        _ => return Ok(()),
+    };
+    daemon_item(hub, Some(run), &run.project, &run.ticket, kind, text, None).await?;
+    Ok(())
+}
+
 /// Close the daemon's pending `unseen-*` items of a run that ended, whatever the verdict.
 pub async fn close_unseen(hub: &Hub, run: &RunRow) -> Result<()> {
     let store = hub.store().as_ref();

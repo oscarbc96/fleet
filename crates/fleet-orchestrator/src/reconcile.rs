@@ -156,6 +156,10 @@ async fn plan(hub: &Hub, term: &dyn Terminal, reconnect: bool) -> Result<Option<
         if reconnect && run.state == RunState::Spawning && launch.block_id.is_none() {
             continue;
         }
+        // a host's window and block ids name nothing here
+        if !launch.on_hub() {
+            continue;
+        }
         live.push((run.clone(), launch));
     }
 
@@ -504,6 +508,7 @@ async fn find_run(
         // An ended launch (relaunched, abandoned) no longer owns its window or block.
         if let Some(l) = hub.store().latest_launch(run.id).await?
             && l.ended_at.is_none()
+            && l.on_hub()
             && by(&l)
         {
             return Ok(Some((run, l)));

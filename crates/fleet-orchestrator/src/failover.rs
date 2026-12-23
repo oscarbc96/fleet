@@ -231,7 +231,8 @@ pub async fn on_status(
     state: &str,
     kind: Option<&str>,
 ) -> Result<()> {
-    if state != "error" {
+    // the account and limits of a placed run are its host's business
+    if state != "error" || run.host.is_some() {
         return Ok(());
     }
     let kind = kind.unwrap_or("");
@@ -669,6 +670,9 @@ pub async fn after_status(ctx: &SpawnCtx, p: &HookStatusParams) {
         let Some(run) = ctx.store.run_by_dir(&p.run_dir).await? else {
             return Ok(());
         };
+        if run.host.is_some() {
+            return Ok(());
+        }
         let current = ctx.store.latest_launch(run.id).await?;
         if current.is_none_or(|l| l.id != p.launch_id) {
             return Ok(());

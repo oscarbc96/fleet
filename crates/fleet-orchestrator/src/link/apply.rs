@@ -250,6 +250,7 @@ async fn apply_one(
                         &text,
                     )
                     .await?;
+                    crate::reviewq::file_notice(&ctx.hub, &run, &reason, &text).await?;
                 }
                 SignalBody::Exited { tokens: None }
                 | SignalBody::Spool { .. }
