@@ -46,6 +46,7 @@ impl TestEnv {
     fn write_host_fakes(&self) {
         std::fs::create_dir_all(self.temp.path().join("tmp")).expect("tmp dir");
         std::fs::create_dir_all(self.temp.path().join("op/items")).expect("op dir");
+        std::fs::create_dir_all(self.temp.path().join("tailscale")).expect("tailscale dir");
     }
 
     /// The paths the CLI and fleetd resolve from this environment.
@@ -76,6 +77,7 @@ impl TestEnv {
             ("FLEET_OPEN_BIN", "open"),
             ("FLEET_IOREG_BIN", "ioreg"),
             ("FLEET_OPENCODE_BIN", "opencode"),
+            ("FLEET_TAILSCALE_BIN", "tailscale"),
         ]
         .into_iter()
         .map(|(k, n)| (k.to_string(), fake(n)))
@@ -84,6 +86,7 @@ impl TestEnv {
         v.push(("FLEET_OPENCODE_CONFIG_DIR".into(), p("opencode-config")));
         v.push(("TMPDIR".into(), p("tmp")));
         v.push(("FAKE_OP_DIR".into(), p("op")));
+        v.push(("FAKE_TAILSCALE_DIR".into(), p("tailscale")));
         // hooks must never write badge sequences to the developer's real terminal
         v.push(("FLEET_BADGE_TTY".into(), "/dev/null".into()));
         v.push(("FLEET_TEST_HOST_LOG".into(), p("host-calls.log")));

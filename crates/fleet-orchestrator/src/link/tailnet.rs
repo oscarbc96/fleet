@@ -1,9 +1,10 @@
 //! Tailnet identity of link peers, from the Tailscale CLI. Every failure is an error: a peer
 //! that cannot be identified never matches.
 
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -33,13 +34,21 @@ fn binary() -> PathBuf {
     if let Some(bin) = std::env::var_os("FLEET_TAILSCALE_BIN").filter(|b| !b.is_empty()) {
         return bin.into();
     }
-    let path: OsString = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    find_on_path(&path, Path::new(MACOS_APP_BIN))
+}
+
+/// The first executable `tailscale` in an absolute directory of `path`, else `fallback`.
+fn find_on_path(path: &OsStr, fallback: &Path) -> PathBuf {
+    std::env::split_paths(path)
         // a relative entry would run whatever sits in the working directory
         .filter(|d| d.is_absolute())
         .map(|d| d.join("tailscale"))
-        .find(|c| c.is_file())
-        .unwrap_or_else(|| MACOS_APP_BIN.into())
+        .find(|c| {
+            c.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .unwrap_or_else(|| fallback.to_path_buf())
 }
 
 /// Stdout of one CLI call. `what` names the call in errors.
@@ -59,6 +68,10 @@ async fn run(what: &str, args: &[&str]) -> Result<Vec<u8>> {
             .unwrap_or("")
             .chars()
             .take(200)
+            .map(|c| match c.is_control() {
+                true => c.escape_default().to_string(),
+                false => c.to_string(),
+            })
             .collect();
         return Err(fail(format!("{}: {first}", out.status)));
     }
@@ -142,4 +155,38 @@ pub fn same_node(whois: &str, configured: &str) -> bool {
     let bare = |n: &str| n.strip_suffix('.').unwrap_or(n).to_ascii_lowercase();
     let (a, b) = (bare(whois), bare(configured));
     !a.is_empty() && a == b
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn put(dir: &Path, mode: u32) -> PathBuf {
+        let bin = dir.join("tailscale");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode)).unwrap();
+        bin
+    }
+
+    #[test]
+    fn path_lookup_skips_what_cannot_run() {
+        let (plain, exec) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        put(plain.path(), 0o644);
+        let bin = put(exec.path(), 0o755);
+        let path = std::env::join_paths([plain.path(), exec.path()]).unwrap();
+        let fallback = Path::new("/nonexistent/app");
+        assert_eq!(find_on_path(&path, fallback), bin);
+        assert_eq!(find_on_path(plain.path().as_os_str(), fallback), fallback);
+    }
+
+    #[test]
+    fn path_lookup_ignores_relative_entries() {
+        // tests run in the crate dir, where this relative entry holds an executable
+        let relative = "tests/fixtures/host-fakes";
+        assert!(Path::new(relative).join("tailscale").is_file());
+        let fallback = Path::new("/nonexistent/app");
+        assert_eq!(find_on_path(OsStr::new(relative), fallback), fallback);
+    }
 }

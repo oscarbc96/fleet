@@ -128,6 +128,16 @@ fn next_key_is_accepted() {
 }
 
 #[test]
+fn duplicate_keys_give_the_first_index() {
+    let keys = [key(OTHER), key(KEY), key(KEY)];
+    let p = worker_proof(&keys[1]);
+    assert_eq!(
+        verify(&keys, Role::Worker, "vm", &WORKER, &HUB, &p),
+        Some(1)
+    );
+}
+
+#[test]
 fn verify_uses_constant_time_eq() {
     let code: String = include_str!("../src/link/auth.rs")
         .lines()
