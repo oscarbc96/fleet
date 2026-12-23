@@ -1391,6 +1391,40 @@ async fn a_live_signal_after_a_stored_working_is_not_refused() {
     assert!(!fx.stored(L3).await);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_live_ask_after_a_stored_working_is_told_once() {
+    let fx = Fx::new().await;
+    let at = with_stored(&fx, WorkerState::Working).await;
+    let id = at.run;
+    let newer = ask(at, "which way?");
+    let reply = fx.send_across_the_reply(id, newer, RunState::Review).await;
+    assert_eq!(reply.acked.len(), 1);
+    assert_eq!(fx.state_of(id).await, RunState::Blocked);
+    let mut told = fake_store::all_events(&fx.store).await;
+    told.retain(|e| matches!(e.kind.as_str(), "BLOCKED" | "NEEDS_OWNER"));
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].kind, "BLOCKED");
+}
+
+#[tokio::test]
+async fn an_ask_of_a_run_that_waits_for_no_launch_is_not_told() {
+    for (state, why) in [
+        (RunState::Failed, Cause::SpawnFailed),
+        (RunState::Closing, Cause::Close),
+    ] {
+        let fx = Fx::new().await;
+        let at = with_stored(&fx, WorkerState::Working).await;
+        fx.to(at.run, RunState::Failed, Cause::SpawnFailed).await;
+        if state != RunState::Failed {
+            fx.to(at.run, state, why).await;
+        }
+        let reply = fx.send(vec![ask(at, "which way?")]).await;
+        assert_eq!(reply.acked.len(), 1);
+        let alerts = fake_store::events(&fx.store).await;
+        assert!(alerts.is_empty(), "{state:?}: {alerts:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_stored_signal_keeps_the_working_said_before_it() {
     for (last, want) in [

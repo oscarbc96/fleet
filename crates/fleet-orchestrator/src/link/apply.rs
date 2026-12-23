@@ -273,16 +273,18 @@ async fn stored(ctx: &SpawnCtx, key: &str) -> Result<Option<Kept>> {
     }
 }
 
-/// Store what the launch said last, in place of `before`. An ask is told to the owner at once,
-/// once per question.
+/// Store what the launch said last, in place of `before`. While the run `waits` for a launch an
+/// ask is told to the owner at once, once per question; else the apply that follows tells it.
 async fn keep(
     ctx: &SpawnCtx,
     run: &RunRow,
     key: &str,
     before: Option<&Kept>,
     kept: &Kept,
+    waits: bool,
 ) -> Result<()> {
-    if let SpoolOp::Ask(ask) = &kept.op
+    if waits
+        && let SpoolOp::Ask(ask) = &kept.op
         && !matches!(before.map(|k| &k.op), Some(SpoolOp::Ask(a)) if a.question == ask.question)
     {
         ctx.store.clear_notified(run.id, "ask").await?;
@@ -505,7 +507,7 @@ async fn apply_one(
                 let waits = matches!(run.state, RunState::Spawning | RunState::Queued);
                 if waits || kept.resumed.is_some() {
                     // more than one op, or not now: stored first, so a crash loses nothing
-                    keep(ctx, &run, &key, before.as_ref(), &kept).await?;
+                    keep(ctx, &run, &key, before.as_ref(), &kept, waits).await?;
                     drop(held);
                     flush_launch(ctx, run.id, &at.launch_id, hook, gate).await?;
                 } else {
