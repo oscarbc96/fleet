@@ -93,6 +93,7 @@ impl SpawnCtx {
 #[derive(Clone, Default)]
 pub struct RunLocks {
     map: Arc<std::sync::Mutex<std::collections::HashMap<RunId, Arc<tokio::sync::Mutex<()>>>>>,
+    calls: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 impl RunLocks {
@@ -101,6 +102,21 @@ impl RunLocks {
         let mut m = self.map.lock().expect("run locks map");
         m.retain(|k, v| *k == run || Arc::strong_count(v) > 1);
         m.entry(run).or_default().clone()
+    }
+
+    /// The call of this launch to its host was sent by this process and has no answer yet.
+    /// Kept in memory only: after a restart nobody waits for the answer.
+    pub(crate) fn call_open(&self, launch: &str) -> bool {
+        self.calls.lock().expect("open calls").contains(launch)
+    }
+
+    fn set_call(&self, launch: &str, open: bool) {
+        let mut calls = self.calls.lock().expect("open calls");
+        if open {
+            calls.insert(launch.to_owned());
+        } else {
+            calls.remove(launch);
+        }
     }
 }
 
@@ -2220,6 +2236,8 @@ pub(crate) async fn launch_placed(
             };
         }
     };
+    // set under the run's lock, and taken back under it by the reply
+    ctx.run_locks.set_call(&at.launch_id, true);
     let sent = Sent {
         ctx: ctx.clone(),
         link,
@@ -2356,14 +2374,12 @@ async fn stop_elsewhere(ctx: &SpawnCtx, run: &RunRow, here: Option<&str>) -> Res
             continue;
         }
         book_relaunched(ctx, run, &l).await?;
-        if let Some(link) = ctx.link.get() {
-            let at = LaunchRef {
-                run: run.id,
-                launch_id: l.id.clone(),
-                launch_n: l.n,
-            };
-            send_stop(link.clone(), host, at, Verdict::Relaunched);
-        }
+        let at = LaunchRef {
+            run: run.id,
+            launch_id: l.id.clone(),
+            launch_n: l.n,
+        };
+        send_stop(ctx, run.clone(), host, at, Verdict::Relaunched).await?;
     }
     Ok(())
 }
@@ -2449,18 +2465,24 @@ async fn fail_placed(
     Ok(())
 }
 
-/// Stop a launch on a host without waiting for it.
-fn send_stop(link: Arc<dyn crate::link::HostLink>, host: String, at: LaunchRef, close: Verdict) {
+/// Stop a launch on a host without waiting for it. The stop stays owed until the host confirms
+/// it.
+async fn send_stop(
+    ctx: &SpawnCtx,
+    run: RunRow,
+    host: String,
+    at: LaunchRef,
+    close: Verdict,
+) -> Result<()> {
+    let owed = crate::ops::OwedStop::new(&host, &at, close);
+    crate::ops::owe_stop(ctx, &owed).await?;
+    let ctx = ctx.clone();
     tokio::spawn(async move {
-        let call = HostCall::Stop {
-            at,
-            close: Some(close),
-            note: None,
-        };
-        if let Err(e) = link.call(&host, call).await {
-            tracing::warn!(%host, error = %e, "stopping a launch failed");
+        if let Some(why) = crate::ops::settle_owed(&ctx, &run, &owed, None).await {
+            tracing::warn!(ticket = %run.ticket, %why, "stopping a launch failed");
         }
     });
+    Ok(())
 }
 
 /// Everything the host needs for a launch; `at` and `inbox` are filled in by the caller. No
@@ -2541,13 +2563,53 @@ async fn placed_spec(
     })
 }
 
+/// What is left to do for a reply once the run's lock is free.
+enum Then {
+    Nothing,
+    /// Text for the worker that just opened.
+    Say(String),
+    /// Send this owed stop, and tell the owner when it is not confirmed.
+    Stop {
+        owed: crate::ops::OwedStop,
+        tell: bool,
+    },
+}
+
 impl Sent {
-    /// Apply what the host answered, with the run read again under its lock.
+    /// Apply what the host answered, with the run read again under its lock. Whatever it is, the
+    /// launch is decided now: stops of older launches that waited for it are sent again.
     async fn on_reply(&self, reply: Result<HostReply>) -> Result<()> {
-        let (ctx, id) = (&self.ctx, self.at.run);
-        let lock = ctx.run_locks.lock_for(id);
+        let ctx = &self.ctx;
+        let lock = ctx.run_locks.lock_for(self.at.run);
         let guard = lock.lock().await;
-        let run = ctx.store.get_run(id).await?;
+        let mut then = Then::Nothing;
+        let read = ctx.store.get_run(self.at.run).await;
+        let mut done = match &read {
+            Ok(run) => self.apply(run, reply, &mut then).await,
+            Err(_) => Ok(()),
+        };
+        // the call counts as open until the stop of this launch is recorded
+        ctx.run_locks.set_call(&self.at.launch_id, false);
+        drop(guard);
+        let run = read?;
+        match then {
+            Then::Nothing => {}
+            Then::Say(text) => done = self.say_late(&run, text).await,
+            Then::Stop { owed, tell: true } => {
+                crate::ops::settle_and_tell(ctx, &run, &owed).await;
+            }
+            Then::Stop { owed, tell: false } => {
+                if let Some(why) = crate::ops::settle_owed(ctx, &run, &owed, None).await {
+                    tracing::warn!(ticket = %run.ticket, %why, "stopping a launch failed");
+                }
+            }
+        }
+        crate::ops::settle_older(ctx, &run, &self.host, self.at.launch_n).await;
+        done
+    }
+
+    async fn apply(&self, run: &RunRow, reply: Result<HostReply>, then: &mut Then) -> Result<()> {
+        let (ctx, id) = (&self.ctx, self.at.run);
         let launches = ctx.store.list_launches(id).await?;
         let current = run.state == RunState::Spawning
             && run.host.as_deref() == Some(self.host.as_str())
@@ -2558,13 +2620,7 @@ impl Sent {
             Ok(HostReply::Spawned(s)) => {
                 if !current {
                     // closed, stopped or replaced meanwhile: the worker must not stay
-                    drop(guard);
-                    send_stop(
-                        self.link.clone(),
-                        self.host.clone(),
-                        self.at.clone(),
-                        Verdict::Stopped,
-                    );
+                    *then = self.stop_left(run, Verdict::Stopped, true).await;
                     return Ok(());
                 }
                 let facts = crate::link::apply::checked(&s);
@@ -2572,7 +2628,7 @@ impl Sent {
                     tracing::warn!(ticket = %run.ticket, "launch outcome unknown: no block id");
                     return Ok(());
                 };
-                self.running(&run, &launches, facts, &block).await?;
+                self.running(run, &launches, facts, &block).await?;
                 let text = std::fs::read_to_string(run_dir.join("inbox.md")).unwrap_or_default();
                 if !text.is_empty() {
                     // into the call before the lock goes: a crash between the two repeats it
@@ -2581,27 +2637,18 @@ impl Sent {
                         .await?;
                     append(&run_dir.join(NOW), &text)?;
                     write(&run_dir.join("inbox.md"), "")?;
-                }
-                drop(guard);
-                if !text.is_empty() {
-                    self.say_late(&run, text).await?;
+                    *then = Then::Say(text);
                 }
                 Ok(())
             }
             Err(Error::HostRefused(why)) => {
-                let done = if current {
-                    self.failed(&run, why).await
-                } else {
-                    Ok(())
-                };
-                drop(guard);
                 // the host may hold part of it, and could open it later
-                send_stop(
-                    self.link.clone(),
-                    self.host.clone(),
-                    self.at.clone(),
-                    Verdict::Abandoned,
-                );
+                if !current {
+                    *then = self.stop_left(run, Verdict::Abandoned, true).await;
+                    return Ok(());
+                }
+                let done = self.failed(run, why).await;
+                *then = self.stop_left(run, Verdict::Abandoned, false).await;
                 done
             }
             Err(e @ Error::HostAway(_)) if current => {
@@ -2610,16 +2657,37 @@ impl Sent {
                     .await?;
                 redeliver_inbox(&run_dir)?;
                 let why = format!("waiting: {}", away_text(&self.host, &e));
-                hold_launch(ctx, &run, why).await
+                hold_launch(ctx, run, why).await
             }
             Err(e @ Error::HostUnclear(_)) => {
                 tracing::warn!(ticket = %run.ticket, error = %e, "launch outcome unknown");
+                // a run that only settled keeps its worker: stop only a launch it left
+                let left = run.state == RunState::Closed
+                    || run.host.as_deref() != Some(self.host.as_str())
+                    || crate::link::apply::current_launch(&launches)
+                        .is_none_or(|l| l.id != self.at.launch_id || l.ended_at.is_some());
+                if left {
+                    *then = self.stop_left(run, Verdict::Stopped, true).await;
+                }
                 Ok(())
             }
             // nothing was sent and a retry cannot help
-            Err(e) if current => self.failed(&run, e.to_string()).await,
-            Ok(_) | Err(_) => Ok(()),
+            Err(e) if current && !matches!(e, Error::HostAway(_)) => {
+                self.failed(run, e.to_string()).await
+            }
+            // the launch never reached the host: nothing to stop there
+            Err(_) => crate::ops::clear_owed_stop(ctx, &self.at.launch_id).await,
+            Ok(_) => Ok(()),
         }
+    }
+
+    /// Owe the stop of this launch. It is sent even when it cannot be recorded.
+    async fn stop_left(&self, run: &RunRow, close: Verdict, tell: bool) -> Then {
+        let owed = crate::ops::OwedStop::new(&self.host, &self.at, close);
+        if let Err(e) = crate::ops::owe_stop(&self.ctx, &owed).await {
+            tracing::warn!(ticket = %run.ticket, error = %e, "owed stop not recorded");
+        }
+        Then::Stop { owed, tell }
     }
 
     async fn failed(&self, run: &RunRow, why: String) -> Result<()> {

@@ -313,7 +313,6 @@ async fn ticks(fx: &Fx, n: usize) {
 }
 
 #[tokio::test]
-#[ignore = "needs 10b"]
 async fn red_ci_text_travels_to_the_host() {
     let fx = Fx::new().await;
     let log = format!("a failing line of the log {}\n", "x".repeat(100)).repeat(200);
@@ -334,7 +333,6 @@ async fn red_ci_text_travels_to_the_host() {
 }
 
 #[tokio::test]
-#[ignore = "needs 10b"]
 async fn inboxed_on_host_is_said_once() {
     let fx = Fx::new().await;
     red_ci(&fx, "boom\n").await;
@@ -344,7 +342,6 @@ async fn inboxed_on_host_is_said_once() {
 }
 
 #[tokio::test]
-#[ignore = "needs 10b"]
 async fn host_away_keeps_the_fix_round() {
     let fx = Fx::new().await;
     let run = red_ci(&fx, "boom\n").await;
@@ -358,7 +355,6 @@ async fn host_away_keeps_the_fix_round() {
 }
 
 #[tokio::test]
-#[ignore = "needs 10b"]
 async fn refused_say_is_never_resent() {
     let fx = Fx::new().await;
     red_ci(&fx, "boom\n").await;
@@ -386,7 +382,6 @@ fn comment(run: i64, id: &str) -> PrComment {
 }
 
 #[tokio::test]
-#[ignore = "needs 10b"]
 async fn placed_pr_feedback_travels_and_waits_for_the_host() {
     let fx = Fx::new().await;
     let run = fx.placed("T-1").await;
@@ -591,7 +586,6 @@ async fn flight_in_review(fx: &Fx) -> RunRow {
 }
 
 #[tokio::test]
-#[ignore = "needs 10b"]
 async fn a_round_in_flight_in_review_is_said_once() {
     let replies: [Result<HostReply, Error>; 3] = [
         Ok(said_as(SayOutcome::Inboxed)),
@@ -627,7 +621,6 @@ async fn follow(fx: &Fx) {
 }
 
 #[tokio::test]
-#[ignore = "needs 10b"]
 async fn owner_follow_sends_a_refused_round_once_more() {
     let fx = Fx::new().await;
     let (run, c) = commented(&fx).await;
@@ -650,7 +643,6 @@ async fn owner_follow_sends_a_refused_round_once_more() {
 }
 
 #[tokio::test]
-#[ignore = "needs 10b"]
 async fn an_unclear_round_settles_only_on_a_relaunch() {
     let fx = Fx::new().await;
     let (run, c) = commented(&fx).await;
@@ -674,7 +666,6 @@ async fn an_unclear_round_settles_only_on_a_relaunch() {
 }
 
 #[tokio::test]
-#[ignore = "needs 10b"]
 async fn each_refused_ci_fix_notifies_the_owner() {
     let fx = Fx::new().await;
     red_ci(&fx, "boom\n").await;
@@ -693,7 +684,6 @@ async fn each_refused_ci_fix_notifies_the_owner() {
 }
 
 #[tokio::test]
-#[ignore = "needs 10b"]
 async fn a_lasting_say_error_is_not_called_a_refusal() {
     let fx = Fx::new().await;
     let run = red_ci(&fx, "boom\n").await;

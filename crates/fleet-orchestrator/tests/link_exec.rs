@@ -854,3 +854,163 @@ async fn a_broken_global_config_keeps_the_last_loaded_session_label() {
     let s = fx.spawn(other).await.unwrap();
     assert_eq!(s.session, "S-host-own");
 }
+
+/// Launch 1 of hub run 7 is live, launch 2 was recorded and then refused.
+async fn refused_relaunch() -> Fx {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    refuse(&fx, 2).await;
+    fx
+}
+
+/// Launch `n` is recorded, then the host cannot write its inbox: it never opens.
+async fn refuse(fx: &Fx, n: u32) {
+    let inbox = Path::new(&fx.runs().await[0].run_dir).join("inbox.md");
+    let _ = fs::remove_file(&inbox);
+    fs::create_dir(&inbox).unwrap();
+    let mut s = spec(7, n);
+    s.inbox = "hello".into();
+    fx.err(s).await;
+    fs::remove_dir(&inbox).unwrap();
+    let link = fx.store.link_launch(&at(7, n).launch_id).await.unwrap();
+    assert!(link.unwrap().spawned.is_none());
+    assert_eq!(fx.tabs(), 1);
+}
+
+/// The launch that the signals of the local run are sent as.
+async fn speaks_for(fx: &Fx) -> String {
+    let run = fx.runs().await[0].id;
+    let link = fx.store.link_launch_of_run(run).await.unwrap();
+    link.unwrap().launch_id
+}
+
+#[tokio::test]
+async fn a_launch_that_never_opened_hides_nothing() {
+    let fx = refused_relaunch().await;
+    let tab = fx.t().join("rex/alive/b1");
+    // no stop of launch 2 came: launch 1 is still the run's worker
+    assert_eq!(speaks_for(&fx).await, at(7, 1).launch_id);
+    let r = fx
+        .call(HostCall::Peek {
+            at: at(7, 1),
+            lines: 5,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r, HostReply::Screen { .. }), "{r:?}");
+    let r = fx
+        .call(HostCall::Stop {
+            at: at(7, 1),
+            close: Some(Verdict::Pass),
+            note: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r, HostReply::Stopped { .. }), "{r:?}");
+    assert!(!tab.exists());
+}
+
+#[tokio::test]
+async fn a_stop_of_a_never_opened_launch_is_kept_whatever_came_after() {
+    for opens in [false, true] {
+        let fx = refused_relaunch().await;
+        let tab = match opens {
+            true => {
+                fx.spawn(spec(7, 3)).await.unwrap();
+                "rex/alive/b2"
+            }
+            false => {
+                refuse(&fx, 3).await;
+                "rex/alive/b1"
+            }
+        };
+        let stop2 = HostCall::Stop {
+            at: at(7, 2),
+            close: Some(Verdict::Abandoned),
+            note: None,
+        };
+        let r = fx.call(stop2).await.unwrap();
+        assert_eq!(r, HostReply::Stopped { tokens: None });
+        let link = fx.store.link_launch(&at(7, 2).launch_id).await.unwrap();
+        assert!(link.unwrap().stopped_at.is_some());
+        assert!(fx.t().join(tab).exists());
+        assert_eq!(fx.runs().await[0].state, RunState::Running);
+        assert_eq!(fx.err(spec(7, 2)).await, "refused: launch was stopped");
+        let e = fx.call(stop(1)).await.map_err(|e| e.to_string());
+        match opens {
+            true => assert_eq!(e.unwrap_err(), "stale launch"),
+            false => assert!(e.is_ok(), "{e:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_stop_of_a_never_opened_launch_leaves_a_stopped_tab() {
+    let fx = refused_relaunch().await;
+    // `fleet stop` keeps the tab
+    fx.call(stop(1)).await.unwrap();
+    let tab = fx.t().join("rex/alive/b1");
+    let kept = tab.exists();
+    let calls = fx.read("rex/calls.log");
+    fx.call(HostCall::Stop {
+        at: at(7, 2),
+        close: Some(Verdict::Abandoned),
+        note: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(tab.exists(), kept);
+    assert_eq!(fx.read("rex/calls.log"), calls);
+}
+
+#[tokio::test]
+async fn stop_of_a_refused_launch_keeps_the_open_one() {
+    for close in [None, Some(Verdict::Abandoned)] {
+        let fx = refused_relaunch().await;
+        let tab = fx.t().join("rex/alive/b1");
+        let stop2 = HostCall::Stop {
+            at: at(7, 2),
+            close,
+            note: None,
+        };
+        for _ in 0..2 {
+            let r = fx.call(stop2.clone()).await.unwrap();
+            assert_eq!(r, HostReply::Stopped { tokens: None });
+        }
+        assert!(tab.exists());
+        assert_eq!(fx.runs().await[0].state, RunState::Running);
+        let link = fx.store.link_launch(&at(7, 2).launch_id).await.unwrap();
+        assert!(link.unwrap().stopped_at.is_some());
+        let held = fx.exec.held().await.unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(held[0].at == at(7, 1) && held[0].alive);
+        // what the worker reports is launch 1's
+        assert_eq!(speaks_for(&fx).await, at(7, 1).launch_id);
+        // a spawn stays strict about the numbers it has seen
+        let mut again = spec(7, 1);
+        again.at.launch_id = uuid(999);
+        assert_eq!(fx.err(again).await, "stale launch");
+
+        let r = fx
+            .call(HostCall::Stop {
+                at: at(7, 1),
+                close: Some(Verdict::Pass),
+                note: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(r, HostReply::Stopped { .. }), "{r:?}");
+        assert!(!tab.exists());
+        assert_eq!(fx.runs().await[0].state, RunState::Closed);
+    }
+}
+
+#[tokio::test]
+async fn relaunch_after_a_stopped_refusal_reuses_the_run() {
+    let fx = refused_relaunch().await;
+    fx.call(stop(2)).await.unwrap();
+    fx.spawn(spec(7, 3)).await.unwrap();
+    assert_eq!(fx.runs().await.len(), 1);
+    assert!(!fx.t().join("rex/alive/b1").exists());
+    assert_eq!(speaks_for(&fx).await, at(7, 3).launch_id);
+}

@@ -735,6 +735,8 @@ pub trait Store: Send + Sync {
     async fn set_cursor(&self, consumer: &str, cursor: EventId) -> Result<()>;
     /// False when the launch already has an outcome.
     async fn insert_outcome(&self, outcome: Outcome) -> Result<bool>;
+    /// Add to the note of a launch's outcome; nothing when it has none yet.
+    async fn append_outcome_note(&self, launch: &str, text: &str) -> Result<()>;
     /// Outcome rows of a run, oldest first.
     async fn list_outcomes(&self, run: RunId) -> Result<Vec<Outcome>>;
     /// Outcome rows of one project (every project for `None`), newest first, at most `limit`.
@@ -836,6 +838,8 @@ pub trait Store: Send + Sync {
     async fn set_run_rex_session(&self, id: RunId, session: &str) -> Result<()>;
     /// Small key/value settings (`None` when unset).
     async fn meta_get(&self, key: &str) -> Result<Option<String>>;
+    /// Every entry whose key starts with `prefix`, by key.
+    async fn meta_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>>;
     async fn meta_set(&self, key: &str, value: &str) -> Result<()>;
     async fn meta_delete(&self, key: &str) -> Result<()>;
     /// The meta keys that start with `prefix`.
