@@ -5,7 +5,8 @@ mod fake_store;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use fake_store::RecordingNotifier;
@@ -15,10 +16,13 @@ use fleet_orchestrator::link::apply::{Fence, REPORT_MAX, apply_batch, apply_repo
 use fleet_orchestrator::link::wire::{
     GitFacts, LaunchRef, ReportParams, Signal, SignalBody, SignalEnvelope, SignalReply, Spawned,
 };
+use fleet_orchestrator::opencode::events::OcAction;
 use fleet_orchestrator::paths::{Paths, RunKind};
-use fleet_orchestrator::protocol::{self, SetParams};
+use fleet_orchestrator::protocol::{
+    self, AskParams, HookStatusParams, OpencodeEventParams, SetParams,
+};
 use fleet_orchestrator::spawn::SpawnCtx;
-use fleet_orchestrator::spool::{SetHook, SpoolOp};
+use fleet_orchestrator::spool::{ApplyGate, SetHook, SpoolOp};
 use fleet_orchestrator::state::{Cause, RunState, WorkerState};
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{NewLaunch, NewRun, ReviewFilter, RunRow, Store, Tokens};
@@ -32,7 +36,7 @@ const L3: &str = "33333333-3333-4333-8333-333333333333";
 
 /// Counts the sets handed on by the apply.
 #[derive(Default)]
-struct Hook(AtomicUsize);
+struct Hook(AtomicUsize, AtomicBool);
 
 #[async_trait]
 impl SetHook for Hook {
@@ -40,7 +44,25 @@ impl SetHook for Hook {
         self.0.fetch_add(1, Ordering::SeqCst);
         // slow like the review flow: a second copy of the batch arrives meanwhile
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        true
+        // false once when told to: its own store lookup failed
+        !self.1.swap(false, Ordering::SeqCst)
+    }
+}
+
+/// A gate whose lookup fails.
+struct BrokenGate;
+
+#[async_trait]
+impl ApplyGate for BrokenGate {
+    async fn enter(&self, _run_dir: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        None
+    }
+
+    async fn try_enter(
+        &self,
+        _run_dir: &str,
+    ) -> fleet_orchestrator::Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+        Err(fleet_orchestrator::Error::Db("gate".into()))
     }
 }
 
@@ -88,6 +110,17 @@ async fn placed_run(
     host: Option<&str>,
     launch: &str,
 ) -> RunRow {
+    placed_run_in(dir, store, ticket, host, launch, true).await
+}
+
+async fn placed_run_in(
+    dir: &TempDir,
+    store: &TursoStore,
+    ticket: &str,
+    host: Option<&str>,
+    launch: &str,
+    started: bool,
+) -> RunRow {
     let run_dir = dir.path().join("runs").join(ticket);
     fs::create_dir_all(&run_dir).unwrap();
     let run = store
@@ -123,6 +156,9 @@ async fn placed_run(
         })
         .await
         .unwrap();
+    if !started {
+        return store.get_run(run.id).await.unwrap();
+    }
     store
         .transition(run.id, RunState::Running, Cause::SpawnOk, None)
         .await
@@ -686,7 +722,314 @@ async fn report_errors_carry_no_local_detail() {
     fs::create_dir_all(fx.run_dir().join("report.md/x")).unwrap();
     let e = apply_report(&fx.ctx, "vm", p(&fx)).await.unwrap_err();
     assert_eq!(e.to_string(), "report not stored");
+    assert_eq!(fs::read_dir(fx.run_dir()).unwrap().count(), 1);
     fx.store.fail_next_latest_launch();
     let e = apply_report(&fx.ctx, "vm", p(&fx)).await.unwrap_err();
     assert_eq!(e.to_string(), "report not stored");
+}
+
+/// A run placed on the host whose spawn reply has not landed yet.
+async fn spawning_run(fx: &Fx) -> LaunchRef {
+    let run = placed_run_in(&fx.dir, &fx.store, "T-9", Some("vm"), L3, false).await;
+    LaunchRef {
+        run: run.id,
+        launch_id: L3.into(),
+        launch_n: 1,
+    }
+}
+
+async fn spawn_reply(fx: &Fx, run: i64) {
+    fx.store
+        .transition(run, RunState::Running, Cause::SpawnOk, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn signal_during_spawning_waits_for_the_spawn() {
+    let fx = Fx::new().await;
+    let at = spawning_run(&fx).await;
+    let id = at.run;
+    let (reply, ()) = tokio::join!(
+        fx.send(vec![set(at, WorkerState::Blocked, "why?")]),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // the reply takes the run lock: the wait must not hold it
+            let _held = fx.ctx.run_locks.lock_for(id).lock_owned().await;
+            spawn_reply(&fx, id).await;
+        }
+    );
+    assert_eq!(reply.acked.len(), 1);
+    assert_eq!(fx.store.get_run(id).await.unwrap().state, RunState::Blocked);
+}
+
+#[tokio::test(start_paused = true)]
+async fn signal_of_a_run_still_spawning_is_not_acked() {
+    let fx = Fx::new().await;
+    let at = spawning_run(&fx).await;
+    let id = at.run;
+    let batch = vec![set(at, WorkerState::Blocked, "why?")];
+    assert!(fx.send(batch.clone()).await.acked.is_empty());
+    spawn_reply(&fx, id).await;
+    assert_eq!(fx.send(batch).await.acked.len(), 1);
+    assert_eq!(fx.store.get_run(id).await.unwrap().state, RunState::Blocked);
+}
+
+fn launched(at: LaunchRef) -> SignalEnvelope {
+    signal(
+        at,
+        SignalBody::Launched {
+            replaces: L1.into(),
+            spawned: spawned(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn replayed_launched_keeps_later_host_facts() {
+    let fx = Fx::new().await;
+    let op = SpoolOp::Set(SetParams {
+        run_dir: "/host/run".into(),
+        launch_id: "host-launch".into(),
+        state: WorkerState::Working,
+        note: None,
+        verdict: None,
+        entry: uuid::Uuid::new_v4().to_string(),
+    });
+    let git = Some(GitFacts {
+        repo: None,
+        branch: Some("fix/two".into()),
+        head: None,
+    });
+    let batch = vec![
+        launched(fx.at(L2, 2)),
+        signal(fx.at(L2, 2), SignalBody::Spool { op, git }),
+        signal(
+            fx.at(L2, 2),
+            SignalBody::Program {
+                status: "working".into(),
+            },
+        ),
+    ];
+    fx.send(batch.clone()).await;
+    assert_eq!(fx.send(batch).await.acked.len(), 3);
+    let p = fx.store.placed(fx.run.id).await.unwrap().unwrap();
+    assert_eq!(p.branch.as_deref(), Some("fix/two"));
+    assert_eq!(p.program_status.as_deref(), Some("working"));
+}
+
+#[tokio::test]
+async fn half_adopted_launch_is_finished_by_replay() {
+    let fx = Fx::new().await;
+    fx.store
+        .insert_launch(NewLaunch {
+            id: L2.into(),
+            run_id: fx.run.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let reply = fx.send(vec![launched(fx.at(L2, 2))]).await;
+    assert!(reply.stop.is_empty());
+    assert!(fx.launches().await[0].ended_at.is_some());
+    let p = fx.store.placed(fx.run.id).await.unwrap().unwrap();
+    assert_eq!(p.host_cwd.as_deref(), Some("/host/wt"));
+}
+
+#[tokio::test]
+async fn launched_with_a_wrong_number_is_refused() {
+    let fx = Fx::new().await;
+    let reply = fx.send(vec![launched(fx.at(L2, 5))]).await;
+    assert_eq!(reply.acked.len(), 1);
+    assert_eq!(reply.stop, [L2]);
+    assert_eq!(fx.launches().await.len(), 1);
+}
+
+#[tokio::test]
+async fn launch_id_of_another_run_is_refused() {
+    let fx = Fx::new().await;
+    placed_run(&fx.dir, &fx.store, "T-2", Some("vm"), L3).await;
+    let reply = fx
+        .send(vec![
+            launched(fx.at(L3, 2)),
+            set(fx.at(L1, 1), WorkerState::Blocked, "why?"),
+        ])
+        .await;
+    assert_eq!(reply.acked.len(), 2);
+    // it is another worker's launch: not to be stopped
+    assert!(reply.stop.is_empty());
+    assert_eq!(fx.state().await, RunState::Blocked);
+}
+
+fn op_signal(at: LaunchRef, op: SpoolOp) -> SignalEnvelope {
+    signal(at, SignalBody::Spool { op, git: None })
+}
+
+#[tokio::test]
+async fn host_text_is_cleaned() {
+    let fx = Fx::new().await;
+    let token = format!("ghp_{}", "a".repeat(30));
+    let dirty = format!("a\u{1b}[31m\u{7}\u{9b}b\n\tc {token}");
+    let long = "x".repeat(100_000);
+    let clean = |s: &str| {
+        assert!(!s.contains(&token), "{s}");
+        assert!(
+            s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t'),
+            "{s:?}"
+        );
+        assert!(s.len() < 3000, "{}", s.len());
+    };
+    let waiting = async || {
+        let run = fx.store.get_run(fx.run.id).await.unwrap();
+        run.waiting_reason.unwrap()
+    };
+    fx.send(vec![set(fx.at(L1, 1), WorkerState::Blocked, &dirty)])
+        .await;
+    let ask = |q: &str| {
+        SpoolOp::Ask(AskParams {
+            run_dir: String::new(),
+            launch_id: String::new(),
+            question: q.into(),
+            entry: uuid::Uuid::new_v4().to_string(),
+        })
+    };
+    fx.send(vec![op_signal(fx.at(L1, 1), ask(&dirty))]).await;
+    let q = waiting().await;
+    clean(&q);
+    assert!(q.contains("\n\tc"), "{q:?}");
+    fx.send(vec![op_signal(fx.at(L1, 1), ask(&long))]).await;
+    clean(&waiting().await);
+    let status = SpoolOp::Status(HookStatusParams {
+        run_dir: String::new(),
+        launch_id: String::new(),
+        state: dirty.clone(),
+        kind: Some(long.clone()),
+        msg: Some(dirty.clone()),
+        entry: uuid::Uuid::new_v4().to_string(),
+    });
+    fx.send(vec![
+        op_signal(fx.at(L1, 1), status),
+        signal(
+            fx.at(L1, 1),
+            SignalBody::NeedsOwner {
+                reason: "stuck".into(),
+                text: dirty.clone(),
+            },
+        ),
+    ])
+    .await;
+    let run = fx.store.get_run(fx.run.id).await.unwrap();
+    for s in [run.prog_state, run.prog_kind, run.prog_msg] {
+        clean(&s.unwrap());
+    }
+    for e in fake_store::events(&fx.store).await {
+        let payload = e.payload.unwrap();
+        for v in payload.as_object().unwrap().values() {
+            if let Some(s) = v.as_str() {
+                clean(s);
+            }
+        }
+    }
+    fx.report("vm", fx.at(L1, 1), &dirty).await;
+    clean(&fs::read_to_string(fx.run_dir().join("report.md")).unwrap());
+}
+
+fn usage(at: LaunchRef, n: u64) -> SignalEnvelope {
+    let op = SpoolOp::OpencodeEvent(OpencodeEventParams {
+        run_dir: String::new(),
+        launch_id: String::new(),
+        action: OcAction::Usage(tokens(n)),
+        entry: uuid::Uuid::new_v4().to_string(),
+    });
+    op_signal(at, op)
+}
+
+fn exited(at: LaunchRef, n: u64) -> SignalEnvelope {
+    signal(
+        at,
+        SignalBody::Exited {
+            tokens: Some(tokens(n)),
+        },
+    )
+}
+
+#[tokio::test]
+async fn exited_tokens_are_the_total_not_a_delta() {
+    let fx = Fx::new().await;
+    fx.send(vec![usage(fx.at(L1, 1), 5), exited(fx.at(L1, 1), 5)])
+        .await;
+    assert_eq!(fx.launches().await[0].tokens, Some(tokens(5)));
+    fx.send(vec![exited(fx.at(L1, 1), 3)]).await;
+    assert_eq!(fx.launches().await[0].tokens, Some(tokens(5)));
+}
+
+#[tokio::test]
+async fn huge_tokens_keep_the_launch_readable() {
+    let fx = Fx::new().await;
+    let huge = [
+        usage(fx.at(L1, 1), u64::MAX),
+        usage(fx.at(L1, 1), u64::MAX),
+        exited(fx.at(L1, 1), u64::MAX),
+    ];
+    assert_eq!(fx.send(huge.to_vec()).await.acked.len(), 3);
+    assert!(fx.launches().await[0].tokens.is_some());
+    // the store saturates a sum, whoever adds to it
+    for _ in 0..2 {
+        let t = tokens(u64::MAX);
+        fx.store.add_launch_tokens(L1, t).await.unwrap();
+    }
+    assert!(fx.launches().await[0].tokens.is_some());
+}
+
+#[tokio::test]
+async fn review_hook_lookup_failure_is_replayed() {
+    let fx = Fx::new().await;
+    fx.report("vm", fx.at(L1, 1), REPORT).await;
+    let batch = vec![set(fx.at(L1, 1), WorkerState::Review, "ready")];
+    fx.hook.1.store(true, Ordering::SeqCst);
+    assert!(fx.send(batch.clone()).await.acked.is_empty());
+    assert_eq!(fx.send(batch.clone()).await.acked.len(), 1);
+    fx.send(batch).await;
+    assert_eq!(fx.hooked(), 2);
+}
+
+#[tokio::test]
+async fn replayed_report_does_not_overwrite_a_newer_one() {
+    let fx = Fx::new().await;
+    let report = |text: &str| ReportParams {
+        uuid: uuid::Uuid::new_v4().to_string(),
+        at: fx.at(L1, 1),
+        text: text.into(),
+    };
+    let (old, new) = (report("old\n"), report("new\n"));
+    for p in [old.clone(), new, old] {
+        apply_report(&fx.ctx, "vm", p).await.unwrap();
+    }
+    let stored = fs::read_to_string(fx.run_dir().join("report.md")).unwrap();
+    assert_eq!(stored, "new\n");
+}
+
+#[tokio::test]
+async fn gate_lookup_failure_stops_the_batch() {
+    let fx = Fx::new().await;
+    for s in [
+        set(fx.at(L1, 1), WorkerState::Blocked, "why?"),
+        exited(fx.at(L1, 1), 1),
+    ] {
+        let reply = apply_batch(&fx.ctx, None, Some(&BrokenGate), "vm", vec![s])
+            .await
+            .unwrap();
+        assert!(reply.acked.is_empty());
+    }
+    assert_eq!(fx.state().await, RunState::Running);
+}
+
+#[tokio::test]
+async fn malformed_uuid_is_acked_and_applied_nowhere() {
+    let fx = Fx::new().await;
+    let mut long = set(fx.at(L1, 1), WorkerState::Blocked, "why?");
+    long.uuid = "x".repeat(10_000);
+    let reply = fx.send(vec![long]).await;
+    assert_eq!(reply.acked.len(), 1);
+    assert_eq!(fx.state().await, RunState::Running);
 }

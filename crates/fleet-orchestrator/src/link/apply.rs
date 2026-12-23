@@ -7,18 +7,21 @@
 
 use std::path::Path;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use crate::events::raise_needs_owner;
 use crate::link::wire::{
     GitFacts, LaunchRef, ReportParams, SignalBody, SignalEnvelope, SignalReply, Spawned,
 };
+use crate::opencode::events::OcAction;
 use crate::redact::redact;
 use crate::spawn::{RunLocks, SpawnCtx};
-use crate::spool::{ApplyGate, SetHook, SpoolOp, apply_op_ordered};
+use crate::spool::{ApplyGate, SetHook, SpoolOp, apply_op_ordered, hook_mark};
 use crate::state::{Cause, RunState};
 use crate::store::{
-    ApplyResult, LaunchId, LaunchRow, NewLaunch, PlacedRow, RunId, RunRow, Verdict,
+    ApplyResult, LaunchId, LaunchRow, NewLaunch, PlacedRow, RunId, RunRow, Tokens, Verdict,
 };
+use crate::worker::SPAWN_WAIT;
 use crate::{Error, Result};
 
 /// Largest report.md the hub stores; a host caps its own below this.
@@ -28,6 +31,8 @@ const FIELD_MAX: usize = 1024;
 /// Longest program status and NEEDS_OWNER text taken from a host.
 const STATUS_MAX: usize = 64;
 const TEXT_MAX: usize = 2000;
+/// Largest token count taken from a host.
+const TOKENS_MAX: u64 = 1_000_000_000_000_000;
 
 /// One apply per run at a time: a resent batch can run beside the handler of the old link.
 /// Held around the whole signal, set hook included, so it is not the gate's lock, which the
@@ -100,7 +105,7 @@ async fn hold(
     run: RunId,
 ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
     Ok(match (gate, find(ctx, run).await?) {
-        (Some(g), Some(r)) => g.enter(&r.run_dir).await,
+        (Some(g), Some(r)) => g.try_enter(&r.run_dir).await?,
         _ => None,
     })
 }
@@ -146,6 +151,10 @@ async fn apply_one(
     envelope: SignalEnvelope,
 ) -> Result<Option<LaunchId>> {
     let (at, ts_ms) = (envelope.at.clone(), envelope.ts_ms);
+    if !is_uuid(&envelope.uuid) {
+        tracing::warn!(host = ?host, run = at.run, len = envelope.uuid.len(), "signal with a bad uuid");
+        return Ok(None);
+    }
     let signal = match envelope.decode() {
         Ok(s) => s,
         Err((uuid, why)) => {
@@ -157,6 +166,14 @@ async fn apply_one(
         }
     };
     let uuid = signal.uuid;
+    // only these two move the run's state, which the store refuses while it is spawning
+    if let SignalBody::Spool {
+        op: SpoolOp::Set(_) | SpoolOp::Ask(_),
+        ..
+    } = &signal.body
+    {
+        wait_out_spawning(ctx, host, &at).await?;
+    }
     let _one = APPLYING.lock_for(at.run).lock_owned().await;
     // set once the signal's effects are in, so a replay cannot roll the run's host facts back
     let mark = format!("link_applied/{uuid}");
@@ -172,17 +189,31 @@ async fn apply_one(
                 store_git(ctx, &run, host, ts_ms, git).await?;
             }
             let op = rebind(op, &run.run_dir, &at.launch_id);
-            if let ApplyResult::Refused(why) =
-                apply_op_ordered(&*ctx.store, &uuid, op, hook, gate).await?
-            {
-                tracing::warn!(host = ?host, run = run.id, why = ?why, "signal refused");
+            let hooked = hook.and_then(|_| hook_mark(&uuid, &op));
+            match apply_op_ordered(&*ctx.store, &uuid, op, hook, gate).await? {
+                ApplyResult::Refused(why) => {
+                    tracing::warn!(host = ?host, run = run.id, why = ?why, "signal refused");
+                }
+                // the hook did not finish: unacked, so the replay runs it again
+                _ => {
+                    if let Some(key) = hooked
+                        && ctx.store.meta_get(&key).await?.is_none()
+                    {
+                        return Err(Error::Other("set hook not done".into()));
+                    }
+                }
             }
             ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
             Ok(None)
         }
         SignalBody::Launched { replaces, spawned } => {
             let _held = hold(ctx, gate, at.run).await?;
-            adopt(ctx, host, &at, &replaces, spawned, ts_ms).await
+            let stop = adopt(ctx, host, &at, &replaces, spawned, ts_ms, seen).await?;
+            // only a launch that was adopted: a refused one must be refused again
+            if stop.is_none() && !seen {
+                ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
+            }
+            Ok(stop)
         }
         body => {
             let _held = hold(ctx, gate, at.run).await?;
@@ -195,18 +226,17 @@ async fn apply_one(
             }
             match body {
                 SignalBody::Exited { tokens: Some(t) } => {
-                    // a sum must not count twice, even if the mark below is lost
                     ctx.store
-                        .add_launch_tokens_once(&uuid, &at.launch_id, t)
+                        .raise_launch_tokens(&at.launch_id, clamp(t))
                         .await?;
                 }
                 SignalBody::Program { status } => {
-                    let status = cut(&redact(&status), STATUS_MAX);
+                    let status = clean(&status, STATUS_MAX, false);
                     update_placed(ctx, &run, host, ts_ms, |p| p.program_status = Some(status))
                         .await?;
                 }
                 SignalBody::NeedsOwner { reason, text } => {
-                    let text = cut(&redact(&text), TEXT_MAX);
+                    let text = clean(&text, TEXT_MAX, true);
                     raise_needs_owner(
                         &ctx.hub,
                         ctx.notifier.as_ref(),
@@ -226,18 +256,84 @@ async fn apply_one(
     }
 }
 
-/// The host's op with the hub's run dir and launch: nothing a host sends picks a path.
+/// Wait, without any run lock, for the spawn reply of a current launch to land.
+async fn wait_out_spawning(ctx: &SpawnCtx, host: &str, at: &LaunchRef) -> Result<()> {
+    let start = tokio::time::Instant::now();
+    while matches!(current(ctx, host, at).await?, Ok(r) if r.state == RunState::Spawning) {
+        if start.elapsed() >= SPAWN_WAIT {
+            return Err(Error::Other("run is still spawning".into()));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
+
+/// The host's op with the hub's run dir and launch (nothing a host sends picks a path) and
+/// with its text and counts cleaned.
 fn rebind(mut op: SpoolOp, run_dir: &str, launch: &str) -> SpoolOp {
+    let short = |s: &mut String| *s = clean(s, STATUS_MAX, false);
+    let line = |s: &mut String| *s = clean(s, TEXT_MAX, false);
+    let text = |s: &mut String| *s = clean(s, TEXT_MAX, true);
     let (dir, id) = match &mut op {
-        SpoolOp::Set(p) => (&mut p.run_dir, &mut p.launch_id),
-        SpoolOp::Ask(p) => (&mut p.run_dir, &mut p.launch_id),
+        SpoolOp::Set(p) => {
+            p.note.iter_mut().for_each(text);
+            (&mut p.run_dir, &mut p.launch_id)
+        }
+        SpoolOp::Ask(p) => {
+            text(&mut p.question);
+            (&mut p.run_dir, &mut p.launch_id)
+        }
         SpoolOp::Report(p) => (&mut p.run_dir, &mut p.launch_id),
-        SpoolOp::Status(p) => (&mut p.run_dir, &mut p.launch_id),
-        SpoolOp::OpencodeEvent(p) => (&mut p.run_dir, &mut p.launch_id),
+        SpoolOp::Status(p) => {
+            short(&mut p.state);
+            p.kind.iter_mut().for_each(short);
+            p.msg.iter_mut().for_each(line);
+            (&mut p.run_dir, &mut p.launch_id)
+        }
+        SpoolOp::OpencodeEvent(p) => {
+            match &mut p.action {
+                OcAction::Usage(t) => *t = clamp(*t),
+                OcAction::Status { state, kind, msg } => {
+                    short(state);
+                    kind.iter_mut().for_each(short);
+                    msg.iter_mut().for_each(line);
+                }
+                OcAction::Beat
+                | OcAction::PluginSeen
+                | OcAction::InboxDelivered
+                | OcAction::Ignore => {}
+            }
+            (&mut p.run_dir, &mut p.launch_id)
+        }
     };
     *dir = run_dir.to_string();
     *id = launch.to_string();
     op
+}
+
+fn clamp(t: Tokens) -> Tokens {
+    let c = |n: u64| n.min(TOKENS_MAX);
+    Tokens {
+        input: c(t.input),
+        output: c(t.output),
+        cache_read: c(t.cache_read),
+        cache_write: c(t.cache_write),
+    }
+}
+
+/// Host text made safe to store and show: no control characters (a multi-line field keeps
+/// newline and tab), secrets redacted, at most `max` characters. Cleaned, never refused, so
+/// bad text cannot wedge the host's outbox.
+fn clean(s: &str, max: usize, multiline: bool) -> String {
+    let plain: String = s
+        .chars()
+        .filter(|&c| !c.is_control() || (multiline && matches!(c, '\n' | '\t')))
+        .collect();
+    cut(&redact(&plain), max)
+}
+
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36 && uuid::Uuid::parse_str(s).is_ok()
 }
 
 /// A host relaunched a worker on its own. It becomes the run's next launch only when it
@@ -249,6 +345,7 @@ async fn adopt(
     replaces: &str,
     spawned: Spawned,
     ts_ms: i64,
+    seen: bool,
 ) -> Result<Option<LaunchId>> {
     let Some(run) = find(ctx, at.run).await?.filter(|r| bound_to(r, host, at)) else {
         return Ok(refused(host, at, Fence::Foreign));
@@ -258,14 +355,32 @@ async fn adopt(
     {
         return Ok(refused(host, at, Fence::Stale));
     }
+    // adopted before: its spawn facts must not undo what was said since
+    if seen {
+        return Ok(None);
+    }
+    if ctx
+        .store
+        .launch_run(&at.launch_id)
+        .await?
+        .is_some_and(|r| r != run.id)
+    {
+        // not to be stopped: the id names another run's worker
+        tracing::warn!(host = ?host, run = run.id, launch = ?at.launch_id, "launch id of another run");
+        return Ok(None);
+    }
     let launches = ctx.store.list_launches(run.id).await?;
     let Some(old) = launches.iter().find(|l| l.id == replaces) else {
         return Ok(refused(host, at, Fence::Stale));
     };
+    if at.launch_n != old.n + 1 {
+        tracing::warn!(host = ?host, run = run.id, n = at.launch_n, after = old.n, "wrong launch number");
+        return Ok(refused(host, at, Fence::Stale));
+    }
     let latest = ctx.store.latest_launch(run.id).await?;
     match latest {
         // adopted before; finish what a store error may have cut short
-        Some(l) if l.id == at.launch_id && l.n == old.n + 1 => {}
+        Some(l) if l.id == at.launch_id && l.n == at.launch_n => {}
         Some(l) if l.id == replaces && launches.iter().all(|x| x.id != at.launch_id) => {
             ctx.store
                 .insert_launch(NewLaunch {
@@ -417,6 +532,17 @@ async fn write_report(ctx: &SpawnCtx, host: &str, p: ReportParams) -> Result<()>
         tracing::warn!(host = ?host, run = run.id, bytes = p.text.len(), "report too large, refused");
         return Ok(());
     }
+    if !is_uuid(&p.uuid) {
+        tracing::warn!(host = ?host, run = run.id, len = p.uuid.len(), "report with a bad uuid");
+        return Ok(());
+    }
+    // a late handler of an old link must not put an older report back
+    let mark = format!("link_applied/{}", p.uuid);
+    if ctx.store.meta_get(&mark).await?.is_some() {
+        return Ok(());
+    }
     let path = Path::new(&run.run_dir).join("report.md");
-    crate::worker::atomic_write(&path, redact(&p.text).as_bytes())
+    crate::worker::atomic_write(&path, clean(&p.text, REPORT_MAX, true).as_bytes())?;
+    let now = ctx.clock.now().as_millisecond();
+    ctx.store.meta_set(&mark, &now.to_string()).await
 }

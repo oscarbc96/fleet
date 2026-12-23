@@ -542,15 +542,23 @@ async fn touch_plugin_on(c: &Connection, launch: &str, at: i64) -> Result<()> {
     update_launch_on(c, launch, "plugin_seen_at=?1", vec![Value::Integer(at)]).await
 }
 
+fn token_values(t: Tokens) -> Vec<Value> {
+    [t.input, t.output, t.cache_read, t.cache_write]
+        .map(|n| Value::Integer(i64::try_from(n).unwrap_or(i64::MAX)))
+        .into()
+}
+
+/// Add `t` to the launch's counts. A count stops at `i64::MAX`: past it SQLite would turn the
+/// sum into a REAL, which no read accepts.
 async fn add_launch_tokens_on(c: &Connection, launch: &str, t: Tokens) -> Result<()> {
-    let v = |n: u64| Value::Integer(i64::try_from(n).unwrap_or(i64::MAX));
     update_launch_on(
         c,
         launch,
-        "tokens_in=coalesce(tokens_in,0)+?1, tokens_out=coalesce(tokens_out,0)+?2, \
-         tokens_cache_read=coalesce(tokens_cache_read,0)+?3, \
-         tokens_cache_write=coalesce(tokens_cache_write,0)+?4",
-        vec![v(t.input), v(t.output), v(t.cache_read), v(t.cache_write)],
+        "tokens_in=CASE WHEN coalesce(tokens_in,0) > 9223372036854775807-?1 THEN 9223372036854775807 ELSE coalesce(tokens_in,0)+?1 END, \
+         tokens_out=CASE WHEN coalesce(tokens_out,0) > 9223372036854775807-?2 THEN 9223372036854775807 ELSE coalesce(tokens_out,0)+?2 END, \
+         tokens_cache_read=CASE WHEN coalesce(tokens_cache_read,0) > 9223372036854775807-?3 THEN 9223372036854775807 ELSE coalesce(tokens_cache_read,0)+?3 END, \
+         tokens_cache_write=CASE WHEN coalesce(tokens_cache_write,0) > 9223372036854775807-?4 THEN 9223372036854775807 ELSE coalesce(tokens_cache_write,0)+?4 END",
+        token_values(t),
     )
     .await
 }
@@ -3098,23 +3106,30 @@ impl Store for TursoStore {
         finish(&c, r).await
     }
 
-    async fn add_launch_tokens_once(&self, uuid: &str, launch: &str, t: Tokens) -> Result<()> {
+    async fn raise_launch_tokens(&self, launch: &str, total: Tokens) -> Result<()> {
         let c = self.begin().await?;
-        let r = async {
-            let new = exec(
-                &c,
-                "INSERT INTO spool_applied(uuid, applied_at, result) VALUES (?1,?2,'applied') \
-                 ON CONFLICT(uuid) DO NOTHING",
-                vec![Value::Text(uuid.into()), Value::Integer(self.now())],
-            )
-            .await?;
-            if new > 0 {
-                add_launch_tokens_on(&c, launch, t).await?;
-            }
-            Ok(())
-        }
+        let r = update_launch_on(
+            &c,
+            launch,
+            "tokens_in=max(coalesce(tokens_in,0),?1), tokens_out=max(coalesce(tokens_out,0),?2), \
+             tokens_cache_read=max(coalesce(tokens_cache_read,0),?3), \
+             tokens_cache_write=max(coalesce(tokens_cache_write,0),?4)",
+            token_values(total),
+        )
         .await;
         finish(&c, r).await
+    }
+
+    async fn launch_run(&self, launch: &str) -> Result<Option<RunId>> {
+        let c = self.lock().await?;
+        one(
+            &c,
+            "SELECT run_id FROM launches WHERE id=?1",
+            vec![Value::Text(launch.into())],
+        )
+        .await?
+        .map(|r| r.i(0))
+        .transpose()
     }
 
     async fn add_launch_tokens(&self, launch: &str, t: Tokens) -> Result<()> {

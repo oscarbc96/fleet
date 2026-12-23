@@ -220,6 +220,8 @@ pub enum SignalBody {
         replaces: LaunchId,
         spawned: Spawned,
     },
+    /// `tokens` is the launch's total, not a delta: the hub keeps the larger of it and what
+    /// it has, field by field.
     Exited {
         tokens: Option<Tokens>,
     },

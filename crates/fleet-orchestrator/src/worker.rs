@@ -78,7 +78,10 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> crate::Result<()> {
     let mut f = std::fs::File::create(&tmp).map_err(io)?;
     f.write_all(data).map_err(io)?;
     f.sync_all().map_err(io)?;
-    std::fs::rename(&tmp, path).map_err(io)
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io(e)
+    })
 }
 
 /// Launch start time recorded by spawn in `meta.json` (`launch_started`). Absent is `None`;

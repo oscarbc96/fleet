@@ -102,8 +102,14 @@ impl RunLocks {
 #[async_trait]
 impl crate::spool::ApplyGate for SpawnCtx {
     async fn enter(&self, run_dir: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let run = self.store.run_by_dir(run_dir).await.ok().flatten()?;
-        Some(self.run_locks.lock_for(run.id).lock_owned().await)
+        self.try_enter(run_dir).await.ok().flatten()
+    }
+
+    async fn try_enter(&self, run_dir: &str) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+        Ok(match self.store.run_by_dir(run_dir).await? {
+            Some(run) => Some(self.run_locks.lock_for(run.id).lock_owned().await),
+            None => None,
+        })
     }
 }
 
