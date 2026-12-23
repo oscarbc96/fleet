@@ -731,10 +731,20 @@ async fn store_flight(ctx: &SpawnCtx, run: i64, f: &Flight) -> Result<()> {
     ctx.store.meta_set(&flight_key(run), &text).await
 }
 
-/// A launch started since the round was made and its brief carries the message. A placed
-/// run's launch carries it only as the round's note, which holds the text of its comments.
+/// The worker has the round through a launch. A placed run's has it once the round's note, which
+/// holds the text of its comments, left the hub for good. A hub run's: a launch started since the
+/// round was made and its brief carries the message.
 async fn launched_with(ctx: &SpawnCtx, run: i64, f: &Flight) -> Result<bool> {
     let run = ctx.store.get_run(run).await?;
+    if run.host.is_some() {
+        let lock = ctx.run_locks.lock_for(run.id);
+        let _g = lock.lock().await;
+        let carried = Path::new(&run.run_dir).join("inbox.carried.md");
+        return Ok(f
+            .note
+            .as_deref()
+            .is_some_and(|note| std::fs::read_to_string(carried).is_ok_and(|t| t.contains(note))));
+    }
     if !matches!(
         run.state,
         RunState::Running | RunState::Blocked | RunState::Review
@@ -746,11 +756,8 @@ async fn launched_with(ctx: &SpawnCtx, run: i64, f: &Flight) -> Result<bool> {
         .latest_launch(run.id)
         .await?
         .is_some_and(|l| l.id != f.launch && l.verdict != Some(Verdict::Abandoned));
-    let carried = match (&f.note, &run.host) {
-        (Some(note), _) => note.as_str(),
-        (None, None) => f.file.as_str(),
-        (None, Some(_)) => return Ok(false),
-    };
+    // the note: of a run that was placed when the round was made
+    let carried = f.note.as_deref().unwrap_or(&f.file);
     Ok(started
         && std::fs::read_to_string(Path::new(&run.run_dir).join("inbox.now.md"))
             .is_ok_and(|t| t.contains(carried)))

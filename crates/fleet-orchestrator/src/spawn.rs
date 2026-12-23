@@ -619,6 +619,46 @@ pub(crate) fn redeliver_inbox(run_dir: &Path) -> Result<()> {
     std::fs::remove_file(&now).map_err(|e| io(&now, e))
 }
 
+/// A placed run's inbox is `inbox.md` (waiting on the hub), [`NOW`] (inside a call to the host
+/// with no final answer) and `inbox.carried.md` (left the hub, never sent again by itself). Its
+/// files are read and written under the run's lock.
+const NOW: &str = "inbox.now.md";
+
+/// `text` leaves `from` for good. Appended first: a crash between the two repeats it.
+fn carry_inbox(run_dir: &Path, from: &str, text: &str) -> Result<()> {
+    append(&run_dir.join("inbox.carried.md"), text)?;
+    cut_inbox(run_dir, from, text)
+}
+
+/// The host has the launch: all that was inside the call has left the hub.
+pub(crate) fn carry_now(run_dir: &Path) -> Result<()> {
+    match std::fs::read_to_string(run_dir.join(NOW)) {
+        Ok(text) => carry_inbox(run_dir, NOW, &text),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Take `text` out of `from`; an emptied [`NOW`] goes.
+fn cut_inbox(run_dir: &Path, from: &str, text: &str) -> Result<()> {
+    let path = run_dir.join(from);
+    let all = std::fs::read_to_string(&path).map_err(|e| io(&path, e))?;
+    let rest = all.replacen(text, "", 1);
+    if from == NOW && rest.is_empty() {
+        return std::fs::remove_file(&path).map_err(|e| io(&path, e));
+    }
+    write(&path, &rest)
+}
+
+fn append(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|e| io(path, e))
+}
+
 fn deliver_inbox(run_dir: &Path) -> Result<()> {
     use std::io::Write;
     let (inbox, now, delivered) = (
@@ -2196,6 +2236,11 @@ impl Sent {
                 };
                 self.running(&run, &launches, facts, &block).await?;
                 let text = std::fs::read_to_string(run_dir.join("inbox.md")).unwrap_or_default();
+                if !text.is_empty() {
+                    // into the call before the lock goes: a crash between the two repeats it
+                    append(&run_dir.join(NOW), &text)?;
+                    write(&run_dir.join("inbox.md"), "")?;
+                }
                 drop(guard);
                 if !text.is_empty() {
                     self.say_late(&run, text).await?;
@@ -2278,7 +2323,7 @@ impl Sent {
             })
             .await?;
         // the worker has its text
-        let _ = std::fs::remove_file(Path::new(&run.run_dir).join("inbox.now.md"));
+        carry_now(Path::new(&run.run_dir))?;
         let unbooked = unbooked_launches(ctx, id).await?;
         for l in launches {
             if l.id != *launch && unbooked.contains(&l.id) {
@@ -2305,8 +2350,8 @@ impl Sent {
         Ok(())
     }
 
-    /// Text that reached the hub's inbox while the launch was on its way. It is sent once by
-    /// itself: only a refusal or a call that sent nothing leaves it for the next launch.
+    /// Text that reached the hub's inbox while the launch was on its way, now in [`NOW`]. It is
+    /// sent once by itself: only a refusal or a call that sent nothing puts it back.
     async fn say_late(&self, run: &RunRow, text: String) -> Result<()> {
         let call = HostCall::Say {
             at: self.at.clone(),
@@ -2318,7 +2363,7 @@ impl Sent {
         let ticket = &run.ticket;
         let notice = match reply {
             Ok(HostReply::Said(said)) => {
-                take_from_inbox(Path::new(&run.run_dir), &text)?;
+                self.settle_say(run, &text).await?;
                 if matches!(
                     said.outcome,
                     SayOutcome::Typed | SayOutcome::InboxedRelaunched
@@ -2330,12 +2375,15 @@ impl Sent {
                 }
                 return Ok(());
             }
-            Err(Error::HostRefused(why)) => (
-                "say_refused",
-                format!("{why}: the message stays in the inbox for the next launch"),
-            ),
+            Err(Error::HostRefused(why)) => {
+                self.put_back(run, &text).await?;
+                (
+                    "say_refused",
+                    format!("{why}: the message stays in the inbox for the next launch"),
+                )
+            }
             Ok(_) | Err(Error::HostUnclear(_)) => {
-                take_from_inbox(Path::new(&run.run_dir), &text)?;
+                self.settle_say(run, &text).await?;
                 (
                     "say_unclear",
                     format!(
@@ -2347,7 +2395,7 @@ impl Sent {
             }
             Err(e) => {
                 tracing::warn!(%ticket, error = %e, "the message stays in the inbox");
-                return Ok(());
+                return self.put_back(run, &text).await;
             }
         };
         let run = self.ctx.store.get_run(run.id).await?;
@@ -2360,20 +2408,46 @@ impl Sent {
         )
         .await
     }
-}
 
-/// Move `text`, sent to the worker, from the head of the inbox to the delivered file.
-fn take_from_inbox(run_dir: &Path, text: &str) -> Result<()> {
-    let inbox = run_dir.join("inbox.md");
-    let now = std::fs::read_to_string(&inbox).unwrap_or_default();
-    if let Some(rest) = now.strip_prefix(text) {
-        let delivered = run_dir.join("inbox.delivered.md");
-        let mut all = std::fs::read_to_string(&delivered).unwrap_or_default();
-        all.push_str(text);
-        write(&delivered, &all)?;
-        write(&inbox, rest)?;
+    /// Where the text of a late say is now, and what of that file is its own. A dismissal may
+    /// have edited it, and a newer launch may have taken it along with text of its own.
+    async fn said_text(&self, run: &RunRow, sent: &str) -> Result<Option<(&'static str, String)>> {
+        let dir = Path::new(&run.run_dir);
+        let read = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let now = read(NOW);
+        if now.contains(sent) {
+            return Ok(Some((NOW, sent.to_owned())));
+        }
+        // no newer launch: all that is inside the call is this one's, edited
+        let latest = self.ctx.store.latest_launch(run.id).await?;
+        if !now.is_empty() && latest.is_some_and(|l| l.id == self.at.launch_id) {
+            return Ok(Some((NOW, now)));
+        }
+        Ok(read("inbox.md")
+            .contains(sent)
+            .then(|| ("inbox.md", sent.to_owned())))
     }
-    Ok(())
+
+    /// The host has, or may have, the text of a late say.
+    async fn settle_say(&self, run: &RunRow, sent: &str) -> Result<()> {
+        if let Some((from, text)) = self.said_text(run, sent).await? {
+            let dir = Path::new(&run.run_dir);
+            append(&dir.join("inbox.delivered.md"), &text)?;
+            carry_inbox(dir, from, &text)?;
+        }
+        Ok(())
+    }
+
+    /// The host did not get the text of a late say: it waits on the hub again.
+    async fn put_back(&self, run: &RunRow, sent: &str) -> Result<()> {
+        if let Some((NOW, text)) = self.said_text(run, sent).await? {
+            let dir = Path::new(&run.run_dir);
+            let waiting = std::fs::read_to_string(dir.join("inbox.md")).unwrap_or_default();
+            write(&dir.join("inbox.md"), &format!("{text}{waiting}"))?;
+            cut_inbox(dir, NOW, &text)?;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]

@@ -468,7 +468,11 @@ async fn adopt(
         ctx.store
             .end_launch(&taken, Verdict::Abandoned, None)
             .await?;
-        crate::spawn::redeliver_inbox(Path::new(&run.run_dir))?;
+        {
+            let lock = ctx.run_locks.lock_for(run.id);
+            let _guard = lock.lock().await;
+            crate::spawn::redeliver_inbox(Path::new(&run.run_dir))?;
+        }
         launches = ctx.store.list_launches(run.id).await?;
     }
     let Some(old) = launches.iter().find(|l| l.id == replaces) else {
@@ -518,7 +522,9 @@ async fn adopt(
     .await?;
     // the host replaced a launch whose reply never came: it took the text with it
     if old.block_id.is_none() {
-        let _ = std::fs::remove_file(Path::new(&run.run_dir).join("inbox.now.md"));
+        let lock = ctx.run_locks.lock_for(run.id);
+        let _guard = lock.lock().await;
+        crate::spawn::carry_now(Path::new(&run.run_dir))?;
     }
     ctx.store
         .meta_delete(&crate::ops::relaunch_retry_key(run.id))
