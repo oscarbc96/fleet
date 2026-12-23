@@ -2,6 +2,7 @@
 pub mod actions;
 pub mod osc;
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -657,6 +658,8 @@ fn tab_mark(r: &Row) -> &'static str {
 /// Pure draw of the three sections. `sel` indexes needs_you, running, queue in order.
 pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
     let mut lines: Vec<Line> = Vec::new();
+    // the line the selection is on, to scroll it into view
+    let mut sel_line = 0;
     if let Some(n) = &model.notice {
         lines.push(Line::from(Span::styled(
             n.clone(),
@@ -671,19 +674,18 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
     let mut idx = 0usize;
     lines.push(header(&format!("NEEDS YOU ({})", model.needs_you.len())));
     if model.fyi > 0 {
+        if idx == sel {
+            sel_line = lines.len();
+        }
         lines.push(row_line(format!("FYI {}", model.fyi), idx == sel));
         idx += 1;
     }
     for r in &model.needs_you {
+        if idx == sel {
+            sel_line = lines.len();
+        }
         if let Some(rv) = &r.review {
-            let mut text = format!(
-                "{}#{} {} {} {}",
-                tab_mark(r),
-                rv.id,
-                r.ticket,
-                rv.kind,
-                r.text
-            );
+            let mut text = format!("#{} {} {} {}", rv.id, r.ticket, rv.kind, r.text);
             if rv.state == "changes" {
                 text.push_str(" (changes)");
             }
@@ -734,6 +736,9 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
         )));
     }
     for r in &model.running {
+        if idx == sel {
+            sel_line = lines.len();
+        }
         lines.push(row_line(
             format!(
                 "{}{} {} {} {} {} {} {}",
@@ -752,13 +757,15 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
     }
     lines.push(header(&format!("QUEUE ({})", model.queue.len())));
     for r in &model.queue {
+        if idx == sel {
+            sel_line = lines.len();
+        }
         lines.push(row_line(
             format!("{}{} {} {}", tab_mark(r), r.project, r.ticket, r.text),
             idx == sel,
         ));
         idx += 1;
     }
-    lines.push(Line::from(""));
     let hints: &[&str] = if model.selected(sel).is_some_and(|r| r.review.is_some()) {
         &["o open  d done  S seen  c changes"]
     } else {
@@ -767,13 +774,19 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
             "/ filter  : palette  tab outcomes  d done  c changes  o open  S seen",
         ]
     };
-    for &hint in hints {
-        lines.push(Line::from(Span::styled(
-            hint,
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
-    frame.render_widget(Paragraph::new(lines), frame.area());
+    let help: Vec<Line> = hints
+        .iter()
+        .map(|&h| Line::from(Span::styled(h, Style::default().fg(Color::DarkGray))))
+        .collect();
+    let [list, bottom] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(help.len() as u16)])
+            .areas(frame.area());
+    let scroll = (sel_line + 1).saturating_sub(list.height.into());
+    frame.render_widget(
+        Paragraph::new(lines).scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
+        list,
+    );
+    frame.render_widget(Paragraph::new(help), bottom);
 }
 
 /// Peek popup over the dashboard.
@@ -823,6 +836,36 @@ pub async fn focus_selected(model: &Model, sel: usize, term: &dyn Terminal) -> b
         return false;
     };
     term.focus(&session, &window).await.is_ok()
+}
+
+/// `enter` on a run row: jump to its tab, or say so in the footer when the tab is gone.
+pub async fn jump(model: &Model, sel: usize, term: &dyn Terminal, ui: &mut Ui) {
+    let has_tab = model.selected(sel).is_some_and(|r| r.window_id.is_some());
+    if !focus_selected(model, sel, term).await && has_tab {
+        ui.flash = Some("tab is gone".into());
+    }
+}
+
+/// Unset the tab of every row whose window Rex no longer has. Only the dash's copy changes:
+/// the stored launch keeps its window for recovery.
+pub async fn drop_closed_tabs(model: &mut Model, term: &dyn Terminal) {
+    // no answer from Rex says nothing about any tab
+    let Ok(Ok(blocks)) = tokio::time::timeout(LIST_BLOCKS_TIMEOUT, term.list_blocks(None)).await
+    else {
+        return;
+    };
+    let open: HashSet<String> = blocks.into_iter().filter_map(|b| b.window_id).collect();
+    for r in model
+        .needs_you
+        .iter_mut()
+        .chain(&mut model.running)
+        .chain(&mut model.queue)
+    {
+        if r.window_id.as_ref().is_some_and(|w| !open.contains(w)) {
+            r.window_id = None;
+            r.block_id = None;
+        }
+    }
 }
 
 /// `p`: the last screen lines of the selected run's block.
@@ -1154,6 +1197,7 @@ fn start_resync(paths: &Paths, model: &Model, tx: &mpsc::UnboundedSender<Msg>) {
 }
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
+const LIST_BLOCKS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Run the dashboard until `q`. Alerts go to stdout (the dash's own terminal).
 pub fn run(paths: &Paths, term: &dyn Terminal) -> anyhow::Result<()> {
@@ -1254,6 +1298,7 @@ pub fn run(paths: &Paths, term: &dyn Terminal) -> anyhow::Result<()> {
                                 Sync::Ok => {
                                     model = Model::merge_resync(*fresh, &pending);
                                     pending.clear();
+                                    drop_closed_tabs(&mut model, term).await;
                                     model.notice = None;
                                     if !connected {
                                         connected = true;
@@ -1305,7 +1350,7 @@ pub fn run(paths: &Paths, term: &dyn Terminal) -> anyhow::Result<()> {
                                     let _ = tx.send(Msg::ReviewSet(run_review_call(&p, &call)));
                                 });
                             }
-                            Keyed::Run(RunCall::Focus) => { focus_selected(&view, sel, term).await; }
+                            Keyed::Run(RunCall::Focus) => jump(&view, sel, term, &mut ui).await,
                             Keyed::Run(RunCall::Peek) => {
                                 if let Some(text) = peek_selected(&view, sel, term).await {
                                     let t = view.selected(sel).map(|r| r.ticket.clone()).unwrap_or_default();
@@ -1324,7 +1369,7 @@ pub fn run(paths: &Paths, term: &dyn Terminal) -> anyhow::Result<()> {
                             Action::Up => sel = sel.saturating_sub(1),
                             Action::Down => sel += 1,
                             Action::ClosePopup => popup = None,
-                            Action::Focus => { focus_selected(&view, sel, term).await; }
+                            Action::Focus => jump(&view, sel, term, &mut ui).await,
                             Action::Peek => {
                                 if let Some(text) = peek_selected(&view, sel, term).await {
                                     let t = view.selected(sel).map(|r| r.ticket.clone()).unwrap_or_default();

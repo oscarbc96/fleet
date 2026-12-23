@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use fleet_orchestrator::capacity::Capacity;
 use fleet_orchestrator::dash::{
     Alerts, Handled, Model, OscRecord, ReviewCall, ReviewInput, ReviewRow, Row, SelKey,
-    focus_selected, handle_line, handle_review_key, osc7501, record_for_row, render,
+    drop_closed_tabs, focus_selected, handle_line, handle_review_key, jump, osc7501,
+    record_for_row, render,
 };
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::protocol::ReviewItemView;
@@ -1586,10 +1587,89 @@ fn rows_without_a_tab_are_marked() {
     m.set_review(&[item(7, "T-9", "pending", 800)]);
     let s = draw(&m, 0);
     let line = |t: &str| s.lines().find(|l| l.contains(t)).unwrap().to_owned();
-    for t in ["T-1 ", "#7 T-9", "T-2 ", "T-4 "] {
+    for t in ["T-1 ", "T-2 ", "T-4 "] {
         assert!(line(t).contains("[no tab]"), "{s}");
     }
-    assert!(!line("T-5 ").contains("[no tab]"), "{s}");
+    // a review item has no tab to miss: enter opens its URL
+    for t in ["#7 T-9", "T-5 "] {
+        assert!(!line(t).contains("[no tab]"), "{s}");
+    }
+}
+
+/// A rex with one window, `w1`.
+fn one_window_rex() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    for sub in ["labels", "alive"] {
+        fs::create_dir_all(dir.path().join(sub)).unwrap();
+    }
+    fs::write(dir.path().join("alive/b1"), "").unwrap();
+    Fx { dir }
+}
+
+#[tokio::test]
+async fn rows_whose_tab_was_closed_are_marked() {
+    let fx = one_window_rex();
+    let mut m = sample();
+    for (r, w) in [(&mut m.needs_you[0], "w9"), (&mut m.running[0], "w1")] {
+        r.window_id = Some(w.into());
+        r.block_id = Some("b9".into());
+    }
+    m.queue[0].window_id = Some("w8".into());
+    drop_closed_tabs(&mut m, &fx.cli()).await;
+    assert_eq!(m.needs_you[0].window_id, None);
+    assert_eq!(m.running[0].window_id.as_deref(), Some("w1"));
+    assert_eq!(m.queue[0].window_id, None);
+    let (k, flash, _) = press_enter(m.needs_you[0].clone());
+    assert_eq!(k, Keyed::Yes);
+    assert_eq!(flash.as_deref(), Some("no tab for this run"));
+}
+
+#[tokio::test]
+async fn an_unreachable_rex_keeps_the_tabs() {
+    let fx = one_window_rex();
+    fs::write(fx.dir.path().join("down"), "").unwrap();
+    let mut m = sample();
+    m.running[0].window_id = Some("w1".into());
+    drop_closed_tabs(&mut m, &fx.cli()).await;
+    assert_eq!(m.running[0].window_id.as_deref(), Some("w1"));
+}
+
+#[tokio::test]
+async fn enter_says_when_the_tab_is_gone() {
+    let fx = one_window_rex();
+    let mut m = sample();
+    m.running[0].window_id = Some("w9".into());
+    m.running[0].session = Some("S-test".into());
+    fs::write(fx.dir.path().join("fail"), "3").unwrap();
+    let mut ui = Ui::default();
+    jump(&m, 1, &fx.cli(), &mut ui).await;
+    assert_eq!(ui.flash.as_deref(), Some("tab is gone"));
+    // a line with no tab at all (the FYI count, a queued row) says nothing about one
+    m.fyi = 2;
+    let mut ui = Ui::default();
+    jump(&m, 0, &fx.cli(), &mut ui).await;
+    assert_eq!(ui.flash, None);
+}
+
+#[test]
+fn long_lists_scroll_to_the_selection_and_keep_the_key_help() {
+    let items: Vec<_> = (1..=40)
+        .map(|i| item(i, &format!("R-{i}"), "pending", i))
+        .collect();
+    let mut m = Model::default();
+    m.set_review(&items);
+    let last_line = |s: &str| s.lines().last().unwrap().to_owned();
+    for sel in [0, 20, 38, 39, 20, 0] {
+        let s = draw(&m, sel);
+        let id = sel + 1;
+        assert!(
+            s.lines()
+                .any(|l| l.starts_with('>') && l.contains(&format!("#{id} R-{id} "))),
+            "sel {sel} not visible:\n{s}"
+        );
+        assert!(last_line(&s).contains("d done"), "sel {sel}:\n{s}");
+    }
+    assert!(draw(&m, 0).starts_with("NEEDS YOU (40)"));
 }
 
 #[test]
