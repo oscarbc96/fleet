@@ -19,7 +19,7 @@ pub const PREVIOUS_MAJOR: Option<u32> = None;
 pub const REPORT_MAX: usize = 256 * 1024;
 
 /// An account name as a beat carries it: the host leaves out what the hub would refuse.
-pub(crate) fn is_beat_account(name: &str) -> bool {
+pub(crate) fn is_beat_name(name: &str) -> bool {
     name.len() <= 64 && valid_account_name(name)
 }
 

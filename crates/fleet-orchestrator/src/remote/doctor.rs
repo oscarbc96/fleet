@@ -92,7 +92,12 @@ pub fn doctor(
         .replace("__CLONE__", &quote_path(&clone));
     let mut buf = Vec::new();
     if let Err(e) = host.run("~", &["sh".into(), "-c".into(), script], &mut buf) {
-        return vec![Check::new("rex", false, e.to_string())];
+        let why = if host.expired() {
+            "timeout: rex did not answer in time".into()
+        } else {
+            e.to_string()
+        };
+        return vec![Check::new("rex", false, why)];
     }
     let text = String::from_utf8_lossy(&buf);
     let get = |key: &str| {
@@ -172,7 +177,7 @@ impl LocalBins {
         };
         LocalBins {
             op: var("FLEET_OP_BIN", "op"),
-            gh: "gh".into(),
+            gh: var("FLEET_GH_BIN", "gh"),
             git: "git".into(),
             tailscale: crate::link::tailnet::binary(),
             home: var("HOME", "/"),
