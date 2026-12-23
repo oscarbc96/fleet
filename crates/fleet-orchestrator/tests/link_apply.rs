@@ -1283,3 +1283,184 @@ async fn the_sweep_drops_values_of_closed_runs_and_of_launches_taken_over() {
     assert!(!fx.stored(L3).await && !fx.stored(L2).await);
     assert_eq!(fx.state_of(tid).await, RunState::Running);
 }
+
+// --- one launch, every order of its signals: the last one said is the one that counts
+
+const KEPT_L3: &str = "kept_signal:33333333-3333-4333-8333-333333333333";
+
+impl Fx {
+    /// Send `newer`, which finds the run still `spawning` when it looks for a stored signal and
+    /// already back in `state` when it is applied: the spawn reply takes the lock in between.
+    async fn send_across_the_reply(
+        &self,
+        run: i64,
+        newer: SignalEnvelope,
+        state: RunState,
+    ) -> SignalReply {
+        let first = self.ctx.run_locks.lock_for(run).lock_owned().await;
+        let (reply, (), ()) = tokio::join!(
+            self.send(vec![newer]),
+            async {
+                // after the 5 s wait for the reply: the send already queues for the lock
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                let _held = self.ctx.run_locks.lock_for(run).lock_owned().await;
+                self.back_to(run, state).await;
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                drop(first);
+            }
+        );
+        reply
+    }
+
+    /// The spawn reply: the run is live again, in review when it was before.
+    async fn back_to(&self, run: i64, state: RunState) {
+        spawn_reply(self, run).await;
+        if state == RunState::Review {
+            self.to(run, RunState::Review, Cause::Worker).await;
+        }
+    }
+}
+
+/// A spawning run with a report and one stored signal.
+async fn with_stored(fx: &Fx, state: WorkerState) -> LaunchRef {
+    let at = spawning_run(fx).await;
+    fx.report("vm", at.clone(), REPORT).await;
+    fx.send(vec![set(at.clone(), state, "old")]).await;
+    assert!(fx.stored(L3).await);
+    at
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_signal_applied_live_replaces_the_stored_one() {
+    let fx = Fx::new().await;
+    let at = with_stored(&fx, WorkerState::Review).await;
+    let id = at.run;
+    let newer = set(at, WorkerState::Working, "newer");
+    let reply = fx.send_across_the_reply(id, newer, RunState::Running).await;
+    assert_eq!(reply.acked.len(), 1);
+    assert!(!fx.stored(L3).await);
+    fx.sweep().await;
+    assert_eq!(fx.state_of(id).await, RunState::Running);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_signal_whose_hook_failed_leaves_no_older_one() {
+    let fx = Fx::new().await;
+    let at = with_stored(&fx, WorkerState::Blocked).await;
+    let id = at.run;
+    let newer = set(at, WorkerState::Review, "newer");
+    fx.hook.1.store(true, Ordering::SeqCst);
+    let reply = fx
+        .send_across_the_reply(id, newer.clone(), RunState::Running)
+        .await;
+    assert!(reply.acked.is_empty(), "the host sends it again");
+    assert!(!fx.stored(L3).await);
+    assert_eq!(fx.send(vec![newer]).await.acked.len(), 1);
+    assert_eq!(fx.hooked(), 2);
+    assert_eq!(fx.state_of(id).await, RunState::Review);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_newer_signal_does_not_bring_the_older_one_back() {
+    let fx = Fx::new().await;
+    let at = with_stored(&fx, WorkerState::Blocked).await;
+    let id = at.run;
+    let dir = fx.store.get_run(id).await.unwrap().run_dir;
+    // the report gate refuses the newer one
+    fs::remove_file(PathBuf::from(dir).join("report.md")).unwrap();
+    let newer = set(at, WorkerState::Review, "newer");
+    let reply = fx.send_across_the_reply(id, newer, RunState::Running).await;
+    assert_eq!(reply.acked.len(), 1);
+    fx.sweep().await;
+    assert_eq!(fx.state_of(id).await, RunState::Running);
+    assert!(!fx.stored(L3).await);
+}
+
+/// Review -> blocked is legal only through the `working` the worker said in between.
+#[tokio::test(start_paused = true)]
+async fn a_live_signal_after_a_stored_working_is_not_refused() {
+    let fx = Fx::new().await;
+    let at = with_stored(&fx, WorkerState::Working).await;
+    let id = at.run;
+    let newer = set(at, WorkerState::Blocked, "newer");
+    let reply = fx.send_across_the_reply(id, newer, RunState::Review).await;
+    assert_eq!(reply.acked.len(), 1);
+    assert_eq!(fx.state_of(id).await, RunState::Blocked);
+    assert!(!fx.stored(L3).await);
+}
+
+#[tokio::test]
+async fn a_stored_signal_keeps_the_working_said_before_it() {
+    for (last, want) in [
+        (WorkerState::Blocked, RunState::Blocked),
+        (WorkerState::Review, RunState::Review),
+    ] {
+        let fx = Fx::new().await;
+        let at = with_stored(&fx, WorkerState::Working).await;
+        let id = at.run;
+        fx.send(vec![set(at, last, "last")]).await;
+        fx.back_to(id, RunState::Review).await;
+        fx.sweep().await;
+        assert_eq!(fx.state_of(id).await, want);
+        // both sets reached the flow: a second review is a new one
+        assert_eq!(fx.hooked(), 2);
+        assert!(!fx.stored(L3).await);
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_batch_does_not_apply_a_superseded_signal() {
+    let fx = Fx::new().await;
+    let at = spawning_run(&fx).await;
+    let id = at.run;
+    fx.report("vm", at.clone(), REPORT).await;
+    let batch = vec![
+        set(at.clone(), WorkerState::Review, "old"),
+        set(at, WorkerState::Working, "newer"),
+    ];
+    fx.send(batch.clone()).await;
+    spawn_reply(&fx, id).await;
+    fx.sweep().await;
+    assert_eq!(fx.send(batch).await.acked.len(), 2);
+    assert_eq!(fx.state_of(id).await, RunState::Running);
+    let events = fake_store::events(&fx.store).await;
+    let reviewed = |e: &fleet_orchestrator::store::EventRow| {
+        e.run_id == Some(id)
+            && e.payload
+                .as_ref()
+                .is_some_and(|p| p["to"].as_str() == Some("review"))
+    };
+    assert!(!events.iter().any(reviewed), "{events:?}");
+}
+
+#[tokio::test]
+async fn an_unreadable_stored_signal_is_dropped() {
+    let fx = Fx::new().await;
+    let at = spawning_run(&fx).await;
+    let id = at.run;
+    fx.store.meta_set(KEPT_L3, "{not json").await.unwrap();
+    spawn_reply(&fx, id).await;
+    let reply = fx.send(vec![set(at, WorkerState::Blocked, "why?")]).await;
+    assert_eq!(reply.acked.len(), 1);
+    assert!(!fx.stored(L3).await);
+    assert_eq!(fx.state_of(id).await, RunState::Blocked);
+}
+
+#[tokio::test]
+async fn one_broken_launch_does_not_end_the_sweep() {
+    let fx = Fx::new().await;
+    let at = with_stored(&fx, WorkerState::Blocked).await;
+    let id = at.run;
+    spawn_reply(&fx, id).await;
+    // sorts before the good one, and its run cannot be read
+    let key = format!("kept_signal:{L1}");
+    fx.store.meta_set(&key, "{}").await.unwrap();
+    let raw = fx.store.raw_connection().unwrap();
+    let sql = format!("UPDATE launches SET run_id='x' WHERE id='{L1}'");
+    raw.execute(&sql, ()).await.unwrap();
+    assert!(fx.store.launch_run(L1).await.is_err());
+    fx.sweep().await;
+    assert_eq!(fx.state_of(id).await, RunState::Blocked);
+}

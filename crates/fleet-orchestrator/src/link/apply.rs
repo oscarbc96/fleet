@@ -23,7 +23,7 @@ use crate::placed::is_repo;
 use crate::redact::redact;
 use crate::spawn::{RunLocks, SpawnCtx};
 use crate::spool::{ApplyGate, SetHook, SpoolOp, apply_op_ordered, hook_mark};
-use crate::state::{Cause, RunState};
+use crate::state::{Cause, RunState, WorkerState};
 use crate::store::{
     ApplyResult, LaunchId, LaunchRow, NewLaunch, PlacedRow, RunId, RunRow, Tokens, Verdict,
 };
@@ -192,11 +192,39 @@ pub async fn apply_batch(
     Ok(reply)
 }
 
-/// The latest `set` or `ask` of a launch whose run cannot take it yet.
+/// The latest `set` or `ask` of a launch whose run cannot take it yet. It replaces what was
+/// stored before it, but for a `working`: only through that is, say, review -> blocked legal,
+/// and it ends the review that was open.
 #[derive(Serialize, Deserialize)]
 struct Kept {
     uuid: String,
     op: SpoolOp,
+    /// The `working` the launch said before `op`, with its uuid: applied first.
+    #[serde(default)]
+    resumed: Option<(String, SpoolOp)>,
+}
+
+impl Kept {
+    /// What is left to apply once the launch says `op` after `before`.
+    fn after(before: Option<&Kept>, uuid: String, op: SpoolOp) -> Kept {
+        let resumed = before.and_then(|b| {
+            if b.uuid == uuid {
+                // the same signal again: only its mark is missing
+                b.resumed.clone()
+            } else if is_working(&op) {
+                None
+            } else if is_working(&b.op) {
+                Some((b.uuid.clone(), b.op.clone()))
+            } else {
+                b.resumed.clone()
+            }
+        });
+        Kept { uuid, op, resumed }
+    }
+}
+
+fn is_working(op: &SpoolOp) -> bool {
+    matches!(op, SpoolOp::Set(p) if p.state == WorkerState::Working)
 }
 
 const KEPT: &str = "kept_signal:";
@@ -231,20 +259,42 @@ impl ApplyGate for Held {
     }
 }
 
-/// Store a `set` or `ask` of a `spawning` or `queued` run, replacing the launch's last one. An
-/// ask is told to the owner at once, once per question.
-async fn keep(ctx: &SpawnCtx, run: &RunRow, launch: &str, kept: Kept) -> Result<()> {
-    let key = kept_key(launch);
-    let before = ctx.store.meta_get(&key).await?;
-    let before = before.and_then(|v| serde_json::from_str::<Kept>(&v).ok());
+/// What is stored under `key`. A value that cannot be read never will be: it is dropped.
+async fn stored(ctx: &SpawnCtx, key: &str) -> Result<Option<Kept>> {
+    let Some(value) = ctx.store.meta_get(key).await? else {
+        return Ok(None);
+    };
+    match serde_json::from_str(&value) {
+        Ok(kept) => Ok(Some(kept)),
+        Err(e) => {
+            tracing::warn!(key, error = %e, "an unreadable stored signal is dropped");
+            ctx.store.meta_delete(key).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// Store what the launch said last, in place of `before`. An ask is told to the owner at once,
+/// once per question.
+async fn keep(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    key: &str,
+    before: Option<&Kept>,
+    kept: &Kept,
+) -> Result<()> {
     if let SpoolOp::Ask(ask) = &kept.op
-        && !matches!(before.map(|k| k.op), Some(SpoolOp::Ask(a)) if a.question == ask.question)
+        && !matches!(before.map(|k| &k.op), Some(SpoolOp::Ask(a)) if a.question == ask.question)
     {
         ctx.store.clear_notified(run.id, "ask").await?;
         raise_needs_owner(&ctx.hub, ctx.notifier.as_ref(), run, "ask", &ask.question).await?;
     }
-    let value = serde_json::to_string(&kept).map_err(|e| Error::Other(e.to_string()))?;
-    ctx.store.meta_set(&key, &value).await
+    save(ctx, key, kept).await
+}
+
+async fn save(ctx: &SpawnCtx, key: &str, kept: &Kept) -> Result<()> {
+    let value = serde_json::to_string(kept).map_err(|e| Error::Other(e.to_string()))?;
+    ctx.store.meta_set(key, &value).await
 }
 
 /// Apply or drop what [`keep`] stored for a run. From a task of its own: the callers hold the
@@ -281,11 +331,16 @@ pub async fn sweep_kept(
 ) -> Result<()> {
     let mut runs = BTreeSet::new();
     for key in ctx.store.meta_keys(KEPT).await? {
-        match ctx.store.launch_run(&key[KEPT.len()..]).await? {
-            Some(run) => {
+        let looked = match ctx.store.launch_run(&key[KEPT.len()..]).await {
+            Ok(Some(run)) => {
                 runs.insert(run);
+                Ok(())
             }
-            None => ctx.store.meta_delete(&key).await?,
+            Ok(None) => ctx.store.meta_delete(&key).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = looked {
+            tracing::warn!(key, error = %e, "a stored signal waits for the next pass");
         }
     }
     for run in runs {
@@ -307,31 +362,46 @@ async fn flush_kept(
     gate: Option<&dyn ApplyGate>,
 ) -> Result<()> {
     for launch in ctx.store.list_launches(run).await? {
-        let key = kept_key(&launch.id);
-        let Some(value) = ctx.store.meta_get(&key).await? else {
-            continue;
-        };
+        flush_launch(ctx, run, &launch.id, hook, gate).await?;
+    }
+    Ok(())
+}
+
+/// [`flush_kept`] for one launch.
+async fn flush_launch(
+    ctx: &SpawnCtx,
+    run: RunId,
+    launch: &str,
+    hook: Option<&dyn SetHook>,
+    gate: Option<&dyn ApplyGate>,
+) -> Result<()> {
+    let key = kept_key(launch);
+    // one op a turn: its hook runs without the lock, so the next is decided anew
+    while let Some(mut kept) = stored(ctx, &key).await? {
         // decided under the run's lock: a relaunch cannot claim the run before the apply
         let held = Held::take(ctx, gate, run).await?;
         let Some(row) = find(ctx, run).await? else {
             return Ok(());
         };
         let launches = ctx.store.list_launches(run).await?;
-        let current = current_launch(&launches).is_some_and(|l| l.id == launch.id);
-        let kept_beside = kept_beside(&launches).is_some_and(|l| l.id == launch.id);
+        let current = current_launch(&launches).is_some_and(|l| l.id == launch);
+        let kept_beside = kept_beside(&launches).is_some_and(|l| l.id == launch);
         let ended = launches
             .iter()
-            .any(|l| l.id == launch.id && l.ended_at.is_some());
+            .any(|l| l.id == launch && l.ended_at.is_some());
         if row.state != RunState::Closed && !ended && (current || kept_beside) {
             let live = matches!(
                 row.state,
                 RunState::Running | RunState::Blocked | RunState::Review
             );
             if !(live && current) {
+                return Ok(());
+            }
+            if let Some((uuid, op)) = kept.resumed.take() {
+                apply_spool(ctx, &uuid, op, hook, Some(&held)).await?;
+                save(ctx, &key, &kept).await?;
                 continue;
             }
-            let kept: Kept =
-                serde_json::from_str(&value).map_err(|e| Error::Other(e.to_string()))?;
             apply_spool(ctx, &kept.uuid, kept.op, hook, Some(&held)).await?;
         }
         ctx.store.meta_delete(&key).await?;
@@ -412,6 +482,10 @@ async fn apply_one(
                 Ok(run) => run,
                 Err(why) => return Ok(refused(host, &at, why)),
             };
+            // stored or applied before: by now the launch may have said something newer
+            if moves && seen {
+                return Ok(None);
+            }
             // before the op: the review flow it starts reads the head from here
             if let Some(git) = git.filter(|_| !seen) {
                 store_git(ctx, &run, host, ts_ms, git).await?;
@@ -426,10 +500,22 @@ async fn apply_one(
                     Ok(run) => run,
                     Err(why) => return Ok(refused(host, &at, why)),
                 };
-                if !matches!(run.state, RunState::Spawning | RunState::Queued) {
-                    apply_spool(ctx, &uuid, op, hook, Some(&held)).await?;
-                } else if !seen {
-                    keep(ctx, &run, &at.launch_id, Kept { uuid, op }).await?;
+                let key = kept_key(&at.launch_id);
+                let before = stored(ctx, &key).await?;
+                let kept = Kept::after(before.as_ref(), uuid, op);
+                let waits = matches!(run.state, RunState::Spawning | RunState::Queued);
+                if waits || kept.resumed.is_some() {
+                    // more than one op, or not now: stored first, so a crash loses nothing
+                    keep(ctx, &run, &key, before.as_ref(), &kept).await?;
+                    drop(held);
+                    flush_launch(ctx, run.id, &at.launch_id, hook, gate).await?;
+                } else {
+                    // the run may be back only since the flush: what is stored is older than
+                    // this signal and goes first, so that a failed hook does not leave it
+                    if before.is_some() {
+                        ctx.store.meta_delete(&key).await?;
+                    }
+                    apply_spool(ctx, &kept.uuid, kept.op, hook, Some(&held)).await?;
                 }
             }
             ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;

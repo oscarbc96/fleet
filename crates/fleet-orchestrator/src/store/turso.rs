@@ -2528,8 +2528,12 @@ impl Store for TursoStore {
         let c = self.lock().await?;
         all(
             &c,
-            "SELECT key FROM meta WHERE substr(key, 1, length(?1))=?1 ORDER BY key",
-            vec![Value::Text(prefix.into())],
+            // a range, not substr: it reads the key index
+            "SELECT key FROM meta WHERE key >= ?1 AND key < ?2 ORDER BY key",
+            vec![
+                Value::Text(prefix.into()),
+                Value::Text(format!("{prefix}{}", char::MAX)),
+            ],
         )
         .await?
         .iter()
