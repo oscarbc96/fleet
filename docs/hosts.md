@@ -36,7 +36,7 @@ rex = "vm.example.com"
 | `role` | `exec` | `exec` or `worker`. |
 | `key_ref` | none | Worker hosts, required: `op://` reference to the link key. |
 | `key_ref_next` | none | Worker hosts: `op://` reference to the next key during a rotation. |
-| `tailnet` | none | Worker hosts, required: full tailnet name, like `mini.example.ts.net`. |
+| `tailnet` | none | Worker hosts, required: full tailnet name, like `vm.example.ts.net`. |
 | `accept` | `[]` | Worker hosts: globs of project names the host takes. Empty takes nothing. The host's own `[hub] accept` must match too. |
 
 In hub mode, a worker host's `name` must be lower case letters, digits and `-`, at most 63, not

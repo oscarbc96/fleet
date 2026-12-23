@@ -44,7 +44,7 @@ worker host need fleet 0.6.0 or newer.
 Add the `[[hosts]]` entry on the hub, then run this on the hub:
 
 ```sh
-fleet hosts bootstrap mini
+fleet hosts bootstrap vm
 ```
 
 It writes the mise tool and service shown above into the host's `~/.config/mise/config.toml`, and

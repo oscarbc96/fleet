@@ -23,8 +23,8 @@ Allow it in your tailnet policy, for example:
 
 ```json
 {
-  "hosts": { "hub": "100.64.0.1", "mini": "100.64.0.2" },
-  "acls": [{ "action": "accept", "src": ["mini"], "dst": ["hub:7493"] }]
+  "hosts": { "hub": "100.64.0.1", "vm": "100.64.0.2" },
+  "acls": [{ "action": "accept", "src": ["vm"], "dst": ["hub:7493"] }]
 }
 ```
 
@@ -50,10 +50,10 @@ mode = "hub"
 role = "coordinator"
 
 [[hosts]]
-name = "mini"
-rex = "mini.example.ts.net"
+name = "vm"
+rex = "vm.example.ts.net"
 role = "worker"
-tailnet = "mini.example.ts.net"
+tailnet = "vm.example.ts.net"
 key_ref = "op://Vault/item/field"
 accept = ["my-project"]
 max_runs = 4
@@ -75,39 +75,44 @@ fleetd reads these tables when it starts. Restart it after every change to them.
 From the hub:
 
 ```sh
-fleet hosts bootstrap mini
+fleet hosts bootstrap vm
 ```
 
-It shows the changes to the host's mise config and fleet config, asks you to confirm, installs
-fleet and starts the service. It does not copy the key. It ends by naming the 1Password item that
-the host must be able to read. It does not replace a different `[machine]` or `[hub]` that the
-host already has.
+It shows the changed lines of the host's mise config and fleet config and asks you to confirm
+(`--yes` skips the question, and is needed without a terminal). It then installs the fleet version
+of the hub's CLI, applies the service and restarts fleetd. The previous files stay as `.bak`
+copies. It does not copy the key. It ends by naming the 1Password item that the host must be able
+to read. It does not replace a different `[machine]` or `[hub]` that the host already has.
 
 The host's global config looks like this:
 
 ```toml
 [machine]
-name = "mini"
+name = "vm"
 mode = "hub"
 
 [hub]
 role = "worker"
-addr = "hub.example.ts.net:7493"
+addr = "100.64.0.1:7493"
 key_ref = "op://Vault/item/field"
 accept = ["my-project"]
-root = "~/work"
 ```
+
+`addr` is the hub's `hub.addr` when set, else its Tailscale address and `hub.port`. `accept` is
+copied from the `[[hosts]]` entry. Clones go to `hub.root`, `~/work` by default. If you add keys
+to `[hub]` on the host, such as `root`, a later `bootstrap` refuses to touch it.
 
 `machine.name` on the worker must be the same as the `name` of its `[[hosts]]` entry on the hub.
 
 Check the host:
 
 ```sh
-fleet hosts doctor mini
+fleet hosts doctor vm
 fleet hosts ls
 ```
 
-`fleet hosts ls` shows `up` when the link works.
+`fleet hosts ls` shows `up` when the link works. `doctor` checks that a signing key is
+configured, not that signing works with nobody present: try a signed commit there.
 
 ## Place a project on a host
 
@@ -115,7 +120,7 @@ In the project's `.fleet.toml`:
 
 ```toml
 [requires]
-hosts = ["mini"]
+hosts = ["vm"]
 ```
 
 A run goes to a worker host only when all of these are true:
@@ -133,11 +138,12 @@ the list. The order of the list is the order of preference, after the host of th
 launch. Ticket labels cannot set hosts. To narrow one run to a listed host:
 
 ```sh
-fleet spawn T-3 --host mini
+fleet spawn T-3 --host vm
 ```
 
-`fleet ls` shows why a run waits, for example `waiting: mini full (4 of 4)` or
-`waiting: mini op locked`.
+`fleet ls` shows why a run waits, for example `waiting: vm full (4 of 4)` or
+`waiting: vm op locked`. For a placed run it also shows the host, `@vm`, and when the host is
+not up its state, `host vm down`. The dashboard marks the row `@vm down`.
 
 ## What runs where
 
@@ -158,22 +164,23 @@ fleet spawn T-3 --host mini
 | `never` | The host has not connected yet. | Check the service on the host, the ACL, `hub.addr`, the key and `tailnet`. Read the fleetd logs for `refused`. |
 | `up` | A beat arrived in the last 45 s. | Nothing. |
 | `locked` | The host is connected, but `op` there is locked. Runs that sign or need secrets wait. | Unlock 1Password on the host. |
-| `stale` | No beat for 45 s. No new runs go there. | Wait. If `fleet hosts ls` says `fleetd answers, link is down`, check the ACL and the key. |
+| `stale` | No beat for 45 s. No new runs go there. | Wait. If `fleet hosts ls --json` has the detail `fleetd answers, link is down`, check the ACL and the key. |
 | `down` | No beat for 2 min, and fleetd does not answer over Rex. | Check that the Mac is awake and the service runs. Wait, or move the runs. |
-| `skewed` | The host's link version has another major. No new runs go there. Its workers keep running and their signals wait. | `fleet hosts upgrade mini`. |
+| `skewed` | The host's link version has another major. No new runs go there. Its workers keep running and their signals wait. | `fleet hosts upgrade vm`. |
 
 To stop new runs on a host, without touching the running ones:
 
 ```sh
-fleet hosts drain mini
-fleet hosts undrain mini
+fleet hosts drain vm
+fleet hosts undrain vm
 ```
 
 ## Move a run
 
 fleet never moves a run by itself. The worktree and unpushed work are on its host. When a host
-stays `down` for `hub.strand_after` (default `30m`), you get one `NEEDS_OWNER` notice per host.
-Wait for the host, or move the run:
+stays `down` for `hub.strand_after` (default `30m`) with open runs, you get one `NEEDS_OWNER`
+notice per host and outage, naming them. The dashboard shows a line for the host while runs are
+open there. Wait for the host, or move the run:
 
 ```sh
 fleet relaunch T-3 --host local
@@ -191,7 +198,8 @@ fleet focus T-3
 ```
 
 It prints the host, the Rex session and the tab label. It also asks Rex to select the tab, but
-the app may not switch. If it does not, click the tab in the Rex sidebar.
+the app may not switch. If it does not, click the tab in the Rex sidebar. In the Rex command
+palette, focus on a placed run shows that line as a warning: there is no local tab to jump to.
 
 ## Rotate a key
 
@@ -210,12 +218,13 @@ gap:
 Upgrade the worker hosts first, then the hub. From the hub:
 
 ```sh
-fleet hosts upgrade mini --to <version>
+fleet hosts upgrade vm --to <version>
 ```
 
-Without names it upgrades every worker host, one at a time, and stops at the first failure.
-Without `--to` it uses the version of the hub's CLI, so pass `--to` when the hub is still on the
-old version. Restarting fleetd does not close tabs. `fleet doctor` flags a host whose version
+Without names it upgrades every worker host, one at a time, and stops at the first failure. It
+waits for each host to send a beat on the new version. Without `--to` it uses the version of the
+hub's CLI, so pass `--to` when the hub is still on the old version. A version older than the
+host's is refused unless you pass `--allow-downgrade`. Restarting fleetd does not close tabs. `fleet doctor` flags a host whose version
 differs from the hub's.
 
 ## Keys
