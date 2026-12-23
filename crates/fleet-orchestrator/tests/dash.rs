@@ -900,10 +900,10 @@ fn pending_items_in_needs_you() {
     assert!(s.contains("#7 T-9 pr title 7"), "{s}");
     assert!(s.contains("#8 T-10 pr title 8"), "{s}");
     assert!(!s.contains("T-11"), "{s}");
-    // sorted by age with the run row: #7 (800) before T-1 (900) before #8 (950)
+    // the run row first, then the review items by age
     let (a, b, c) = (
-        s.find("#7").unwrap(),
         s.find("T-1 ").unwrap(),
+        s.find("#7").unwrap(),
         s.find("#8").unwrap(),
     );
     assert!(a < b && b < c, "{s}");
@@ -923,14 +923,14 @@ fn fyi_count_line() {
 fn d_marks_done() {
     let m = review_model();
     let (opened, mut input) = (RefCell::default(), ReviewInput::default());
-    // slot 0 is the FYI line, 1 is #7
+    // slot 0 is the FYI line, 1 is T-1, 2 is #7
     assert_eq!(
-        key(&m, 1, KeyCode::Char('d'), &mut input, &opened),
+        key(&m, 2, KeyCode::Char('d'), &mut input, &opened),
         set("done", Some("#7"), None)
     );
     // a run row is not ours
     assert_eq!(
-        key(&m, 2, KeyCode::Char('d'), &mut input, &opened),
+        key(&m, 1, KeyCode::Char('d'), &mut input, &opened),
         Handled::No
     );
 }
@@ -939,23 +939,23 @@ fn d_marks_done() {
 fn c_prompts_and_sends_note() {
     let m = review_model();
     let (opened, mut input) = (RefCell::default(), ReviewInput::default());
-    key(&m, 1, KeyCode::Char('c'), &mut input, &opened);
+    key(&m, 2, KeyCode::Char('c'), &mut input, &opened);
     assert!(input.prompt.is_some());
     // empty note: the prompt stays open
     assert_eq!(
-        key(&m, 1, KeyCode::Enter, &mut input, &opened),
+        key(&m, 2, KeyCode::Enter, &mut input, &opened),
         Handled::Yes
     );
     assert!(input.prompt.is_some());
     // while prompting, `d` is text, not done
     for c in "fix d".chars() {
         assert_eq!(
-            key(&m, 1, KeyCode::Char(c), &mut input, &opened),
+            key(&m, 2, KeyCode::Char(c), &mut input, &opened),
             Handled::Yes
         );
     }
     assert_eq!(
-        key(&m, 1, KeyCode::Enter, &mut input, &opened),
+        key(&m, 2, KeyCode::Enter, &mut input, &opened),
         set("changes", Some("#7"), Some("fix d"))
     );
     assert!(input.prompt.is_none());
@@ -965,9 +965,9 @@ fn c_prompts_and_sends_note() {
 fn esc_cancels_prompt() {
     let m = review_model();
     let (opened, mut input) = (RefCell::default(), ReviewInput::default());
-    key(&m, 1, KeyCode::Char('c'), &mut input, &opened);
-    key(&m, 1, KeyCode::Char('x'), &mut input, &opened);
-    assert_eq!(key(&m, 1, KeyCode::Esc, &mut input, &opened), Handled::Yes);
+    key(&m, 2, KeyCode::Char('c'), &mut input, &opened);
+    key(&m, 2, KeyCode::Char('x'), &mut input, &opened);
+    assert_eq!(key(&m, 2, KeyCode::Esc, &mut input, &opened), Handled::Yes);
     assert!(input.prompt.is_none());
 }
 
@@ -975,7 +975,7 @@ fn esc_cancels_prompt() {
 fn o_opens_url() {
     let m = review_model();
     let (opened, mut input) = (RefCell::default(), ReviewInput::default());
-    key(&m, 1, KeyCode::Char('o'), &mut input, &opened);
+    key(&m, 2, KeyCode::Char('o'), &mut input, &opened);
     assert_eq!(opened.borrow().as_slice(), ["https://example.test/pr/7"]);
 }
 
@@ -988,7 +988,7 @@ fn shift_s_on_fyi_line_seen_all() {
         set("seen_all", None, None)
     );
     assert_eq!(
-        key(&m, 1, KeyCode::Char('S'), &mut input, &opened),
+        key(&m, 2, KeyCode::Char('S'), &mut input, &opened),
         set("seen", Some("#7"), None)
     );
 }
@@ -1021,10 +1021,10 @@ fn review_events_schedule_a_resync_and_close_clears() {
 fn selection_follows_identity_when_fyi_line_appears() {
     let mut m = sample();
     m.set_review(&[item(7, "T-9", "pending", 800)]);
-    let key = m.sel_key(0).unwrap();
+    let key = m.sel_key(1).unwrap();
     assert_eq!(key, SelKey::Review(7));
     m.set_review(&[item(7, "T-9", "pending", 800), item(9, "T-11", "fyi", 700)]);
-    assert_eq!(m.index_of(&key), Some(1));
+    assert_eq!(m.index_of(&key), Some(2));
     m.set_review(&[]);
     assert_eq!(m.index_of(&key), None);
 }
@@ -1155,14 +1155,14 @@ fn palette_runs_peek() {
     // a review row gets the review actions, not the run ones
     let mut r = run_model();
     r.set_review(&[item(7, "T-9", "pending", 800)]);
-    let ids: Vec<_> = palette_items(&r, 0, "").iter().map(|a| a.id).collect();
+    let ids: Vec<_> = palette_items(&r, 1, "").iter().map(|a| a.id).collect();
     assert!(
         ids.contains(&"review-done") && !ids.contains(&"peek"),
         "{ids:?}"
     );
-    press(&r, 0, KeyCode::Char(':'), &mut ui, &mut ri);
-    type_str(&r, 0, "review: done", &mut ui, &mut ri);
-    match press(&r, 0, KeyCode::Enter, &mut ui, &mut ri) {
+    press(&r, 1, KeyCode::Char(':'), &mut ui, &mut ri);
+    type_str(&r, 1, "review: done", &mut ui, &mut ri);
+    match press(&r, 1, KeyCode::Enter, &mut ui, &mut ri) {
         Keyed::Review(c) => assert_eq!((c.op, c.reference.as_deref()), ("done", Some("#7"))),
         k => panic!("{k:?}"),
     }
@@ -1197,7 +1197,7 @@ fn s_prompts_and_says() {
     let mut r = run_model();
     r.set_review(&[item(7, "T-9", "pending", 800)]);
     assert_eq!(
-        press(&r, 0, KeyCode::Char('s'), &mut ui, &mut ri),
+        press(&r, 1, KeyCode::Char('s'), &mut ui, &mut ri),
         Keyed::No
     );
 }
@@ -1561,4 +1561,33 @@ fn palette_focus_flashes_the_same_hint_as_enter() {
     }
     assert_eq!(press(KeyCode::Enter), Keyed::Yes);
     assert_eq!(ui.flash.as_deref(), Some("no tab for this run"));
+}
+
+#[test]
+fn blocked_and_failed_runs_come_before_old_review_items() {
+    let mut m = Model::default();
+    m.set_review(&[item(7, "T-9", "pending", 10)]);
+    m.apply(&ev("BLOCKED", "T-1", 900, json!({"detail": "b"})));
+    m.apply(&ev("NEEDS_OWNER", "T-2", 950, json!({"detail": "f"})));
+    let order: Vec<_> = m.needs_you.iter().map(|r| r.ticket.as_str()).collect();
+    assert_eq!(order, ["T-1", "T-2", "T-9"]);
+    // a later review.ls keeps the order
+    m.set_review(&[item(7, "T-9", "pending", 10)]);
+    let order: Vec<_> = m.needs_you.iter().map(|r| r.ticket.as_str()).collect();
+    assert_eq!(order, ["T-1", "T-2", "T-9"]);
+}
+
+#[test]
+fn rows_without_a_tab_are_marked() {
+    let mut tabbed = row("T-5", "running", 950, "");
+    tabbed.window_id = Some("w1".into());
+    let mut m = sample();
+    m.running.push(tabbed);
+    m.set_review(&[item(7, "T-9", "pending", 800)]);
+    let s = draw(&m, 0);
+    let line = |t: &str| s.lines().find(|l| l.contains(t)).unwrap().to_owned();
+    for t in ["T-1 ", "#7 T-9", "T-2 ", "T-4 "] {
+        assert!(line(t).contains("[no tab]"), "{s}");
+    }
+    assert!(!line("T-5 ").contains("[no tab]"), "{s}");
 }

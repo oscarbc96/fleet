@@ -129,7 +129,7 @@ impl Row {
         }
     }
 
-    /// A pending or changes review item as a NEEDS YOU row; it sorts with runs by `since`.
+    /// A pending or changes review item as a NEEDS YOU row; it sorts after the runs.
     pub fn from_review(i: &ReviewItemView) -> Row {
         let mut r = Row::new(&i.project, &i.ticket);
         r.state = i.state.clone();
@@ -214,6 +214,12 @@ fn attention_text(v: &RunView) -> Option<String> {
     }
 }
 
+/// NEEDS YOU order: runs before review queue items (old ones must not bury a blocked or
+/// failed run), each group oldest first.
+fn sort_needs(rows: &mut [Row]) {
+    rows.sort_by_key(|r| (r.review.is_some(), r.since));
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
     Needs,
@@ -277,7 +283,7 @@ pub enum Target<'a> {
 
 impl Model {
     /// Replace the review rows with the items of a `review.ls`: pending and changes items
-    /// join NEEDS YOU (sorted by age with the runs), FYI items are only counted.
+    /// join NEEDS YOU (after the runs, oldest first), FYI items are only counted.
     pub fn set_review(&mut self, items: &[ReviewItemView]) {
         self.needs_you.retain(|r| r.review.is_none());
         self.fyi = items.iter().filter(|i| i.state == "fyi").count();
@@ -286,7 +292,7 @@ impl Model {
                 self.needs_you.push(Row::from_review(i));
             }
         }
-        self.needs_you.sort_by_key(|r| r.since);
+        sort_needs(&mut self.needs_you);
     }
 
     /// 1 when the FYI line takes the first selection slot.
@@ -402,7 +408,7 @@ impl Model {
         match section {
             Section::Needs => {
                 self.needs_you.push(row);
-                self.needs_you.sort_by_key(|r| r.since);
+                sort_needs(&mut self.needs_you);
             }
             Section::Running => self.running.push(row),
             Section::Queue => self.queue.push(row),
@@ -639,6 +645,15 @@ fn worker_col(r: &Row) -> String {
     }
 }
 
+/// Marks a row `enter` cannot jump to.
+fn tab_mark(r: &Row) -> &'static str {
+    if r.window_id.is_none() {
+        "[no tab] "
+    } else {
+        ""
+    }
+}
+
 /// Pure draw of the three sections. `sel` indexes needs_you, running, queue in order.
 pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
     let mut lines: Vec<Line> = Vec::new();
@@ -661,7 +676,14 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
     }
     for r in &model.needs_you {
         if let Some(rv) = &r.review {
-            let mut text = format!("#{} {} {} {}", rv.id, r.ticket, rv.kind, r.text);
+            let mut text = format!(
+                "{}#{} {} {} {}",
+                tab_mark(r),
+                rv.id,
+                r.ticket,
+                rv.kind,
+                r.text
+            );
             if rv.state == "changes" {
                 text.push_str(" (changes)");
             }
@@ -674,7 +696,8 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
         }
         lines.push(row_line(
             format!(
-                "{} {} {} {} {} {} {}  {}",
+                "{}{} {} {} {} {} {} {}  {}",
+                tab_mark(r),
                 r.project,
                 r.ticket,
                 worker_col(r),
@@ -713,7 +736,8 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
     for r in &model.running {
         lines.push(row_line(
             format!(
-                "{} {} {} {} {} {} {}",
+                "{}{} {} {} {} {} {} {}",
+                tab_mark(r),
                 r.project,
                 r.ticket,
                 worker_col(r),
@@ -729,7 +753,7 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
     lines.push(header(&format!("QUEUE ({})", model.queue.len())));
     for r in &model.queue {
         lines.push(row_line(
-            format!("{} {} {}", r.project, r.ticket, r.text),
+            format!("{}{} {} {}", tab_mark(r), r.project, r.ticket, r.text),
             idx == sel,
         ));
         idx += 1;
