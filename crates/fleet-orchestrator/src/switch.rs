@@ -198,6 +198,11 @@ async fn act(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, to: &str) -> Result<boo
 pub async fn request(ctx: &SpawnCtx, p: SwitchParams) -> Result<SwitchView> {
     let _one = SWITCHING.lock().await;
     let run = crate::prloop::work_run(ctx, p.project.as_deref(), &p.run).await?;
+    if ops::routed(&run).is_some() {
+        return Err(Error::Other(
+            "switch is not available for runs on a worker host yet".into(),
+        ));
+    }
     if !matches!(run.state, RunState::Running | RunState::Blocked) {
         return Err(Error::Other(format!(
             "{} is {}: only a live run can switch",
@@ -239,6 +244,9 @@ async fn step(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
     let Some(to) = run.switch_to.as_deref() else {
         return Ok(());
     };
+    if ops::routed(run).is_some() {
+        return ctx.store.set_switch_to(run.id, None).await;
+    }
     match run.state {
         RunState::Running | RunState::Blocked => {}
         // nothing left to move
