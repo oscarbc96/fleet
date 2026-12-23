@@ -2,8 +2,9 @@
 //!
 //! `standalone_parity` compares `tests/golden/standalone_parity.txt` with what this build does.
 //! The golden was recorded from a real v0.5.2 build (commit 174babf) with this same file. Never
-//! edit it by hand and never record it from newer code. To record it again, run from the repo root
-//! (`$VM` is the script that runs a command on a copy of a worktree):
+//! record it from newer code. An intended change of behaviour is edited into the golden by hand, in
+//! the same commit that causes it, with the reason in the commit message. To record it again from
+//! 174babf, run from the repo root (`$VM` is the script that runs a command on a copy of a worktree):
 //!
 //! ```sh
 //! git worktree add --detach ../fleet-parity-174babf 174babf
@@ -88,6 +89,14 @@ fn read(path: &Path) -> String {
 
 fn rex_calls(rig: &Rig) -> String {
     read(&rig.rex.join("calls.log"))
+}
+
+/// Waits for the trust watcher of tab `block` to read the screen. The screen already shows the
+/// started goal, so this is the watcher's only capture.
+fn wait_capture(rig: &Rig, block: &str) {
+    wait_for(&format!("the capture of {block}"), || {
+        rex_calls(rig).contains(&format!("-b {block} --trim"))
+    });
 }
 
 fn ls(rig: &Rig) -> Value {
@@ -254,11 +263,21 @@ fn scenario(rig: &Rig) -> String {
         shots.push_str(&format!("== ls --all --json: {name}\n{v}\n"));
     };
 
+    // the log order below must not depend on timing: every tab shows a started goal, so each
+    // trust watcher captures once, and each step waits for the Rex line it causes
+    for tab in ["b1", "b2", "b3"] {
+        std::fs::write(rig.rex.join(format!("screen.{tab}")), "Goal set\n").expect("screen");
+    }
+    wait_for("the Rex event stream", || {
+        rex_calls(rig).contains("events --all --json")
+    });
+
     rig.brief("T-1");
     git(&rig.repo, &["add", "-A"]);
     git(&rig.repo, &["commit", "-q", "-m", "brief"]);
     fleet(rig, &[], &["spawn", "T-1"]);
     wait_state(rig, "work", "running");
+    wait_capture(rig, "b1");
     shot("spawned");
 
     let work = worker_env(rig, 0);
@@ -278,6 +297,7 @@ fn scenario(rig: &Rig) -> String {
     fleet(rig, &[], &["drain"]);
     wait_for("the reviewer tab", || rig.windows().len() == 2);
     wait_state(rig, "review", "running");
+    wait_capture(rig, "b2");
     shot("in review");
 
     let reviewer = worker_env(rig, 1);
@@ -308,6 +328,7 @@ fn scenario(rig: &Rig) -> String {
     wait_for("T-2 running", || {
         row(&ls(rig), "T-2", "work")["state"] == "running"
     });
+    wait_capture(rig, "b3");
     fleet(rig, &worker_env(rig, 2), &["set", "failed", "cannot build"]);
     wait_for("the notification", || !notifications(rig).is_empty());
     shot("gave up");
@@ -316,9 +337,11 @@ fn scenario(rig: &Rig) -> String {
         row(&ls(rig), "T-2", "work")["state"] == "closed"
     });
     shot("end");
+    let events = fleet(rig, &[], &["events", "--all", "--last", "200"]);
 
     format!(
-        "== rex calls\n{}== notifications\n{}== op calls\n{}== review ls\n{queued}{shots}",
+        "== rex calls\n{}== notifications\n{}== op calls\n{}== review ls\n{queued}{shots}\
+         == events --all --last 200\n{events}",
         rex_calls(rig),
         notifications(rig),
         read(&rig.env.temp.path().join("op/calls.log")),
@@ -429,7 +452,8 @@ fn live_v8_db_upgrade_with_running_worker() {
             "entry": uuid,
         },
     });
-    std::fs::write(&spool, format!("{entry}\n")).expect("spool");
+    let write_spool = || std::fs::write(&spool, format!("{entry}\n")).expect("spool");
+    write_spool();
 
     let check = |rig: &Rig| {
         let r = row(&ls(rig), "T-1", "work");
@@ -453,9 +477,11 @@ fn live_v8_db_upgrade_with_running_worker() {
     check(&rig);
     d.stop();
 
-    // a second start does not apply it again
-    let mut d = start(&rig);
+    // a second start that finds the same entry again does not apply it again
+    write_spool();
     let seen = probes(&rig);
+    let mut d = start(&rig);
+    wait_for("the spool file to be consumed again", || !spool.exists());
     wait_for("the tab to be probed again", || probes(&rig) > seen);
     check(&rig);
     d.stop();
@@ -469,5 +495,9 @@ fn live_v8_db_upgrade_with_running_worker() {
                    AND block_id = 'b1' AND ended_at IS NULL";
         assert_eq!(number(&db, tab).await, 1);
         assert_eq!(number(&db, "SELECT count(*) FROM launches").await, 1);
+        // the backup holds the database as it was: run 1 running in its tab
+        let run = "SELECT count(*) FROM runs WHERE id = 1 AND state = 'running'";
+        assert_eq!(number(&bak, run).await, 1);
+        assert_eq!(number(&bak, tab).await, 1);
     });
 }
