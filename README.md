@@ -27,6 +27,13 @@ fleet config show --ticket T-1 --explain exec
 
 Personas are agent definitions written once under `[persona.<name>]` and rendered for Claude and opencode with `fleet setup personas` ([docs/personas.md](docs/personas.md)). Accounts under `[accounts.<name>]` let fleet spread launches over several logins and wait or move on at their limits; `[switch] claude` chooses how a Claude worker moves between them ([docs/accounts.md](docs/accounts.md)). The skills ship as a Claude plugin ([docs/plugin.md](docs/plugin.md)).
 
+### Upgrading to 0.6.0
+
+- Standalone users change nothing. Without `[machine] mode = "hub"`, fleet opens no port and works as before.
+- New: hub mode places runs on other Macs over the tailnet ([docs/hub.md](docs/hub.md)).
+- The state database moves to schema v9. Before migrating, fleet copies it to `<state dir>/fleet.db.v8.bak`. To go back to 0.5.2: stop `fleetd` (`launchctl bootout gui/$(id -u)/dev.mise.fleetd`), delete `<state dir>/fleet.db-wal` and `<state dir>/fleet.db-shm`, copy `<state dir>/fleet.db.v8.bak` over `<state dir>/fleet.db`, pin 0.5.2, run `mise install`, then `mise bootstrap services apply`. Changes made since the upgrade are lost. `<state dir>` is `~/Library/Application Support/fleet`.
+- In hub mode, upgrade the worker hosts first, then the hub.
+
 ### Upgrading to 0.5.2
 
 - Claude accounts can be backed by the cswap multi-account tool: `fleet account import cswap` adds one per cswap account, and they are picked by live usage ([docs/accounts.md](docs/accounts.md#cswap-accounts)). Nothing changes for other accounts, and there is no database migration.
@@ -54,6 +61,8 @@ When free disk drops below a threshold, fleetd removes what is safe to delete: w
 ## Remote hosts
 
 A project can set `exec = "remote:<host>"` to run its builds and tests on another machine reached through Rex, while the tab, git, signing and secrets stay on your Mac. An unreachable host keeps runs queued; nothing falls back to local. See [docs/hosts.md](docs/hosts.md).
+
+In hub mode, whole workers run on other Macs over the tailnet. See [docs/hub.md](docs/hub.md).
 
 ## Trackers and auto start
 

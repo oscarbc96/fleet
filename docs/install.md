@@ -35,6 +35,23 @@ If the hook did not run (for example the tool was installed some other way), the
 fleet daemon restart
 ```
 
+## Worker host
+
+A worker host runs workers for a hub ([hub.md](hub.md)). It needs Rex, mise, Tailscale, `gh`
+logged in to github.com, `op`, commit signing and the runtimes your runs use. The hub and the
+worker host need fleet 0.6.0 or newer.
+
+Add the `[[hosts]]` entry on the hub, then run this on the hub:
+
+```sh
+fleet hosts bootstrap mini
+```
+
+It writes the mise tool and service shown above into the host's `~/.config/mise/config.toml`, and
+`[machine]` and `[hub]` into its fleet config, then runs `mise install` and
+`mise bootstrap services apply`. Make the host's 1Password item readable there yourself: fleet
+does not copy keys.
+
 ## Claude plugin
 
 In each Claude Code home, install the plugin that carries the fleet skills:
