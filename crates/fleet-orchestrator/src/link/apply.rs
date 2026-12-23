@@ -468,11 +468,8 @@ async fn adopt(
         ctx.store
             .end_launch(&taken, Verdict::Abandoned, None)
             .await?;
-        {
-            let lock = ctx.run_locks.lock_for(run.id);
-            let _guard = lock.lock().await;
-            crate::spawn::redeliver_inbox(Path::new(&run.run_dir))?;
-        }
+        // the caller's gate holds the run's lock
+        crate::spawn::redeliver_inbox(Path::new(&run.run_dir))?;
         launches = ctx.store.list_launches(run.id).await?;
     }
     let Some(old) = launches.iter().find(|l| l.id == replaces) else {
@@ -522,8 +519,6 @@ async fn adopt(
     .await?;
     // the host replaced a launch whose reply never came: it took the text with it
     if old.block_id.is_none() {
-        let lock = ctx.run_locks.lock_for(run.id);
-        let _guard = lock.lock().await;
         crate::spawn::carry_now(Path::new(&run.run_dir))?;
     }
     ctx.store

@@ -631,6 +631,7 @@ fn carry_inbox(run_dir: &Path, from: &str, text: &str) -> Result<()> {
 }
 
 /// The host has the launch: all that was inside the call has left the hub.
+/// The caller holds the run's lock (the mutex is not reentrant, so this takes none).
 pub(crate) fn carry_now(run_dir: &Path) -> Result<()> {
     match std::fs::read_to_string(run_dir.join(NOW)) {
         Ok(text) => carry_inbox(run_dir, NOW, &text),
