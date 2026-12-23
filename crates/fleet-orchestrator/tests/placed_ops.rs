@@ -407,6 +407,8 @@ async fn same_host_relaunch_sends_host_relaunch() {
     fx.link.answer("spawn", ok());
     spawn::start(&fx.ctx, run.id).await.unwrap();
     fx.state(run.id, RunState::Running).await;
+    let key = ops::relaunch_retry_key(run.id);
+    fx.store.meta_set(&key, "1:0").await.unwrap();
     fx.link.answer("relaunch", ok());
     spawn::launch(&fx.ctx, run.id, Cause::RelaunchReplace)
         .await
@@ -422,6 +424,7 @@ async fn same_host_relaunch_sends_host_relaunch() {
     let l = fx.launches(run.id).await;
     assert_eq!(l[0].verdict, Some(Verdict::Relaunched));
     assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 1);
+    assert_eq!(fx.store.meta_get(&key).await.unwrap(), None);
     assert_eq!(fx.rex_calls(), "");
 }
 
