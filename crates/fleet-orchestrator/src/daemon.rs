@@ -239,7 +239,7 @@ pub fn run_view(r: RunRow, launch: Option<crate::store::LaunchRow>) -> RunView {
         updated_at: r.updated_at.unwrap_or(0),
         stalled: r.stalled_at.is_some(),
         host: r.exec_host,
-        placed_on: None,
+        placed_on: r.host,
         host_state: None,
         review_auto: true,
         badge: badge_name(r.prog_state.as_deref(), r.prog_kind.as_deref()),

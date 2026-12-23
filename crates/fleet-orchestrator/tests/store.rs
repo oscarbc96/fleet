@@ -1451,7 +1451,7 @@ async fn migrates_v3_to_v4() {
     assert_eq!(user_version(&p).await, 3);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 8);
+    assert_eq!(user_version(&p).await, 9);
     // the pre-migration copy is what a downgrade restores
     let bak = dir.path().join("fleet.db.v3.bak");
     assert!(bak.exists(), "backup of the v3 file");
@@ -1825,7 +1825,7 @@ async fn migrates_v4_to_v5_with_review_rows() {
     assert_eq!(user_version(&p).await, 4);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 8);
+    assert_eq!(user_version(&p).await, 9);
     let bak = dir.path().join("fleet.db.v4.bak");
     assert_eq!(user_version(&bak).await, 4, "downgrade copy");
     // reopening a v5 file is a no-op
@@ -2217,7 +2217,7 @@ async fn migrates_v5_to_v6() {
     assert_eq!(user_version(&p).await, 5);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 8);
+    assert_eq!(user_version(&p).await, 9);
     assert_eq!(
         user_version(&dir.path().join("fleet.db.v5.bak")).await,
         5,
@@ -2550,7 +2550,7 @@ async fn migrates_v6_to_v7() {
     assert_eq!(user_version(&p).await, 6);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 8);
+    assert_eq!(user_version(&p).await, 9);
     assert_eq!(
         user_version(&dir.path().join("fleet.db.v6.bak")).await,
         6,
@@ -2713,7 +2713,7 @@ async fn migrates_v7_to_v8() {
     assert_eq!(user_version(&p).await, 7);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 8);
+    assert_eq!(user_version(&p).await, 9);
     assert_eq!(
         user_version(&dir.path().join("fleet.db.v7.bak")).await,
         7,

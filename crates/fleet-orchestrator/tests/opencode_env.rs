@@ -32,6 +32,7 @@ fn run(root: &Path, exec: ExecLevel) -> RunRow {
     RunRow {
         account: None,
         switch_to: None,
+        host: None,
         requires: Vec::new(),
         approvals: 0,
         changes_requested: false,
