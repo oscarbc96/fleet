@@ -1138,6 +1138,82 @@ async fn the_text_of_a_late_say_moves_to_another_host_with_the_run() {
     }
 }
 
+fn said_with(outcome: ops::SayOutcome) -> fleet_orchestrator::Result<HostReply> {
+    Ok(HostReply::Said(ops::SayResult {
+        outcome,
+        message: "said".into(),
+    }))
+}
+
+#[tokio::test]
+async fn a_say_the_old_host_took_after_the_run_moved_goes_to_the_new_worker() {
+    for target in [None, Some("vm2")] {
+        for (reply, unclear) in [
+            (said_with(ops::SayOutcome::Inboxed), false),
+            (said_with(ops::SayOutcome::Typed), false),
+            (Err(Error::HostUnclear("vm".into())), true),
+        ] {
+            let fx = Fx::new().await;
+            let (run, say) = held_say(&fx).await;
+            fx.requeue_on(&run, target).await;
+            // before the new launch
+            assert!(say.send(reply).is_ok());
+            applied().await;
+            fx.reads(&run, "inbox.md", "more\n").await;
+            fx.reads(&run, "inbox.now.md", "").await;
+            assert_eq!(fx.text(&run, "inbox.carried.md"), "");
+            let told = fx.needs_owner().await;
+            if unclear {
+                assert_eq!(told.len(), 1, "{told:?}");
+                assert!(told[0].contains("goes to its new worker"), "{told:?}");
+                assert!(!told[0].contains("not sent again"), "{told:?}");
+            } else {
+                assert!(told.is_empty(), "{told:?}");
+            }
+
+            fx.link.answer("spawn", ok());
+            spawn::start(&fx.ctx, run.id).await.unwrap();
+            fx.state(run.id, RunState::Running).await;
+            fx.reads(&run, "inbox.md", "").await;
+            if target.is_none() {
+                assert_eq!(fx.text(&run, "inbox.now.md"), "more\n");
+            } else {
+                let calls = fx.link.calls();
+                let sent: Vec<_> = calls
+                    .iter()
+                    .filter(|(h, c)| h == "vm2" && !matches!(c, HostCall::Stop { .. }))
+                    .collect();
+                assert_eq!(sent.len(), 1, "{calls:?}");
+                assert_eq!(spec(&sent[0].1).inbox, "more\n");
+                fx.reads(&run, "inbox.carried.md", "more\n").await;
+                assert_eq!(fx.text(&run, "inbox.now.md"), "");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_notice_of_a_refused_say_says_where_the_text_is() {
+    let fx = Fx::new().await;
+    let (run, say) = held_say(&fx).await;
+    assert!(say.send(refusal()).is_ok());
+    fx.reads(&run, "inbox.md", "more\n").await;
+    applied().await;
+    let told = fx.needs_owner().await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("stays in the inbox for the next launch"));
+
+    let fx = Fx::new().await;
+    let (_run, say, launch) = held_say_and_relaunch(&fx).await;
+    assert!(say.send(refusal()).is_ok());
+    applied().await;
+    let told = fx.needs_owner().await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("a newer launch took it"), "{told:?}");
+    assert!(!told[0].contains("stays in the inbox"), "{told:?}");
+    drop(launch);
+}
+
 // --- a daemon restart
 
 #[tokio::test]

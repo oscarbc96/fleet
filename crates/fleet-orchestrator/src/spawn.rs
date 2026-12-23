@@ -2421,7 +2421,7 @@ impl Sent {
         let lock = self.ctx.run_locks.lock_for(run.id);
         let _guard = lock.lock().await;
         let ticket = &run.ticket;
-        let notice = match reply {
+        let (run, reason, text) = match reply {
             Ok(HostReply::Said(said)) => {
                 self.settle_say(run, &text, true).await?;
                 if matches!(
@@ -2436,45 +2436,53 @@ impl Sent {
                 return Ok(());
             }
             Err(Error::HostRefused(why)) => {
-                self.settle_say(run, &text, false).await?;
-                (
-                    "say_refused",
-                    format!("{why}: the message stays in the inbox for the next launch"),
-                )
+                let (run, waits) = self.settle_say(run, &text, false).await?;
+                let place = if waits {
+                    "stays in the inbox for the next launch"
+                } else {
+                    "is no longer in the inbox: a newer launch took it, or it was dismissed"
+                };
+                (run, "say_refused", format!("{why}: the message {place}"))
             }
             Ok(_) | Err(Error::HostUnclear(_)) => {
-                self.settle_say(run, &text, true).await?;
-                (
-                    "say_unclear",
-                    format!(
-                        "the message to host {} may have arrived and is not sent again; \
-                         it is in inbox.delivered.md",
-                        self.host
-                    ),
-                )
+                let (run, _) = self.settle_say(run, &text, true).await?;
+                let place = if self.moved(&run) {
+                    "; the run has moved, so it goes to its new worker"
+                } else {
+                    " and is not sent again; it is in inbox.delivered.md"
+                };
+                let text = format!("the message to host {} may have arrived{place}", self.host);
+                (run, "say_unclear", text)
             }
             Err(e) => {
                 tracing::warn!(%ticket, error = %e, "the message stays in the inbox");
-                return self.settle_say(run, &text, false).await;
+                self.settle_say(run, &text, false).await?;
+                return Ok(());
             }
         };
-        let run = self.ctx.store.get_run(run.id).await?;
         raise_needs_owner(
             &self.ctx.hub,
             self.ctx.notifier.as_ref(),
             &run,
-            notice.0,
-            &notice.1,
+            reason,
+            &text,
         )
         .await
     }
 
+    /// The run is no longer bound to the host of this launch.
+    fn moved(&self, run: &RunRow) -> bool {
+        run.host.as_deref() != Some(self.host.as_str())
+    }
+
     /// Settle the text of a late say: `taken` when the host has it, or may have it; else it waits
     /// on the hub again. A dismissal may have edited it, and a newer launch may have taken it
-    /// along with text of its own.
-    async fn settle_say(&self, run: &RunRow, sent: &str, taken: bool) -> Result<()> {
+    /// along with text of its own. Returns the run as it is now and whether the text waits.
+    async fn settle_say(&self, run: &RunRow, sent: &str, taken: bool) -> Result<(RunRow, bool)> {
         let store = &self.ctx.store;
         let run = store.get_run(run.id).await?;
+        // the worker that took it is replaced on another machine: the new one has not seen it
+        let taken = taken && !self.moved(&run);
         let launches = store.list_launches(run.id).await?;
         let dir = Path::new(&run.run_dir);
         let read = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
@@ -2485,6 +2493,7 @@ impl Sent {
             append(&dir.join("inbox.delivered.md"), text)?;
             carry_inbox(dir, from, text)
         };
+        let mut waits = !taken && waiting.contains(sent);
         match now_holder(&run, &launches) {
             // the worker that replaced this one, here or on another host, has its own copy
             Holder::Hub => {}
@@ -2496,6 +2505,7 @@ impl Sent {
                     done(NOW, &now)?;
                 } else {
                     redeliver_inbox(dir)?;
+                    waits = true;
                 }
             }
             // the launch that took it along did not open and put it back
@@ -2505,7 +2515,7 @@ impl Sent {
         if own {
             store.meta_delete(&key).await?;
         }
-        Ok(())
+        Ok((run, waits))
     }
 }
 
