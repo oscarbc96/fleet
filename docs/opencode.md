@@ -44,10 +44,16 @@ The worker starts through `env -i`, so nothing of the owner's shell leaks in. It
 `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` under the run dir
 (`data/`, `config/`, `state/`, `cache/`), an empty `ZDOTDIR`, `MISE_DISABLED=1`, `HK=0`,
 `OPENCODE_DISABLE_AUTOUPDATE=1`, `OPENCODE_DISABLE_MODELS_FETCH=1` and
-`OPENCODE_CONFIG_CONTENT={"lsp":false,"formatter":false}`. It also gets `FLEET_RUN`,
-`FLEET_TICKET`, `FLEET_EXEC`, `FLEET_BIN` and `FLEET_LAUNCH`. opencode always runs with
-`--standalone`, `--auto`, the persona as `--agent`, and a session id that the run keeps across
-launches (`ses_fleet<ticket><epoch>`).
+`OPENCODE_CONFIG_CONTENT={"lsp":false,"formatter":false}` (the launch adds more, see below). It
+also gets `FLEET_RUN`, `FLEET_TICKET`, `FLEET_EXEC`, `FLEET_BIN` and `FLEET_LAUNCH`. opencode
+always runs with `--standalone`, `--auto`, and a session id that the run keeps across launches
+(`ses_fleet<ticket><epoch>`).
+
+The opencode 2.3+ TUI has no `--agent` or `--model` flag, so the launch adds the persona and the
+model to `OPENCODE_CONFIG_CONTENT`: `default_agent`, `model`, and `agents.<persona>.model`. The
+last one makes the run's model win over a `model` line in the persona's agent file. A resumed
+session keeps the model it started with, so a relaunch of the same run does not switch an existing
+session to another model.
 
 ### Persona and accounts
 

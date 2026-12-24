@@ -197,7 +197,7 @@ pub(crate) async fn prepare(
         .persona
         .clone()
         .unwrap_or_else(|| cfg.defaults.persona.clone());
-    // the isolated config dir never sees the owner's agents: `--agent` needs the file here
+    // the isolated config dir never sees the owner's agents: `default_agent` needs the file here
     crate::persona::ensure(
         cfg,
         &ctx.paths,
@@ -225,6 +225,10 @@ pub(crate) async fn prepare(
         with_inbox(text, &inbox, "Messages from the manager:")
     };
 
+    if let Some((_, v)) = env.iter_mut().find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT") {
+        *v = super::env::launch_config_content(&persona, &model);
+    }
+
     let mut argv: Vec<String> = vec!["/usr/bin/env".into(), "-i".into()];
     argv.extend(env.into_iter().map(|(k, v)| format!("{k}={v}")));
     argv.push(oc_bin.display().to_string());
@@ -232,10 +236,6 @@ pub(crate) async fn prepare(
         [
             "--standalone",
             "--auto",
-            "--agent",
-            persona.as_str(),
-            "--model",
-            model.as_str(),
             "--session",
             session.as_str(),
             "--prompt",

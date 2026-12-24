@@ -19,11 +19,50 @@ use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::opencode;
 use fleet_orchestrator::ops::{self};
 use fleet_orchestrator::protocol::SetParams;
+use fleet_orchestrator::spawn;
 use fleet_orchestrator::state::{Cause, RunState, WorkerState};
 use fleet_orchestrator::store::{ReviewFilter, SpoolOp, Store};
 use uuid::Uuid;
 
-use opencode_fx::{Fx, host_fake};
+use opencode_fx::{Fx, host_fake, split_window};
+
+/// opencode 2.3+ has no `--agent` or `--model` on the TUI: both travel in the config content.
+#[tokio::test]
+async fn launch_carries_persona_and_model_with_effort_in_config_content() {
+    let fx = Fx::new().await;
+    let mut params = fx.params(None);
+    params.persona = Some("reviewer".into());
+    params.effort = Some("high".into());
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &params)
+        .await
+        .unwrap();
+    if let Some(t) = spawn::start(&fx.ctx, run.id).await.unwrap() {
+        t.await.unwrap();
+    }
+
+    let win = fs::read_to_string(fx.rex().join("win.w1")).unwrap();
+    let (env, rest) = split_window(&win);
+    assert!(
+        !rest.contains("--agent ") && !rest.contains("--model "),
+        "{rest}"
+    );
+    let content = env
+        .iter()
+        .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+        .map(|(_, v)| serde_json::from_str::<serde_json::Value>(v).unwrap())
+        .unwrap();
+    assert_eq!(
+        content,
+        serde_json::json!({
+            "lsp": false,
+            "formatter": false,
+            "model": "fake/model-a#high",
+            "default_agent": "reviewer",
+            // the persona file may name its own model; the run's model must win
+            "agents": {"reviewer": {"model": "fake/model-a#high"}},
+        })
+    );
+}
 
 #[tokio::test]
 async fn interrupted_execution_gets_no_continue() {

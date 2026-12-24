@@ -415,14 +415,21 @@ async fn p23_opencode_isolated_rounds() {
     let session = run_session(&fx, &run).await;
     assert!(session.starts_with("ses_fleett1"), "{session}");
     for want in [
-        "opencode-tui --standalone --auto --agent",
-        "--model fake/model-a",
+        "opencode-tui --standalone --auto",
         &format!("--session {session}"),
         "--prompt",
         "Do the task in the brief at",
     ] {
         assert!(rest.contains(want), "{want}: {rest}");
     }
+    assert!(
+        !rest.contains("--agent ") && !rest.contains("--model "),
+        "{rest}"
+    );
+    let content: serde_json::Value =
+        serde_json::from_str(&get("OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
+    assert_eq!(content["model"], "fake/model-a", "{content}");
+    assert_eq!(content["default_agent"], "coder", "{content}");
     // the seed was copied: the accounts are there, no sessions
     let db = opencode::driver::run_db(&rd);
     assert_eq!(opencode_db::count(&db, "account").await, 1);
