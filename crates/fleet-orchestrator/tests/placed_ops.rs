@@ -3037,6 +3037,28 @@ async fn a_stop_of_a_refused_launch_never_strands_a_dead_worker() {
     assert!(settled, "running without a worker\n{}", p.both().await);
 }
 
+/// Launch 2 was refused and stopped, and worker 1 lived on: its host still starts it again.
+/// `ModelHost` in `link_failure` once did not.
+#[tokio::test]
+async fn a_worker_kept_after_a_refused_launch_is_started_again() {
+    let p = Pair::new().await;
+    p.launch(Opens::Yes, Answer::Now).await;
+    p.launch(Opens::Never, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    p.fx.send_owed().await;
+    let links = p.host.store.link_launches().await.unwrap();
+    assert_eq!(links.len(), 2, "{links:?}");
+    assert!(links[1].stopped_at.is_some(), "{links:?}");
+    let old = p.tabs();
+    assert_eq!(old.len(), 1);
+    assert!(p.host_relaunches().await);
+    let settled = p.settles().await;
+    assert!(settled, "running without a worker\n{}", p.both().await);
+    assert_eq!(p.fx.run(p.run.id).await.state, RunState::Running);
+    assert_eq!(p.tabs().len(), 1, "{}", p.both().await);
+    assert_ne!(p.tabs(), old, "{}", p.both().await);
+}
+
 /// The host took the hub's relaunch but did not open it, the hub had no answer, and then the
 /// host replaced its dead worker under the same number.
 #[tokio::test]
@@ -3746,6 +3768,199 @@ async fn a_lost_reply_is_adopted_from_the_real_host_side() {
     p.fx.state(p.run.id, RunState::Running).await;
     assert_eq!(p.tabs().len(), 1);
     assert_eq!(p.link.stops.load(Ordering::SeqCst), stops);
+}
+
+/// When the notice that a host gave the worker of launch 1 up reaches the hub.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GivenUp {
+    /// The answer is lost and the notice comes before the hello.
+    BeforeHello,
+    /// The same, and the hello still names the worker as alive.
+    BeforeStaleHello,
+    AfterHello,
+    /// The answer comes last.
+    BeforeAnswer,
+}
+
+impl Pair {
+    /// The host says it gave the worker of the hub's launch `l` up.
+    async fn gives_up(&self, l: &LaunchRow, reason: &str, id: u32) {
+        use fleet_orchestrator::link::wire::{SignalBody, SignalEnvelope};
+        let body = SignalBody::NeedsOwner {
+            reason: reason.into(),
+            text: "it keeps dying".into(),
+        };
+        let s = SignalEnvelope {
+            uuid: format!("0b0e2a52-6b3c-4c57-9d0e-{id:012}"),
+            at: LaunchRef {
+                run: self.run.id,
+                launch_id: l.id.clone(),
+                launch_n: l.n,
+            },
+            ts_ms: 1,
+            body: serde_json::to_value(body).unwrap(),
+        };
+        let ctx = &self.fx.ctx;
+        let done = apply_batch(ctx, None, Some(&**ctx), "vm", vec![s]);
+        assert_eq!(done.await.unwrap().acked.len(), 1);
+    }
+
+    /// Launch 1 took a message along, and its host gave it up.
+    async fn given_up(when: GivenUp, reason: &str) -> Pair {
+        let p = Pair::new().await;
+        fs::write(Path::new(&p.run.run_dir).join("inbox.md"), "one more\n").unwrap();
+        let answer = match when {
+            GivenUp::BeforeAnswer => Answer::HeldAfter,
+            _ => Answer::Lost,
+        };
+        p.launch(Opens::Yes, answer).await;
+        assert_eq!(p.fx.run(p.run.id).await.state, RunState::Spawning);
+        let l = p.fx.launches(p.run.id).await[0].clone();
+        if when == GivenUp::AfterHello {
+            p.hello().await;
+            p.fx.state(p.run.id, RunState::Running).await;
+        }
+        let tab = p.host.dir.path().join("rex/alive/b1");
+        if when != GivenUp::BeforeStaleHello {
+            fs::remove_file(&tab).unwrap();
+        }
+        p.gives_up(&l, reason, 1).await;
+        p.link.release();
+        p.quiet().await;
+        p.hello().await;
+        p.quiet().await;
+        p.fx.no_owed().await;
+        let _ = fs::remove_file(&tab);
+        p
+    }
+
+    fn messages(&self) -> usize {
+        let text = ["", "now.", "carried."].map(|name| {
+            let file = Path::new(&self.run.run_dir).join(format!("inbox.{name}md"));
+            fs::read_to_string(file).unwrap_or_default()
+        });
+        text.concat().matches("one more").count()
+    }
+}
+
+/// The run ends the same whatever the order of the notice, the answer and the hello, and the
+/// owner can start it again.
+#[tokio::test]
+async fn a_run_its_host_gave_up_never_stays_running() {
+    let orders = [
+        GivenUp::AfterHello,
+        GivenUp::BeforeHello,
+        GivenUp::BeforeStaleHello,
+        GivenUp::BeforeAnswer,
+    ];
+    for when in orders {
+        for reason in ["relaunch_cap", "spawn_failed", "closed_on_host"] {
+            // of a launch without an answer this one may also say that it never opened: only a
+            // hello that names it as opened and dead decides
+            let open = matches!(when, GivenUp::BeforeStaleHello | GivenUp::BeforeAnswer);
+            if reason == "spawn_failed" && open {
+                continue;
+            }
+            let p = Pair::given_up(when, reason).await;
+            let state = format!("{when:?} {reason}\n{}", p.both().await);
+            let run = p.fx.run(p.run.id).await;
+            assert_eq!(run.state, RunState::Failed, "{state}");
+            let kind = (reason == "relaunch_cap").then_some("relaunch_cap");
+            assert_eq!(run.fail_kind.as_deref(), kind, "{state}");
+            let l = p.fx.launches(p.run.id).await[0].clone();
+            assert!(l.ended_at.is_some(), "{state}");
+            assert!(p.tabs().is_empty(), "{state}");
+            let told = p.fx.needs_owner().await;
+            assert_eq!(told, [format!("{reason}: it keeps dying")], "{state}");
+            assert_eq!(p.messages(), 1, "{state}");
+
+            assert!(p.launch(Opens::Yes, Answer::Now).await);
+            p.fx.state(p.run.id, RunState::Running).await;
+            // said again, or late: the new worker is not the one given up
+            p.gives_up(&l, reason, 1).await;
+            p.gives_up(&l, reason, 2).await;
+            p.hello().await;
+            let state = format!("{when:?} {reason}\n{}", p.both().await);
+            assert_eq!(p.fx.run(p.run.id).await.state, RunState::Running, "{state}");
+            assert_eq!(p.tabs().len(), 1, "{state}");
+            assert!(p.has_worker().await, "{state}");
+            assert_eq!(p.fx.needs_owner().await.len(), 1, "{state}");
+            assert_eq!(p.messages(), 1, "{state}");
+            p.fx.close(&p.run).await;
+            p.fx.send_owed().await;
+            assert!(p.tabs().is_empty(), "the worker outlived its run\n{state}");
+        }
+    }
+}
+
+/// The notice that a launch never opened is late: the launch was sent again meanwhile, and opens.
+#[tokio::test]
+async fn an_old_failure_never_fails_the_launch_sent_again() {
+    let p = Pair::new().await;
+    p.launch(Opens::NeverAndRetires, Answer::Lost).await;
+    let l = p.fx.launches(p.run.id).await[0].clone();
+    *p.link.plan.lock().unwrap() = (Opens::Yes, Answer::HeldAfter);
+    // its signals, the notice among them, arrive while the call is open
+    let hello = p.hello();
+    let answer = async {
+        for _ in 0..1000 {
+            if p.link.holds() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(p.link.holds(), "nothing was sent again");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        p.link.release();
+    };
+    tokio::join!(hello, answer);
+    p.fx.state(p.run.id, RunState::Running).await;
+    p.quiet().await;
+    let state = p.both().await;
+    assert_eq!(p.fx.needs_owner().await.len(), 1, "{state}");
+    assert_eq!(p.fx.launches(p.run.id).await[0].id, l.id, "{state}");
+    assert_eq!(p.fx.run(p.run.id).await.state, RunState::Running, "{state}");
+    assert_eq!(p.tabs().len(), 1, "{state}");
+    assert!(p.has_worker().await, "{state}");
+}
+
+/// These leave the launch open for a later stop.
+#[tokio::test]
+async fn a_run_its_host_failed_is_not_adopted_as_running() {
+    for reason in ["process_exited", "tab_missing", "spawn_interrupted"] {
+        let p = Pair::given_up(GivenUp::BeforeHello, reason).await;
+        let state = format!("{reason}\n{}", p.both().await);
+        assert_eq!(p.fx.run(p.run.id).await.state, RunState::Failed, "{state}");
+        let l = p.fx.launches(p.run.id).await[0].clone();
+        assert!(l.ended_at.is_none(), "{state}");
+        assert_eq!(p.fx.needs_owner().await.len(), 1, "{state}");
+        assert_eq!(p.messages(), 1, "{state}");
+        assert!(p.launch(Opens::Yes, Answer::Now).await);
+        p.fx.state(p.run.id, RunState::Running).await;
+        assert!(p.has_worker().await, "{}", p.both().await);
+        p.fx.close(&p.run).await;
+        p.fx.send_owed().await;
+        assert!(p.tabs().is_empty(), "the worker outlived its run");
+    }
+}
+
+/// Somebody starts the worker again on its host after that host gave it up.
+#[tokio::test]
+async fn a_relaunch_by_the_host_itself_brings_a_given_up_run_back() {
+    let p = Pair::new().await;
+    fs::write(Path::new(&p.run.run_dir).join("inbox.md"), "one more\n").unwrap();
+    p.launch(Opens::Yes, Answer::Lost).await;
+    let l = p.fx.launches(p.run.id).await[0].clone();
+    p.gives_up(&l, "relaunch_cap", 1).await;
+    assert_eq!(p.fx.run(p.run.id).await.state, RunState::Failed);
+    assert!(p.host_relaunches().await);
+    assert_eq!(p.tabs(), ["b2"]);
+    p.signals().await;
+    p.quiet().await;
+    // late, and about the worker before
+    p.gives_up(&l, "relaunch_cap", 2).await;
+    p.hello().await;
+    p.keeps_its_worker().await;
 }
 
 /// The host closed the last worker for a launch that then failed: the run does not stay

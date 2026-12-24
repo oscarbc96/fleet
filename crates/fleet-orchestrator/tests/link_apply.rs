@@ -546,6 +546,19 @@ async fn needs_owner_is_raised_once() {
     assert_eq!(raised.len(), 1);
 }
 
+/// A host may start a launch without naming its tab.
+#[tokio::test]
+async fn a_given_up_launch_without_a_tab_on_record_is_ended() {
+    let fx = Fx::new().await;
+    let body = SignalBody::NeedsOwner {
+        reason: "relaunch_cap".into(),
+        text: "three relaunches".into(),
+    };
+    fx.send(vec![signal(fx.at(L1, 1), body)]).await;
+    assert_eq!(fx.state().await, RunState::Failed);
+    assert!(fx.launches().await[0].ended_at.is_some());
+}
+
 async fn host_gives_up(reason: &str) -> Fx {
     let fx = Fx::new().await;
     let tab = fx.store.set_launch_rex(L1, Some("W1"), "B1");

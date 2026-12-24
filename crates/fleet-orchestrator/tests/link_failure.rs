@@ -1937,6 +1937,37 @@ async fn host_relaunch_after_move_is_stopped() {
 
 // ---- both halves together, at random ----
 
+/// The model does what `placed_ops::a_worker_kept_after_a_refused_launch_is_started_again` shows
+/// of the real host. Its answers are drawn: only the seeds that refuse launch 2 count.
+#[tokio::test]
+async fn the_model_starts_a_kept_worker_again_after_a_refused_launch() {
+    let mut seen = 0;
+    for seed in 1..=2000 {
+        let m = ModelHost::new("vm", (seed * 0x9E37_79B9) | 1);
+        let (one, two) = (link_fx::spec(1, 1), link_fx::spec(1, 2));
+        let (from, refused) = (one.at.clone(), two.at.clone());
+        let again = HostCall::Relaunch {
+            from,
+            spec: Box::new(two),
+        };
+        for call in [HostCall::Spawn(Box::new(one)), again] {
+            // an answer that is held never comes here
+            let _ = tokio::time::timeout(Duration::from_millis(1), m.handle(call)).await;
+        }
+        let held = m.holds();
+        let [a, b] = &held[..] else { continue };
+        if !a.alive || b.spawned.is_some() {
+            continue;
+        }
+        seen += 1;
+        m.stop(&[refused.launch_id]);
+        assert!(m.exit(false));
+        assert!(m.pass(), "seed {seed}: {}", m.dump());
+        assert_eq!(m.alive(), 1);
+    }
+    assert!(seen > 0);
+}
+
 const STEPS: usize = 500;
 const SEEDS: u64 = 20;
 

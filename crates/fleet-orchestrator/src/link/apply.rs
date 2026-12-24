@@ -26,7 +26,8 @@ use crate::spawn::{RunLocks, SpawnCtx};
 use crate::spool::{ApplyGate, SetHook, SpoolOp, apply_op_ordered, hook_mark};
 use crate::state::{Cause, RunState, WorkerState};
 use crate::store::{
-    ApplyResult, LaunchId, LaunchRow, NewLaunch, PlacedRow, RunId, RunRow, Tokens, Verdict,
+    ApplyResult, EventFilter, EventKind, LaunchId, LaunchRow, NewLaunch, PlacedRow, RunId, RunRow,
+    Tokens, Verdict,
 };
 use crate::{Error, Result};
 
@@ -471,6 +472,13 @@ async fn apply_one(
     if moves {
         wait_out_spawning(ctx, host, &at, budget).await?;
     }
+    // a refusal says why itself: let one that is on its way come first
+    if let SignalBody::NeedsOwner { reason, .. } = &signal.body
+        && reason != SPAWN_FAILED
+        && (is_gone(reason) || is_failed(reason))
+    {
+        wait_out_call(ctx, &at, budget).await;
+    }
     let _one = APPLYING.lock_for(at.run).lock_owned().await;
     // what was stored comes before anything said since
     flush_kept(ctx, at.run, hook, gate).await?;
@@ -562,41 +570,19 @@ async fn apply_one(
                     )
                     .await?;
                     crate::reviewq::file_notice(&ctx.hub, &run, &reason, &text).await?;
-                    // the worker is gone and its host starts no other: the run must not look
-                    // alive. Any other reason, as of a launch that only waits there, tells the
-                    // owner and leaves the run as it is.
-                    let gone = matches!(
-                        reason.as_str(),
-                        "relaunch_cap" | "spawn_failed" | crate::link::worker::CLOSED_REASON
-                    );
-                    // a host raises these only once it gave the run up; its tab may still be
-                    // there, so the launch stays open for a later stop
-                    let failed = matches!(
-                        reason.as_str(),
-                        "spawn_interrupted" | "process_exited" | "tab_missing"
-                    );
-                    // no later refusal may send the run back to this worker, also not one of
-                    // a launch whose answer is still on its way
-                    let opened = ctx.store.list_launches(run.id).await?.into_iter().any(|l| {
-                        l.id == at.launch_id && l.block_id.is_some() && l.ended_at.is_none()
-                    });
-                    if gone && opened {
-                        ctx.store
-                            .end_launch(&at.launch_id, Verdict::Abandoned, None)
-                            .await?;
-                    }
-                    if (gone || failed)
-                        && matches!(
-                            run.state,
-                            RunState::Running | RunState::Blocked | RunState::Review
-                        )
-                    {
-                        ctx.store
-                            .transition(run.id, RunState::Failed, Cause::Worker, Some(text))
-                            .await?;
-                        if reason == "relaunch_cap" {
-                            ctx.store.set_fail_kind(run.id, Some(&reason)).await?;
-                        }
+                    // a launch without an answer may never have opened: the next hello sends that
+                    // one again, and gives up one that opened and died
+                    let undecided = reason == SPAWN_FAILED
+                        && ctx
+                            .store
+                            .list_launches(run.id)
+                            .await?
+                            .iter()
+                            .any(|l| l.id == at.launch_id && unanswered(l));
+                    // any other reason, as of a launch that only waits there, leaves the run as
+                    // it is
+                    if !undecided && (is_gone(&reason) || is_failed(&reason)) {
+                        give_up(ctx, &run, &at, &reason, text).await?;
                     }
                 }
                 SignalBody::Exited { tokens: None }
@@ -606,6 +592,120 @@ async fn apply_one(
             ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
             Ok(None)
         }
+    }
+}
+
+/// A launch never opened, or the host could not start its dead worker again.
+const SPAWN_FAILED: &str = "spawn_failed";
+
+/// The worker is gone and its host starts no other.
+fn is_gone(reason: &str) -> bool {
+    matches!(
+        reason,
+        "relaunch_cap" | SPAWN_FAILED | crate::link::worker::CLOSED_REASON
+    )
+}
+
+/// A host raises these only once it gave the run up; its tab may still be there, so the launch
+/// stays open for a later stop.
+fn is_failed(reason: &str) -> bool {
+    matches!(
+        reason,
+        "spawn_interrupted" | "process_exited" | "tab_missing"
+    )
+}
+
+/// The host gave the worker of `at` up: the run must not look alive, and no later answer, hello
+/// or refusal may send it back to this worker. The caller holds the run's lock. The launch is
+/// ended last, as a replay of the signal is refused from then on.
+async fn give_up(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    at: &LaunchRef,
+    reason: &str,
+    text: String,
+) -> Result<()> {
+    let launches = ctx.store.list_launches(run.id).await?;
+    let Some(l) = launches.iter().find(|l| l.id == at.launch_id) else {
+        return Ok(());
+    };
+    // the hub still waits to hear that it opened
+    let silent = unanswered(l);
+    let cause = match run.state {
+        RunState::Running | RunState::Blocked | RunState::Review => Some(Cause::Worker),
+        RunState::Spawning if silent => Some(Cause::SpawnFailed),
+        RunState::Queued if silent && ctx.store.claim_queued(run.id).await? => {
+            Some(Cause::SpawnFailed)
+        }
+        _ => None,
+    };
+    if let Some(cause) = cause {
+        ctx.store
+            .transition(run.id, RunState::Failed, cause, Some(text))
+            .await?;
+    }
+    let failed = cause.is_some() || (silent && run.state == RunState::Failed);
+    if failed && reason == "relaunch_cap" {
+        ctx.store.set_fail_kind(run.id, Some(reason)).await?;
+    }
+    if silent {
+        if cause != Some(Cause::Worker) {
+            crate::spawn::settle_given_up(ctx, run, l, reason).await?;
+        }
+        // on record as opened, its tab unknown: as when the answer had come first
+        ctx.store.set_launch_rex(&l.id, None, "").await?;
+    }
+    if is_gone(reason) && l.ended_at.is_none() {
+        ctx.store
+            .end_launch(&l.id, Verdict::Abandoned, None)
+            .await?;
+    }
+    Ok(())
+}
+
+/// A hello names a launch without an answer as opened and dead: give it up when the host said,
+/// since the hub last sent it, that it could not start it again. Any other dead worker is its
+/// host's to start again.
+pub(crate) async fn give_up_dead(ctx: &SpawnCtx, at: &LaunchRef) -> Result<bool> {
+    let _one = ctx.run_locks.lock_for(at.run).lock_owned().await;
+    let run = ctx.store.get_run(at.run).await?;
+    let launches = ctx.store.list_launches(run.id).await?;
+    let silent = current_launch(&launches).is_some_and(|l| l.id == at.launch_id && unanswered(l));
+    if !silent || ctx.run_locks.call_open(&at.launch_id) {
+        return Ok(false);
+    }
+    let filter = EventFilter {
+        run_id: Some(run.id),
+        ..Default::default()
+    };
+    let prefix = format!("{SPAWN_FAILED}: ");
+    let (mut cursor, mut said) = (0, None);
+    loop {
+        let events = ctx.store.events_after(cursor, filter.clone(), 500).await?;
+        let Some(last) = events.last() else { break };
+        cursor = last.id;
+        for e in &events {
+            let field = |name: &str| e.payload.as_ref()?.get(name)?.as_str();
+            if e.kind == EventKind::StateChanged.wire() && field("to") == Some("spawning") {
+                said = None;
+            } else if e.kind == EventKind::NeedsOwner.wire()
+                && let Some(text) = field("detail").and_then(|d| d.strip_prefix(&prefix))
+            {
+                said = Some(text.to_owned());
+            }
+        }
+    }
+    let Some(text) = said else { return Ok(false) };
+    give_up(ctx, &run, at, SPAWN_FAILED, text).await?;
+    Ok(true)
+}
+
+/// Wait, without any run lock, while the call that sent this launch is open; out of `budget`.
+async fn wait_out_call(ctx: &SpawnCtx, at: &LaunchRef, budget: &mut Duration) {
+    let step = Duration::from_millis(25);
+    while !budget.is_zero() && ctx.run_locks.call_open(&at.launch_id) {
+        tokio::time::sleep(step).await;
+        *budget = budget.saturating_sub(step);
     }
 }
 
