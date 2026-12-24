@@ -75,10 +75,11 @@ migration to an existing database, fleet copies it to `<state dir>/fleet.db.v<ol
 newer database, so to downgrade:
 
 1. Stop `fleetd`: `launchctl bootout gui/$(id -u)/dev.mise.fleetd`.
-2. Delete `<state dir>/fleet.db-wal` and `<state dir>/fleet.db-shm`. A clean stop can leave them, and they would overlay the restored file.
-3. Copy `<state dir>/fleet.db.v<old>.bak` over `<state dir>/fleet.db`.
-4. Install the older version.
-5. Run `mise bootstrap services apply` to load `fleetd` again.
+2. Check that `<state dir>/fleet.db.v<old>.bak` exists for the schema of the version you go back to. If it does not, stop here and keep the database files.
+3. Move `<state dir>/fleet.db`, `<state dir>/fleet.db-wal` and `<state dir>/fleet.db-shm` (those that exist) into a new directory. Delete nothing. A `-wal` or `-shm` file left in place would overlay the restored file.
+4. Copy `<state dir>/fleet.db.v<old>.bak` to `<state dir>/fleet.db`.
+5. Install the older version.
+6. Run `mise bootstrap services apply` to load `fleetd` again.
 
 `<state dir>` is `~/Library/Application Support/fleet`. Changes made after the upgrade are lost.
 
