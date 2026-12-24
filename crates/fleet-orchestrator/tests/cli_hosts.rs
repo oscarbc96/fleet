@@ -320,10 +320,8 @@ fn doctor_runs_the_checks_over_rex() {
     assert!(t.contains("box"), "{t}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn doctor_flags_version_skew() {
-    let fx = Fx::new();
-    fx.hub();
+/// Write hosts and the version each one last reported into the hub database.
+async fn seed_versions(fx: &Fx, hosts: &[(&str, &str)]) {
     let paths = fx.env.paths();
     fs::create_dir_all(paths.db_path.parent().unwrap()).unwrap();
     let store = TursoStore::open(
@@ -332,13 +330,13 @@ async fn doctor_flags_version_skew() {
     )
     .await
     .unwrap();
-    for (name, version) in [("vm", "0.0.1"), ("vm2", VERSION)] {
+    for (name, version) in hosts {
         store
             .upsert_host(&HostRow {
-                name: name.into(),
+                name: (*name).into(),
                 state: "up".into(),
                 detail: None,
-                version: Some(version.into()),
+                version: Some((*version).into()),
                 link_major: Some(1),
                 link_minor: Some(0),
                 last_beat: Some(1),
@@ -352,7 +350,13 @@ async fn doctor_flags_version_skew() {
             .await
             .unwrap();
     }
-    drop(store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_flags_version_skew() {
+    let fx = Fx::new();
+    fx.hub();
+    seed_versions(&fx, &[("vm", "0.0.1"), ("vm2", VERSION)]).await;
     let out = text(&fx.run(&["doctor"]));
     let skew: Vec<_> = out.lines().filter(|l| l.contains("0.0.1")).collect();
     assert_eq!(skew.len(), 1, "{out}");
@@ -363,6 +367,54 @@ async fn doctor_flags_version_skew() {
 #[test]
 fn upgrade_help_warns_about_downgrades() {
     let out = Fx::new().ok(&["hosts", "upgrade", "--help"]);
+    assert!(out.contains("--allow-downgrade"), "{out}");
+    assert!(out.contains("refuses a newer database"), "{out}");
+}
+
+#[test]
+fn bootstrap_refuses_a_downgrade_without_the_flag() {
+    let fx = Fx::new();
+    fx.hub();
+    let current = "[tools]\n\"github:oscarbc96/fleet\" = \"99.0.0\"\n";
+    fs::create_dir_all(fx.home().join(".config/mise")).unwrap();
+    fs::write(fx.home().join(MISE), current).unwrap();
+    // --yes answers the question, it does not allow a downgrade
+    let out = fx.run(&["hosts", "bootstrap", "vm", "--yes"]);
+    let t = text(&out);
+    assert!(!out.status.success(), "{t}");
+    for word in ["99.0.0", VERSION, "--allow-downgrade"] {
+        assert!(t.contains(word), "{word}: {t}");
+    }
+    assert_eq!(fx.read_home(MISE), current);
+    assert_eq!(fx.read_home(FLEET), "");
+    assert_eq!(fx.host_log(), "");
+    fx.ok(&["hosts", "bootstrap", "vm", "--yes", "--allow-downgrade"]);
+    let mise: toml::Table = fx.read_home(MISE).parse().unwrap();
+    assert_eq!(
+        mise["tools"]["github:oscarbc96/fleet"]["version"].as_str(),
+        Some(VERSION)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_refuses_an_older_version_than_the_host_runs() {
+    let fx = Fx::new();
+    fx.hub();
+    seed_versions(&fx, &[("vm", "99.0.0")]).await;
+    let _d = fx.fleetd();
+    let out = fx.run(&["hosts", "bootstrap", "vm", "--yes"]);
+    let t = text(&out);
+    assert!(!out.status.success(), "{t}");
+    assert!(
+        t.contains("99.0.0") && t.contains("--allow-downgrade"),
+        "{t}"
+    );
+    assert_eq!(fx.read_home(MISE), "");
+}
+
+#[test]
+fn bootstrap_help_warns_about_downgrades() {
+    let out = Fx::new().ok(&["hosts", "bootstrap", "--help"]);
     assert!(out.contains("--allow-downgrade"), "{out}");
     assert!(out.contains("refuses a newer database"), "{out}");
 }

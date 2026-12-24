@@ -165,8 +165,20 @@ impl Fake {
     }
 
     async fn bootstrap(&self, version: &str, limits: &Limits) -> fleet_orchestrator::Result<()> {
+        self.bootstrap_over(version, None, false, limits).await
+    }
+
+    /// Bootstrap `version` over the one the host `reported`.
+    async fn bootstrap_over(
+        &self,
+        version: &str,
+        reported: Option<&str>,
+        down: bool,
+        limits: &Limits,
+    ) -> fleet_orchestrator::Result<()> {
         let host = self.host("vm");
-        let plan = bootstrap::plan(&host, &cfg(), "a:1", version, limits).await?;
+        let has = reported.map(str::to_owned);
+        let plan = bootstrap::plan(&host, &cfg(), "a:1", version, has, down, limits).await?;
         bootstrap::apply(&host, &plan, limits, &mut Vec::new()).await
     }
 
@@ -638,6 +650,39 @@ async fn a_downgrade_needs_the_flag() {
 }
 
 #[tokio::test]
+async fn bootstrap_refuses_an_older_version_than_the_host_pins() {
+    let fake = Fake::new();
+    fake.seed("vm");
+    fake.upgrade("1.2.0", false, "1.0.0").await.unwrap();
+    let (before, log) = (fake.pin("vm"), fake.log("host.log"));
+    let e = fake.bootstrap("1.1.0", &limits()).await.unwrap_err();
+    let e = e.to_string();
+    assert!(
+        e.contains("1.1.0") && e.contains("1.2.0") && e.contains("--allow-downgrade"),
+        "{e}"
+    );
+    assert_eq!(fake.pin("vm"), before);
+    assert!(!fake.home("vm").join(FLEET).exists());
+    assert_eq!(fake.log("host.log"), log);
+    // the same and a newer version are no downgrade
+    for version in ["1.2.0", "1.3.0"] {
+        fake.bootstrap(version, &limits()).await.unwrap();
+        assert!(fake.pin("vm").contains(version));
+    }
+    fake.bootstrap_over("1.1.0", None, true, &limits())
+        .await
+        .unwrap();
+    assert!(fake.pin("vm").contains("1.1.0"));
+    // the version the host runs counts before the pinned one
+    for (reported, refused) in [("1.5.0", true), ("1.0.0", false)] {
+        let done = fake
+            .bootstrap_over("1.0.5", Some(reported), false, &limits())
+            .await;
+        assert_eq!(done.is_err(), refused, "{reported}: {done:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_malformed_remote_config_is_reported_as_such() {
     let fake = Fake::new();
     fake.put_home("vm", ".config/mise/config.toml", "not toml SECRET\n");
@@ -698,7 +743,7 @@ impl Fake {
     /// The PATH and the notes of a bootstrap plan applied to `vm`.
     async fn service_path(&self) -> (String, Vec<String>) {
         let host = self.host("vm");
-        let plan = bootstrap::plan(&host, &cfg(), "a:1", "1.0.0", &limits())
+        let plan = bootstrap::plan(&host, &cfg(), "a:1", "1.0.0", None, false, &limits())
             .await
             .unwrap();
         let notes = plan.notes().to_vec();

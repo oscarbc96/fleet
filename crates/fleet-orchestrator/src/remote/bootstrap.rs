@@ -587,12 +587,15 @@ impl Plan {
     }
 }
 
-/// Read both files of the host and work out the new ones.
+/// Read both files of the host and work out the new ones. An older `version` than the host has
+/// is refused unless `allow_downgrade`; `reported` is the one the host last told the hub.
 pub async fn plan(
     host: &RemoteHost,
     cfg: &HostCfg,
     hub_addr: &str,
     version: &str,
+    reported: Option<String>,
+    allow_downgrade: bool,
     limits: &Limits,
 ) -> Result<Plan> {
     let home = remote_home(host).await?;
@@ -602,6 +605,9 @@ pub async fn plan(
     let found = remote_tools(host).await?;
     let current = old_mise.as_deref().unwrap_or_default();
     let new_mise = merge_mise_with(current, version, &home, &found)?;
+    if !allow_downgrade {
+        check_downgrade(&host.name, reported.or_else(|| pinned(current)), version)?;
+    }
     let new_fleet = worker_config(old_fleet.as_deref().unwrap_or_default(), cfg, hub_addr)?;
     Ok(Plan {
         notes: tool_notes(&host.name, &new_mise, &home, &found),
