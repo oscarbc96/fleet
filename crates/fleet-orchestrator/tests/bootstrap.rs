@@ -673,13 +673,35 @@ async fn bootstrap_refuses_an_older_version_than_the_host_pins() {
         .await
         .unwrap();
     assert!(fake.pin("vm").contains("1.1.0"));
-    // the version the host runs counts before the pinned one
-    for (reported, refused) in [("1.5.0", true), ("1.0.0", false)] {
-        let done = fake
+    // the newer of the reported and the pinned version counts: a report may be stale
+    for (reported, newest) in [("1.5.0", "1.5.0"), ("1.0.0", "1.1.0")] {
+        let e = fake
             .bootstrap_over("1.0.5", Some(reported), false, &limits())
-            .await;
-        assert_eq!(done.is_err(), refused, "{reported}: {done:?}");
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(newest) && e.contains("--allow-downgrade"),
+            "{reported}: {e}"
+        );
+        assert!(fake.pin("vm").contains("1.1.0"));
     }
+}
+
+/// The hub's row is behind when no beat came after an upgrade, or one was made on the host.
+#[tokio::test]
+async fn upgrade_refuses_an_older_version_than_the_host_pins() {
+    let fake = Fake::new();
+    let pin = "[tools]\n\"github:oscarbc96/fleet\" = \"1.2.0\"\n";
+    fake.put_home("vm", ".config/mise/config.toml", pin);
+    let e = fake.upgrade("1.1.0", false, "1.0.0").await.unwrap_err();
+    let e = e.to_string();
+    assert!(
+        e.contains("1.2.0") && e.contains("--allow-downgrade"),
+        "{e}"
+    );
+    assert_eq!(fake.pin("vm"), pin);
+    assert_eq!(fake.log("host.log"), "");
 }
 
 #[tokio::test]
