@@ -1163,6 +1163,25 @@ impl Handler for DaemonHandler {
                 let mut reply = capacity_now(&self.store, &self.paths)
                     .await
                     .map_err(internal)?;
+                let memory = Some("memory");
+                let cap = &mut reply.capacity;
+                if cap.limit.as_deref() == memory || cap.light_limit.as_deref() == memory {
+                    let open = self
+                        .store
+                        .list_runs(RunFilter {
+                            open_only: true,
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(internal)?;
+                    cap.idle_review = queue::idle_reviews_hint(
+                        &self.sched.spawner,
+                        &open,
+                        &self.sched.recent,
+                        self.sched.clock.now(),
+                    )
+                    .await;
+                }
                 reply.hosts =
                     host_capacities(&self.store, &self.sched.global.hosts, &self.sched.hosts)
                         .await
@@ -1510,6 +1529,10 @@ impl Spawner for StartSpawner {
 
     async fn account_holds(&self, runs: &[RunRow]) -> crate::Result<HashMap<RunId, String>> {
         self.0.account_holds(runs).await
+    }
+
+    async fn idle_reviews(&self, open: &[RunRow]) -> crate::Result<u32> {
+        self.0.idle_reviews(open).await
     }
 }
 

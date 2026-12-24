@@ -319,7 +319,8 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Run a command holding one of the two machine-wide build slots.
+    /// Run a command holding one of the two machine-wide build slots. Waiters get them
+    /// oldest first.
     Lock {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         argv: Vec<String>,
@@ -2410,11 +2411,14 @@ fn capacity_render(json: bool, lenient: bool) -> anyhow::Result<String> {
     let disk = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     // Only fleetd opens the database while it runs: ask it first, read the file only when it is down.
     let mut hosts = None;
+    // only fleetd can tell: it asks Rex which review workers are still alive
+    let mut idle_review = 0;
     let live = match connect_upgrading(&paths) {
         Ok(mut c) => {
             let reply: fleet_orchestrator::protocol::CapacityReply =
                 c.call("capacity", &serde_json::json!({}))?;
             hosts = Some(reply.hosts);
+            idle_review = reply.capacity.idle_review;
             (reply.capacity.live, reply.capacity.light_live)
         }
         Err(ConnectError::Down) => capacity_live_offline(&paths)?,
@@ -2429,6 +2433,7 @@ fn capacity_render(json: bool, lenient: bool) -> anyhow::Result<String> {
         Some(&cfg.power),
         &disk,
         live,
+        idle_review,
         json,
     )?;
     if json {

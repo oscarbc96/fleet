@@ -49,6 +49,12 @@ pub trait Spawner: Send + Sync {
     async fn account_holds(&self, _runs: &[RunRow]) -> Result<HashMap<RunId, String>> {
         Ok(HashMap::new())
     }
+
+    /// How many of these open runs wait in review with a worker still alive; asked only when
+    /// memory holds a run, through [`idle_reviews_hint`], which bounds it.
+    async fn idle_reviews(&self, _open: &[RunRow]) -> Result<u32> {
+        Ok(0)
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -184,6 +190,8 @@ pub struct RecentSpawns {
     spawns: Mutex<Vec<(Timestamp, SlotClass)>>,
     /// Remote runs placed per host, to count those started after the host's last sample.
     host_spawns: Mutex<Vec<(Timestamp, String)>>,
+    /// The last idle review count and when it was taken; `None` inside means it failed.
+    idle_reviews: Mutex<Option<(Timestamp, Option<u32>)>>,
 }
 
 /// Placements older than this are in any sample taken since; forget them.
@@ -251,6 +259,19 @@ pub(crate) fn is_live(state: RunState) -> bool {
             | RunState::Review
             | RunState::Closing
     )
+}
+
+/// A review run, or a review a manager spawned by hand as a work run.
+fn is_review(r: &crate::store::RunRow) -> bool {
+    r.kind == RunKind::Review || r.persona.as_deref() == Some("reviewer")
+}
+
+/// `2 idle workers in review hold memory`.
+pub fn idle_reviews_note(n: u32) -> String {
+    match n {
+        1 => "1 idle worker in review holds memory".into(),
+        _ => format!("{n} idle workers in review hold memory"),
+    }
 }
 
 /// Runs that hold a worker slot: live states, minus a work run waiting in review (F57).
@@ -406,6 +427,40 @@ pub(crate) fn asked_elsewhere(
     Some(format!("waiting: {} is not available", list.join(", ")))
 }
 
+/// How long one idle review count is reused.
+const IDLE_REVIEWS_TTL: Duration = Duration::from_secs(60);
+/// All of the counting: it runs when the machine is loaded and Rex slow.
+const IDLE_REVIEWS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The count for the memory note. Only a hint, so it never fails and never takes longer than
+/// [`IDLE_REVIEWS_TIMEOUT`]: a timeout or an error counts as none. Both are cached as well.
+pub async fn idle_reviews_hint(
+    spawner: &dyn Spawner,
+    open: &[crate::store::RunRow],
+    recent: &RecentSpawns,
+    now: Timestamp,
+) -> u32 {
+    let cached = *recent.idle_reviews.lock().unwrap();
+    if let Some((at, n)) = cached
+        && now.duration_since(at).unsigned_abs() < IDLE_REVIEWS_TTL
+    {
+        return n.unwrap_or(0);
+    }
+    let n = match tokio::time::timeout(IDLE_REVIEWS_TIMEOUT, spawner.idle_reviews(open)).await {
+        Ok(Ok(n)) => Some(n),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "counting idle review workers failed");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("counting idle review workers timed out");
+            None
+        }
+    };
+    *recent.idle_reviews.lock().unwrap() = Some((now, n));
+    n.unwrap_or(0)
+}
+
 /// [`pass_placed`] without worker hosts.
 #[allow(clippy::too_many_arguments)]
 pub async fn pass_with(
@@ -523,7 +578,7 @@ pub async fn pass_placed(
     let probes = probe::all();
     let zoned = now.to_zoned_datetime(TimeZone::system());
 
-    // Fair share: highest priority, then the project with the least live workers per unit of
+    // Fair share: highest priority, then reviews (a finished one closes a worker), then the project with the least live workers per unit of
     // weight, then oldest. Re-picked after every start, since a start changes the shares.
     // one config lookup per project, not one per comparison
     let mut weights: HashMap<String, f64> = HashMap::new();
@@ -569,6 +624,7 @@ pub async fn pass_placed(
             let ord = b
                 .priority
                 .cmp(&a.priority)
+                .then(is_review(b).cmp(&is_review(a)))
                 .then(share(a).total_cmp(&share(b)))
                 .then(a.enqueued_at.cmp(&b.enqueued_at))
                 .then(a.id.cmp(&b.id));
@@ -579,9 +635,18 @@ pub async fn pass_placed(
         let run = remaining.remove(best);
         let class = slot_class(run.exec);
         let free = |c: SlotClass, l: u32, li: u32| if c == SlotClass::Local { l } else { li };
+        let mut memory_held = false;
+        let memory_limit = |class: SlotClass, cap: &Capacity| {
+            let limit = match class {
+                SlotClass::Local => &cap.limit,
+                SlotClass::Light => &cap.light_limit,
+            };
+            limit.as_deref() == Some("memory")
+        };
         let cfg = cfg_for(&run.project);
         let local_reason = 'decide: {
             if free_local == 0 && free_light == 0 {
+                memory_held = memory_limit(class, &cap);
                 break 'decide Some(slot_reason(class, &cap));
             }
             let live_in_project = per_project.get(&run.project).copied().unwrap_or(0);
@@ -612,6 +677,7 @@ pub async fn pass_placed(
                 break 'decide Some(r.clone());
             }
             if free(class, free_local, free_light) == 0 {
+                memory_held = memory_limit(class, &cap);
                 break 'decide Some(slot_reason(class, &cap));
             }
             None
@@ -695,7 +761,19 @@ pub async fn pass_placed(
             Place::Local if adopt => (None, None),
             Place::Local => (
                 None,
-                asked_elsewhere(&run, cfg.machine.name.as_deref()).or(local_reason),
+                match (
+                    asked_elsewhere(&run, cfg.machine.name.as_deref()),
+                    local_reason,
+                ) {
+                    (Some(r), _) => Some(r),
+                    (None, Some(r)) if memory_held => {
+                        match idle_reviews_hint(spawner, &open, recent, now).await {
+                            0 => Some(r),
+                            n => Some(format!("{r}, {}", idle_reviews_note(n))),
+                        }
+                    }
+                    (None, r) => r,
+                },
             ),
             Place::Wait(r) => (None, Some(r)),
             Place::On(name) => {

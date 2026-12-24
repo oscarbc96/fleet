@@ -418,6 +418,42 @@ async fn say_busy_goes_to_inbox() {
 }
 
 #[tokio::test]
+async fn say_idle_with_text_in_box_goes_to_inbox() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    fx.screen("b1", "some output\n\u{276f} run the tests\n");
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "later please")
+        .await
+        .unwrap();
+    assert_eq!(out.outcome, SayOutcome::Inboxed);
+    assert_eq!(
+        out.message,
+        "the input box holds text (see `fleet peek T-1`): message saved to inbox"
+    );
+    assert!(fx.sent().is_empty(), "nothing typed: {}", fx.sent());
+    let inbox = fs::read_to_string(fx.run_dir().join("inbox.md")).unwrap();
+    assert!(inbox.contains("later please"));
+}
+
+#[tokio::test]
+async fn say_in_a_turn_says_busy_even_with_text_in_box() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    fs::create_dir_all(fx.rex().join("status")).unwrap();
+    fs::write(
+        fx.rex().join("status/b1.json"),
+        r#"{"records":[{"state":"working"}]}"#,
+    )
+    .unwrap();
+    fx.screen("b1", "some output\n\u{276f} run the tests\n");
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "later please")
+        .await
+        .unwrap();
+    assert_eq!(out.message, "busy: message saved to inbox");
+    assert!(fx.sent().is_empty(), "nothing typed: {}", fx.sent());
+}
+
+#[tokio::test]
 async fn say_queued_saved() {
     let fx = Fx::new().await;
     let run = fx.queue("T-1").await;
@@ -1912,4 +1948,32 @@ async fn a_refused_config_label_does_not_stick_to_the_run() {
     }
     let got = fx.store.get_run(run.id).await.unwrap();
     assert_eq!(got.rex_session.as_deref(), Some("S-test"));
+}
+
+#[tokio::test]
+async fn idle_reviews_counts_review_runs_with_a_live_worker() {
+    use fleet_orchestrator::queue::Spawner;
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    let count = async || {
+        let open = fx
+            .store
+            .list_runs(fleet_orchestrator::store::RunFilter {
+                open_only: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        fx.ctx.idle_reviews(&open).await.unwrap()
+    };
+    assert_eq!(count().await, 0, "a running worker is not idle");
+    fx.store
+        .transition(run.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    assert_eq!(count().await, 1);
+    // the tab is gone: the run stays in review, nothing holds memory
+    fs::remove_dir_all(fx.rex().join("alive")).unwrap();
+    fs::create_dir_all(fx.rex().join("alive")).unwrap();
+    assert_eq!(count().await, 0);
 }

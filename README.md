@@ -27,6 +27,8 @@ fleet config show --ticket T-1 --explain exec
 
 Personas are agent definitions written once under `[persona.<name>]` and rendered for Claude and opencode with `fleet setup personas` ([docs/personas.md](docs/personas.md)). Accounts under `[accounts.<name>]` let fleet spread launches over several logins and wait or move on at their limits; `[switch] claude` chooses how a Claude worker moves between them ([docs/accounts.md](docs/accounts.md)). The skills ship as a Claude plugin ([docs/plugin.md](docs/plugin.md)).
 
+Queued runs start by explicit priority, then reviews (a review run, or a run with the `reviewer` persona) because a finished review is what closes a worker, then fair share between projects, then age. A review still needs a free slot. When memory holds the queue while workers that wait in review are still alive, the waiting reason and `fleet capacity` say how many.
+
 ### Upgrading to 0.6.0
 
 - Standalone users change nothing. Without `[machine] mode = "hub"`, fleet opens no port and works as before, except for the `report.md` rule below.
@@ -34,6 +36,11 @@ Personas are agent definitions written once under `[persona.<name>]` and rendere
 - The state database moves to schema v9. Before migrating, fleet copies it to `<state dir>/fleet.db.v<old>.bak`, named after the schema it found: `fleet.db.v7.bak` from 0.5.0 (schema v7), `fleet.db.v8.bak` from 0.5.1 to 0.5.3 (schema v8). To go back to the version you upgraded from, follow this order. First close every run opened since the upgrade (`fleet close <ticket>`), or close its tab in Rex: the restored database does not know it, so its worker would go on with nothing managing it. In hub mode, also empty the worker hosts, because the restored database does not know their workers and gives their run numbers out again: on the hub, run `fleet hosts drain <host>` for every worker host and `fleet close <ticket>`, in the repository of each run's project, for every run that `fleet ls` shows with `@<host>`, then stop `fleetd` on the hub (command below). Then, on every worker host, stop `fleetd` and close any worker tab left in Rex; on a host that does not restore its own `.bak`, also move `~/Library/Application Support/fleet` to a name that does not exist yet. Do not log out or restart these Macs until you are done, because that can start `fleetd` again. After that, on each machine that goes back: first remove the `[machine]` and `[hub]` tables from the fleet config, and the `role`, `tailnet`, `key_ref`, `key_ref_next` and `accept` keys from `[[hosts]]` entries: older builds refuse all of them. Then stop `fleetd` (`launchctl bootout gui/$(id -u)/dev.mise.fleetd`), check that the `.bak` file named above exists (if it does not, stop and keep the database files), move `<state dir>/fleet.db`, `fleet.db-wal` and `fleet.db-shm` (those that exist) into a new directory, copy that `.bak` file to `<state dir>/fleet.db`, pin the old version, run `mise install`, then `mise bootstrap services apply`. Changes made since the upgrade are lost. `<state dir>` is `~/Library/Application Support/fleet`.
 - A `report.md` that is a symlink is now refused, also standalone: the worker must write a regular file.
 - In hub mode, upgrade the worker hosts first, then the hub.
+
+### Upgrading to 0.5.4
+
+- Bug fixes only: no database migration and no config change. `fleet lock` gives a free build slot to the oldest waiter and prints your place in the queue; callers on an older fleet still take a slot without queueing, so upgrade every install. Queued reviews start before other work of the same priority, and a run held by memory says when idle workers in review are holding it.
+- Known problem: opencode 2.3 and later has no `--agent` and `--model` flags in its TUI, so opencode workers do not start with it yet.
 
 ### Upgrading to 0.5.3
 
@@ -80,6 +87,10 @@ Finished runs land in a queue (`fleet review ls`, rendered to `REVIEW.md`) as pu
 ## Notifications
 
 `NEEDS_OWNER` events go to macOS notifications and, with `[ntfy]` enabled, to an ntfy topic that lives in 1Password. Priority, an away rule and an hourly cap are configurable. See [docs/notifications.md](docs/notifications.md).
+
+## Messaging a worker
+
+`fleet say` types into a worker that is idle with an empty input box; otherwise the message is saved to its inbox. The reply says `busy` while the worker is in a turn, and names the input box when it holds text (`fleet peek <ticket>` shows it): that text may be your draft, so it is never typed over. Claude Code's grey prompt suggestions look like typed text, so fleet turns them off for the Claude workers it launches (`CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false` in the run's `settings.json`). Your own settings are not touched.
 
 ## Palette
 

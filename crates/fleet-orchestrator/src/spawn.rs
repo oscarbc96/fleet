@@ -3211,6 +3211,17 @@ impl Spawner for SpawnCtx {
         Ok(live)
     }
 
+    async fn idle_reviews(&self, open: &[RunRow]) -> Result<u32> {
+        let mut n = 0;
+        for run in open.iter().filter(|r| r.state == RunState::Review) {
+            // only a report: a run Rex cannot answer for is not counted
+            if matches!(live_launch(self, run).await, Ok(Some(_))) {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     async fn account_holds(&self, runs: &[RunRow]) -> Result<HashMap<RunId, String>> {
         let now = self.clock.now().as_second();
         let mut holds = HashMap::new();

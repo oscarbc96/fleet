@@ -57,7 +57,9 @@ Every bash behaviour the Rust rewrite must keep, with the bash source line (`bin
 
 - P01: `fleet init k=v` with an unknown key exits 2 in Rust; bash wrote it anyway.
 - P09: `fleet stop` also closes the run as stopped; the tab stays. Bash left the run open.
+- P27: `fleet lock` queues: waiters get the two slots oldest first and print their position. The bash `buildlock` shares the slots but not the queue, so it can still overtake a waiter.
 - P33: Rust has no boot check and emits no `time_reset` event. A sleep resets the timers, and so does a fleetd restart (the first pass after start resets them).
+- P25: a queued review starts before other work of the same priority, ahead of fair share. Bash had no such rule.
 - P40: matches bash since fix round 1. A second `fleet close` on a closed run exits 0 and prints `already closed`; no outcome is booked twice.
 
 ## Known gaps

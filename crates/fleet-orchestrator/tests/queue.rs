@@ -5,10 +5,11 @@ use accounts_fx::{AccFx, NOW};
 use queue_fx::*;
 
 use fleet_orchestrator::config::{ExecLevel, MaxWorkers};
-use fleet_orchestrator::queue::{RecentSpawns, pass_with};
+use fleet_orchestrator::paths::RunKind;
+use fleet_orchestrator::queue::{RecentSpawns, Spawner, pass_with};
 use fleet_orchestrator::remote::hostcache::{HostState, NoHosts};
 use fleet_orchestrator::state::RunState;
-use fleet_orchestrator::store::Store;
+use fleet_orchestrator::store::{RunId, RunRow, Store};
 
 mod support;
 use support::mem_store::MemStore;
@@ -925,4 +926,201 @@ async fn failing_to_clear_the_reason_after_the_claim_still_starts_the_run() {
     let sp = FakeSpawner::default();
     run_pass(&store, roomy(), &sp).await;
     assert_eq!(sp.started(), vec![id]);
+}
+
+// ---- reviews first, idle review workers ----
+
+/// free 4.5 GB: room for exactly one local run.
+fn one_slot() -> fleet_orchestrator::probe::SystemSample {
+    sample(4.5, 0.0)
+}
+
+#[tokio::test]
+async fn review_starts_before_older_work() {
+    for (kind, persona) in [(RunKind::Review, None), (RunKind::Work, Some("reviewer"))] {
+        let store = MemStore::new().await;
+        // the review's project has more live workers, so fair share alone would hold it back
+        store
+            .add("busy", "T-0", RunState::Running, ExecLevel::Local, 0, 0)
+            .await;
+        store
+            .add("idle", "T-1", RunState::Queued, ExecLevel::Local, 0, 1)
+            .await;
+        let review = store
+            .add_as("busy", "T-2", RunState::Queued, kind, persona, 0)
+            .await;
+        let sp = FakeSpawner::default();
+        run_pass(&store, one_slot(), &sp).await;
+        assert_eq!(sp.started(), vec![review], "{kind:?} {persona:?}");
+    }
+}
+
+#[tokio::test]
+async fn priority_beats_review() {
+    let store = MemStore::new().await;
+    store
+        .add_as("p", "T-1", RunState::Queued, RunKind::Review, None, 0)
+        .await;
+    let hi = store
+        .add("p", "T-2", RunState::Queued, ExecLevel::Local, 5, 1)
+        .await;
+    let sp = FakeSpawner::default();
+    run_pass(&store, one_slot(), &sp).await;
+    assert_eq!(sp.started(), vec![hi]);
+}
+
+/// Counts every run in review as having a live worker.
+struct IdleSpawner;
+
+#[async_trait::async_trait]
+impl Spawner for IdleSpawner {
+    async fn start(&self, _: RunId) -> fleet_orchestrator::Result<()> {
+        Ok(())
+    }
+
+    async fn idle_reviews(&self, open: &[RunRow]) -> fleet_orchestrator::Result<u32> {
+        Ok(open.iter().filter(|r| r.state == RunState::Review).count() as u32)
+    }
+}
+
+async fn waiting_reason_with(
+    review_workers: u32,
+    s: fleet_orchestrator::probe::SystemSample,
+) -> String {
+    let store = MemStore::new().await;
+    for i in 0..review_workers {
+        store
+            .add(
+                "p",
+                &format!("R-{i}"),
+                RunState::Review,
+                ExecLevel::Local,
+                0,
+                0,
+            )
+            .await;
+    }
+    let id = store
+        .add("p", "T-1", RunState::Queued, ExecLevel::Local, 0, 1)
+        .await;
+    pass_with(
+        &store.s,
+        &FakeSampler(s),
+        &|_| cfg(),
+        &clock(),
+        &IdleSpawner,
+        &cfg().capacity,
+        &RecentSpawns::default(),
+        &NoHosts,
+        &|_| None,
+    )
+    .await
+    .unwrap();
+    store.get(id).await.waiting_reason.unwrap()
+}
+
+#[tokio::test]
+async fn memory_wait_names_idle_review_workers() {
+    let why = waiting_reason_with(2, sample(1.0, 0.0)).await;
+    assert!(why.starts_with("waiting: memory "), "{why}");
+    assert!(
+        why.ends_with(", 2 idle workers in review hold memory"),
+        "{why}"
+    );
+    let why = waiting_reason_with(1, sample(1.0, 0.0)).await;
+    assert!(
+        why.ends_with(", 1 idle worker in review holds memory"),
+        "{why}"
+    );
+    let why = waiting_reason_with(0, sample(1.0, 0.0)).await;
+    assert!(!why.contains("idle worker"), "{why}");
+}
+
+#[tokio::test]
+async fn other_limits_do_not_name_idle_review_workers() {
+    let why = waiting_reason_with(2, sample(7.5, 7.5)).await;
+    assert!(why.starts_with("waiting: cpu load"), "{why}");
+    assert!(!why.contains("idle worker"), "{why}");
+}
+
+/// `idle_reviews` that fails, or answers after `delay`; counts the calls.
+#[derive(Default)]
+struct BadIdle {
+    fail: bool,
+    delay: std::time::Duration,
+    calls: std::sync::atomic::AtomicU32,
+    started: FakeSpawner,
+}
+
+#[async_trait::async_trait]
+impl Spawner for BadIdle {
+    async fn start(&self, run: RunId) -> fleet_orchestrator::Result<()> {
+        self.started.start(run).await
+    }
+
+    async fn idle_reviews(&self, _: &[RunRow]) -> fleet_orchestrator::Result<u32> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        if self.fail {
+            return Err(fleet_orchestrator::Error::Other("rex gone".into()));
+        }
+        Ok(1)
+    }
+}
+
+/// Two passes at the same instant: one local run starts, the next waits for memory, a light
+/// run behind it still fits.
+async fn passes_with_bad_idle(sp: &BadIdle) {
+    let store = MemStore::new().await;
+    let first = store
+        .add("p", "T-1", RunState::Queued, ExecLevel::Local, 0, 1)
+        .await;
+    let held = store
+        .add("p", "T-2", RunState::Queued, ExecLevel::Local, 0, 2)
+        .await;
+    let light = store
+        .add("p", "T-3", RunState::Queued, ExecLevel::Light, 0, 3)
+        .await;
+    let recent = RecentSpawns::default();
+    for _ in 0..2 {
+        pass_with(
+            &store.s,
+            &FakeSampler(sample(5.0, 0.0)),
+            &|_| cfg(),
+            &clock(),
+            sp,
+            &cfg().capacity,
+            &recent,
+            &NoHosts,
+            &|_| None,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(sp.started.started(), vec![first, light]);
+    let why = store.get(held).await.waiting_reason.unwrap();
+    assert!(why.starts_with("waiting: memory "), "{why}");
+    assert!(!why.contains("idle worker"), "{why}");
+    // cached, a failure too
+    assert_eq!(sp.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn failing_idle_count_leaves_the_pass_alone() {
+    passes_with_bad_idle(&BadIdle {
+        fail: true,
+        ..Default::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn slow_idle_count_is_cut_off() {
+    let began = std::time::Instant::now();
+    passes_with_bad_idle(&BadIdle {
+        delay: std::time::Duration::from_secs(60),
+        ..Default::default()
+    })
+    .await;
+    assert!(began.elapsed() < std::time::Duration::from_secs(20));
 }
