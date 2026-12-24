@@ -2895,7 +2895,7 @@ fn host_notices_are_needs_you_lines_until_the_host_is_back() {
     assert_eq!(lines.len(), 2, "{lines:?}");
     let all = lines.join("\n");
     assert!(all.contains("vm host vm down"), "{all}");
-    assert!(all.contains("fleet relaunch RUN --host local"), "{all}");
+    assert!(all.contains("fleet relaunch RUN --host NAME"), "{all}");
     assert!(all.contains("link 2.0[31m"), "{all}");
     let screen = draw(&m, 0);
     assert!(screen.contains("NEEDS YOU (2)"), "{screen}");

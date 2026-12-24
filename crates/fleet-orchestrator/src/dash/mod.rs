@@ -169,7 +169,7 @@ impl Row {
         let stranded = h.strand_notified_at.filter(|_| down && h.open_runs > 0);
         let (text, since) = if let Some(since) = stranded {
             let text = format!(
-                "host {name} down with open runs: wait, or `fleet relaunch RUN --host local`"
+                "host {name} down with open runs: wait, or `fleet relaunch RUN --host NAME`"
             );
             (text, since)
         } else if h.state == HostState::Skewed.as_str() {
