@@ -308,7 +308,7 @@ case "$cmd" in
     elif [ -e "$d/oc.$b" ]; then oc_screen "$b"
     else
       line=$(printf '─%.0s' {1..80})
-      printf '%s\n❯ \n%s\n' "$line" "$line"
+      printf '\n%s\n❯ \n%s\n' "$line" "$line"
     fi
     ;;
   events)

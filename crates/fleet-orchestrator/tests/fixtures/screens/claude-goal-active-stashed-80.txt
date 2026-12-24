@@ -1,0 +1,14 @@
+
+❯ run the shell command: sleep 45
+
+⏺ Sleeping for 45 seconds · 19s
+  ⎿  $ sleep 45 (20s)
+     (ctrl+b to run in background)
+
+● Perusing… (21s · ↓ 194 tokens)
+  ⎿  Tip: Run /doctor prompt-audit to tune CLAUDE.md and skills for Haiku 5.5
+  t stashed · ◎ /goal active (2m) · Update available · run mise upgrade claude
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt

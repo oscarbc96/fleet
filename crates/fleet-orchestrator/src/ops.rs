@@ -227,13 +227,27 @@ fn prompt_is_empty(screen: &str) -> bool {
     prompt_row(screen).is_some_and(|l| l == "\u{276f}" || l == ">")
 }
 
-/// Is Claude at an empty prompt with no draft set aside (ctrl+s)? The notice of a stashed draft
-/// stands above the prompt; a narrow tab cuts it, so there the answer is no.
+/// Is Claude at an empty prompt with no draft set aside (ctrl+s)? "draft stashed" comes first in
+/// the notice line on top of the input box. That line stands at the right and is cut on the left
+/// when it is too long, down to an indent of 2, or 3 when the cut meets a space: one that starts
+/// there may have lost the notice. Under 40 columns the line is cut in other ways, so there the
+/// answer is no.
 pub(crate) fn no_draft(screen: &str) -> bool {
-    let border = screen.lines().rfind(|l| l.starts_with('\u{2500}'));
+    const CUT_INDENT: usize = 3;
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let Some(bottom) = lines.iter().rposition(|l| l.starts_with('\u{2500}')) else {
+        return false;
+    };
+    // the box of an empty prompt: notice line, border (it may hold the session name), prompt, border
+    let Some([notices, top, _prompt]) = bottom.checked_sub(3).map(|n| &lines[n..bottom]) else {
+        return false;
+    };
+    let indent = notices.chars().take_while(|c| c.is_whitespace()).count();
     prompt_is_empty(screen)
         && !screen.contains("draft stashed")
-        && border.is_some_and(|l| l.trim_end().chars().count() >= 40)
+        && lines[bottom].chars().count() >= 40
+        && top.ends_with('\u{2500}')
+        && (notices.is_empty() || indent > CUT_INDENT)
 }
 
 /// The prompt row has text after its marker. A plain capture cannot tell a grey suggestion

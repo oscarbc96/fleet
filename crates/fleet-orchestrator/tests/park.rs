@@ -40,7 +40,7 @@ fn fake_ps(dir: &Path, out: &str) -> PathBuf {
     p
 }
 
-/// A capture of the real program at 80x24.
+/// A capture of the real program: at 80x24, or at the width its name ends with.
 fn real_screen(name: &str) -> String {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/screens");
     fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap()
@@ -219,7 +219,17 @@ async fn a_worker_that_is_not_surely_idle_is_never_parked() {
     let screen = fx.path("rex/screen.b1");
     fs::write(&screen, "out\n\u{276f} half a dra\n").unwrap();
     no("a draft in the input box", PS_IDLE).await;
-    for s in ["claude-draft-stashed", "claude-draft-stashed-narrow"] {
+    for s in [
+        "claude-draft-stashed",
+        "claude-draft-stashed-narrow",
+        // other notices share the line and push the one of the draft out on the left
+        "claude-goal-active-stashed-80",
+        "claude-goal-paused-stashed-74",
+        "claude-goal-paused-stashed-41",
+        // a narrow tab cuts the line in other ways: it is not trusted, whatever it shows
+        "claude-goal-paused-stashed-20",
+        "claude-prompt-30",
+    ] {
         fs::write(&screen, real_screen(s)).unwrap();
         no(s, PS_IDLE).await;
     }
@@ -280,6 +290,39 @@ async fn a_worker_that_is_not_surely_idle_is_never_parked() {
     back_in_review(&fx, run.id).await;
     // nothing else held it back
     park_it(&fx).await;
+}
+
+#[tokio::test]
+async fn notices_above_an_empty_input_box_do_not_hold_the_parking_back() {
+    for s in [
+        "claude-prompt",
+        "claude-goal-paused-80",
+        "claude-goal-paused-120",
+        "claude-goal-met-80",
+    ] {
+        let (fx, _run) = idle_in_review().await;
+        fs::write(fx.path("rex/screen.b1"), real_screen(s)).unwrap();
+        assert!(try_park(&fx.ctx, fx.dir.path(), PS_IDLE).await, "{s}");
+    }
+}
+
+#[tokio::test]
+async fn an_input_box_that_cannot_be_read_is_not_empty() {
+    let (fx, _run) = idle_in_review().await;
+    let whole = real_screen("claude-goal-paused-80");
+    let lines: Vec<&str> = whole.lines().collect();
+    let top = lines
+        .iter()
+        .position(|l| l.starts_with('\u{2500}'))
+        .unwrap();
+    let screen = fx.path("rex/screen.b1");
+    // the notice line is out of the capture, then the top border is not where it belongs
+    let cut = lines[top..].join("\n");
+    let moved = whole.replacen(lines[top], "", 1);
+    for s in [cut, moved] {
+        fs::write(&screen, &s).unwrap();
+        assert!(!try_park(&fx.ctx, fx.dir.path(), PS_IDLE).await, "{s}");
+    }
 }
 
 #[tokio::test]
