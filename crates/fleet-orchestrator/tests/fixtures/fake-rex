@@ -21,12 +21,37 @@ if [ "${1:-}" = "-S" ]; then
     ls)
       # `lshold` leaves a helper behind that keeps stdout open
       [ -e "$h/lshold" ] && { sleep 30 2>/dev/null & }
+      # `lsfail` fails as many listings as the number in it says; empty: every one
+      if [ -e "$h/lsfail" ]; then
+        n=$(cat "$h/lsfail")
+        if [ -z "$n" ] || [ "$n" -gt 0 ]; then
+          [ -n "$n" ] && echo $((n - 1)) > "$h/lsfail"
+          echo "Error: cannot list" >&2
+          exit 1
+        fi
+      fi
+      if [ "${1:-}" = --json ]; then
+        # `ls.json` is printed as it is, in place of the listing made from sessions/
+        [ -e "$h/ls.json" ] && { cat "$h/ls.json"; exit 0; }
+        out=""
+        for f in "$h"/sessions/*; do
+          [ -e "$f" ] || continue
+          l=$(basename "$f")
+          out="$out${out:+,}{\"label\":\"$l\",\"session_id\":\"session:$l\"}"
+        done
+        echo "{\"sessions\":[$out]}"
+        exit 0
+      fi
       echo "NAME WINDOWS"
       for f in "$h"/sessions/*; do [ -e "$f" ] && echo "$(basename "$f") 1"; done
       exit 0
       ;;
     new)
       touch "$h/sessions/$1"
+      # the next listing shows the new session
+      rm -f "$h/ls.json"
+      # `lsfail_new`: every listing fails once a session was opened
+      [ -e "$h/lsfail_new" ] && : > "$h/lsfail"
       exit 0
       ;;
     run)
@@ -38,7 +63,8 @@ if [ "${1:-}" = "-S" ]; then
           *) shift ;;
         esac
       done
-      [ -e "$h/sessions/$sess" ] || { echo "Error: no such session $sess" >&2; exit 3; }
+      # a session is named by its label or its id
+      [ -e "$h/sessions/$sess" ] || [ -e "$h/sessions/${sess#session:}" ] || { echo "Error: no such session $sess" >&2; exit 3; }
       [ -e "$h/norun" ] && exit 0
       # `bash -lc` sources /etc/profile, which on Linux resets PATH and would hide the test's fake
       # tools (gh, mise) behind the real ones; the host profile puts the caller's PATH back in front.

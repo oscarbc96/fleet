@@ -162,6 +162,22 @@ fn str_field(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// The entries of a `{"sessions":[...]}` listing, `None` for one without a session id. A null
+/// list is an empty one (Rex's schema allows it); no list at all when `v` has another shape.
+pub(crate) fn session_entries(v: &Value) -> Option<Vec<Option<SessionInfo>>> {
+    let all = match v.get("sessions")? {
+        Value::Null => return Some(Vec::new()),
+        all => all.as_array()?,
+    };
+    let entry = |s: &Value| {
+        Some(SessionInfo {
+            id: str_field(s, "session_id")?,
+            label: str_field(s, "label").unwrap_or_default(),
+        })
+    };
+    Some(all.iter().map(entry).collect())
+}
+
 #[async_trait]
 impl Terminal for RexCli {
     async fn whoami(&self) -> Result<String> {
@@ -173,16 +189,10 @@ impl Terminal for RexCli {
 
     async fn sessions(&self) -> Result<Vec<SessionInfo>> {
         let v = self.api(None, "session.list", json!({})).await?;
-        Ok(v.get("sessions")
-            .and_then(Value::as_array)
+        Ok(session_entries(&v)
             .into_iter()
             .flatten()
-            .filter_map(|s| {
-                Some(SessionInfo {
-                    id: str_field(s, "session_id")?,
-                    label: str_field(s, "label").unwrap_or_default(),
-                })
-            })
+            .flatten()
             .collect())
     }
 

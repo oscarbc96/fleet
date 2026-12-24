@@ -1,6 +1,7 @@
 //! Terminal abstraction over the `rex` CLI.
 
 mod cli;
+pub(crate) use cli::session_entries;
 
 use std::collections::BTreeMap;
 
