@@ -247,6 +247,37 @@ impl Executor {
         }))
     }
 
+    /// The run waits only for `link`, which the hub gives up: no pass may start it now under a
+    /// launch the hub never asked for. Failed and not closed, it can still get the hub's next
+    /// launch, or a stop of the one before.
+    async fn unqueue(&self, link: &LinkLaunch) -> Result<()> {
+        let store = &self.ctx.store;
+        let lock = self.ctx.run_locks.lock_for(link.local_run);
+        let _g = lock.lock().await;
+        let links = links_of(&**store, link.local_run).await?;
+        let newest = newest(&**store, &links).await?;
+        if newest.is_none_or(|l| l.launch_id != link.launch_id)
+            || store.get_run(link.local_run).await?.state != RunState::Queued
+        {
+            return Ok(());
+        }
+        let why = "the hub gave up a launch that was held here".to_string();
+        // a queued run fails only as a claimed one; a crash in between queues it again, and the
+        // hub asks again
+        store
+            .transition(link.local_run, RunState::Spawning, Cause::Scheduler, None)
+            .await?;
+        store
+            .transition(
+                link.local_run,
+                RunState::Failed,
+                Cause::SpawnFailed,
+                Some(why),
+            )
+            .await?;
+        store.set_fail_kind(link.local_run, None).await
+    }
+
     /// Another launch the hub knows has this one's number, or a newer one: the hub's resend
     /// of `at` came too late.
     async fn superseded(&self, at: &LaunchRef) -> Result<bool> {
@@ -290,6 +321,9 @@ impl Executor {
                 || self.taken_over(at).await?
                 || self.holds_another(&link).await?
         };
+        if spare && link.stopped_at.is_none() {
+            self.unqueue(&link).await?;
+        }
         // superseded by a later attempt on this ticket: nothing left to stop
         if !spare && ops::find(&self.ctx, &run_ref(&run)).await?.id == run.id {
             let r = run_ref(&run);

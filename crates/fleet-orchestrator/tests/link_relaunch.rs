@@ -729,6 +729,79 @@ async fn relaunch_with_a_held_account_keeps_the_worker() {
     assert_eq!(links(&fx).await.len(), 1);
 }
 
+/// Launch 1 of hub run 7 died, and launch 2 is held for lack of an account. The account is back.
+async fn held_second() -> Fx {
+    let fx = Fx::with(&["work-app"], |c| {
+        c.accounts.insert(
+            "a".into(),
+            fleet_orchestrator::config::AccountCfg {
+                runtime: "claude".into(),
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    kill(&fx).await;
+    fx.store.set_account_paused("a", true, 0).await.unwrap();
+    relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap_err();
+    assert_eq!(fx.runs().await[0].state, RunState::Queued);
+    fx.store.set_account_paused("a", false, 0).await.unwrap();
+    fx
+}
+
+/// The hub gives up launch 2: it was refused.
+async fn abandon(fx: &Fx, at: LaunchRef) {
+    fx.call(HostCall::Stop {
+        at,
+        close: Some(Verdict::Abandoned),
+        note: None,
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_held_relaunch_the_hub_gave_up_never_starts_by_itself() {
+    let fx = held_second().await;
+    abandon(&fx, at(7, 2)).await;
+    pass(&fx).await;
+    later(&fx);
+    pass(&fx).await;
+    assert_eq!((fx.tabs(), workers(&fx)), (1, 0));
+    assert!(signals(&fx).await.is_empty());
+    assert_eq!(local_notices(&fx), 0);
+    // the hub's stop of launch 1 still finds it
+    close(&fx, at(7, 1)).await.unwrap();
+    assert_eq!(fx.runs().await[0].state, RunState::Closed);
+}
+
+#[tokio::test]
+async fn the_hub_relaunches_after_a_held_launch_it_gave_up() {
+    let fx = held_second().await;
+    abandon(&fx, at(7, 2)).await;
+    relaunch(&fx, at(7, 1), spec(7, 3)).await.unwrap();
+    assert_eq!(fx.runs().await[0].state, RunState::Running);
+    // the stop of launch 2 comes again
+    abandon(&fx, at(7, 2)).await;
+    pass(&fx).await;
+    assert_eq!(fx.runs().await[0].state, RunState::Running);
+    assert_eq!((fx.tabs(), workers(&fx)), (2, 1));
+    assert_eq!(fx.exec.held().await.unwrap()[0].at, at(7, 3));
+}
+
+#[tokio::test]
+async fn a_late_stop_of_a_held_launch_leaves_the_newer_held_one() {
+    let fx = held_second().await;
+    fx.store.set_account_paused("a", true, 0).await.unwrap();
+    relaunch(&fx, at(7, 1), spec(7, 3)).await.unwrap_err();
+    fx.store.set_account_paused("a", false, 0).await.unwrap();
+    abandon(&fx, at(7, 2)).await;
+    pass(&fx).await;
+    assert_eq!(fx.runs().await[0].state, RunState::Running);
+    assert_eq!(fx.exec.held().await.unwrap()[0].at, at(7, 3));
+}
+
 #[tokio::test]
 async fn relaunch_writes_nothing_while_the_run_is_locked() {
     let fx = Fx::new().await;
