@@ -1603,6 +1603,7 @@ impl Sched {
         // the hub places work on a worker host: nothing queued here is started
         if is_worker(&self.global) {
             self.sync_caffeinate().await;
+            crate::link::leftover::explain_queued(&*self.store).await?;
             return Ok(queue::PassReport::default());
         }
         let mut per_project: HashMap<String, Config> = HashMap::new();

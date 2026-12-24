@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::watch;
 
-use crate::config::{self, HubRole};
+use crate::config::{self, HostRole, HubRole};
 use crate::placement::WorkerHost;
 use crate::spawn::SpawnCtx;
 use crate::spool::SetHook;
@@ -17,6 +17,7 @@ pub mod auth;
 pub mod conn;
 pub mod coordinator;
 pub mod exec;
+pub mod leftover;
 pub(crate) mod resync;
 pub mod tailnet;
 pub mod wire;
@@ -49,7 +50,25 @@ pub async fn start(
     };
     match cfg.link_role() {
         None => Ok(()),
-        Some(HubRole::Coordinator) => coordinator::start(ctx, hook, stop).await,
-        Some(HubRole::Worker) => worker::start(ctx, stop).await,
+        Some(HubRole::Coordinator) => {
+            let workers = cfg.hosts.iter().filter(|h| h.role == HostRole::Worker);
+            let workers: Vec<String> = workers.map(|h| h.name.clone()).collect();
+            let ctx2 = ctx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = leftover::unlisted_hosts(&ctx2, &workers).await {
+                    tracing::warn!(error = %e, "runs of hosts out of the config not checked");
+                }
+            });
+            coordinator::start(ctx, hook, stop).await
+        }
+        Some(HubRole::Worker) => {
+            let ctx2 = ctx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = leftover::own_runs(&ctx2).await {
+                    tracing::warn!(error = %e, "this host's own runs not checked");
+                }
+            });
+            worker::start(ctx, stop).await
+        }
     }
 }
