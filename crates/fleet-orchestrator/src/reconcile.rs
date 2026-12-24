@@ -9,11 +9,11 @@ use crate::clock::Clock;
 use crate::events::{EventKind, Hub, raise_needs_owner};
 use crate::link::wire::SignalBody;
 use crate::link::worker;
-use crate::notify::Notifier;
+use crate::notify::{Notifier, Quiet};
 use crate::rex::{BlockInfo, ProcState, ProgStatus, ResumeRecord, RexError, RexEvent, Terminal};
 use crate::spawn;
 use crate::state::{Cause, RunState};
-use crate::store::{LaunchRow, NewEvent, RunFilter, RunId, RunRow};
+use crate::store::{LaunchRow, NewEvent, RunFilter, RunId, RunRow, Verdict};
 use crate::{Error, Result};
 
 #[derive(Debug, Default)]
@@ -349,10 +349,29 @@ async fn apply(
             && crate::opencode::launch::unstarted(launch)
         {
             // the tab is left for a relaunch to close
-            let text = format!("spawn failed: {}", crate::opencode::launch::UNSTARTED);
+            let mut text = format!("spawn failed: {}", crate::opencode::launch::UNSTARTED);
+            let linked = worker::linked_launch(&**hub.store(), run.id)
+                .await?
+                .is_some();
+            if linked && let Decision::Adopt(b) = d {
+                hub.store()
+                    .set_launch_rex(&launch.id, b.window_id.as_deref(), &b.block_id)
+                    .await?;
+            }
             if try_transition(hub, run, RunState::Failed, Cause::SpawnFailed, &text).await {
                 if let Err(e) = crate::spawn::redeliver_inbox(Path::new(&run.run_dir)) {
                     tracing::warn!(ticket = %run.ticket, error = %e, "messages not put back in the inbox");
+                }
+                let mut notifier = notifier;
+                if linked {
+                    // As a launch that fails here: the hub is not to take the idle tab for a
+                    // worker, a stop or the next open closes it, and only the hub is told.
+                    hub.store()
+                        .end_launch(&launch.id, Verdict::Abandoned, None)
+                        .await?;
+                    tracing::warn!(ticket = %run.ticket, %text, "launch failed");
+                    notifier = &Quiet;
+                    text = spawn::LINKED_FAILED.into();
                 }
                 raise_needs_owner(hub, notifier, run, "spawn_failed", &text).await?;
             }

@@ -440,3 +440,38 @@ async fn moved_run_without_its_launch_is_requeued_by_time_only() {
     assert_eq!(fx.run(run.id).await.state, RunState::Queued);
     assert!(fx.link.calls().is_empty());
 }
+
+/// An opencode launch waits for its first message on the host: a restart of the hub leaves it.
+#[tokio::test]
+async fn hub_restart_leaves_an_opencode_launch_of_a_host_alone() {
+    for host in [Some("vm"), None] {
+        let fx = Fx::new().await;
+        let row = fx.insert("T-1", RunKind::Work, None).await;
+        let new = fx.store.insert_run(row).await.unwrap().id;
+        assert!(fx.store.place_run(new, Some("vm")).await.unwrap());
+        assert!(fx.store.claim_queued(new).await.unwrap());
+        fx.store
+            .insert_launch(NewLaunch {
+                id: "l-oc".into(),
+                run_id: new,
+                account: None,
+                runtime: Some("opencode".into()),
+                model: None,
+                claude_home: None,
+                // `None`: a launch of the hub from before the run moved
+                host: host.map(Into::into),
+            })
+            .await
+            .unwrap();
+        fx.store
+            .set_launch_rex("l-oc", Some("w1"), "b1")
+            .await
+            .unwrap();
+        fx.rex_alive("b1");
+        startup(&fx).await;
+        assert_eq!(fx.run(new).await.state, RunState::Spawning, "{host:?}");
+        let l = fx.store.latest_launch(new).await.unwrap().unwrap();
+        assert_eq!(l.ended_at, None);
+        assert!(fake_store::events(&fx.store).await.is_empty());
+    }
+}

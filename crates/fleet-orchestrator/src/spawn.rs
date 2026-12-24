@@ -1424,6 +1424,9 @@ async fn record_failure(ctx: &SpawnCtx, run: &RunRow, text: &str) -> Result<Opti
         .map(Some)
 }
 
+/// What the hub hears of a launch that failed on this host: the reason can name local paths.
+pub(crate) const LINKED_FAILED: &str = "the launch failed on this host; see its log";
+
 async fn fail_launch(
     ctx: &SpawnCtx,
     run: &RunRow,
@@ -1455,7 +1458,7 @@ async fn fail_launch(
     // name local paths
     let (notifier, text): (&dyn Notifier, &str) =
         if crate::link::exec::is_linked(ctx, run.id).await? {
-            (&Quiet, "the launch failed on this host; see its log")
+            (&Quiet, LINKED_FAILED)
         } else {
             (ctx.notifier.as_ref(), &text)
         };

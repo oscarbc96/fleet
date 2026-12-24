@@ -20,6 +20,7 @@ use crate::link::wire::{
 };
 use crate::link::worker::{self, known, last_known, links_of, newest, own_key};
 use crate::notify::Quiet;
+use crate::opencode::launch::unstarted;
 use crate::ops;
 use crate::paths::{Paths, RunKind};
 use crate::placed::is_repo;
@@ -39,10 +40,15 @@ const CLONE_TIMEOUT: Duration = Duration::from_secs(450);
 /// Longest the remote may take to say whether it has a branch.
 const REMOTE_WAIT: Duration = Duration::from_secs(30);
 // the hub must still wait when this host gives up, or it never hears why and asks again;
-// the last minute is for the launch itself
+// the last minute is for the launch itself, which waits for opencode's first message
+const LAUNCH_TIME: Duration = Duration::from_secs(60);
 const _: () = assert!(
-    CLONE_TIMEOUT.as_secs() + REMOTE_WAIT.as_secs() + worktree::FETCH_WAIT.as_secs() + 60
+    CLONE_TIMEOUT.as_secs()
+        + REMOTE_WAIT.as_secs()
+        + worktree::FETCH_WAIT.as_secs()
+        + LAUNCH_TIME.as_secs()
         <= super::coordinator::SPAWN_TIMEOUT.as_secs()
+        && crate::opencode::launch::LONGEST_WAIT.as_secs() < LAUNCH_TIME.as_secs()
 );
 const MAX_TITLE: usize = 200;
 /// Reads of the held launches before giving up on a quiet moment.
@@ -447,7 +453,7 @@ impl Executor {
         let at = &spec.at;
         let known = self.ctx.store.link_launch(&at.launch_id).await?;
         if let Some(link) = &known
-            && let Some(s) = self.repeated(link, &spec).await?
+            && let Some(s) = self.repeated(link, &spec, false).await?
         {
             return Ok(s);
         }
@@ -550,8 +556,13 @@ impl Executor {
     }
 
     /// The answer to a request whose launch id is already known: `None` when nothing was
-    /// opened for it yet.
-    async fn repeated(&self, link: &LinkLaunch, spec: &SpawnSpec) -> Result<Option<Spawned>> {
+    /// opened for it yet. `locked`: the caller holds the run's lock.
+    async fn repeated(
+        &self,
+        link: &LinkLaunch,
+        spec: &SpawnSpec,
+        locked: bool,
+    ) -> Result<Option<Spawned>> {
         if link.hub_run != spec.at.run || link.hub_n != spec.at.launch_n {
             return Err(err("launch id is already used by another launch"));
         }
@@ -567,12 +578,18 @@ impl Executor {
         }
         // a tab was opened (or tried) for this id: never open a second one
         let run = self.ctx.store.get_run(link.local_run).await?;
-        if self
-            .live(&run)
-            .await?
-            .is_none_or(|l| l.id != link.launch_id)
-        {
-            return Err(err("this launch has no live tab on this host"));
+        let mut live = self.live(&run).await?;
+        if !locked && live.as_ref().is_some_and(unstarted) {
+            // this host's own relaunch may still wait for opencode: its end decides
+            let lock = self.ctx.run_locks.lock_for(run.id);
+            let _g = lock.lock().await;
+            live = self.live(&run).await?;
+        }
+        match live.filter(|l| l.id == link.launch_id) {
+            None => return Err(err("this launch has no live tab on this host")),
+            // fleetd died before the first message: an empty composer is no worker
+            Some(l) if unstarted(&l) => return Err(err("this launch never got its first message")),
+            Some(_) => {}
         }
         self.record(link.clone(), spec, &run).await.map(Some)
     }
@@ -596,7 +613,7 @@ impl Executor {
         let known = self.ctx.store.link_launch(&at.launch_id).await?;
         let link = match known {
             Some(link) => {
-                if let Some(s) = self.repeated(&link, &spec).await? {
+                if let Some(s) = self.repeated(&link, &spec, false).await? {
                     return Ok(s);
                 }
                 // a late resend of a launch that never opened replaces nothing newer, also not the
@@ -629,7 +646,7 @@ impl Executor {
         let run_guard = run_lock.lock().await;
         // A relaunch made on this host holds only the run's lock: it may have opened while this
         // one waited, under this launch's own id or, known to the hub, in place of `from`.
-        if let Some(s) = self.repeated(&link, &spec).await? {
+        if let Some(s) = self.repeated(&link, &spec, true).await? {
             return Ok(s);
         }
         if self.superseded(at).await? || self.taken_over(from).await? {
@@ -1501,7 +1518,10 @@ pub(crate) async fn announce(ctx: &SpawnCtx, run: RunId) -> Result<()> {
     }
     let launches = ctx.store.list_launches(run).await?;
     let Some(launch) = launches.into_iter().find(|l| {
-        l.id == link.launch_id && l.window_id.is_some() && l.verdict != Some(Verdict::Abandoned)
+        l.id == link.launch_id
+            && l.window_id.is_some()
+            && l.verdict != Some(Verdict::Abandoned)
+            && !unstarted(l)
     }) else {
         return Ok(());
     };

@@ -80,6 +80,11 @@ impl Fx {
     }
 
     pub async fn with(accept: &[&str], edit: impl FnOnce(&mut Config)) -> Fx {
+        Fx::with_opencode("opencode", accept, edit).await
+    }
+
+    /// `oc` is the host fake fleetd runs as opencode.
+    pub async fn with_opencode(oc: &str, accept: &[&str], edit: impl FnOnce(&mut Config)) -> Fx {
         let dir = TempDir::new().unwrap();
         let t = dir.path().canonicalize().unwrap();
         bare(&t, "acme/work-app");
@@ -96,13 +101,10 @@ impl Fx {
             "FLEET_CONFIG_DIR" => Some(t.join("config").display().to_string()),
             "FLEET_CLAUDE_HOME" => Some(t.join("claude").display().to_string()),
             "FLEET_BIN" => Some(t.join("bin/fleet").display().to_string()),
-            "FLEET_OPENCODE_BIN" => Some(
-                concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/tests/fixtures/host-fakes/opencode"
-                )
-                .into(),
-            ),
+            "FLEET_OPENCODE_BIN" => Some(format!(
+                "{}/tests/fixtures/host-fakes/{oc}",
+                env!("CARGO_MANIFEST_DIR")
+            )),
             _ => None,
         });
         let mut cfg = config::embedded_default().unwrap();
