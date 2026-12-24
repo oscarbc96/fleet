@@ -26,7 +26,7 @@ use crate::spawn::{self, SpawnCtx};
 use crate::state::RunState;
 use crate::store::EventKind;
 use crate::store::turso::TursoStore;
-use crate::store::{PlacedRow, RunFilter, RunId, RunRow, Store};
+use crate::store::{LaunchRow, PlacedRow, RunFilter, RunId, RunRow, Store};
 
 /// Exit code that makes the mise user service restart fleetd.
 pub const EXIT_RESTART: i32 = 75;
@@ -793,6 +793,7 @@ impl Handler for DaemonHandler {
             "stop" => {
                 let r: RunRef = serde_json::from_value(params).map_err(bad)?;
                 ops::stop(&self.spawn, &r).await.map_err(op_err)?;
+                self.tell_hub_closed(&r, "stopped").await;
                 Ok(json!({}))
             }
             "relaunch" => {
@@ -845,6 +846,7 @@ impl Handler for DaemonHandler {
                 let left = ops::close(&self.spawn, &p.run, p.verdict, p.note.as_deref())
                     .await
                     .map_err(op_err)?;
+                self.tell_hub_closed(&p.run, "closed").await;
                 Ok(match left {
                     Some(tab) => json!({ "tab_open": tab }),
                     None => json!({}),
@@ -1190,6 +1192,15 @@ impl Handler for DaemonHandler {
     }
 }
 
+/// The launch whose tab `fleet focus` selects.
+pub fn focus_target<'a>(run: &RunRow, launches: &'a [LaunchRow]) -> Option<&'a LaunchRow> {
+    match &run.host {
+        // a refused launch opened nothing: the one before it is still there
+        Some(_) => crate::link::apply::current_launch(launches),
+        None => launches.iter().rfind(|l| l.on_hub()),
+    }
+}
+
 impl DaemonHandler {
     fn fill_host_state(&self, views: &mut [RunView]) {
         if views.iter().any(|v| v.placed_on.is_some()) {
@@ -1198,10 +1209,27 @@ impl DaemonHandler {
         }
     }
 
+    /// The owner ended a run of the hub on this worker host: the hub hears it from here, as
+    /// `ops` also ends runs on the hub's own word. The run is closed already, so a failure is
+    /// only logged.
+    async fn tell_hub_closed(&self, r: &RunRef, how: &str) {
+        if !is_worker(&self.sched.global) {
+            return;
+        }
+        let told = async {
+            let run = ops::find(&self.spawn, r).await?;
+            crate::link::worker::hub_closed(&*self.store, &run, how).await
+        };
+        if let Err(e) = told.await {
+            tracing::warn!(ticket = %r.ticket, error = %e, "the hub was not told of the closed run");
+        }
+    }
+
     /// Select the run's tab: here, or best effort on its worker host. Run state is only read.
     async fn focus(&self, r: &RunRef) -> Result<FocusReply, RpcError> {
         let run = ops::find(&self.spawn, r).await.map_err(op_err)?;
-        let launch = self.store.latest_launch(run.id).await.map_err(internal)?;
+        let launches = self.store.list_launches(run.id).await.map_err(internal)?;
+        let launch = focus_target(&run, &launches).cloned();
         if let Some(host) = &run.host {
             let placed = self.store.placed(run.id).await.map_err(internal)?;
             let at = launch.map(|l| LaunchRef {

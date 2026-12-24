@@ -546,6 +546,43 @@ async fn needs_owner_is_raised_once() {
     assert_eq!(raised.len(), 1);
 }
 
+async fn host_gives_up(reason: &str) -> Fx {
+    let fx = Fx::new().await;
+    let tab = fx.store.set_launch_rex(L1, Some("W1"), "B1");
+    tab.await.unwrap();
+    let s = signal(
+        fx.at(L1, 1),
+        SignalBody::NeedsOwner {
+            reason: reason.into(),
+            text: "gone from the host".into(),
+        },
+    );
+    fx.send(vec![s.clone()]).await;
+    fx.send(vec![s]).await;
+    let raised = fake_store::events(&fx.store).await;
+    let told = raised.iter().filter(|e| e.kind == "NEEDS_OWNER").count();
+    assert_eq!(told, 1, "{reason}: {raised:?}");
+    fx
+}
+
+#[tokio::test]
+async fn a_run_closed_on_its_host_is_gone() {
+    let fx = host_gives_up("closed_on_host").await;
+    assert_eq!(fx.state().await, RunState::Failed);
+    assert!(fx.launches().await[0].ended_at.is_some());
+}
+
+#[tokio::test]
+async fn a_run_its_host_failed_for_good_is_failed_with_its_launch_open() {
+    for reason in ["spawn_interrupted", "process_exited", "tab_missing"] {
+        let fx = host_gives_up(reason).await;
+        assert_eq!(fx.state().await, RunState::Failed, "{reason}");
+        assert!(fx.launches().await[0].ended_at.is_none(), "{reason}");
+    }
+    let fx = host_gives_up("account_hold").await;
+    assert_eq!(fx.state().await, RunState::Running);
+}
+
 #[tokio::test]
 async fn launched_adopted_when_replaces_current() {
     let fx = Fx::new().await;

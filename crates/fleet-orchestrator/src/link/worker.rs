@@ -63,6 +63,8 @@ const ENVELOPE: usize = 4096;
 const GIT_LIMIT: Duration = Duration::from_secs(10);
 const OP_LIMIT: Duration = Duration::from_secs(30);
 
+/// The owner ended a run of the hub on this host.
+pub(crate) const CLOSED_REASON: &str = "closed_on_host";
 /// Reason of a notice for a launch that waits on this host: the hub leaves the run as it is.
 pub(crate) const WAITS_REASON: &str = "launch_waits";
 const REPORT: &str = "report";
@@ -220,6 +222,18 @@ pub async fn hub_notice(
         text: signal_text(text),
     };
     push_signal_once(store, &link, key, body).await.map(Some)
+}
+
+/// Tell the hub that its `run` was ended by hand on this host. Nothing for a local run.
+pub(crate) async fn hub_closed(
+    store: &dyn Store,
+    run: &crate::store::RunRow,
+    how: &str,
+) -> Result<()> {
+    let key = episode_key(store, run.id, CLOSED_REASON).await?;
+    let text = format!("{} was {how} by hand on its worker host", run.ticket);
+    hub_notice(store, run.id, &key, CLOSED_REASON, &text).await?;
+    Ok(())
 }
 
 /// `text` without control characters; line breaks and tabs stay.
