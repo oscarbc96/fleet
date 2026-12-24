@@ -875,7 +875,8 @@ pub trait Store: Send + Sync {
     async fn touch_plugin(&self, launch: &str, at: i64) -> Result<()>;
     /// Add `t` to the tokens of the launch (a launch without tokens starts from zero).
     async fn add_launch_tokens(&self, launch: &str, t: Tokens) -> Result<()>;
-    /// Raise each of the launch's token counts to at least the one in `total`.
+    /// Raise each of the launch's token counts, and those of its outcome, to at least the one
+    /// in `total`. A count no database can sum is cut down first.
     async fn raise_launch_tokens(&self, launch: &str, total: Tokens) -> Result<()>;
     /// The run a launch id belongs to.
     async fn launch_run(&self, launch: &str) -> Result<Option<RunId>>;
