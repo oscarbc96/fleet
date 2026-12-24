@@ -78,6 +78,10 @@ Finished runs land in a queue (`fleet review ls`, rendered to `REVIEW.md`) as pu
 
 `NEEDS_OWNER` events go to macOS notifications and, with `[ntfy]` enabled, to an ntfy topic that lives in 1Password. Priority, an away rule and an hourly cap are configurable. See [docs/notifications.md](docs/notifications.md).
 
+## Messaging a worker
+
+`fleet say` types into a worker that is idle with an empty input box; otherwise the message is saved to its inbox. The reply says `busy` while the worker is in a turn, and names the input box when it holds text (`fleet peek <ticket>` shows it): that text may be your draft, so it is never typed over. Claude Code's grey prompt suggestions look like typed text, so fleet turns them off for the Claude workers it launches (`CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false` in the run's `settings.json`). Your own settings are not touched.
+
 ## Palette
 
 Rex gets a fleet palette (focus, peek, say, needs you, dashboard, review queue) through `fleet setup rex`, and the dash has the same list under `:`. See [docs/palette.md](docs/palette.md).
