@@ -274,7 +274,9 @@ impl Executor {
 
     /// The run waits only for `link`, which the hub gives up or sees refused: no pass may start
     /// it now under a launch the hub never asked for. Failed and not closed, it can still get
-    /// the hub's next launch, or a stop of the one before. The caller holds the run's lock.
+    /// the hub's next launch, or a stop of the one before. It may have waited to replace a dead
+    /// worker, which nothing starts now: the hub is told first, so that an error leaves the run
+    /// queued and the hub asks again. The caller holds the run's lock.
     async fn unqueue(&self, link: &LinkLaunch) -> Result<()> {
         let store = &self.ctx.store;
         let links = links_of(&**store, link.local_run).await?;
@@ -284,6 +286,7 @@ impl Executor {
         {
             return Ok(());
         }
+        self.retired(link).await?;
         let why = "the hub gave up a launch that was held here".to_string();
         // a queued run fails only as a claimed one; a crash in between queues it again, and the
         // hub asks again

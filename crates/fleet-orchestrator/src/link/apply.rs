@@ -776,9 +776,12 @@ async fn adopt(
     ctx.store
         .set_launch_cause(&at.launch_id, Cause::Scheduler.as_str())
         .await?;
-    let booked = ctx.store.list_outcomes(run.id).await?;
-    if booked.iter().all(|o| o.launch_id != old.id) {
-        crate::spawn::book_relaunched(ctx, &run, old).await?;
+    // not only the one it replaces: when that one's answer was lost, the one before it is open too
+    let unbooked = crate::spawn::unbooked_launches(ctx, run.id).await?;
+    for l in &launches {
+        if l.n < at.launch_n && unbooked.contains(&l.id) {
+            crate::spawn::book_relaunched(ctx, &run, l).await?;
+        }
     }
     let facts = checked(&spawned);
     if let Some(block) = &facts.block_id {

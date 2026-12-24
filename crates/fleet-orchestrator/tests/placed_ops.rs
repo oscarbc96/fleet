@@ -2773,7 +2773,9 @@ impl Pair {
         self.fx.restart();
     }
 
-    /// The owner knows of the launch whose tab is left: notices of older ones do not count.
+    /// The owner knows of the launch whose tab is left: notices of older ones do not count. A
+    /// tab the host opened by itself, which the hub has not heard of, goes by the launch it
+    /// replaced: the stop of that one is the one still owed.
     async fn told(&self) -> bool {
         let alive = self.tabs();
         let known = self.fx.launches(self.run.id).await;
@@ -2785,8 +2787,10 @@ impl Pair {
                 tab.and_then(|t| t.unwrap().block_id)
                     .is_some_and(|b| alive.contains(&b))
             })
-            .filter_map(|l| known.iter().find(|k| k.id == l.launch_id))
-            .map(|k| k.n)
+            .map(|l| match known.iter().find(|k| k.id == l.launch_id) {
+                Some(k) => k.n,
+                None => l.hub_n - 1,
+            })
             .collect();
         let told = self.fx.needs_owner().await;
         !left.is_empty()
@@ -3004,6 +3008,35 @@ async fn hello_before_the_news_of_a_relaunch_below_two_refused_ones() {
     assert!(p.tabs().is_empty(), "the worker outlived its run");
 }
 
+/// The worker died and waits for its host to start it again when the stop of a refused launch
+/// arrives. Found by `no_worker_outlives_its_run_unnoticed`.
+#[tokio::test]
+async fn a_stop_of_a_refused_launch_never_strands_a_dead_worker() {
+    let p = Pair::new().await;
+    p.launch(Opens::Yes, Answer::Now).await;
+    p.link.lose_stops.store(true, Ordering::SeqCst);
+    p.launch(Opens::Never, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    let links = p.host.store.link_launches().await.unwrap();
+    let local = links[0].local_run;
+    let [tab] = &p.tabs()[..] else {
+        panic!("one worker");
+    };
+    fs::remove_file(p.host.dir.path().join("rex/alive").join(tab)).unwrap();
+    let store = &p.host.store;
+    store
+        .transition(local, RunState::Failed, Cause::Daemon, Some("died".into()))
+        .await
+        .unwrap();
+    // what a supervision pass does before it starts the worker
+    assert!(store.requeue_with_params(local, "{}", 1).await.unwrap());
+    p.link.lose_stops.store(false, Ordering::SeqCst);
+    p.fx.send_owed().await;
+    p.quiet().await;
+    let settled = p.settles().await;
+    assert!(settled, "running without a worker\n{}", p.both().await);
+}
+
 /// The host took the hub's relaunch but did not open it, the hub had no answer, and then the
 /// host replaced its dead worker under the same number.
 #[tokio::test]
@@ -3129,7 +3162,10 @@ async fn random_run(seed: u64) -> Result<bool, String> {
         }
     }
     if !known {
-        return Err(format!("seed {seed}: a worker nobody knows of: {steps:?}"));
+        let state = p.both().await;
+        return Err(format!(
+            "seed {seed}: a worker nobody knows of: {steps:?}\n{state}"
+        ));
     }
     *p.link.lossy.lock().unwrap() = None;
     p.restart().await;

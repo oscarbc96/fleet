@@ -1375,7 +1375,7 @@ async fn undo_launch(ctx: &SpawnCtx, run: &RunRow, progress: &Progress) {
 }
 
 /// Ids of the run's launches with no outcome yet (still open, or abandoned by a failed spawn).
-async fn unbooked_launches(ctx: &SpawnCtx, id: RunId) -> Result<Vec<String>> {
+pub(crate) async fn unbooked_launches(ctx: &SpawnCtx, id: RunId) -> Result<Vec<String>> {
     let booked: std::collections::HashSet<String> = ctx
         .store
         .list_outcomes(id)
