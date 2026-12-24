@@ -1248,11 +1248,13 @@ async fn the_wait_for_another_clone_counts_inside_the_limit() {
         "{:?}",
         started.elapsed()
     );
-    assert!(a.contains("gh repo clone timed out after 4s"), "{a}");
-    assert!(
-        b.contains("clone of side-b not started") || b.contains("timed out"),
-        "{b}"
-    );
+    // either one may take the turn first
+    let timed_out = |e: &String| e.contains("gh repo clone timed out after 4s");
+    let not_started = |e: &String| e.contains("not started: another clone still ran after 4s");
+    assert!(timed_out(&a) || timed_out(&b), "{a} / {b}");
+    for e in [&a, &b] {
+        assert!(timed_out(e) || not_started(e), "{e}");
+    }
     assert_eq!(fx.tabs(), 0);
 }
 
