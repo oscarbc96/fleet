@@ -261,6 +261,10 @@ impl Planner<'_> {
         if !self.seen.insert(path.clone()) {
             return;
         }
+        // its work went on at the host: the state recorded says nothing about this checkout
+        if run.host.is_some() {
+            return self.skip(&path, "run placed on a worker host");
+        }
         if let Err(why) = self.safety.check(&path) {
             return self.skip(&path, why);
         }
