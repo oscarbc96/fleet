@@ -60,9 +60,25 @@ async fn launch_carries_persona_and_model_with_effort_in_config_content() {
             "model": "fake/model-a#high",
             "default_agent": "reviewer",
             // the persona file may name its own model; the run's model must win
-            "agents": {"reviewer": {"model": "fake/model-a#high"}},
+            // a project agent of the same name may make it a subagent, which cannot be default
+            "agents": {"reviewer": {"model": "fake/model-a#high", "mode": "primary"}},
         })
     );
+}
+
+/// opencode merges a project's agent over fleet's file, and a subagent cannot be the default.
+#[tokio::test]
+async fn persona_starts_when_the_project_defines_it_as_a_subagent() {
+    let fx = short_wait().await;
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &fx.params(None))
+        .await
+        .unwrap();
+    let agents = std::path::Path::new(run.cwd.as_deref().unwrap()).join(".opencode/agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(agents.join("coder.md"), "---\nmode: subagent\n---\n").unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let status = fs::read_to_string(fx.run_dir().join("status")).unwrap_or_default();
+    assert_eq!(fx.state(&run).await, RunState::Running, "{status}");
 }
 
 /// `fut` driven until `done` says so; a launch that ends before that is a failure of the test.
