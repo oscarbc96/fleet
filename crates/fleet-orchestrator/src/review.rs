@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{Config, ExecLevel, HostRole};
 use crate::events::{EventKind, raise_needs_owner};
-use crate::link::wire::{HostCall, LaunchRef};
+use crate::link::wire::{HostCall, HostReply, LaunchRef};
 use crate::paths::RunKind;
 use crate::protocol::{SetParams, WorktreeReq};
 use crate::spawn::{SpawnCtx, SpawnFile, enqueue_run};
@@ -504,14 +504,23 @@ fn stop_on_host(ctx: SpawnCtx, host: String, at: LaunchRef, verdict: Verdict) {
         let Some(link) = ctx.link.get() else {
             return;
         };
-        let run = at.run;
+        let (run, launch) = (at.run, at.launch_id.clone());
         let call = HostCall::Stop {
             at,
             close: Some(verdict),
             note: None,
         };
-        if let Err(e) = link.call(&host, call).await {
-            tracing::warn!(error = %e, run, host, "could not close the review tab on its host");
+        match link.call(&host, call).await {
+            // only the host can count them
+            Ok(HostReply::Stopped { tokens: Some(t) }) => {
+                if let Err(e) = ctx.store.raise_launch_tokens(&launch, t).await {
+                    tracing::warn!(error = %e, run, host, "review tokens not booked");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, run, host, "could not close the review tab on its host");
+            }
         }
     });
 }
