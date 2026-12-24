@@ -77,14 +77,16 @@ newer database, so to downgrade, follow the steps below.
 In [hub mode](hub.md), empty the worker hosts first. The restored database does not know their
 workers and gives their run numbers out again:
 
-- On the hub, run `fleet hosts drain <host>` for every worker host, then `fleet close <ticket>` for
-  every run that `fleet ls` shows with `@<host>`.
+- On the hub, run `fleet hosts drain <host>` for every worker host, then `fleet close <ticket>`, in
+  the repository of each run's project, for every run that `fleet ls` shows with `@<host>`.
 - Stop `fleetd` on the hub (step 1 below).
-- On each worker host that does not restore its own `.bak`: stop `fleetd`, then close any worker
-  tab left in Rex, then move `~/Library/Application Support/fleet` to a name that does not exist
-  yet.
+- On every worker host: stop `fleetd`, then close any worker tab left in Rex. On a host that does
+  not restore its own `.bak`, also move `~/Library/Application Support/fleet` to a name that does
+  not exist yet.
 - Remove the hub mode tables and keys from the config, as
   [Upgrading to 0.6.0](../README.md#upgrading-to-060) lists them: older builds refuse them.
+
+Do not log out or restart these Macs until you are done, because that can start `fleetd` again.
 
 Then, on each machine that goes back:
 

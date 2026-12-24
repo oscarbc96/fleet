@@ -431,10 +431,11 @@ of step 1.
 
 First empty `HOST`, because the restored database does not know its workers and gives their run
 numbers out again. On the hub, run `"$(mise which fleet)" hosts drain HOST`, then
-`"$(mise which fleet)" close <ticket>` for every run that `"$(mise which fleet)" ls` shows with
-`@HOST`. Then stop the hub's `fleetd` with the command of step 2. Only after that, go through steps
+`"$(mise which fleet)" close <ticket>`, in the repository of each run's project, for every run
+that `"$(mise which fleet)" ls` shows with `@HOST`. Then stop the hub's `fleetd` with the command of step 2. Only after that, go through steps
 1 to 6 on each machine that has a backup, or the last paragraph of this section on a `HOST` that
 was new. On `HOST`, close any worker tab left in Rex once its `fleetd` is stopped.
+Do not log out or restart these Macs until you are done, because that can start `fleetd` again.
 
 1. Remove the `[machine]` and `[hub]` tables from the fleet config, and the `role`, `tailnet`,
    `key_ref`, `key_ref_next` and `accept` keys from its `[[hosts]]` entries (or copy
@@ -464,4 +465,5 @@ close any worker tab left in Rex, then move its state directory to a new name:
 mv "$HOME/Library/Application Support/fleet" "$HOME/Library/Application Support/fleet.$(date +%Y%m%d-%H%M%S)"
 ```
 
-Remove the fleet tool and the `fleetd` service from its mise config.
+Uninstall the service with `mise bootstrap services remove fleetd`, then remove the fleet tool
+and the `fleetd` service from its mise config.
