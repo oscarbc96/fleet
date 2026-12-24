@@ -330,6 +330,22 @@ async fn abandoned_unpushed_worktree_removed() {
 }
 
 #[tokio::test]
+async fn worktree_of_a_run_placed_on_a_host_is_kept() {
+    let fx = Fx::new().await;
+    let (_main, wt, id) = closed_merged_worktree(&fx, "feat/b").await;
+    fx.store
+        .s
+        .set_run_verdict(id, Some(Verdict::Abandoned))
+        .await
+        .unwrap();
+    age_all(&wt, 5 * DAY);
+    // it had this worktree on the hub before it moved
+    assert!(fx.store.s.place_run(id, Some("vm")).await.unwrap());
+    let p = fx.plan(&fx.cfg(), &FakeProbe::idle()).await;
+    assert!(!p.actions.iter().any(|a| a.path == wt), "{:?}", p.actions);
+}
+
+#[tokio::test]
 async fn abandoned_run_keeps_branch_and_unpushed_commit() {
     let fx = Fx::new().await;
     let (main, wt, id) = closed_merged_worktree(&fx, "feat/u").await;

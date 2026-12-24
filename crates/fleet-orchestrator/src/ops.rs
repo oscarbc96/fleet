@@ -412,7 +412,6 @@ async fn judge(ctx: &SpawnCtx, owed: &OwedStop, e: &Error) -> Failed {
     );
     if matches!(e, Error::HostRefused(why) if why.ends_with(STALE))
         && let Ok(launches) = ctx.store.list_launches(owed.run).await
-        && let Ok(all) = all_owed(ctx).await
     {
         let in_call = |l: &LaunchRow| {
             l.n > owed.n && l.host.as_ref() == Some(host) && ctx.run_locks.call_open(&l.id)
@@ -420,6 +419,12 @@ async fn judge(ctx: &SpawnCtx, owed: &OwedStop, e: &Error) -> Failed {
         if launches.iter().any(in_call) {
             return Failed::Later;
         }
+        // read after the calls: a reply records its stop before its call counts as over
+        let Ok(all) = all_owed(ctx).await else {
+            return Failed::Lost(format!(
+                "host {host}: {head}, the owed stops cannot be read"
+            ));
+        };
         let newer = |o: &OwedStop| o.run == owed.run && o.host == *host && o.n > owed.n;
         if !all.iter().any(newer) {
             return Failed::Stale;
@@ -571,31 +576,48 @@ pub async fn send_owed_stops(ctx: &SpawnCtx, wait: std::time::Duration) -> Resul
         {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
-        if ctx.run_locks.call_open(&o.launch) {
-            continue;
-        }
-        // settled by someone else during the wait
-        match ctx.store.meta_get(&owed_key(&o.launch)).await {
-            Ok(Some(_)) => {}
-            Ok(None) => continue,
-            Err(e) => {
-                tracing::warn!(run = o.run, launch = %o.launch, error = %e, "owed stop not read");
-                continue;
-            }
-        }
-        match ctx.store.get_run(o.run).await {
-            Ok(run) => {
-                settle_and_tell(ctx, &run, &o).await;
-                if let Err(e) = tell_interrupted_close(ctx, run.id).await {
-                    tracing::warn!(ticket = %run.ticket, error = %e, "interrupted close not told");
-                }
-            }
-            Err(e) => {
-                tracing::warn!(run = o.run, launch = %o.launch, error = %e, "owed stop not sent");
-            }
-        }
+        send_owed(ctx, &o).await;
     }
     Ok(())
+}
+
+/// The stops owed to a host that has just connected.
+pub(crate) async fn settle_host_owed(ctx: &SpawnCtx, host: &str) {
+    match owed_stops(ctx, host).await {
+        Ok(owed) => {
+            for o in owed {
+                send_owed(ctx, &o).await;
+            }
+        }
+        Err(e) => tracing::warn!(host, error = %e, "owed stops not read"),
+    }
+}
+
+/// Send one owed stop, unless its launch is in its call or someone else settled it.
+async fn send_owed(ctx: &SpawnCtx, o: &OwedStop) {
+    if ctx.run_locks.call_open(&o.launch) {
+        return;
+    }
+    // settled by someone else during the wait
+    match ctx.store.meta_get(&owed_key(&o.launch)).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(run = o.run, launch = %o.launch, error = %e, "owed stop not read");
+            return;
+        }
+    }
+    match ctx.store.get_run(o.run).await {
+        Ok(run) => {
+            settle_and_tell(ctx, &run, o).await;
+            if let Err(e) = tell_interrupted_close(ctx, run.id).await {
+                tracing::warn!(ticket = %run.ticket, error = %e, "interrupted close not told");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(run = o.run, launch = %o.launch, error = %e, "owed stop not sent");
+        }
+    }
 }
 
 /// Raise `stop_unconfirmed` for these launches.

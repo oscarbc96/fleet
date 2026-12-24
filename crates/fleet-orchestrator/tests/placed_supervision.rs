@@ -15,7 +15,7 @@ use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::protocol::HookStatusParams;
 use fleet_orchestrator::rex::RexEvent;
 use fleet_orchestrator::state::{Cause, RunState};
-use fleet_orchestrator::store::{ReviewFilter, RunRow, Store};
+use fleet_orchestrator::store::{NewLaunch, ReviewFilter, RunRow, Store, Verdict};
 use fleet_orchestrator::{failover, health, ops, reconcile};
 use placed_fx::Fx;
 
@@ -374,4 +374,69 @@ impl janitor::Probe for Idle {
     fn now(&self) -> std::time::SystemTime {
         std::time::UNIX_EPOCH + Duration::from_secs(self.0 as u64)
     }
+}
+
+/// Sent to the host, never answered: only the host can say what became of it.
+#[tokio::test]
+async fn silent_spawning_run_is_asked_about_again() {
+    let fx = Fx::new().await;
+    let new = fx.insert("T-1", RunKind::Work, None).await;
+    let run = fx.store.insert_run(new).await.unwrap();
+    fx.spawnable(&run);
+    assert!(fx.store.place_run(run.id, Some("vm")).await.unwrap());
+    assert!(fx.store.claim_queued(run.id).await.unwrap());
+    fx.store
+        .insert_launch(NewLaunch {
+            id: "l-1".into(),
+            run_id: run.id,
+            host: Some("vm".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    fx.clock.advance(Duration::from_secs(301));
+    // the host is away: the run waits for its hello
+    fx.link.away("vm", "host vm down");
+    pass(&fx).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Spawning);
+    fx.link.back("vm");
+    let answer = fx.link.hold("spawn");
+    pass(&fx).await;
+    pass(&fx).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let calls = fx.link.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let HostCall::Spawn(spec) = &calls[0].1 else {
+        panic!("{calls:?}")
+    };
+    assert_eq!(spec.at.launch_id, "l-1");
+    drop(answer);
+}
+
+/// Moved from the hub to a host, and fleetd died before the new launch was recorded.
+#[tokio::test]
+async fn moved_run_without_its_launch_is_requeued_by_time_only() {
+    let fx = Fx::new().await;
+    let new = fx.insert("T-1", RunKind::Work, None).await;
+    let run = fx.launched(new, None, "b1").await;
+    let old = format!("l-{}", run.id);
+    fx.store
+        .end_launch(&old, Verdict::Stopped, None)
+        .await
+        .unwrap();
+    for (to, why) in [
+        (RunState::Spawning, Cause::RelaunchReplace),
+        (RunState::Queued, Cause::SpawnAborted),
+    ] {
+        fx.store.transition(run.id, to, why, None).await.unwrap();
+    }
+    assert!(fx.store.place_run(run.id, Some("vm")).await.unwrap());
+    assert!(fx.store.claim_queued(run.id).await.unwrap());
+    // Rex is back: the launch may be on its way to the host
+    startup(&fx).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Spawning);
+    fx.clock.advance(Duration::from_secs(301));
+    pass(&fx).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Queued);
+    assert!(fx.link.calls().is_empty());
 }
