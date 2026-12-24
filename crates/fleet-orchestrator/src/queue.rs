@@ -575,7 +575,7 @@ pub async fn pass_with(
 
         if let Some(mut reason) = reason {
             if memory_held {
-                wants_memory |= no_spawn_reason.is_none() && other_gate().is_none();
+                wants_memory |= other_gate().is_none();
                 let n = idle_reviews_hint(spawner, &open, recent, now).await;
                 if n > 0 {
                     reason = format!("{reason}, {}", idle_reviews_note(n));

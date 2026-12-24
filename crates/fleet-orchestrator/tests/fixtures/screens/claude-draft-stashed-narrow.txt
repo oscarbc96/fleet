@@ -1,0 +1,20 @@
+ ▝▝   ▝▝   Claude
+           /…/cap/demo
+
+  ✉ You've got mail · a
+  letter from the Claude
+  Code team ·
+  /letter to open
+
+❯ reply with exactly:
+  ready
+
+⏺ ready
+
+✻ Cooked for 1s · done
+  16:51
+  t stashed · Update av…
+──────────────────────────
+❯ 
+──────────────────────────
+  ⏵⏵ bypass permissions

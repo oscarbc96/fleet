@@ -1,0 +1,23 @@
+   The work is ready for review. +
+
+  ┃
+  ┃  say you are done
+  ┃
+
+     The w
+             Rename session                                     esc
+     - one
+     - two   The work is ready for review.
+
+     Build                                                  Submit
+
+
+
+
+
+  ┃
+  ┃
+  ┃
+  ┃  Build auto · Model A Fake
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ~/demo:main                                shift+tab agents  ctrl+p commands

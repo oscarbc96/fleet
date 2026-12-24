@@ -8,7 +8,8 @@ At most one per queue pass, the longest idle first, with at least 10 seconds bet
 
 - Memory is the only thing the queued run waits for: not a slot, disk, load, an account, a host or one of its own requirements.
 - Its run is in `review` and is not a review run or a run with the `reviewer` persona.
-- It is idle, its input box is empty and no message waits in its inbox.
+- It is idle and no message waits in its inbox.
+- Its input box is empty, and nothing the owner typed is elsewhere in the tab: no stashed draft in Claude (ctrl+s), no dialog or menu open over opencode's input box. A Claude tab narrower than 40 columns cuts the notice of a stashed draft, so its worker is never parked.
 - Its session can be resumed: Claude has the transcript on disk, opencode has a session that got its first message.
 - It runs no command of its own in the background, for example a shell that waits for CI. MCP servers and other helpers beside the agent do not count.
 - Its tab has no second pane.
@@ -34,6 +35,8 @@ Restart fleetd after the change.
 
 Each park writes one `PARKED` line to `drain.log` and one `PARKED` event, which does not wake the manager.
 
-## Limit
+## Limits
 
 Work that an idle agent runs inside its own process, or a job it detached completely, is not seen.
+
+When fleetd stops, or Rex gives no answer, while a tab is being closed and the worker lives on, `fleet ls` and `fleet peek` show `parked` until the next launch or park. `fleet say` still reaches it.

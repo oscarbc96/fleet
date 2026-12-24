@@ -223,8 +223,17 @@ fn prompt_row(screen: &str) -> Option<String> {
         })
 }
 
-pub(crate) fn prompt_is_empty(screen: &str) -> bool {
+fn prompt_is_empty(screen: &str) -> bool {
     prompt_row(screen).is_some_and(|l| l == "\u{276f}" || l == ">")
+}
+
+/// Is Claude at an empty prompt with no draft set aside (ctrl+s)? The notice of a stashed draft
+/// stands above the prompt; a narrow tab cuts it, so there the answer is no.
+pub(crate) fn no_draft(screen: &str) -> bool {
+    let border = screen.lines().rfind(|l| l.starts_with('\u{2500}'));
+    prompt_is_empty(screen)
+        && !screen.contains("draft stashed")
+        && border.is_some_and(|l| l.trim_end().chars().count() >= 40)
 }
 
 /// The prompt row has text after its marker. A plain capture cannot tell a grey suggestion

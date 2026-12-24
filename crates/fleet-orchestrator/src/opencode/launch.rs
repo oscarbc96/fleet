@@ -137,7 +137,7 @@ fn footer(screen: &str) -> Option<&str> {
 
 /// Is the composer, the last bordered block of the screen, clearly without text? Its last line
 /// is the footer; an unknown layout reads as not empty.
-pub(crate) fn composer_is_empty(screen: &str) -> bool {
+fn composer_is_empty(screen: &str) -> bool {
     let rows: Vec<Option<&str>> = screen
         .lines()
         .map(|l| l.trim_start().strip_prefix('┃'))
@@ -161,6 +161,27 @@ pub(crate) fn composer_is_empty(screen: &str) -> bool {
         let column = l.chars().count() - text.chars().count();
         text.is_empty() || column >= 40 || text.starts_with("Ask anything...")
     })
+}
+
+/// Is opencode at its plain composer, without text and with nothing drawn over it? Every dialog
+/// and menu takes the cursor or hides it, so it must stand where the composer's text begins.
+/// `cursor`: row and column from 1. `screen` starts at the first row of the terminal.
+pub(crate) fn at_empty_composer(screen: &str, cursor: Option<(usize, usize)>) -> bool {
+    let Some((row, col)) = cursor.filter(|_| composer_is_empty(screen)) else {
+        return false;
+    };
+    let rows: Vec<&str> = screen.lines().collect();
+    let border = |l: &&str| l.trim_start().starts_with('┃');
+    let Some(end) = rows.iter().rposition(border) else {
+        return false;
+    };
+    let start = rows[..end]
+        .iter()
+        .rposition(|l| !border(l))
+        .map_or(0, |i| i + 1);
+    // one empty row above the text, two empty columns before it
+    let left = rows[start].chars().take_while(|c| *c != '┃').count();
+    (row, col) == (start + 2, left + 4)
 }
 
 /// Does the footer show this persona, model name and effort? opencode cuts a long line with
@@ -352,6 +373,19 @@ mod tests {
         assert!(!ok("  ┃\n  ┃  half a draft\n  ┃\n"));
         assert!(!ok(""));
         assert!(!composer_is_empty("$ opencode\n"));
+    }
+
+    #[test]
+    fn only_the_cursor_in_the_composer_proves_that_nothing_is_open() {
+        let plain = include_str!("../../tests/fixtures/screens/opencode-composer.txt");
+        let dialog = include_str!("../../tests/fixtures/screens/opencode-rename-dialog.txt");
+        assert!(at_empty_composer(plain, Some((19, 6))));
+        assert!(!at_empty_composer(plain, None));
+        assert!(!at_empty_composer(plain, Some((19, 7))), "after a space");
+        assert!(!at_empty_composer(plain, Some((20, 6))), "after a new line");
+        assert!(composer_is_empty(dialog));
+        assert!(!at_empty_composer(dialog, Some((10, 43))));
+        assert!(!at_empty_composer("", Some((1, 1))));
     }
 
     #[test]

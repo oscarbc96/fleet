@@ -293,11 +293,16 @@ async fn park(
             reported = true;
         }
     }
-    let screen = ctx.term.capture(&session, block, 60).await.map_err(rex)?;
+    // opencode: all rows, since the cursor's row counts from the top
+    let rows = if is_oc { u32::MAX } else { 60 };
+    let screen = ctx.term.capture(&session, block, rows).await;
+    let screen = screen.map_err(rex)?;
     let empty = if is_oc {
-        crate::opencode::launch::composer_is_empty(&screen)
+        // after the screen: a dialog that opens in between has the cursor by now
+        let cursor = ctx.term.cursor(&session, block).await.map_err(rex)?;
+        crate::opencode::launch::at_empty_composer(&screen, cursor)
     } else {
-        ops::prompt_is_empty(&screen)
+        ops::no_draft(&screen)
     };
     if !empty {
         return Ok(Err("the input box is not empty"));
@@ -324,7 +329,11 @@ async fn park(
                 Ok(ProcState::Exited { .. }) | Err(RexError::NotFound { .. })
             );
         if !gone {
-            clear(store, id).await?;
+            // without an answer the tab may still close: the mark keeps the session for then,
+            // and a worker that lives on is reached as before
+            if !matches!(e, RexError::Unreachable(_)) {
+                clear(store, id).await?;
+            }
             return Err(rex(e));
         }
     }

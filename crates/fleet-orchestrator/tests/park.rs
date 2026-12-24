@@ -40,6 +40,12 @@ fn fake_ps(dir: &Path, out: &str) -> PathBuf {
     p
 }
 
+/// A capture of the real program at 80x24.
+fn real_screen(name: &str) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/screens");
+    fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap()
+}
+
 async fn open(ctx: &SpawnCtx) -> Vec<RunRow> {
     let f = RunFilter {
         open_only: true,
@@ -213,7 +219,16 @@ async fn a_worker_that_is_not_surely_idle_is_never_parked() {
     let screen = fx.path("rex/screen.b1");
     fs::write(&screen, "out\n\u{276f} half a dra\n").unwrap();
     no("a draft in the input box", PS_IDLE).await;
-    fs::remove_file(&screen).unwrap();
+    for s in ["claude-draft-stashed", "claude-draft-stashed-narrow"] {
+        fs::write(&screen, real_screen(s)).unwrap();
+        no(s, PS_IDLE).await;
+    }
+    fs::write(&screen, real_screen("claude-prompt")).unwrap();
+
+    let split = fx.path("rex/split.w1");
+    fs::write(&split, "").unwrap();
+    no("the owner split its tab", PS_IDLE).await;
+    fs::remove_file(&split).unwrap();
 
     fs::create_dir_all(fx.path("rex/status")).unwrap();
     let status = fx.path("rex/status/b1.json");
@@ -286,6 +301,29 @@ async fn a_worker_that_leaves_review_at_the_last_moment_is_not_parked() {
     let (parked, ()) = tokio::join!(park, change);
     assert!(!parked);
     assert!(alive(&fx, 1));
+}
+
+#[tokio::test]
+async fn a_close_without_an_answer_keeps_the_session_for_the_wake() {
+    let (fx, run) = idle_in_review().await;
+    fs::write(fx.path("rex/close.lost"), "").unwrap();
+    assert!(!try_park(&fx.ctx, fx.dir.path(), PS_IDLE).await);
+    assert!(alive(&fx, 1));
+    // Rex closes the tab after all
+    fs::remove_file(fx.path("rex/close.lost")).unwrap();
+    fs::remove_file(fx.path("rex/alive/b1")).unwrap();
+    let old = fx.launches(run.id).await.pop().unwrap();
+    ops::say(&fx.ctx, &work(), "rename the flag").await.unwrap();
+    let win = fx.windows().pop().unwrap();
+    assert!(win.contains(&format!("--resume {}", old.id)), "{win}");
+}
+
+#[tokio::test]
+async fn a_worker_whose_tab_rex_refuses_to_close_is_not_parked() {
+    let (fx, _run) = idle_in_review().await;
+    fs::write(fx.path("rex/close.refused"), "").unwrap();
+    assert!(!try_park(&fx.ctx, fx.dir.path(), PS_IDLE).await);
+    assert!(alive(&fx, 1) && !parked_view(&fx).await);
 }
 
 #[tokio::test]
@@ -458,7 +496,18 @@ async fn parked_opencode_worker_resumes_its_session_with_the_message_once() {
     let foot = "  ┃  Coder auto · Name Fake\n  ╹\n";
     fs::write(&screen, format!("  ┃\n  ┃  a draft\n  ┃\n{foot}")).unwrap();
     assert!(!try_park(&fx.ctx, fx.dir.path(), ps).await, "a draft");
-    fs::remove_file(&screen).unwrap();
+    // a dialog leaves the empty composer on the screen and takes the cursor
+    let cursor = fx.rex().join("cursor.b1");
+    for (name, at) in [
+        ("opencode-rename-dialog", "10;43"),
+        ("opencode-help-dialog", "hidden 15;71"),
+        ("opencode-composer", "hidden 19;6"),
+    ] {
+        fs::write(&screen, real_screen(name)).unwrap();
+        fs::write(&cursor, at).unwrap();
+        assert!(!try_park(&fx.ctx, fx.dir.path(), ps).await, "{name}");
+    }
+    fs::write(&cursor, "19;6").unwrap();
     assert!(try_park(&fx.ctx, fx.dir.path(), ps).await);
     assert!(!fx.rex().join("alive/b1").exists());
 

@@ -1,0 +1,23 @@
+   The work is ready for review. +
+
+  ┃
+  ┃  say you are done
+  ┃
+
+     The work is ready for review.
+
+     - one
+     - two
+
+     Build · Model A · 53ms
+
+
+
+
+
+  ┃
+  ┃
+  ┃
+  ┃  Build auto · Model A Fake
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ~/demo:main                                shift+tab agents  ctrl+p commands

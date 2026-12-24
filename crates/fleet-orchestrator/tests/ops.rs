@@ -1488,6 +1488,13 @@ impl fleet_orchestrator::rex::Terminal for CaptureLog {
         self.lines.lock().unwrap().push(n);
         self.inner.capture(s, b, n).await
     }
+    async fn cursor(
+        &self,
+        s: &str,
+        b: &str,
+    ) -> fleet_orchestrator::rex::Result<Option<(usize, usize)>> {
+        self.inner.cursor(s, b).await
+    }
     async fn paste(&self, s: &str, b: &str, t: &str) -> fleet_orchestrator::rex::Result<()> {
         self.inner.paste(s, b, t).await
     }
