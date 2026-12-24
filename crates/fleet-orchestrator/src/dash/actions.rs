@@ -558,6 +558,7 @@ pub fn run_run_call(paths: &Paths, call: &RunCall) -> Result<Option<String>, Str
                     if_open: false,
                     overrides: SpawnOverrides::default(),
                     force: false,
+                    host: None,
                 },
             )
             .map(|_| Some(format!("relaunched {}", run.ticket))),

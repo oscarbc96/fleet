@@ -399,6 +399,9 @@ pub struct RelaunchParams {
     /// Launch even while the battery no-spawn state holds.
     #[serde(default)]
     pub force: bool,
+    /// Move the run to this machine: a worker host, or `local` for the hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

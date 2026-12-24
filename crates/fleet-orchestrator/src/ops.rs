@@ -25,6 +25,8 @@ use crate::store::{LaunchRow, Outcome, RunFilter, RunParams, RunRow, Tokens, Ver
 use crate::tracker::TicketState;
 use crate::{Error, Result};
 
+mod relocate;
+
 fn err(msg: impl Into<String>) -> Error {
     Error::Other(msg.into())
 }
@@ -934,6 +936,15 @@ async fn say_placed(ctx: &SpawnCtx, run: RunRow, text: &str) -> Result<SayResult
     let HostReply::Said(said) = host_call(ctx, &run, &host, call).await? else {
         return Err(unreadable(&host));
     };
+    // in the host's own inbox: nobody here can tell when it is read
+    if said.outcome == SayOutcome::Inboxed {
+        let lock = ctx.run_locks.lock_for(run.id);
+        let _guard = lock.lock().await;
+        let carried = Path::new(&run.run_dir).join("inbox.carried.md");
+        if let Err(e) = append(&carried, &entry(ctx, text)) {
+            tracing::warn!(ticket = %run.ticket, error = %e, "the message was sent but not recorded");
+        }
+    }
     if matches!(
         said.outcome,
         SayOutcome::Typed | SayOutcome::InboxedRelaunched
@@ -1292,7 +1303,7 @@ pub async fn relaunch_or_fail(
     r: &RunRef,
     o: &SpawnOverrides,
 ) -> Result<Option<TrustTask>> {
-    let e = match relaunch_inner(ctx, r, true, true, o, true).await {
+    let e = match relaunch_inner(ctx, r, true, true, o, true, None).await {
         Ok(v) => {
             if let Some(run) = ctx.store.find_run(&r.project, &r.ticket, r.kind).await? {
                 ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
@@ -1418,7 +1429,7 @@ pub async fn relaunch(
     if_open: bool,
     o: &SpawnOverrides,
 ) -> Result<Option<TrustTask>> {
-    relaunch_inner(ctx, r, replace, if_open, o, false).await
+    relaunch_inner(ctx, r, replace, if_open, o, false, None).await
 }
 
 /// A manual relaunch (the RPC): [`relaunch`], but refused with the battery no-spawn reason
@@ -1443,18 +1454,61 @@ pub async fn relaunch_manual(
                 _ => false,
             };
         if will_launch && let Some(why) = crate::queue::no_spawn_reason_now(&*ctx.store).await? {
-            return Err(err(format!(
-                "{} not relaunched, spawns are paused: {why} (pass --force to launch anyway)",
-                run.ticket
-            )));
+            return Err(spawns_paused(&run, &why));
         }
     }
     relaunch(ctx, r, replace, if_open, o).await
 }
 
+/// What a relaunch that may move the run started and has to say.
+#[derive(Default)]
+pub struct Relaunched {
+    pub trust: Option<TrustTask>,
+    /// Lines for the operator, safe to print.
+    pub notes: Vec<String>,
+}
+
+/// `relaunch --host`: [`relaunch`] on `host` (`local` is the hub), moving the run there first
+/// when it is elsewhere. Moving needs no `replace` and works while the old host is down: the
+/// old launch ends here, and its host stops the worker when it hears of it. No `force` gets
+/// past the target's placement rules, only past the battery of this machine.
+pub async fn relaunch_to(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    host: &str,
+    replace: bool,
+    if_open: bool,
+    o: &SpawnOverrides,
+    force: bool,
+) -> Result<Relaunched> {
+    if !force {
+        let run = find(ctx, r).await?;
+        let cfg = (ctx.cfg_for)(&run.project);
+        let hub = host == "local" || Some(host) == cfg.machine.name.as_deref();
+        if hub
+            && run.state != RunState::Closed
+            && let Some(why) = crate::queue::no_spawn_reason_now(&*ctx.store).await?
+        {
+            return Err(spawns_paused(&run, &why));
+        }
+    }
+    let mut notes = Vec::new();
+    let to = Some((host, &mut notes));
+    let trust = relaunch_inner(ctx, r, replace, if_open, o, false, to).await?;
+    Ok(Relaunched { trust, notes })
+}
+
+fn spawns_paused(run: &RunRow, why: &str) -> Error {
+    err(format!(
+        "{} not relaunched, spawns are paused: {why} (pass --force to launch anyway)",
+        run.ticket
+    ))
+}
+
 /// [`relaunch`] under the run's lock for the whole retire-and-launch. Relaunches that raced for
 /// the lock do not stack: one that waited while another relaunch started a launch of the run
-/// is satisfied by it and does nothing. `defer` is `relaunch_or_fail`'s transient handling.
+/// is satisfied by it and does nothing. `defer` is `relaunch_or_fail`'s transient handling;
+/// `to` is the machine of [`relaunch_to`] and its notes.
 async fn relaunch_inner(
     ctx: &SpawnCtx,
     r: &RunRef,
@@ -1462,13 +1516,14 @@ async fn relaunch_inner(
     if_open: bool,
     o: &SpawnOverrides,
     defer: bool,
+    to: Option<(&str, &mut Vec<String>)>,
 ) -> Result<Option<TrustTask>> {
     let run = find(ctx, r).await?;
     let seen = latest(ctx, &run).await?.map(|l| l.id);
     let lock = ctx.run_locks.lock_for(run.id);
     let _guard = lock.lock().await;
     let now_latest = latest(ctx, &run).await?.map(|l| l.id);
-    if seen != now_latest {
+    if seen != now_latest && to.is_none() {
         // another relaunch started a launch while this one waited: it satisfies a plain
         // relaunch, but never swallows overrides (model, runtime, persona, effort, exec,
         // account, session): those are applied by relaunching under the lock again
@@ -1495,15 +1550,29 @@ async fn relaunch_inner(
         )));
     }
     let cfg = (ctx.cfg_for)(&run.project);
+    if to.is_some() && matches!(run.state, RunState::Spawning | RunState::Closing) {
+        return Err(err(format!(
+            "{} is {}: cannot relaunch",
+            run.ticket,
+            run.state.as_str()
+        )));
+    }
+    let (moving, notes) = match to {
+        Some((host, notes)) => (relocate::plan(ctx, &cfg, &run, host, o).await?, Some(notes)),
+        None => (None, None),
+    };
+    // the operator named the machine: that replaces the live worker
+    let replace = replace || moving.is_some();
     let will_launch = match run.state {
         RunState::Queued | RunState::Failed => true,
         RunState::Running | RunState::Blocked | RunState::Review => replace,
         _ => false,
     };
     // the queue pass places it: it never starts here
-    let stays_queued = queued_for_elsewhere(ctx, &run);
+    let stays_queued = moving.is_none() && queued_for_elsewhere(ctx, &run);
     // an away host is told to the caller before anything about the run changes
     if will_launch
+        && moving.is_none()
         && run.state != RunState::Queued
         && let Some(host) = routed(&run)
     {
@@ -1518,6 +1587,7 @@ async fn relaunch_inner(
     // else would come back for them.
     if !defer
         && replace
+        && moving.is_none()
         && matches!(
             run.state,
             RunState::Running | RunState::Blocked | RunState::Review
@@ -1666,6 +1736,19 @@ async fn relaunch_inner(
     // A queued run keeps what the command that queued it said.
     let origin = spawn::from_review_key(run.id);
     let placed = run.host.is_some() && run.state != RunState::Queued;
+    if let (Some(m), Some(notes)) = (&moving, notes) {
+        // no worker is left on the new machine for a failed launch to go back to
+        ctx.store.meta_delete(&origin).await?;
+        if let Err(e) = relocate::apply(ctx, &cfg, &run, m, notes).await {
+            notes.insert(0, e.to_string());
+            return Err(err(notes.join("\n")));
+        }
+        let launched = spawn::launch_locked(ctx, run.id, cause, defer, o).await;
+        return match launched {
+            Ok(trust) => Ok(trust),
+            Err(e) => Err(relocate::stranded(ctx, run.id, m, notes, e).await),
+        };
+    }
     if placed && run.state == RunState::Review {
         ctx.store.meta_set(&origin, "1").await?;
     } else if placed {

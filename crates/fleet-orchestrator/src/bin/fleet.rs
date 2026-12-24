@@ -115,6 +115,10 @@ enum Cmd {
         /// Launch even while the battery no-spawn state holds.
         #[arg(long)]
         force: bool,
+        /// Move the run to this machine and start it there from its pushed branch: a worker
+        /// host the project allows, or `local` for the hub. Needs no --replace.
+        #[arg(long)]
+        host: Option<String>,
     },
     /// Close a run: book its launches, redact its logs, close the tab.
     Close {
@@ -971,6 +975,7 @@ fn main() -> anyhow::Result<()> {
             exec,
             light,
             force,
+            host,
         }) => {
             let mut c = connect_long(&paths);
             let out: serde_json::Value = call_or_exit(
@@ -992,12 +997,16 @@ fn main() -> anyhow::Result<()> {
                         exec: if light { Some("light".into()) } else { exec },
                     },
                     force,
+                    host,
                 },
             );
             if let Some(w) = out["warning"].as_str() {
                 eprintln!("warning: {w}");
             }
             println!("relaunched {ticket}");
+            for note in out["notes"].as_array().into_iter().flatten() {
+                println!("{}", printable(note.as_str().unwrap_or_default()));
+            }
         }
         Some(Cmd::Close {
             ticket,
@@ -3591,6 +3600,7 @@ fn palette(
                     if_open: false,
                     overrides: SpawnOverrides::default(),
                     force: false,
+                    host: None,
                 },
             );
             println!("relaunched {target}");

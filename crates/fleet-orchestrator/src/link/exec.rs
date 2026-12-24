@@ -386,6 +386,7 @@ impl Executor {
                 root: root.clone(),
             })
             .await?;
+        self.catch_up(&spec, &root).await?;
         let run = self.local_run(&spec, &root).await?;
         // recorded before anything can fail, so that a stop reaches the run
         let link = LinkLaunch {
@@ -402,6 +403,35 @@ impl Executor {
         }
         let run = self.launch(&spec, run.id).await?;
         self.record(link, &spec, &run).await
+    }
+
+    /// A run that comes back to this host starts from what was pushed since, not from the copy
+    /// its last launch left here. Unpushed work in that copy is never dropped.
+    async fn catch_up(&self, spec: &SpawnSpec, root: &Path) -> Result<()> {
+        let Some(w) = spec.worktree.clone().filter(|_| spec.kind == RunKind::Work) else {
+            return Ok(());
+        };
+        let links = self.ctx.store.link_launches().await?;
+        if !links
+            .iter()
+            .any(|l| l.hub_run == spec.at.run && l.launch_id != spec.at.launch_id)
+        {
+            return Ok(());
+        }
+        let wait = std::time::Duration::from_secs(30);
+        match crate::worktree::remote_has(root, &w.branch, wait).await {
+            Ok(true) => {
+                let root = root.to_path_buf();
+                tokio::task::spawn_blocking(move || crate::worktree::catch_up(&root, &w.branch))
+                    .await
+                    .map_err(|e| err(e.to_string()))?
+            }
+            Ok(false) => Ok(()),
+            Err(e) => {
+                tracing::warn!(ticket = %spec.ticket, error = %e, "the branch was not updated");
+                Ok(())
+            }
+        }
     }
 
     /// The answer to a request whose launch id is already known: `None` when nothing was

@@ -647,7 +647,7 @@ fn clamp(t: Tokens) -> Tokens {
 /// Host text made safe to store and show: no control characters (a multi-line field keeps
 /// newline and tab), secrets redacted, at most `max` characters. Cleaned, never refused, so
 /// bad text cannot wedge the host's outbox.
-fn clean(s: &str, max: usize, multiline: bool) -> String {
+pub(crate) fn clean(s: &str, max: usize, multiline: bool) -> String {
     let plain: String = s
         .chars()
         .filter(|&c| !c.is_control() || (multiline && matches!(c, '\n' | '\t')))

@@ -1,6 +1,8 @@
 //! Relaunch of linked runs on a worker host: hub requests, own relaunches and the signals.
 mod fake_store;
 mod link_fx;
+mod move_fx;
+mod queue_fx;
 mod support;
 
 use std::collections::HashSet;
@@ -11,7 +13,7 @@ use fleet_orchestrator::link::wire::{
     HostCall, HostReply, LaunchRef, Signal, SignalBody, SpawnSpec, Spawned,
 };
 use fleet_orchestrator::liveness::Liveness;
-use fleet_orchestrator::ops::{SayOutcome, relaunch_or_fail};
+use fleet_orchestrator::ops::{self, SayOutcome, relaunch_or_fail};
 use fleet_orchestrator::protocol::RunRef;
 use fleet_orchestrator::reconcile::startup;
 use fleet_orchestrator::rex::OpenWindow;
@@ -19,6 +21,7 @@ use fleet_orchestrator::spawn;
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::{LinkLaunch, NewLaunch, NewRun, RunRow, Store, Verdict};
 use link_fx::*;
+use move_fx::{Moves, at_of, opened, run_ref, sent};
 
 async fn relaunch(
     fx: &Fx,
@@ -1275,4 +1278,353 @@ async fn a_stored_session_label_is_replaced_by_the_hosts_own() {
     assert!(!calls.contains("new stale-label"), "{calls}");
     assert_eq!(s.session, "S-fleet");
     assert_eq!(fx.runs().await[0].rex_session.as_deref(), Some("S-fleet"));
+}
+
+const LEFT: &str = "unpushed work on vm stays there: /home/w/side-app";
+
+fn stopped() -> fleet_orchestrator::Result<HostReply> {
+    Ok(HostReply::Stopped { tokens: None })
+}
+
+#[tokio::test]
+async fn relaunch_local_after_host_down() {
+    let fx = Moves::new().await;
+    let run = fx.on_vm().await;
+    fx.push("feature-x", "pushed.txt");
+    fx.link.away("vm", "host vm down");
+
+    let out = fx.relaunch_to(&run, "local").await.unwrap();
+
+    assert!(out.notes.contains(&LEFT.to_owned()), "{:?}", out.notes);
+    assert!(
+        out.notes.iter().any(|n| n.contains("may still run")),
+        "{:?}",
+        out.notes
+    );
+    let moved = fx.run(run.id).await;
+    assert_eq!((moved.state, moved.host), (RunState::Running, None));
+    // from the pushed branch
+    let cwd = fx.t().join("side-app-wt-feature-x");
+    assert_eq!(moved.cwd.as_deref(), cwd.to_str());
+    assert!(cwd.join("pushed.txt").exists());
+    let l = fx.launches(run.id).await;
+    assert_eq!(l.len(), 2);
+    assert_eq!((l[1].n, l[1].host.as_deref()), (2, None));
+    assert_eq!(l[0].verdict, Some(Verdict::Relaunched));
+    assert!(l[0].ended_at.is_some() && l[1].ended_at.is_none());
+    // its stop waits for the host
+    let owed = ops::owed_stops(&fx.ctx, "vm").await.unwrap();
+    assert_eq!(owed.len(), 1);
+    assert_eq!(
+        (&owed[0].launch, owed[0].close),
+        (&l[0].id, Verdict::Relaunched)
+    );
+
+    fx.link.back("vm");
+    fx.exited("vm", at_of(&run, &l[0])).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Running);
+    assert_eq!(fx.launches(run.id).await[1], l[1]);
+    assert_eq!(fx.launches(run.id).await[0].verdict, l[0].verdict);
+}
+
+#[tokio::test]
+async fn relaunch_to_another_host() {
+    let fx = Moves::new().await;
+    let run = fx.on_vm().await;
+    fx.push("feature-x", "pushed.txt");
+    fx.link.answer("stop", stopped());
+    fx.link.answer("spawn", opened("/srv/side-app"));
+
+    let out = fx.relaunch_to(&run, "vm2").await.unwrap();
+
+    assert_eq!(out.notes, [LEFT]);
+    let moved = fx.state(run.id, RunState::Running).await;
+    assert_eq!(moved.host.as_deref(), Some("vm2"));
+    let calls = fx.link.calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    let l = fx.launches(run.id).await;
+    assert_eq!(calls[1].0, "vm");
+    assert!(
+        matches!(&calls[1].1, HostCall::Stop { at, close: Some(Verdict::Relaunched), .. }
+            if at.launch_id == l[0].id)
+    );
+    assert_eq!(calls[2].0, "vm2");
+    let s = sent(&calls[2].1);
+    assert_eq!(s.at.launch_n, 2);
+    assert_eq!(s.worktree.as_ref().unwrap().branch, "feature-x");
+    assert_eq!((l.len(), l[1].host.as_deref()), (2, Some("vm2")));
+    assert_eq!(l[0].verdict, Some(Verdict::Relaunched));
+    assert!(ops::owed_stops(&fx.ctx, "vm").await.unwrap().is_empty());
+    assert_eq!(fx.rex_calls(), "");
+    assert!(fx.needs_owner().await.is_empty());
+}
+
+/// Nothing about the run or its hosts changed.
+async fn unmoved(fx: &Moves, before: &RunRow) {
+    assert_eq!(&fx.run(before.id).await, before);
+    let l = fx.launches(before.id).await;
+    assert_eq!((l.len(), l[0].ended_at), (1, None));
+    assert_eq!(fx.link.calls().len(), 1);
+    assert_eq!(fx.rex_calls(), "");
+    assert!(ops::owed_stops(&fx.ctx, "vm").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn relaunch_host_respects_accept_and_not_hosts() {
+    type Edit = fn(&mut fleet_orchestrator::placement::WorkerHost);
+    let cases: [(Edit, &str); 4] = [
+        (
+            |w| w.cfg.accept = vec!["work-*".into()],
+            "vm2 does not accept side-app",
+        ),
+        (|w| w.draining = true, "vm2 draining"),
+        (
+            |w| w.beat.as_mut().unwrap().runtimes.clear(),
+            "vm2 lacks claude",
+        ),
+        (
+            |w| w.state = fleet_orchestrator::placement::HostState::Down,
+            "vm2 down",
+        ),
+    ];
+    for (edit, want) in cases {
+        let fx = Moves::with(edit).await;
+        let run = fx.on_vm().await;
+        fx.push("feature-x", "pushed.txt");
+        let e = fx.refused(&run, "vm2").await;
+        assert!(e.contains(want), "{e}");
+        unmoved(&fx, &run).await;
+    }
+
+    let fx = Moves::new().await;
+    let run = fx.on_vm().await;
+    fx.push("feature-x", "pushed.txt");
+    fx.edit(|c| c.requires.not_hosts = vec!["vm2".into(), "local".into()]);
+    for host in ["vm2", "local", "mac"] {
+        let e = fx.refused(&run, host).await;
+        assert!(
+            e.contains(&format!("{host} is excluded by requires.not_hosts")),
+            "{e}"
+        );
+    }
+    fx.edit(|c| {
+        c.requires.not_hosts.clear();
+        c.requires.hosts = Some(vec!["vm".into()]);
+    });
+    for host in ["vm2", "local"] {
+        let e = fx.refused(&run, host).await;
+        assert!(
+            e.contains(&format!("{host} is not in requires.hosts")),
+            "{e}"
+        );
+    }
+    unmoved(&fx, &run).await;
+}
+
+#[tokio::test]
+async fn relaunch_unpushed_branch_is_refused() {
+    let fx = Moves::new().await;
+    let run = fx.on_vm().await;
+    // refs of this clone and a remote branch that only ends in the name prove nothing
+    git(&fx.project.root, &["branch", "feature-x"]);
+    git(
+        &fx.project.root,
+        &["update-ref", "refs/remotes/origin/feature-x", "HEAD"],
+    );
+    fx.push("old/feature-x", "other.txt");
+    for host in ["local", "vm2"] {
+        let e = fx.refused(&run, host).await;
+        assert!(e.contains("feature-x was never pushed"), "{e}");
+        assert!(e.contains("vm in /home/w/side-app"), "{e}");
+    }
+    unmoved(&fx, &run).await;
+
+    // no answer from the remote is not "never pushed"
+    fs::remove_file(fx.t().join("ssh")).unwrap();
+    let e = fx.refused(&run, "local").await;
+    assert!(
+        e.contains("cannot check") && !e.contains("never pushed"),
+        "{e}"
+    );
+    unmoved(&fx, &run).await;
+}
+
+#[tokio::test]
+async fn relaunch_unknown_host_is_refused() {
+    let fx = Moves::new().await;
+    let run = fx.on_vm().await;
+    fx.push("feature-x", "pushed.txt");
+    let e = fx.refused(&run, "nowhere").await;
+    assert!(e.contains("nowhere is not a worker host"), "{e}");
+    unmoved(&fx, &run).await;
+}
+
+#[tokio::test]
+async fn relaunch_moves_waiting_text_once() {
+    for host in ["local", "vm2"] {
+        let fx = Moves::new().await;
+        let run = fx.on_vm().await;
+        fx.push("feature-x", "pushed.txt");
+        // the old host keeps this one in its own inbox
+        fx.link.answer(
+            "say",
+            Ok(HostReply::Said(ops::SayResult {
+                outcome: SayOutcome::Inboxed,
+                message: "busy".into(),
+            })),
+        );
+        ops::say(&fx.ctx, &run_ref(&run), "sent before")
+            .await
+            .unwrap();
+        fx.say_later(&run, "still waiting\n");
+        fx.link.answer("stop", stopped());
+        if host == "vm2" {
+            fx.link.answer("spawn", opened("/srv/side-app"));
+        }
+        let out = fx.relaunch_to(&run, host).await.unwrap();
+        let run = fx.state(run.id, RunState::Running).await;
+
+        let unread: Vec<_> = out.notes.iter().filter(|n| n.contains("unread")).collect();
+        assert_eq!(unread.len(), 1, "{:?}", out.notes);
+        assert!(unread[0].contains("inbox.carried.md"), "{unread:?}");
+        assert!(fx.file(&run, "inbox.carried.md").contains("sent before"));
+        assert_eq!(fx.file(&run, "inbox.md"), "");
+        if host == "vm2" {
+            let calls = fx.link.calls();
+            assert_eq!(sent(&calls.last().unwrap().1).inbox, "still waiting\n");
+            let carried = fx.file(&run, "inbox.carried.md");
+            assert_eq!(carried.matches("still waiting").count(), 1, "{carried}");
+            assert_eq!(fx.file(&run, "inbox.now.md"), "");
+        } else {
+            assert_eq!(fx.file(&run, "inbox.now.md"), "still waiting\n");
+        }
+    }
+}
+
+#[tokio::test]
+async fn old_stop_refused_still_moves_and_tells_owner() {
+    use fleet_orchestrator::Error;
+    for reply in [
+        Error::HostRefused("host vm: no\u{1b}[2J way".into()),
+        Error::HostUnclear("stop: timed out".into()),
+    ] {
+        let fx = Moves::new().await;
+        let run = fx.on_vm().await;
+        fx.push("feature-x", "pushed.txt");
+        fx.link.answer("stop", Err(reply));
+
+        let out = fx.relaunch_to(&run, "local").await.unwrap();
+
+        let moved = fx.run(run.id).await;
+        assert_eq!((moved.state, moved.host), (RunState::Running, None));
+        assert_eq!(fx.launches(run.id).await[1].n, 2);
+        let told = fx.needs_owner().await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("may still run"), "{told:?}");
+        assert!(out.notes.contains(&LEFT.to_owned()));
+        assert!(out.notes.iter().any(|n| n.contains("may still run")));
+        assert!(!told[0].contains('\u{1b}'));
+        assert!(out.notes.iter().all(|n| !n.contains('\u{1b}')));
+        // and the stop goes out again when the host is back
+        assert_eq!(ops::owed_stops(&fx.ctx, "vm").await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn standalone_relaunch_unchanged() {
+    // without --host nothing new goes over the wire
+    let p = fleet_orchestrator::protocol::RelaunchParams {
+        run: RunRef {
+            project: "side-app".into(),
+            ticket: "SIDE-1".into(),
+            kind: fleet_orchestrator::paths::RunKind::Work,
+        },
+        replace: true,
+        if_open: false,
+        overrides: Default::default(),
+        force: false,
+        host: None,
+    };
+    let sent = serde_json::to_value(&p).unwrap();
+    assert!(sent.get("host").is_none(), "{sent}");
+
+    // a running run on the hub: refused without --replace, else the same worktree and session
+    let fx = Moves::new().await;
+    fx.edit(|c| c.requires.hosts = None);
+    let run = fx.queued().await;
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let run = fx.state(run.id, RunState::Running).await;
+    let o = Default::default();
+    let e = ops::relaunch_manual(&fx.ctx, &run_ref(&run), false, false, &o, false)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        e.to_string(),
+        "SIDE-1 is running: pass --replace to close its tab and start a new launch"
+    );
+    ops::relaunch_manual(&fx.ctx, &run_ref(&run), true, false, &o, false)
+        .await
+        .unwrap();
+    let after = fx.run(run.id).await;
+    assert_eq!((after.state, &after.cwd), (RunState::Running, &run.cwd));
+    assert_eq!(fx.launches(run.id).await.len(), 2);
+    assert!(fx.link.calls().is_empty());
+    assert!(fx.needs_owner().await.is_empty());
+}
+
+/// The run goes back to a host that has an older copy of its branch.
+#[tokio::test]
+async fn a_run_that_returns_starts_from_the_pushed_branch() {
+    let fx = Fx::new().await;
+    let first = fx.spawn(spec(7, 1)).await.unwrap();
+    let dir = std::path::PathBuf::from(&first.cwd);
+    fx.call(HostCall::Stop {
+        at: at(7, 1),
+        close: Some(Verdict::Relaunched),
+        note: None,
+    })
+    .await
+    .unwrap();
+    // the branch went on elsewhere
+    let bare = fx.t().join("remotes/acme/work-app.git");
+    let other = fx.t().join("other");
+    git(
+        &fx.t(),
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    git(&other, &["checkout", "-q", "-b", "feat/t-1"]);
+    git(
+        &other,
+        &["commit", "-q", "--allow-empty", "-m", "elsewhere"],
+    );
+    git(&other, &["push", "-q", "origin", "feat/t-1"]);
+
+    let back = fx.spawn(spec(7, 3)).await.unwrap();
+    assert_eq!(back.cwd, first.cwd);
+    assert_eq!(
+        git(&dir, &["rev-parse", "HEAD"]),
+        git(&other, &["rev-parse", "HEAD"])
+    );
+
+    // unpushed work there is never thrown away
+    fx.call(HostCall::Stop {
+        at: at(7, 3),
+        close: Some(Verdict::Relaunched),
+        note: None,
+    })
+    .await
+    .unwrap();
+    git(&dir, &["commit", "-q", "--allow-empty", "-m", "not pushed"]);
+    let mine = git(&dir, &["rev-parse", "HEAD"]);
+    git(&other, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    git(&other, &["push", "-q", "origin", "feat/t-1"]);
+    let e = fx.err(spec(7, 5)).await;
+    assert!(e.contains("diverged"), "{e}");
+    assert_eq!(git(&dir, &["rev-parse", "HEAD"]), mine);
 }

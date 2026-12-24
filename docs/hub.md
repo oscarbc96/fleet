@@ -208,9 +208,14 @@ fleet relaunch T-3 --host local
 ```
 
 `local` is the hub. You can also name another worker host that the project allows. The new launch
-starts from the pushed branch. **Unpushed work stays on the old host.** A branch that was never
-pushed cannot move. When the old host returns, its old tab is closed and its worktree stays.
-Until then, the old worker can still push to the branch.
+starts from the pushed branch. **Unpushed work stays on the old host**: the command prints its
+directory there. A branch that was never pushed cannot move, and nothing changes. When the old
+host returns, its old tab is closed and its worktree stays. Until then, the old worker can still
+push to the branch.
+
+The run stays on the machine you named, as with `fleet spawn --host`; an earlier `--host` choice
+is replaced. Messages still waiting on the hub go to the new launch. Messages the old host already
+had are not sent again: the command names the file that lists them (`inbox.carried.md`).
 
 ## Jump to a tab
 
