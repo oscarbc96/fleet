@@ -42,7 +42,9 @@ impl MemStore {
         priority: i64,
         enqueued_at: i64,
     ) -> RunId {
-        self.add_on(project, ticket, state, exec, None, priority, enqueued_at)
+        let _ = enqueued_at;
+        let kind = RunKind::Work;
+        self.add_on(project, ticket, state, kind, None, exec, None, priority)
             .await
     }
 
@@ -54,7 +56,23 @@ impl MemStore {
         state: RunState,
         host: &str,
     ) -> RunId {
-        self.add_on(project, ticket, state, ExecLevel::Remote, Some(host), 0, 0)
+        let (kind, exec) = (RunKind::Work, ExecLevel::Remote);
+        self.add_on(project, ticket, state, kind, None, exec, Some(host), 0)
+            .await
+    }
+
+    /// A local run of `kind` with `persona`.
+    pub async fn add_as(
+        &self,
+        project: &str,
+        ticket: &str,
+        state: RunState,
+        kind: RunKind,
+        persona: Option<&str>,
+        priority: i64,
+    ) -> RunId {
+        let exec = ExecLevel::Local;
+        self.add_on(project, ticket, state, kind, persona, exec, None, priority)
             .await
     }
 
@@ -64,10 +82,11 @@ impl MemStore {
         project: &str,
         ticket: &str,
         state: RunState,
+        kind: RunKind,
+        persona: Option<&str>,
         exec: ExecLevel,
         exec_host: Option<&str>,
         priority: i64,
-        _enqueued_at: i64,
     ) -> RunId {
         self.clock.advance(std::time::Duration::from_secs(1));
         let row = self
@@ -76,12 +95,12 @@ impl MemStore {
                 requires: Vec::new(),
                 project: project.into(),
                 ticket: ticket.into(),
-                kind: RunKind::Work,
+                kind,
                 parent_run: None,
                 exec,
                 exec_host: exec_host.map(str::to_owned),
                 runtime: None,
-                persona: None,
+                persona: persona.map(str::to_owned),
                 model: None,
                 effort: None,
                 cwd: None,
@@ -109,6 +128,11 @@ impl MemStore {
             RunState::Running => {
                 assert!(self.s.claim_queued(id).await.unwrap());
                 to(RunState::Running, Cause::SpawnOk).await;
+            }
+            RunState::Review => {
+                assert!(self.s.claim_queued(id).await.unwrap());
+                to(RunState::Running, Cause::SpawnOk).await;
+                to(RunState::Review, Cause::Worker).await;
             }
             other => panic!("MemStore::add: unsupported state {other:?}"),
         }

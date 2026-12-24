@@ -41,6 +41,12 @@ pub trait Spawner: Send + Sync {
     async fn account_holds(&self, _runs: &[RunRow]) -> Result<HashMap<RunId, String>> {
         Ok(HashMap::new())
     }
+
+    /// How many of these open runs wait in review with a worker still alive; asked only when
+    /// memory holds a run.
+    async fn idle_reviews(&self, _open: &[RunRow]) -> Result<u32> {
+        Ok(0)
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -245,6 +251,19 @@ fn is_live(state: RunState) -> bool {
     )
 }
 
+/// A review run, or a review a manager spawned by hand as a work run.
+fn is_review(r: &crate::store::RunRow) -> bool {
+    r.kind == RunKind::Review || r.persona.as_deref() == Some("reviewer")
+}
+
+/// `2 idle workers in review hold memory`.
+pub fn idle_reviews_note(n: u32) -> String {
+    match n {
+        1 => "1 idle worker in review holds memory".into(),
+        _ => format!("{n} idle workers in review hold memory"),
+    }
+}
+
 /// Runs that hold a worker slot: live states, minus a work run waiting in review (F57).
 pub fn holds_slot(r: &crate::store::RunRow) -> bool {
     // A dead worker keeps its slot until liveness requeues it, so another run cannot take it.
@@ -409,7 +428,7 @@ pub async fn pass_with(
     let probes = probe::all();
     let zoned = now.to_zoned_datetime(TimeZone::system());
 
-    // Fair share: highest priority, then the project with the least live workers per unit of
+    // Fair share: highest priority, then reviews (a finished one closes a worker), then the project with the least live workers per unit of
     // weight, then oldest. Re-picked after every start, since a start changes the shares.
     // one config lookup per project, not one per comparison
     let mut weights: HashMap<String, f64> = HashMap::new();
@@ -419,6 +438,8 @@ pub async fn pass_with(
             .or_insert_with(|| cfg_for(&r.project).weight);
     }
     let holds = spawner.account_holds(&queued).await?;
+    // asked once, and only if memory holds a run
+    let mut idle_reviews: Option<u32> = None;
     let mut remaining = queued;
     while !remaining.is_empty() {
         let share = |r: &crate::store::RunRow| -> f64 {
@@ -431,6 +452,7 @@ pub async fn pass_with(
             let ord = b
                 .priority
                 .cmp(&a.priority)
+                .then(is_review(b).cmp(&is_review(a)))
                 .then(share(a).total_cmp(&share(b)))
                 .then(a.enqueued_at.cmp(&b.enqueued_at))
                 .then(a.id.cmp(&b.id));
@@ -441,8 +463,17 @@ pub async fn pass_with(
         let run = remaining.remove(best);
         let class = slot_class(run.exec);
         let free = |c: SlotClass, l: u32, li: u32| if c == SlotClass::Local { l } else { li };
+        let mut memory_held = false;
+        let memory_limit = |class: SlotClass, cap: &Capacity| {
+            let limit = match class {
+                SlotClass::Local => &cap.limit,
+                SlotClass::Light => &cap.light_limit,
+            };
+            limit.as_deref() == Some("memory")
+        };
         let reason = 'decide: {
             if free_local == 0 && free_light == 0 {
+                memory_held = memory_limit(class, &cap);
                 break 'decide Some(slot_reason(class, &cap));
             }
             let cfg = cfg_for(&run.project);
@@ -474,12 +505,22 @@ pub async fn pass_with(
                 break 'decide Some(r.clone());
             }
             if free(class, free_local, free_light) == 0 {
+                memory_held = memory_limit(class, &cap);
                 break 'decide Some(slot_reason(class, &cap));
             }
             None
         };
 
-        if let Some(reason) = reason {
+        if let Some(mut reason) = reason {
+            if memory_held {
+                let n = match idle_reviews {
+                    Some(n) => n,
+                    None => *idle_reviews.insert(spawner.idle_reviews(&open).await?),
+                };
+                if n > 0 {
+                    reason = format!("{reason}, {}", idle_reviews_note(n));
+                }
+            }
             if run.waiting_reason.as_deref() != Some(reason.as_str()) {
                 report.decisions.push(Decision {
                     project: run.project.clone(),

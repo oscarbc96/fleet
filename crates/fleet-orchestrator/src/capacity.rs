@@ -16,6 +16,9 @@ pub struct Capacity {
     /// Set when on battery below `power.battery_warn_pct`; warn only, never refuses a run.
     #[serde(default)]
     pub battery_warn: Option<String>,
+    /// Runs in review whose worker is still alive; only asked for under a memory limit.
+    #[serde(default)]
+    pub idle_review: u32,
 }
 
 fn floor(x: f64) -> i64 {
@@ -107,6 +110,7 @@ pub fn compute_with(
         live,
         light_live,
         battery_warn: None,
+        idle_review: 0,
     }
 }
 
@@ -220,6 +224,11 @@ pub fn render(c: &Capacity, s: &SystemSample) -> String {
         line.push_str("  ");
         line.push_str(w);
     }
+    let memory = Some("memory");
+    if c.idle_review > 0 && (c.limit.as_deref() == memory || c.light_limit.as_deref() == memory) {
+        line.push_str("  ");
+        line.push_str(&crate::queue::idle_reviews_note(c.idle_review));
+    }
     line
 }
 
@@ -232,20 +241,22 @@ pub fn cli_output(
     live: (u32, u32),
     json: bool,
 ) -> crate::Result<String> {
-    cli_output_power(sampler, cfg, None, disk_path, live, json)
+    cli_output_power(sampler, cfg, None, disk_path, live, 0, json)
 }
 
-/// [`cli_output`] with the battery warning from `power`.
+/// [`cli_output`] with the battery warning from `power` and fleetd's `idle_review` count.
 pub fn cli_output_power(
     sampler: &dyn crate::probe::Sampler,
     cfg: &CapacityCfg,
     power: Option<&crate::config::PowerCfg>,
     disk_path: &std::path::Path,
     live: (u32, u32),
+    idle_review: u32,
     json: bool,
 ) -> crate::Result<String> {
     let sample = sampler.sample(disk_path)?;
     let mut cap = compute(&sample, cfg, live.0, live.1, 0, 0);
+    cap.idle_review = idle_review;
     cap.battery_warn = power.and_then(|p| battery_warning(&sample, p));
     if json {
         // the bash `capacity_json` keys for the raw readings, next to the computed slots
