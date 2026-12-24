@@ -71,12 +71,15 @@ impl BookedUsage {
         let mut booked_usage = BookedUsage::default();
         for name in cfg.accounts.keys() {
             let mut live = Vec::new();
+            let mut parked = 0;
             for l in store.live_launches_for_account(name).await? {
                 // stored tokens (opencode usage events) win over a second read of the same total
                 let tokens = match l.tokens {
                     Some(t) => t.input.saturating_add(t.output),
                     None => live_tokens(store, paths, &l).await?,
                 };
+                // no process: its tokens count, its place on the account does not
+                parked += usize::from(crate::park::holds_launch(store, &l).await?);
                 live.push(Live {
                     tokens,
                     stored_since: l.tokens.and(l.started_at),
@@ -95,7 +98,7 @@ impl BookedUsage {
                 tokens_today: window(midnight).await?,
             };
             booked_usage.by_account.insert(name.clone(), usage);
-            booked_usage.live.insert(name.clone(), live.len());
+            booked_usage.live.insert(name.clone(), live.len() - parked);
         }
         Ok(booked_usage)
     }

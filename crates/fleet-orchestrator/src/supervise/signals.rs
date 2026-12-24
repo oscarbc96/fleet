@@ -105,6 +105,14 @@ fn tree(procs: &HashMap<u32, Proc>, root: u32) -> HashSet<u32> {
     seen
 }
 
+/// Parent and command line of every process of a snapshot, by pid.
+pub(crate) fn commands(ps_out: &str) -> HashMap<u32, (u32, String)> {
+    parse(ps_out)
+        .into_iter()
+        .map(|(pid, p)| (pid, (p.ppid, p.cmd)))
+        .collect()
+}
+
 /// Summed CPU percent of the process tree under `root_pid` (the root included).
 pub fn tree_cpu(ps_out: &str, root_pid: u32) -> f64 {
     let procs = parse(ps_out);
@@ -320,6 +328,8 @@ fn scan(
 pub async fn snapshot(bin: &Path) -> Option<String> {
     let run = tokio::process::Command::new(bin)
         .args(PS_ARGS)
+        // the parser reads a decimal point
+        .env("LC_ALL", "C")
         .kill_on_drop(true)
         .output();
     let out = tokio::time::timeout(Duration::from_secs(5), run)
@@ -334,6 +344,19 @@ pub async fn snapshot(bin: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ps` prints `0,0` for the CPU under a locale with a decimal comma.
+    #[tokio::test]
+    async fn the_owners_locale_does_not_change_the_process_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ps = dir.path().join("ps");
+        let script = "#!/bin/sh\n[ \"$LC_ALL\" = C ] && cpu=0.0 || cpu=0,0\necho \"7 1 $cpu 01:00 claude\"\n";
+        std::fs::write(&ps, script).unwrap();
+        std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = snapshot(&ps).await.unwrap();
+        assert!(commands(&out).contains_key(&7), "{out}");
+    }
 
     fn git(d: &Path, args: &[&str]) {
         let ok = std::process::Command::new("git")

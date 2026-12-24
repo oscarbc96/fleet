@@ -1779,8 +1779,7 @@ fn get_run_offline(paths: &Paths, r: &RunRef) -> RunView {
         let Some(run) = store.find_run(&r.project, &r.ticket, r.kind).await? else {
             return Ok(None);
         };
-        let launch = store.latest_launch(run.id).await?;
-        Ok::<_, fleet_orchestrator::Error>(Some(fleet_orchestrator::daemon::run_view(run, launch)))
+        fleet_orchestrator::park::view(&store, run).await.map(Some)
     });
     match found {
         Ok(Some(v)) => v,
@@ -2427,20 +2426,21 @@ fn ls(paths: &Paths, project: Option<String>, all: bool, json: bool) -> anyhow::
     let rt = tokio::runtime::Builder::new_current_thread().build()?;
     let rows = rt.block_on(async {
         let store = TursoStore::open_read_only(&paths.db_path).await?;
-        store
+        let runs = store
             .list_runs(RunFilter {
                 project,
                 open_only: !all,
                 ..Default::default()
             })
-            .await
+            .await?;
+        let mut views = Vec::with_capacity(runs.len());
+        for r in runs {
+            views.push(fleet_orchestrator::park::view(&store, r).await?);
+        }
+        Ok::<_, fleet_orchestrator::Error>(views)
     });
     match rows {
-        Ok(rows) => {
-            let views: Vec<RunView> = rows
-                .into_iter()
-                .map(|r| fleet_orchestrator::daemon::run_view(r, None))
-                .collect();
+        Ok(views) => {
             print_rows(&views);
             Ok(())
         }
@@ -3408,8 +3408,7 @@ fn palette_runs(paths: &Paths) -> Vec<RunView> {
                     .await?;
                 let mut views = Vec::new();
                 for r in runs {
-                    let launch = store.latest_launch(r.id).await?;
-                    views.push(fleet_orchestrator::daemon::run_view(r, launch));
+                    views.push(fleet_orchestrator::park::view(&store, r).await?);
                 }
                 Ok::<_, fleet_orchestrator::Error>(views)
             })

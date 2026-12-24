@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::Pick;
-use crate::daemon::run_view;
 use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
+use crate::park;
 use crate::paths::RunKind;
 use crate::protocol::{ListParams, RunRef, RunView, SpawnOverrides};
 use crate::redact::redact;
@@ -67,23 +67,13 @@ pub async fn find(ctx: &SpawnCtx, r: &RunRef) -> Result<RunRow> {
         .ok_or_else(|| Error::NotFound(format!("no run {}", r.ticket)))
 }
 
-/// Wire view plus the project's `review.auto`.
-fn view_of(ctx: &SpawnCtx, run: RunRow, launch: Option<LaunchRow>) -> RunView {
-    let auto = (ctx.cfg_for)(&run.project).review.auto;
-    view_with(run, launch, auto)
-}
-
-fn view_with(run: RunRow, launch: Option<LaunchRow>, auto: bool) -> RunView {
-    RunView {
-        review_auto: auto,
-        ..run_view(run, launch)
-    }
-}
-
 pub async fn get(ctx: &SpawnCtx, r: &RunRef) -> Result<RunView> {
     let run = find(ctx, r).await?;
-    let launch = ctx.store.latest_launch(run.id).await?;
-    Ok(view_of(ctx, run, launch))
+    let review_auto = (ctx.cfg_for)(&run.project).review.auto;
+    Ok(RunView {
+        review_auto,
+        ..park::view(&*ctx.store, run).await?
+    })
 }
 
 /// Runs with their latest launch, open ones only unless `all`.
@@ -100,11 +90,13 @@ pub async fn ls(ctx: &SpawnCtx, p: &ListParams) -> Result<Vec<RunView>> {
     // one config load per project, not per run
     let mut auto: std::collections::HashMap<String, bool> = Default::default();
     for r in runs {
-        let launch = ctx.store.latest_launch(r.id).await?;
-        let a = *auto
+        let review_auto = *auto
             .entry(r.project.clone())
             .or_insert_with(|| (ctx.cfg_for)(&r.project).review.auto);
-        out.push(view_with(r, launch, a));
+        out.push(RunView {
+            review_auto,
+            ..park::view(&*ctx.store, r).await?
+        });
     }
     Ok(out)
 }
@@ -148,6 +140,8 @@ pub fn format_ls(views: &[RunView], now: i64) -> String {
                 .unwrap_or("");
             let waiting = if v.stalled {
                 format!("stalled {waiting}")
+            } else if v.parked {
+                format!("parked {waiting}")
             } else {
                 waiting.to_owned()
             };
@@ -229,7 +223,7 @@ fn prompt_row(screen: &str) -> Option<String> {
         })
 }
 
-fn prompt_is_empty(screen: &str) -> bool {
+pub(crate) fn prompt_is_empty(screen: &str) -> bool {
     prompt_row(screen).is_some_and(|l| l == "\u{276f}" || l == ">")
 }
 
@@ -272,6 +266,20 @@ pub(crate) async fn say_retry(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<
 }
 
 async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result<SayResult> {
+    let e = match say_once(ctx, r, text, keep).await {
+        Ok(said) => return Ok(said),
+        Err(e) => e,
+    };
+    // parked between the look at the tab and the paste: nobody got the message
+    let run = find(ctx, r).await?;
+    let launch = ctx.store.latest_launch(run.id).await?;
+    if park::is_parked(&*ctx.store, &run, launch.as_ref()).await {
+        return say_once(ctx, r, text, keep).await;
+    }
+    Err(e)
+}
+
+async fn say_once(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result<SayResult> {
     let run = find(ctx, r).await?;
     let dir = PathBuf::from(&run.run_dir);
     let res = |outcome, message: String| SayResult { outcome, message };
@@ -292,7 +300,9 @@ async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result
         None => false,
     };
     let Some((session, launch)) = tgt.filter(|_| live) else {
-        append(&dir.join("inbox.md"), &entry(ctx, text))?;
+        if keep {
+            append(&dir.join("inbox.md"), &entry(ctx, text))?;
+        }
         // The liveness check, the decision and the launch are one step under the run's lock: a
         // relaunch that raced in is seen as the live worker and is never retired by this one.
         let lock = ctx.run_locks.lock_for(run.id);
@@ -309,6 +319,8 @@ async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result
                 "worker relaunched meanwhile: message saved to inbox".into(),
             ));
         }
+        let latest = ctx.store.latest_launch(run.id).await?;
+        let parked = park::is_parked(&*ctx.store, &run, latest.as_ref()).await;
         let cause = match run.state {
             RunState::Failed => Some(Cause::Relaunch),
             RunState::Running | RunState::Blocked => Some(Cause::RelaunchReplace),
@@ -323,12 +335,22 @@ async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result
             Some(c) => {
                 // the trust watcher runs detached
                 spawn::launch_locked(ctx, run.id, c, false, &SpawnOverrides::default()).await?;
+                let now = ctx.store.get_run(run.id).await?;
+                if now.state == RunState::Queued {
+                    let why = now.waiting_reason.unwrap_or_default();
+                    return Ok(res(
+                        SayOutcome::QueuedInbox,
+                        format!("queued ({why}): message saved to inbox"),
+                    ));
+                }
+                let what = if parked {
+                    "worker was parked: resumed"
+                } else {
+                    "worker not running: relaunched"
+                };
                 Ok(res(
                     SayOutcome::InboxedRelaunched,
-                    format!(
-                        "worker not running: relaunched {}, message saved to inbox",
-                        run.ticket
-                    ),
+                    format!("{what} {}, message saved to inbox", run.ticket),
                 ))
             }
             None => Ok(res(
@@ -461,6 +483,9 @@ pub async fn peek(ctx: &SpawnCtx, r: &RunRef, lines: u32) -> Result<String> {
     let Some((session, l)) = target(ctx, &run).await? else {
         return Err(err(format!("{} has no tab", run.ticket)));
     };
+    if park::is_parked(&*ctx.store, &run, Some(&l)).await {
+        return Ok(park::PEEK.into());
+    }
     let screen = ctx
         .term
         // the terminal tails first: take the whole screen, drop blanks, then tail
@@ -608,6 +633,7 @@ pub async fn stop(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
         .transition(run.id, RunState::Closed, Cause::Stop, None)
         .await?;
     ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
+    park::clear(&*ctx.store, run.id).await?;
     ctx.store
         .set_run_verdict(run.id, Some(Verdict::Stopped))
         .await?;
@@ -1045,6 +1071,7 @@ pub async fn close(
     book_all(ctx, &run, verdict, final_state, note).await?;
     ctx.store.set_run_verdict(run.id, Some(verdict)).await?;
     ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
+    park::clear(&*ctx.store, run.id).await?;
     cancel_review(ctx, &run).await?;
     redact_logs(Path::new(&run.run_dir));
     let mut tab_open = None;

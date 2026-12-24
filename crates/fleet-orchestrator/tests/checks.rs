@@ -429,6 +429,46 @@ async fn red_in_review_relaunches() {
 }
 
 #[tokio::test]
+async fn red_check_wakes_a_parked_worker() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    let old = fx.store.latest_launch(work.id).await.unwrap().unwrap();
+    let projects = fx.ctx.paths.claude_home.join("projects/-p");
+    fs::create_dir_all(&projects).unwrap();
+    fs::write(projects.join(format!("{}.jsonl", old.id)), "{}\n").unwrap();
+    fx.set(&work, WorkerState::Review).await;
+    park(&fx, &work).await;
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_log(12, "boom");
+    fx.tick().await;
+    assert_eq!(fx.run(work.id).await.state, RunState::Running);
+    let calls = fs::read_to_string(fx.rex().join("calls.log")).unwrap();
+    let win = calls.lines().rfind(|l| l.contains("window new")).unwrap();
+    assert!(win.contains(&format!("--resume {}", old.id)), "{win}");
+    let now = fs::read_to_string(PathBuf::from(&work.run_dir).join("inbox.now.md")).unwrap();
+    // the pointer to the log and the request to fix it are two notes, as for any red check
+    assert_eq!(now.matches("then set review again").count(), 1, "{now}");
+    assert_eq!(now.matches("see ").count(), 1, "{now}");
+}
+
+/// Park the idle worker, as the queue pass does.
+async fn park(fx: &Fx, work: &RunRow) {
+    use std::os::unix::fs::PermissionsExt;
+    fx.store
+        .set_program_status(work.id, Some("idle"), Some("review"), None)
+        .await
+        .unwrap();
+    let ps = fx.rex().join("ps");
+    fs::write(&ps, "#!/bin/sh\necho '1 0 0.0 01:00 claude'\n").unwrap();
+    fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
+    let open = [fx.run(work.id).await];
+    let parked = fleet_orchestrator::park::park_one(&fx.ctx, &open, &ps).await;
+    assert_eq!(parked.unwrap(), Some(work.id));
+}
+
+#[tokio::test]
 async fn fix_cap_raises_needs_owner_once() {
     let fx = Fx::new().await;
     let work = fx.work().await;

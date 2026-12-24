@@ -214,6 +214,7 @@ async fn program_status_and_capture_and_paste() {
     assert_eq!(cli.capture("S-test", "b1", 5).await.unwrap().trim(), "❯");
     fs::write(fx.path().join("screen.b1"), "1\n2\n3\n4\n").unwrap();
     assert_eq!(cli.capture("S-test", "b1", 2).await.unwrap(), "3\n4\n");
+    fs::write(fx.path().join("alive/b1"), "").unwrap();
     cli.paste("S-test", "b1", "hello").await.unwrap();
     let sent = fx.read("sent.log");
     assert!(

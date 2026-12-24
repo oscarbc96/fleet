@@ -15,6 +15,7 @@ fn cfg() -> CapacityCfg {
         light_min_free_gb: 2.0,
         light_max: 6,
         recent_spawn_secs: 180,
+        park_idle_review: true,
     }
 }
 

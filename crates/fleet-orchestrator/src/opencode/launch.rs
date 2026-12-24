@@ -135,6 +135,34 @@ fn footer(screen: &str) -> Option<&str> {
         .rfind(|l| !l.is_empty())
 }
 
+/// Is the composer, the last bordered block of the screen, clearly without text? Its last line
+/// is the footer; an unknown layout reads as not empty.
+pub(crate) fn composer_is_empty(screen: &str) -> bool {
+    let rows: Vec<Option<&str>> = screen
+        .lines()
+        .map(|l| l.trim_start().strip_prefix('┃'))
+        .collect();
+    let Some(end) = rows.iter().rposition(Option::is_some) else {
+        return false;
+    };
+    let start = rows[..end].iter().rposition(Option::is_none);
+    let mut block: Vec<&str> = rows[start.map_or(0, |i| i + 1)..=end]
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    let is_footer = |l: &str| l.contains(" · ");
+    if !block.pop().is_some_and(is_footer) || block.is_empty() {
+        return false;
+    }
+    block.iter().all(|l| {
+        let text = l.trim_start();
+        // far to the right it is the sidebar, on the same line
+        let column = l.chars().count() - text.chars().count();
+        text.is_empty() || column >= 40 || text.starts_with("Ask anything...")
+    })
+}
+
 /// Does the footer show this persona, model name and effort? opencode cuts a long line with
 /// `…`: what is cut off is left to the check of the stored values.
 fn footer_shows(footer: &str, persona: &str, name: &str, effort: Option<&str>) -> bool {
@@ -310,6 +338,20 @@ mod tests {
         let s = screen("Coder auto · Model A Fake · high        Context 12%");
         assert_eq!(footer(&s), Some("Coder auto · Model A Fake · high"));
         assert_eq!(footer("$ opencode\n"), None);
+    }
+
+    #[test]
+    fn composer_with_text_is_not_empty() {
+        let foot = "  ┃  Coder auto · Model A Fake · high\n  ╹\n";
+        let ok = |rows: &str| composer_is_empty(&format!("{rows}{foot}"));
+        assert!(ok("  ┃\n  ┃  Ask anything...\n  ┃\n"));
+        // an old message of the session has the same border
+        assert!(ok("  ┃  do it\n\n  done\n\n  ┃\n  ┃\n"));
+        let side = " ".repeat(60);
+        assert!(ok(&format!("  ┃\n  ┃{side}Context 12%\n")));
+        assert!(!ok("  ┃\n  ┃  half a draft\n  ┃\n"));
+        assert!(!ok(""));
+        assert!(!composer_is_empty("$ opencode\n"));
     }
 
     #[test]

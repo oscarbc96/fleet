@@ -207,6 +207,11 @@ case "$cmd" in
         echo '{"revision":1}'
         ;;
       client.perform|block.event)
+        b=$(field block_id "$args")
+        if [ "$method" = block.event ] && [ ! -e "$d/alive/$b" ]; then
+          echo 'Error: stream response "control-1" failed: block not found (status=404 code=not_found)' >&2
+          exit 3
+        fi
         echo "$method $args" >> "$d/sent.log"
         if [ "$method" = client.perform ]; then
           echo '{"performed_by":"client:fake"}'
