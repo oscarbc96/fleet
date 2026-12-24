@@ -17,6 +17,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 pub use actions::{
     CTRL_C, CTRL_P, HostsUi, Keyed, OutcomeStats, PaletteState, RunCall, SayPrompt, Ui, VERDICTS,
@@ -1252,7 +1253,7 @@ struct Pending {
     ticket: String,
     /// The worker host asked, for a placed run.
     host: Option<String>,
-    task: tokio::task::JoinHandle<()>,
+    task: JoinHandle<()>,
 }
 
 impl Drop for Pending {
@@ -1495,6 +1496,10 @@ pub fn run(paths: &Paths, term: Arc<dyn Terminal>) -> anyhow::Result<()> {
     })
 }
 
+/// Longest wait on the way out for calls that change something: one that is not sent yet
+/// would be lost.
+const WRITE_GRACE: Duration = Duration::from_secs(2);
+
 /// Run the dashboard's future `dash` to its end, then return without waiting for what it
 /// left behind: dropping the runtime would wait for a call to a hung host, on its blocking
 /// thread, until that call timed out.
@@ -1508,13 +1513,43 @@ pub fn block_on_then_leave<T>(dash: impl Future<Output = anyhow::Result<T>>) -> 
 }
 
 /// The event loop of [`run`]: draws on `terminal`, writes alerts to `alerts_out` and takes
-/// its keys from `keys`. Returns on `q`.
+/// its keys from `keys`. Returns on `q`, once the calls that change something have ended or
+/// [`WRITE_GRACE`] is over.
 pub async fn run_loop<B>(
     paths: &Paths,
     term: Arc<dyn Terminal>,
     terminal: &mut ratatui::Terminal<B>,
     alerts_out: impl Write,
+    keys: mpsc::UnboundedReceiver<KeyCode>,
+) -> anyhow::Result<()>
+where
+    B: ratatui::backend::Backend,
+    B::Error: std::error::Error + Send + std::marker::Sync + 'static,
+{
+    let mut writes = Vec::new();
+    let result = handle_events(paths, term, terminal, alerts_out, keys, &mut writes).await;
+    let sent = async {
+        for write in writes {
+            let _ = write.await;
+        }
+    };
+    let _ = tokio::time::timeout(WRITE_GRACE, sent).await;
+    result
+}
+
+/// Run `call`, which changes something, on a blocking thread and keep it in `writes`.
+fn start_write(writes: &mut Vec<JoinHandle<()>>, call: impl FnOnce() + Send + 'static) {
+    writes.retain(|w| !w.is_finished());
+    writes.push(tokio::task::spawn_blocking(call));
+}
+
+async fn handle_events<B>(
+    paths: &Paths,
+    term: Arc<dyn Terminal>,
+    terminal: &mut ratatui::Terminal<B>,
+    alerts_out: impl Write,
     mut keys: mpsc::UnboundedReceiver<KeyCode>,
+    writes: &mut Vec<JoinHandle<()>>,
 ) -> anyhow::Result<()>
 where
     B: ratatui::backend::Backend,
@@ -1738,7 +1773,7 @@ where
                     }
                     Keyed::Review(call) => {
                         let (p, tx) = (paths.clone(), tx.clone());
-                        tokio::task::spawn_blocking(move || {
+                        start_write(writes, move || {
                             let _ = tx.send(Msg::ReviewSet(run_review_call(&p, &call)));
                         });
                     }
@@ -1750,7 +1785,7 @@ where
                     }
                     Keyed::Run(call) => {
                         let (p, tx) = (paths.clone(), tx.clone());
-                        tokio::task::spawn_blocking(move || {
+                        start_write(writes, move || {
                             let label = call.label();
                             let _ = tx.send(Msg::RunCall(label, run_run_call(&p, &call)));
                         });

@@ -2546,7 +2546,9 @@ fn drain_from_dash_confirms() {
 
 /// A fleetd with one placed run, T-1 on `vm`, and one worker host. Every call is logged to
 /// `calls`; a `focus` waits while the file `hold` exists next to the socket. A `focus` or
-/// `peek` that finds the file `hang` there is never answered.
+/// `peek` that finds the file `hang` there is never answered, nor is any call to change
+/// something. With the file `slow` there, a connection's first answer takes 300 ms. The file
+/// `item` puts T-9 into the review queue.
 fn hub_fleetd(sock: &Path, focus: serde_json::Value) {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
@@ -2570,22 +2572,29 @@ fn hub_fleetd(sock: &Path, focus: serde_json::Value) {
                     // one write: two connections log at once
                     let entry = format!("{method} {}\n", req["params"]);
                     log.write_all(entry.as_bytes()).unwrap();
-                    if matches!(method.as_str(), "focus" | "peek")
-                        && calls.with_extension("hang").exists()
-                    {
+                    let hangs = ["focus", "peek", "hosts.drain", "close", "review.set"];
+                    if hangs.contains(&method.as_str()) && calls.with_extension("hang").exists() {
                         loop {
                             std::thread::park();
                         }
                     }
                     let result = match method.as_str() {
-                        "hello" => json!({"daemon_version": "0", "protocol": [1, 6],
-                            "pid": 1, "socket": ""}),
+                        "hello" => {
+                            if calls.with_extension("slow").exists() {
+                                std::thread::sleep(std::time::Duration::from_millis(300));
+                            }
+                            json!({"daemon_version": "0", "protocol": [1, 6],
+                                "pid": 1, "socket": ""})
+                        }
                         "ls" => json!([{"id": 1, "project": "demo", "ticket": "T-1",
                             "kind": "work", "attempt": 1, "state": "running",
                             "exec": "local", "runtime": "claude", "launch_n": 1,
                             "placed_on": "vm", "run_dir": "/nowhere", "updated_at": 1}]),
                         "capacity" => json!({"slots": 1, "light_slots": 1, "limit": null,
                             "light_limit": null, "live": 0, "light_live": 0, "free_gb": 1.0}),
+                        "review.ls" if calls.with_extension("item").exists() => {
+                            json!({"items": [item(9, "T-9", "pending", 1)]})
+                        }
                         "review.ls" => json!({"items": []}),
                         "hosts.ls" => serde_json::to_value(vec![host_view("vm", "up")]).unwrap(),
                         "peek" => json!({"text": "REMOTE-SCREEN"}),
@@ -2607,6 +2616,14 @@ fn hub_fleetd(sock: &Path, focus: serde_json::Value) {
 
 /// Run the dashboard over [`hub_fleetd`], starting with T-1 on screen.
 async fn drive_hub(focus: serde_json::Value, script: impl AsyncFnOnce(&mut Driver)) -> Vec<String> {
+    drive_hub_calls(focus, script).await.0
+}
+
+/// [`drive_hub`], with the calls fleetd had when the dashboard quit.
+async fn drive_hub_calls(
+    focus: serde_json::Value,
+    script: impl AsyncFnOnce(&mut Driver),
+) -> (Vec<String>, String) {
     let fx = one_window_rex();
     let t = fx.dir.path().to_path_buf();
     let paths = dash_paths(&t);
@@ -2637,11 +2654,12 @@ async fn drive_hub(focus: serde_json::Value, script: impl AsyncFnOnce(&mut Drive
     tokio::time::timeout(std::time::Duration::from_secs(12), both)
         .await
         .expect("the dashboard did not quit");
+    let sent = hub_calls(&d);
     // a placed run is never looked for in the local Rex
     let log = fs::read_to_string(t.join("calls.log")).unwrap_or_default();
     assert!(!log.contains("focus_window"), "{log}");
     assert!(!log.contains("capture"), "{log}");
-    d.frames.borrow().clone()
+    (d.frames.borrow().clone(), sent)
 }
 
 fn hub_calls(d: &Driver) -> String {
@@ -2748,6 +2766,80 @@ fn quitting_waits_for_no_host() {
             "{method}: {took:?}"
         );
     }
+}
+
+/// Keys that ask fleetd to change something, and the call they make.
+const WRITES: [(&[KeyCode], &str); 5] = [
+    (
+        &[KeyCode::Char('H'), KeyCode::Char('d'), KeyCode::Char('y')],
+        "hosts.drain {",
+    ),
+    (&[KeyCode::Char('x'), KeyCode::Char('p')], "close {"),
+    (&[KeyCode::Char('r'), KeyCode::Char('y')], "relaunch {"),
+    (
+        &[KeyCode::Char('s'), KeyCode::Char('a'), KeyCode::Enter],
+        "say {",
+    ),
+    // on the row above T-1
+    (&[KeyCode::Up, KeyCode::Char('d')], "review.set {"),
+];
+
+/// Show T-9 of the review queue: a drain syncs the lists again.
+async fn with_review_item(d: &mut Driver) {
+    fs::write(dash_paths(&d.dir).socket_path.with_extension("item"), "").unwrap();
+    for c in ['H', 'd', 'y'] {
+        d.press(KeyCode::Char(c));
+    }
+    d.until("the drain", |s| s.contains("drain: vm")).await;
+    d.press(KeyCode::Esc);
+    d.until("the item", |s| s.contains("T-9") && selected(s, "T-1"))
+        .await;
+}
+
+/// `q` right after a key that changes something: fleetd still gets the call.
+#[tokio::test]
+async fn quitting_sends_the_write_in_flight() {
+    for (keys, sent) in WRITES {
+        let (_, calls) = drive_hub_calls(json!({}), async |d| {
+            if sent.starts_with("review.set") {
+                with_review_item(d).await;
+            }
+            let slow = dash_paths(&d.dir).socket_path.with_extension("slow");
+            fs::write(slow, "").unwrap();
+            for k in keys {
+                d.press(*k);
+            }
+        })
+        .await;
+        assert!(calls.contains(sent), "{sent}: {calls}");
+    }
+}
+
+/// A write that is never answered holds the way out for 2 s, not until it times out.
+#[test]
+fn quitting_waits_for_a_hung_write_only_briefly() {
+    let pressed = std::cell::Cell::new(None);
+    fleet_orchestrator::dash::block_on_then_leave(async {
+        drive_hub(json!({}), async |d| {
+            let sock = dash_paths(&d.dir).socket_path;
+            fs::write(sock.with_extension("hang"), "").unwrap();
+            for c in ['H', 'd', 'y'] {
+                d.press(KeyCode::Char(c));
+            }
+            while !hub_calls(d).contains("hosts.drain {") {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            pressed.set(Some(std::time::Instant::now()));
+        })
+        .await;
+        Ok(())
+    })
+    .unwrap();
+    let took = pressed.get().unwrap().elapsed();
+    assert!(
+        took > std::time::Duration::from_millis(1500) && took < std::time::Duration::from_secs(8),
+        "{took:?}"
+    );
 }
 
 #[test]

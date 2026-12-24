@@ -1013,7 +1013,39 @@ fn events_of_a_run_keep_their_dedupe_key() {
     let mut e = needs_owner("host_stranded");
     e.run_id = Some(4);
     assert_eq!(push_for(&e).unwrap().dedupe, "host_stranded");
+    // only a crash loop without a run has a key of its own
     let mut e = needs_owner("manager_crash_loop");
-    e.run_id = None;
+    e.run_id = Some(4);
     assert_eq!(push_for(&e).unwrap().dedupe, "manager_crash_loop");
+    for other in ["hub_draining", "relaunch_cap"] {
+        let mut e = needs_owner(other);
+        e.run_id = None;
+        assert_eq!(push_for(&e).unwrap().dedupe, other);
+    }
+}
+
+#[tokio::test]
+async fn every_manager_crash_loop_is_pushed_once() {
+    let server = ok_server().await;
+    let clock = fake_clock();
+    let store = store_at(clock.clone()).await;
+    // two projects, then the first one again on a later day
+    let loops = [(1, "demo"), (2, "other"), (3, "demo")].map(|(id, project)| {
+        let mut e = needs_owner("manager_crash_loop");
+        (e.id, e.project, e.run_id, e.ticket) = (id, Some(project.into()), None, None);
+        push_for(&e).unwrap()
+    });
+    let n = ntfy(cfg(&server));
+    for p in &loops {
+        for want in [SendResult::Sent, SendResult::Deduped] {
+            assert_eq!(n.send(&*store, &*clock, None, p).await, want, "{p:?}");
+        }
+    }
+    // after a restart too
+    let n = ntfy(cfg(&server));
+    for p in &loops {
+        let again = n.send(&*store, &*clock, None, p).await;
+        assert_eq!(again, SendResult::Deduped, "{p:?}");
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), loops.len());
 }

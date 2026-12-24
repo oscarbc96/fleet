@@ -646,6 +646,9 @@ enum HostsCmd {
         /// Write the files without asking.
         #[arg(long)]
         yes: bool,
+        /// Allow a version older than the host's. An older build refuses a newer database.
+        #[arg(long)]
+        allow_downgrade: bool,
     },
     /// Upgrade worker hosts one at a time (default: all).
     Upgrade {
@@ -1929,17 +1932,39 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
-        HostsCmd::Bootstrap { name, yes } => {
+        HostsCmd::Bootstrap {
+            name,
+            yes,
+            allow_downgrade,
+        } => {
             need_hub();
             let h = worker(&name);
             let host = remote(h);
+            // works without a running fleetd: the version pinned on the host counts then
+            let reported = Client::connect(paths)
+                .ok()
+                .and_then(|mut c| {
+                    c.call::<_, Vec<HostView>>("hosts.ls", &serde_json::json!({}))
+                        .ok()
+                })
+                .and_then(|views| views.into_iter().find(|v| v.name == name))
+                .and_then(|v| v.version);
             runtime()?.block_on(async {
                 let addr =
                     bootstrap::hub_addr(&cfg, &fleet_orchestrator::link::tailnet::TailscaleCli)
                         .await?;
                 let limits = bootstrap::Limits::current();
                 let version = env!("CARGO_PKG_VERSION");
-                let plan = bootstrap::plan(&host, h, &addr, version, &limits).await?;
+                let plan = bootstrap::plan(
+                    &host,
+                    h,
+                    &addr,
+                    version,
+                    reported,
+                    allow_downgrade,
+                    &limits,
+                )
+                .await?;
                 let diff = plan.diff();
                 if diff.is_empty() {
                     println!("{name}: no changes to the config files");

@@ -40,6 +40,9 @@ use crate::store::gate::read_report;
 use crate::store::{LinkLaunch, OutboxEntry, RunId, SpoolOp, Store};
 use crate::{Error, Result};
 
+mod stops;
+use stops::Stops;
+
 const REPORT_HEAD: usize = 192 * 1024;
 const REPORT_TAIL: usize = 48 * 1024;
 /// Most bytes of a note, question or message carried by a signal.
@@ -504,17 +507,18 @@ fn stopping(method: &str) -> Error {
 }
 
 /// Calls of the hub, run by the executor; none once the daemon stops.
-struct ExecInbound(Arc<Executor>, watch::Receiver<bool>);
+struct ExecInbound(Arc<Executor>, Arc<Stops>, watch::Receiver<bool>);
 
 #[async_trait]
 impl Inbound for ExecInbound {
     async fn on(&self, _host: &str, method: &str, params: Value) -> Result<Value> {
         let bad = || Error::Other(format!("{method}: bad call"));
-        if *self.1.borrow() {
+        if *self.2.borrow() {
             return Err(stopping(method));
         }
         let call: HostCall = serde_json::from_value(json!({"method": method, "params": params}))
             .map_err(|_| bad())?;
+        self.1.requested(&call).await;
         serde_json::to_value(self.0.handle(call).await?).map_err(|_| bad())
     }
 }
@@ -523,6 +527,7 @@ pub struct Service {
     ctx: Arc<SpawnCtx>,
     cfg: Config,
     exec: Arc<Executor>,
+    stops: Arc<Stops>,
     addr: String,
     key_ref: String,
     pub secrets: Arc<dyn SecretSource>,
@@ -537,8 +542,10 @@ impl Service {
         let addr = cfg.hub.addr.clone().ok_or_else(|| missing("addr"))?;
         let key_ref = cfg.hub.key_ref.clone().ok_or_else(|| missing("key_ref"))?;
         let op = std::env::var_os("FLEET_OP_BIN").unwrap_or_else(|| OsString::from("op"));
+        let exec = Arc::new(Executor::new(ctx.clone(), cfg.hub.clone()));
         Ok(Service {
-            exec: Arc::new(Executor::new(ctx.clone(), cfg.hub.clone())),
+            stops: Stops::new(exec.clone(), ctx.store.clone()),
+            exec,
             ctx,
             cfg,
             addr,
@@ -638,10 +645,16 @@ impl Service {
             _ = stop.wait_for(|s| *s) => return Ok(Duration::ZERO),
         };
         let since = Instant::now();
-        let inbound = Arc::new(ExecInbound(self.exec.clone(), stop.clone()));
+        let inbound = Arc::new(ExecInbound(
+            self.exec.clone(),
+            self.stops.clone(),
+            stop.clone(),
+        ));
         let peer = conn::run_conn(framed, host.clone(), Role::Worker, inbound, Caps::default());
         let mut closed = peer.closed();
+        let daemon = stop.clone();
         let serve = async {
+            let paused = self.stops.pause().await;
             // read now: what is named here is what the hub keeps
             let hello = HelloParams {
                 launches: self.held().await,
@@ -650,10 +663,17 @@ impl Service {
                 link: link_version(),
             };
             let reply: HelloReply = self.call(&peer, "host.hello", &hello).await?;
-            self.stop_launches(reply.stop);
+            // the hub keeps what it does not stop; a skewed one looked at nothing
+            if !reply.skewed {
+                let kept = hello.launches.into_iter().map(|l| l.at);
+                self.stops
+                    .want(kept.filter(|at| !reply.stop.contains(&at.launch_id)));
+            }
+            self.stops.ask(reply.stop, &daemon);
+            drop(paused);
             tokio::select! {
                 r = self.beats(&peer, op) => r,
-                r = self.send(&peer, reply.skewed) => r,
+                r = self.send(&peer, reply.skewed, &daemon) => r,
             }
         };
         let end: Result<()> = tokio::select! {
@@ -752,7 +772,7 @@ impl Service {
     }
 
     /// Drain the outbox in order. A hub of another link version gets nothing.
-    async fn send(&self, peer: &Peer, skewed: bool) -> Result<()> {
+    async fn send(&self, peer: &Peer, skewed: bool, daemon: &watch::Receiver<bool>) -> Result<()> {
         if skewed {
             std::future::pending::<()>().await;
         }
@@ -802,7 +822,7 @@ impl Service {
             };
             let sent = ids.len();
             ids.retain(|id| reply.acked.contains(id));
-            self.stop_launches(reply.stop);
+            self.stops.ask(reply.stop, daemon);
             store.link_outbox_ack(&ids).await?;
             // the hub could not take the rest yet: do not send it straight back
             if ids.len() < sent {
@@ -810,27 +830,6 @@ impl Service {
             } else {
                 stalled = Backoff::default();
             }
-        }
-    }
-
-    /// Stop what the hub no longer wants, beside the link so a slow tab does not hold it.
-    fn stop_launches(&self, launches: Vec<String>) {
-        for id in launches {
-            let (exec, store) = (self.exec.clone(), self.ctx.store.clone());
-            tokio::spawn(async move {
-                let link = match store.link_launch(&id).await {
-                    Ok(Some(l)) if l.stopped_at.is_none() => l,
-                    _ => return,
-                };
-                let stop = HostCall::Stop {
-                    at: launch_ref(&link),
-                    close: None,
-                    note: None,
-                };
-                if let Err(e) = exec.handle(stop).await {
-                    tracing::warn!("stopping a launch the hub dropped failed: {e}");
-                }
-            });
         }
     }
 }

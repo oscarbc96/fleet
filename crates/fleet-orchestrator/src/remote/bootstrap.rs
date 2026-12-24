@@ -587,12 +587,16 @@ impl Plan {
     }
 }
 
-/// Read both files of the host and work out the new ones.
+/// Read both files of the host and work out the new ones. An older `version` than the host has
+/// is refused unless `allow_downgrade`; `reported` is the one the host last told the hub, which
+/// may be behind the one it pins.
 pub async fn plan(
     host: &RemoteHost,
     cfg: &HostCfg,
     hub_addr: &str,
     version: &str,
+    reported: Option<String>,
+    allow_downgrade: bool,
     limits: &Limits,
 ) -> Result<Plan> {
     let home = remote_home(host).await?;
@@ -602,6 +606,9 @@ pub async fn plan(
     let found = remote_tools(host).await?;
     let current = old_mise.as_deref().unwrap_or_default();
     let new_mise = merge_mise_with(current, version, &home, &found)?;
+    if !allow_downgrade {
+        check_downgrade(&host.name, [reported, pinned(current)], version)?;
+    }
     let new_fleet = worker_config(old_fleet.as_deref().unwrap_or_default(), cfg, hub_addr)?;
     Ok(Plan {
         notes: tool_notes(&host.name, &new_mise, &home, &found),
@@ -782,10 +789,12 @@ fn pinned(current: &str) -> Option<String> {
     version.as_str().map(str::to_owned)
 }
 
-/// Refuse to go below the version the host runs, or pins when it has not said.
-fn check_downgrade(host: &str, have: Option<String>, want: &str) -> Result<()> {
+/// Refuse to go below the newer of the versions the host reported and pins. One that is missing
+/// or not a full version does not count.
+fn check_downgrade(host: &str, have: [Option<String>; 2], want: &str) -> Result<()> {
     let parse = |v: &str| semver::Version::parse(v).ok();
-    match (have.as_deref().and_then(parse), parse(want)) {
+    let newest = have.iter().flatten().filter_map(|v| parse(v)).max();
+    match (newest, parse(want)) {
         (Some(have), Some(want)) if want < have => Err(err(format!(
             "{host} is on {have}, newer than {want}: an older build refuses a newer database; \
              pass --allow-downgrade to do it anyway"
@@ -814,7 +823,7 @@ pub async fn upgrade(
         let new = set_version(&old, version).map_err(|e| err(format!("{}: {e}", host.name)))?;
         if !allow_downgrade {
             let have = view(&host.name)?.and_then(|v| v.version);
-            check_downgrade(&host.name, have.or_else(|| pinned(&old)), version)?;
+            check_downgrade(&host.name, [have, pinned(&old)], version)?;
         }
         if new != old {
             write_remote(host, &path, Some(&old), &new, limits).await?;

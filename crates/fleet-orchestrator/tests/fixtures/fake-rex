@@ -252,6 +252,7 @@ case "$cmd" in
     esac
     ;;
   send-key)
+    [ -e "$d/fail_key" ] && { echo "Error: cannot reach the Rex server" >&2; exit 4; }
     echo "send-key $*" >> "$d/sent.log"
     ;;
   capture)
