@@ -181,7 +181,12 @@ pub(crate) async fn prepare(
         crate::persona::Runtime::Opencode,
         &agents,
     )?;
-    if !agents.join(format!("{persona}.md")).is_file() {
+    // the file of an earlier launch stays in the run dir, so the config is asked too
+    let enabled = cfg
+        .persona
+        .get(&persona)
+        .is_some_and(|p| !p.opencode.disable);
+    if !enabled || !agents.join(format!("{persona}.md")).is_file() {
         return Err(crate::Error::Other(format!(
             "persona `{persona}` has no opencode agent file: define [persona.{persona}] in the \
              fleet config, without `disable` for opencode"

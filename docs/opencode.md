@@ -58,8 +58,9 @@ A resumed session keeps the model, effort and persona it started with, whatever 
 So a relaunch that changes any of them (`fleet relaunch --model`, `--effort`, `--persona`, or a
 failover to another model) starts a new session. A relaunch that changes none of them resumes the
 same session. fleet compares with `<run dir>/oc_launch.json`, written once a launch is confirmed.
-When that file is missing or unreadable, it compares with the session row in the run's db, and
-starts a new session when a value differs or cannot be read.
+When that file is missing or is not UTF-8 text, it compares with the session row in the run's db,
+and starts a new session when a value differs or cannot be read. A file with any other content than
+this launch would write (empty, corrupt or out of date) also starts a new session.
 
 Whenever the session of a relaunch holds no message yet, its first message says that the
 conversation is new and points the worker at the brief and `report.md` in the run dir. That is the

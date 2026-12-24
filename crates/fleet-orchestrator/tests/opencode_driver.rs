@@ -499,6 +499,28 @@ async fn persona_without_an_agent_file_fails_the_launch() {
     }
 }
 
+/// The agent file of the earlier launch is still in the run dir: the config decides.
+#[tokio::test]
+async fn relaunch_with_a_persona_disabled_or_removed_since_fails() {
+    for remove in [false, true] {
+        let mut fx = Fx::new().await;
+        let run = fx.spawn(None).await;
+        let mut cfg = fx.cfg.clone();
+        if remove {
+            cfg.persona.remove("coder");
+        } else {
+            cfg.persona.get_mut("coder").unwrap().opencode.disable = true;
+        }
+        fx.ctx.cfg_for = Arc::new(move |_| cfg.clone());
+        let e = ops::relaunch(&fx.ctx, &fx.r(), true, false, &SpawnOverrides::default())
+            .await
+            .expect_err("the relaunch must fail");
+        assert!(e.to_string().contains("persona `coder` has no"), "{e}");
+        assert_eq!(fx.state(&run).await, RunState::Failed);
+        assert_eq!(fx.windows(), 1, "no tab may open");
+    }
+}
+
 /// A refused persona leaves the session alone: the relaunch without it goes on where it was.
 #[tokio::test]
 async fn relaunch_with_an_unknown_persona_keeps_the_session() {
@@ -604,6 +626,31 @@ async fn relaunch_with_a_damaged_launch_record_never_ignores_an_override() {
         assert_eq!(written == good, model.is_none(), "{case}");
         serde_json::from_slice::<serde_json::Value>(&written).unwrap();
     }
+}
+
+/// The record of an earlier launch says nothing about the session a failed override started.
+#[tokio::test]
+async fn relaunch_after_a_failed_override_does_not_trust_the_older_record() {
+    let fx = Fx::new().await;
+    let run = fx.spawn(None).await;
+    let knob = fx.rex().join("oc.stored");
+    fs::write(&knob, "build|{\"id\":\"other\",\"providerID\":\"fake\"}").unwrap();
+    let with = |model: &str| SpawnOverrides {
+        model: Some(model.into()),
+        ..Default::default()
+    };
+    let e = ops::relaunch(&fx.ctx, &fx.r(), true, false, &with("fake/model-b"))
+        .await
+        .expect_err("the override must fail");
+    assert!(e.to_string().contains("opencode started with"), "{e}");
+    let failed = opencode_fx::run_session(&fx, &run).await;
+
+    fs::remove_file(&knob).unwrap();
+    ops::relaunch(&fx.ctx, &fx.r(), false, false, &with("fake/model-a"))
+        .await
+        .unwrap();
+    assert_ne!(opencode_fx::run_session(&fx, &run).await, failed);
+    assert_new_conversation(&fx, &fx.pastes()[2]);
 }
 
 /// The override's session never got a message, so the next plain relaunch must introduce it.
