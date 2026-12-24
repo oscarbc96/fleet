@@ -78,7 +78,11 @@ migration to an existing database, fleet copies it to `<state dir>/fleet.db.v<ol
 (for example `fleet.db.v3.bak`); only the latest copy is kept. An older build refuses a
 newer database, so to downgrade, follow the steps below.
 
-In [hub mode](hub.md), empty the worker hosts first. The restored database does not know their
+First close every run opened since the upgrade with `fleet close <ticket>`, or close its tab in Rex.
+The restored database does not know these runs: their workers would go on with nothing managing
+them, and their run numbers are given out again.
+
+In [hub mode](hub.md), also empty the worker hosts. The restored database does not know their
 workers and gives their run numbers out again:
 
 - On the hub, run `fleet hosts drain <host>` for every worker host, then `fleet close <ticket>`, in
