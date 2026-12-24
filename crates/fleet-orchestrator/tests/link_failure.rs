@@ -2,6 +2,7 @@
 
 mod fake_store;
 mod link_fx;
+mod model_fx;
 mod move_fx;
 mod placed_fx;
 mod queue_fx;
@@ -22,6 +23,7 @@ use fleet_orchestrator::clock::FakeClock;
 use fleet_orchestrator::config::{ExecLevel, HostCfg};
 use fleet_orchestrator::events::{EventKind, Hub};
 use fleet_orchestrator::hosts::{LaunchOnHost, Resync, RunOnHost, resync};
+use fleet_orchestrator::link::HostLink;
 use fleet_orchestrator::link::apply::apply_batch;
 use fleet_orchestrator::link::conn::Inbound;
 use fleet_orchestrator::link::coordinator::{Coordinator, Deps, Prober};
@@ -39,8 +41,9 @@ use fleet_orchestrator::spool::SetHook;
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{
-    EventFilter, NewLaunch, NewRun, PlacedRow, RunId, RunRow, Store, Verdict,
+    EventFilter, LaunchRow, NewLaunch, NewRun, PlacedRow, RunId, RunRow, Store, Verdict,
 };
+use model_fx::{ModelHost, Seen};
 use move_fx::Moves;
 use placed_fx::Fx;
 
@@ -1525,6 +1528,31 @@ async fn host_launch_under_an_unanswered_hub_number_is_adopted() {
     assert_eq!(h.fx.run(run.id).await.state, RunState::Running);
 }
 
+/// The host opened the hub's relaunch, its answer was lost, and the host replaced that worker by
+/// itself: both launches before the new one are over. Found by `at_most_one_current_launch`.
+#[tokio::test]
+async fn a_launch_adopted_past_a_lost_answer_ends_all_before_it() {
+    let h = Hello::new().await;
+    let run = h.fx.placed("T-1").await;
+    let c = Cause::RelaunchReplace;
+    let moved = h.fx.store.transition(run.id, RunState::Spawning, c, None);
+    moved.await.unwrap();
+    let hub = uuid::Uuid::new_v4().to_string();
+    h.sent(&run, &hub).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let new = at(run.id, &id, 3);
+    let body = SignalBody::Launched {
+        replaces: hub,
+        spawned: spawned("b3"),
+    };
+    assert!(h.signal(&new, body).await.is_empty());
+    let all = h.fx.store.list_launches(run.id).await.unwrap();
+    let open: Vec<_> = all.iter().filter(|l| l.ended_at.is_none()).collect();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].id, id);
+    assert_eq!(h.fx.store.list_outcomes(run.id).await.unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn queued_leftover_on_host_is_stopped() {
     let h = Hello::new().await;
@@ -1739,7 +1767,10 @@ struct Two {
 
 impl Two {
     async fn new() -> Two {
-        let fx = Moves::new().await;
+        Two::on(Moves::new().await).await
+    }
+
+    async fn on(fx: Moves) -> Two {
         let host = |name: &str| -> HostCfg {
             toml::from_str(&format!(
                 "name='{name}'\nrex='{name}'\nrole='worker'\nkey_ref='op://vault/item/key'\n\
@@ -1902,4 +1933,434 @@ async fn host_relaunch_after_move_is_stopped() {
         .filter(|(_, c)| matches!(c, HostCall::Stop { .. }))
         .collect();
     assert_eq!(stops.len(), 1, "{stops:?}");
+}
+
+// ---- both halves together, at random ----
+
+const STEPS: usize = 500;
+const SEEDS: u64 = 20;
+
+/// `f` to its end. The hosts hold some answers back until the next step, which `f` may wait for.
+async fn pushed<T>(hosts: &[Arc<ModelHost>; 2], f: impl Future<Output = T>) -> T {
+    let mut f = std::pin::pin!(f);
+    loop {
+        if let Ok(done) = tokio::time::timeout(Duration::from_millis(20), &mut f).await {
+            return done;
+        }
+        for m in hosts {
+            m.release();
+        }
+    }
+}
+
+/// One run on a hub with two model hosts.
+struct World {
+    h: Two,
+    hosts: [Arc<ModelHost>; 2],
+    run: RunRow,
+    rng: model_fx::Rng,
+    events: Vec<String>,
+    /// Operator commands that wait for an answer of a host.
+    open: tokio::task::JoinSet<Option<String>>,
+    /// The text of each `say` that was taken.
+    said: Vec<String>,
+    says: usize,
+    moves: usize,
+    checked: usize,
+}
+
+impl World {
+    async fn new(seed: u64) -> World {
+        let h = Two::on(Moves::new().await).await;
+        let store = &h.fx.store;
+        // a run id of its own: the locks of a run are one set per process
+        for n in 1..seed {
+            let other = store
+                .insert_run(NewRun {
+                    requires: Vec::new(),
+                    project: "side-app".into(),
+                    ticket: format!("OLD-{n}"),
+                    kind: RunKind::Work,
+                    parent_run: None,
+                    exec: ExecLevel::Local,
+                    exec_host: None,
+                    runtime: None,
+                    persona: None,
+                    model: None,
+                    effort: None,
+                    cwd: None,
+                    run_dir: PathBuf::from("/nonexistent"),
+                    rex_session: None,
+                    priority: 0,
+                    review_sha: None,
+                    rounds: None,
+                    oc_session: None,
+                })
+                .await
+                .unwrap();
+            store
+                .transition(other.id, RunState::Closed, Cause::Cancel, None)
+                .await
+                .unwrap();
+        }
+        let mix = |n: u64| (seed * 4 + n).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let hosts = [ModelHost::new("vm", mix(1)), ModelHost::new("vm2", mix(2))];
+        for m in &hosts {
+            let to = m.clone();
+            let handler = move |call| {
+                let to = to.clone();
+                Box::pin(async move { to.handle(call).await }) as std::pin::Pin<Box<_>>
+            };
+            h.fx.link.drive(m.name, Arc::new(handler));
+        }
+        h.fx.push("feature-x", "one.txt");
+        let run = h.fx.queued().await;
+        assert!(store.place_run(run.id, Some("vm")).await.unwrap());
+        ops_start(&h.fx, run.id).await;
+        World {
+            h,
+            hosts,
+            run,
+            rng: model_fx::Rng(mix(3)),
+            events: Vec::new(),
+            open: Default::default(),
+            said: Vec::new(),
+            says: 0,
+            moves: 0,
+            checked: 0,
+        }
+    }
+
+    fn reference(&self) -> RunRef {
+        move_fx::run_ref(&self.run)
+    }
+
+    fn note(&mut self, what: impl Into<String>) {
+        self.events.push(what.into());
+    }
+
+    /// The link of host `i` comes up: hello, then the signals that wait there.
+    async fn hello(&mut self, i: usize) {
+        let m = self.hosts[i].clone();
+        self.h.fx.link.back(m.name);
+        let held = m.holds();
+        let hello = Box::pin(self.h.hello(m.name, held.clone()));
+        let stop = pushed(&self.hosts, hello).await;
+        m.stop(&stop);
+        self.note(format!(
+            "hello {} held {:?} stop {}",
+            m.name,
+            held.iter()
+                .map(|l| (l.at.launch_n, l.alive, l.spawned.is_some()))
+                .collect::<Vec<_>>(),
+            stop.len()
+        ));
+        self.signals(i).await;
+    }
+
+    async fn signals(&mut self, i: usize) {
+        let m = self.hosts[i].clone();
+        let out = m.outbox();
+        if out.is_empty() || self.h.fx.link.ready(m.name).await.is_err() {
+            return;
+        }
+        let what: Vec<_> = out
+            .iter()
+            .map(|s| match &s.body {
+                SignalBody::Launched { .. } => format!("launched {}", s.at.launch_n),
+                SignalBody::NeedsOwner { reason, .. } => format!("{reason} {}", s.at.launch_n),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        let batch = out
+            .into_iter()
+            .map(|s| SignalEnvelope::try_from(s).unwrap())
+            .collect();
+        let ctx = &self.h.fx.ctx;
+        let taken = Box::pin(apply_batch(ctx, Some(&NoHook), Some(&**ctx), m.name, batch));
+        let reply = pushed(&self.hosts, taken).await.unwrap();
+        m.acked(&reply.acked);
+        m.stop(&reply.stop);
+        self.note(format!("signals {} {what:?}", m.name));
+    }
+
+    fn relaunch(&mut self, to: Option<&'static str>) {
+        let (ctx, r) = (self.h.fx.ctx.clone(), self.reference());
+        self.open.spawn(async move {
+            let o = Default::default();
+            let done = match to {
+                Some(host) => ops::relaunch_to(&ctx, &r, host, true, false, &o, true)
+                    .await
+                    .map(drop),
+                None => ops::relaunch(&ctx, &r, true, false, &o).await.map(drop),
+            };
+            // refused by a rule or by a host: the operator reads why
+            drop(done);
+            None
+        });
+        self.note(format!("relaunch {}", to.unwrap_or("where it is")));
+    }
+
+    fn say(&mut self) {
+        self.says += 1;
+        let text = format!("say-{};", self.says);
+        self.note(format!("say {}", self.says));
+        let (ctx, r) = (self.h.fx.ctx.clone(), self.reference());
+        self.open.spawn(async move {
+            let taken = ops::say(&ctx, &r, &text).await.is_ok();
+            taken.then_some(text)
+        });
+    }
+
+    async fn step(&mut self) {
+        let i = self.rng.below(2) as usize;
+        let m = self.hosts[i].clone();
+        match self.rng.below(24) {
+            0..=3 => self.hello(i).await,
+            4 | 5 => {
+                self.h.fx.link.away(m.name, "link closed");
+                m.cut();
+                self.note(format!("drop {}", m.name));
+            }
+            6..=8 => self.relaunch(None),
+            9 | 10 => {
+                self.moves += 1;
+                self.relaunch(Some(m.name));
+            }
+            11 if self.rng.below(3) == 0 => {
+                self.moves += 1;
+                self.relaunch(Some("mac"));
+            }
+            11..=13 => {
+                let opens = self.rng.below(3) > 0;
+                let did = m.relaunch_itself(opens);
+                self.note(format!("{} relaunches, tab {opens}: {did}", m.name));
+            }
+            14..=16 => self.say(),
+            17 | 18 => {
+                let told = self.rng.below(3) == 0;
+                let did = m.exit(told);
+                self.note(format!("exit on {}, given up {told}: {did}", m.name));
+            }
+            19 | 20 => {
+                let n = m.release();
+                self.note(format!("{} answers {n}", m.name));
+            }
+            21 | 22 => self.signals(i).await,
+            _ => {
+                self.send_owed().await;
+                self.note("owed stops");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        // commands wait behind each other on the run's lock: no more than a few, also on a
+        // machine that is slow
+        while self.open.len() > 3 {
+            for m in &self.hosts {
+                m.release();
+            }
+            let wait = Duration::from_millis(5);
+            if let Ok(Some(done)) = tokio::time::timeout(wait, self.open.join_next()).await {
+                self.said.extend(done.unwrap());
+            }
+        }
+        while let Some(done) = self.open.try_join_next() {
+            self.said.extend(done.unwrap());
+        }
+    }
+
+    /// At most one launch is open, but for one the hub waits for: the worker before it runs
+    /// until the new one has opened.
+    async fn one_current(&mut self) -> std::result::Result<(), String> {
+        let lock = self.h.fx.ctx.run_locks.lock_for(self.run.id);
+        // a command that waits for its host holds it
+        let Ok(_held) = lock.try_lock() else {
+            return Ok(());
+        };
+        self.checked += 1;
+        let all = self.h.fx.launches(self.run.id).await;
+        let live: Vec<_> = all.iter().filter(|l| l.ended_at.is_none()).collect();
+        let waiting = |l: &LaunchRow| l.host.is_some() && l.block_id.is_none();
+        let waits: Vec<_> = live.iter().filter(|l| waiting(l)).collect();
+        let open = live.len() - waits.len();
+        let newest = all.last().map(|l| &l.id);
+        if open > 1 || waits.len() > 1 || waits.iter().any(|l| Some(&l.id) != newest) {
+            let live: Vec<_> = live.iter().map(|l| (l.n, &l.host, &l.block_id)).collect();
+            return Err(format!("more than one current launch: {live:?}"));
+        }
+        self.texts().await
+    }
+
+    fn here(&self) -> usize {
+        std::fs::read_dir(self.h.fx.t().join("rex/alive")).map_or(0, |d| d.count())
+    }
+
+    /// Both hosts are back, every answer came, and nothing is under way.
+    async fn settle(&mut self) -> std::result::Result<(), String> {
+        for m in &self.hosts {
+            m.calm();
+        }
+        let mut quiet = 0;
+        for _ in 0..200 {
+            for i in 0..2 {
+                self.hosts[i].release();
+                if self.hosts[i].pass() {
+                    self.note(format!("{} goes on", self.hosts[i].name));
+                }
+                self.hello(i).await;
+            }
+            self.send_owed().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            while let Some(done) = self.open.try_join_next() {
+                self.said.extend(done.unwrap());
+            }
+            let waits = self
+                .h
+                .fx
+                .launches(self.run.id)
+                .await
+                .iter()
+                .any(|l| l.ended_at.is_none() && l.block_id.is_none());
+            let busy = waits
+                || !self.open.is_empty()
+                || !self.owed().await.is_empty()
+                || self.hosts.iter().any(|m| !m.outbox().is_empty());
+            quiet = if busy { 0 } else { quiet + 1 };
+            if quiet == 3 {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "it never settles: {} commands wait, owed {:?}",
+            self.open.len(),
+            self.owed().await
+        ))
+    }
+
+    async fn send_owed(&self) {
+        let sent = Box::pin(ops::send_owed_stops(&self.h.fx.ctx, Duration::ZERO));
+        pushed(&self.hosts, sent).await.unwrap();
+    }
+
+    async fn owed(&self) -> Vec<String> {
+        let mut all = Vec::new();
+        for m in &self.hosts {
+            for o in ops::owed_stops(&self.h.fx.ctx, m.name).await.unwrap() {
+                all.push(format!("{} on {}", o.launch, m.name));
+            }
+        }
+        all
+    }
+
+    async fn at_the_end(&self) -> std::result::Result<(), String> {
+        let live = self.here() + self.hosts.iter().map(|m| m.alive()).sum::<usize>();
+        if live > 1 {
+            return Err(format!("{live} live workers, {} on the hub", self.here()));
+        }
+        self.texts().await
+    }
+
+    /// Each message is with a worker, or in a file of the hub or of a host.
+    async fn texts(&self) -> std::result::Result<(), String> {
+        let run = self.h.fx.run(self.run.id).await;
+        let mut text = self.h.fx.rex_calls();
+        for name in ["", "now.", "carried.", "delivered."] {
+            text += &self.h.fx.file(&run, &format!("inbox.{name}md"));
+        }
+        for m in &self.hosts {
+            text += &m.text();
+        }
+        let lost: Vec<_> = self.said.iter().filter(|s| !text.contains(*s)).collect();
+        if !lost.is_empty() {
+            return Err(format!("text lost: {lost:?}"));
+        }
+        Ok(())
+    }
+
+    async fn play(&mut self) -> std::result::Result<(), String> {
+        for _ in 0..STEPS {
+            self.step().await;
+            self.one_current().await?;
+        }
+        self.settle().await?;
+        self.one_current().await?;
+        self.at_the_end().await
+    }
+}
+
+/// The first launch of the run, whatever its host makes of it.
+async fn ops_start(fx: &Moves, run: RunId) {
+    fleet_orchestrator::spawn::start(&fx.ctx, run)
+        .await
+        .unwrap();
+}
+
+async fn random_world(seed: u64) -> std::result::Result<[usize; 9], String> {
+    let mut w = World::new(seed).await;
+    // only for one that hangs: a busy machine makes a seed many times slower
+    let played = tokio::time::timeout(Duration::from_secs(180), w.play()).await;
+    if let Err(e) = played.unwrap_or_else(|_| Err("it hangs".into())) {
+        let run = w.h.fx.run(w.run.id).await;
+        let tail = w.events.len().saturating_sub(20);
+        return Err(format!(
+            "seed {seed}, step {}: {e}\nhub: {:?} on {:?}\n{}\n{}\n  {}",
+            w.events.len(),
+            run.state,
+            run.host,
+            w.hosts[0].dump(),
+            w.hosts[1].dump(),
+            w.events[tail..].join("\n  ")
+        ));
+    }
+    let sum = |f: fn(&Seen) -> usize| w.hosts.iter().map(|m| f(&m.seen())).sum::<usize>();
+    let own: Vec<_> = w.hosts.iter().flat_map(|m| m.own()).collect();
+    let all = w.h.fx.launches(w.run.id).await;
+    Ok([
+        w.checked,
+        w.moves,
+        w.said.len(),
+        all.iter().filter(|l| own.contains(&l.id)).count(),
+        sum(|s| s.opened),
+        sum(|s| s.own),
+        sum(|s| s.own_unopened),
+        sum(|s| s.refused),
+        sum(|s| s.stopped_on_hello),
+    ])
+}
+
+/// Hellos, drops, relaunches here and there, relaunches of a host by itself, refused launches,
+/// messages and dead workers in any order: one run never has two workers for good, no stop stays
+/// owed and no message is lost. A seed has a thread of its own, so that it plays nearly the same
+/// each time.
+#[test]
+fn at_most_one_current_launch() {
+    let one = std::env::var("SEED").ok().map(|s| s.parse().unwrap());
+    let seeds: Vec<u64> = one.map_or((1..=SEEDS).collect(), |s| vec![s]);
+    let plays: Vec<_> = seeds
+        .into_iter()
+        .map(|seed| {
+            let play = move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(random_world(seed))
+            };
+            let name = format!("seed {seed}");
+            std::thread::Builder::new().name(name).spawn(play).unwrap()
+        })
+        .collect();
+    let (mut bad, mut seen) = (Vec::new(), [0; 9]);
+    for (n, play) in plays.into_iter().enumerate() {
+        match play.join() {
+            Ok(Ok(s)) => seen.iter_mut().zip(s).for_each(|(all, n)| *all += n),
+            Ok(Err(e)) => bad.push(e),
+            Err(_) => bad.push(format!("play {n} panicked, see above")),
+        }
+    }
+    eprintln!(
+        "checked, moves, said, adopted, opened, own, own unopened, refused, stopped: {seen:?}"
+    );
+    assert!(bad.is_empty(), "{} seeds:\n{}", bad.len(), bad.join("\n\n"));
+    assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
 }

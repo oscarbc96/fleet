@@ -963,6 +963,58 @@ fn placed_worker_survives_a_skewed_host() {
     assert_once_in_order(&events, &texts);
 }
 
+/// The host dies with a worker on it, the run moves to the hub, and the host comes back: its
+/// worker is stopped and the one on the hub goes on.
+#[test]
+fn host_killed_then_moved_then_back() {
+    let mut pair = linked();
+    let project = project(&pair, "side-app", "hosts = [\"vm\", \"mac\"]");
+    support::script(&pair.hub.temp.path().join("bin/claude"), "exit 0\n");
+    wait_offered(&pair);
+    let args = ["spawn", "T-1", "--worktree", "fleet/T-1", "--base", "main"];
+    let args = [&args[..], &["--host", "vm"]].concat();
+    let out = pair.hub_cli_in(&project, &args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "spawn: {err}\n{}", pair.hub_log());
+    let work = worker(&pair, 1);
+    work.fleet(&pair, &["ask", "signal-before-end"]);
+    wait_event(&pair, &project, "signal-before-end");
+    let old = tabs(&pair.vm);
+    assert_eq!(old.len(), 1, "{old:?}");
+
+    // the worker pushed its branch; from here on the hub's git reads that remote from disk
+    let bare = pair.vm.temp.path().join("remotes/acme/side-app.git");
+    let bare = bare.to_str().expect("utf8");
+    git(&project, &["push", "-q", bare, "main:refs/heads/fleet/T-1"]);
+    let url = "https://github.com/acme/side-app.git";
+    git(&project, &["config", &format!("url.{bare}.insteadOf"), url]);
+
+    vm_gone(&mut pair);
+    let args = ["relaunch", "T-1", "--host", "mac", "--replace"];
+    let out = pair.hub_cli_in(&project, &args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "relaunch: {err}\n{}", pair.hub_log());
+    wait_for("the tab on the hub", || tabs(&pair.hub).len() == 1);
+    let new = tabs(&pair.hub);
+    assert_eq!(tabs(&pair.vm), old, "nothing can stop it yet");
+    wait_event(&pair, &project, "not confirmed stopped");
+
+    pair.start_vm();
+    pair.wait_vm("up");
+    wait_for("the old worker to stop", || tabs(&pair.vm).is_empty());
+    more_beats(&pair);
+    assert_eq!(tabs(&pair.hub), new);
+    assert_eq!(windows(&pair.hub).len(), 1, "{:?}", windows(&pair.hub));
+    assert_eq!(windows(&pair.vm).len(), 1, "{:?}", windows(&pair.vm));
+
+    vm_gone(&mut pair);
+    pair.stop_hub();
+    let (launches, _) = booked(&pair);
+    let open: Vec<_> = launches.iter().filter(|l| l.ended_at.is_none()).collect();
+    assert_eq!((launches.len(), open.len()), (2, 1), "{launches:#?}");
+    assert_eq!(open[0].host, None, "{launches:#?}");
+}
+
 /// The window of `T-1`'s run as the hub lists it.
 fn window_id(pair: &TestPair, project: &Path) -> String {
     let out = pair.hub_cli_in(project, &["ls", "--json"]);
