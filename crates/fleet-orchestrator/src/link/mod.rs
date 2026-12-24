@@ -17,6 +17,7 @@ pub mod auth;
 pub mod conn;
 pub mod coordinator;
 pub mod exec;
+pub(crate) mod resync;
 pub mod tailnet;
 pub mod wire;
 pub mod worker;

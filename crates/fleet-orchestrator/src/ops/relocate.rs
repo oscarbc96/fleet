@@ -475,3 +475,74 @@ fn told(notes: &[String], text: String) -> Error {
     all.extend_from_slice(notes);
     err(all.join("\n"))
 }
+
+/// At hub start: the runs whose move ended their launch and wrote the new machine, and never got
+/// to the next launch. They fail, so that the owner relaunches them; their text waits in the inbox.
+pub async fn repair_moves(ctx: &SpawnCtx) -> Result<()> {
+    let open = RunFilter {
+        open_only: true,
+        ..Default::default()
+    };
+    for run in ctx.store.list_runs(open).await? {
+        if let Err(e) = repair_move(ctx, run.id).await {
+            tracing::warn!(run = run.id, error = %e, "a move cut short was not repaired");
+        }
+    }
+    Ok(())
+}
+
+async fn repair_move(ctx: &SpawnCtx, id: i64) -> Result<()> {
+    let lock = ctx.run_locks.lock_for(id);
+    let _guard = lock.lock().await;
+    let run = ctx.store.get_run(id).await?;
+    let live = matches!(
+        run.state,
+        RunState::Running | RunState::Blocked | RunState::Review
+    );
+    if !live || !cut_short(&run, &ctx.store.list_launches(id).await?) {
+        return Ok(());
+    }
+    let cfg = (ctx.cfg_for)(&run.project);
+    let name = run.host.as_deref().unwrap_or_else(|| hub_name(&cfg));
+    let text = format!(
+        "{} (run {id}): its move to {name} was cut short when fleetd stopped, and it has no \
+         worker; start it with `fleet relaunch {} --host {name}`",
+        run.ticket, run.ticket
+    );
+    let status = Path::new(&run.run_dir).join("status");
+    if let Err(e) = std::fs::write(&status, format!("failed\n{text}\n")) {
+        tracing::warn!(run = id, error = %e, "status not written");
+    }
+    // told first: a crash between the two tells it again, and never hides it
+    raise_needs_owner(
+        &ctx.hub,
+        ctx.notifier.as_ref(),
+        &run,
+        "move_cut_short",
+        &text,
+    )
+    .await?;
+    ctx.store
+        .transition(id, RunState::Failed, Cause::Daemon, Some(text))
+        .await?;
+    Ok(())
+}
+
+/// Every launch ended, on a machine the run no longer belongs to.
+fn cut_short(run: &RunRow, launches: &[LaunchRow]) -> bool {
+    let Some(last) = launches.last() else {
+        return false;
+    };
+    if launches.iter().any(|l| l.ended_at.is_none()) {
+        return false;
+    }
+    if last.host != run.host {
+        return true;
+    }
+    // reconcile looks after a run of this machine, and the next hello after a launch its host
+    // lost or still holds
+    run.host.is_some()
+        && !crate::link::apply::current_launch(launches).is_some_and(|l| {
+            l.host == run.host && l.block_id.is_some() && l.verdict == Some(Verdict::Abandoned)
+        })
+}

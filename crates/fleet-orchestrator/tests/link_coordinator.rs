@@ -806,6 +806,28 @@ fn assert_nothing_to_place_on_down(w: &[fleet_orchestrator::placement::WorkerHos
     assert_eq!(w[0].beat, None);
 }
 
+/// Until the runs are compared with what the host holds, no launch may be sent to it: it would
+/// be missing in the list, and look lost.
+#[tokio::test]
+async fn a_hello_that_failed_leaves_the_host_without_calls() {
+    let r = rig_full(None, true).await;
+    let rename = async |from: &str, to: &str| {
+        let conn = r.store.raw_connection().unwrap();
+        conn.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), ())
+            .await
+            .unwrap();
+    };
+    let peer = r.connect().await;
+    rename("runs", "runs_gone").await;
+    let e = ask(&peer, "host.hello", hello((1, 0))).await;
+    assert!(e.is_err(), "{e:?}");
+    rename("runs_gone", "runs").await;
+    let e = r.coord.ready("vm").await.unwrap_err().to_string();
+    assert!(e.contains("host vm not connected"), "{e}");
+    ask(&peer, "host.hello", hello((1, 0))).await.unwrap();
+    r.coord.ready("vm").await.unwrap();
+}
+
 #[tokio::test]
 async fn calls_need_a_hello_on_this_connection() {
     let r = rig().await;
