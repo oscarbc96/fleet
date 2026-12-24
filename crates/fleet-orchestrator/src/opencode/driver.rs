@@ -132,31 +132,6 @@ pub(crate) async fn prepare(
         std::path::absolute(&ctx.paths.fleet_bin).unwrap_or_else(|_| ctx.paths.fleet_bin.clone());
     let guardbin = crate::guard::shim::install(&run_dir, &fleet_bin)?;
 
-    // the session this run keeps across launches
-    let session = match &run.oc_session {
-        Some(s) => s.clone(),
-        None => {
-            let s = oc_session_id(&run.ticket, ctx.clock.now());
-            ctx.store
-                .update_run_params(
-                    run.id,
-                    RunParams {
-                        oc_session: Some(s.clone()),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            s
-        }
-    };
-    // tokens already in the session belong to earlier launches
-    let base = match super::opencode_tokens(&run_db(&run_dir), &session).await {
-        Ok(Some(t)) => i64::try_from(t.input + t.output).unwrap_or(0),
-        _ => 0,
-    };
-    ctx.store.set_launch_oc_base(&launch.id, base).await?;
-    ctx.store.set_launch_round(&launch.id, 1).await?;
-
     let env = super::build_env(&kit, &cfg.opencode, run, Some(&guardbin), &|t, c| {
         super::system_which(t, c)
     });
@@ -197,6 +172,40 @@ pub(crate) async fn prepare(
         .persona
         .clone()
         .unwrap_or_else(|| cfg.defaults.persona.clone());
+    // the session this run keeps across launches. A resumed one keeps its stored model and
+    // persona whatever the config says, so a launch that changes either starts a new one.
+    let record = run_dir.join("oc_launch.json");
+    let used = serde_json::json!({"persona": persona, "model": model}).to_string();
+    let changed = std::fs::read_to_string(&record).is_ok_and(|previous| previous != used);
+    let session = match &run.oc_session {
+        Some(s) if !changed => s.clone(),
+        old => {
+            let mut s = oc_session_id(&run.ticket, ctx.clock.now());
+            if old.is_some() {
+                // unique even within the second of the session it replaces
+                s = format!("{s}n{}", launch.n);
+            }
+            ctx.store
+                .update_run_params(
+                    run.id,
+                    RunParams {
+                        oc_session: Some(s.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            s
+        }
+    };
+    std::fs::write(&record, used).map_err(|e| io(&record, e))?;
+    // tokens already in the session belong to earlier launches
+    let base = match super::opencode_tokens(&run_db(&run_dir), &session).await {
+        Ok(Some(t)) => i64::try_from(t.input + t.output).unwrap_or(0),
+        _ => 0,
+    };
+    ctx.store.set_launch_oc_base(&launch.id, base).await?;
+    ctx.store.set_launch_round(&launch.id, 1).await?;
+
     // the isolated config dir never sees the owner's agents: `default_agent` needs the file here
     crate::persona::ensure(
         cfg,
@@ -218,10 +227,18 @@ pub(crate) async fn prepare(
         with_inbox(text, &inbox, "Manager messages saved before you started:")
     } else {
         let rounds = rounds_of(cfg, run);
-        let text = format!(
+        let mut text = format!(
             "{proto}\n\n{}",
             continue_text(&cfg.templates, &run.ticket, &run_dir, 1, rounds)
         );
+        if changed {
+            text.push_str(&format!(
+                "\n\nThis is a new conversation: the earlier one is not in it. Before going on, read \
+                 the brief at {} and, if it exists, {}.",
+                run_dir.join("brief.md").display(),
+                run_dir.join("report.md").display()
+            ));
+        }
         with_inbox(text, &inbox, "Messages from the manager:")
     };
 

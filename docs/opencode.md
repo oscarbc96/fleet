@@ -51,9 +51,12 @@ always runs with `--standalone`, `--auto`, and a session id that the run keeps a
 
 The opencode 2.3+ TUI has no `--agent` or `--model` flag, so the launch adds the persona and the
 model to `OPENCODE_CONFIG_CONTENT`: `default_agent`, `model`, and `agents.<persona>.model`. The
-last one makes the run's model win over a `model` line in the persona's agent file. A resumed
-session keeps the model it started with, so a relaunch of the same run does not switch an existing
-session to another model.
+last one makes the run's model win over a `model` line in the persona's agent file. 
+A resumed session keeps the model, effort and persona it started with, whatever the config says.
+So a relaunch that changes any of them (`fleet relaunch --model`, `--effort`, `--persona`, or a
+failover to another model) starts a new session, with a fresh conversation: its first prompt
+points the worker at the brief and `report.md` in the run dir. A relaunch that changes none of
+them resumes the same session.
 
 ### Persona and accounts
 
@@ -80,7 +83,7 @@ the table below to `$FLEET_BIN hook opencode --run <run dir>`, which turns them 
 (working, idle, blocked on a provider error), beats and token usage. A quota failure
 (`provider.quota`) is reported as `billing_error`, so failover moves the run to the next
 `failover_chain` step under the configured `failover` order (account, then model, then runtime
-by default), which may be another model of the same runtime before it is claude. If no plugin event arrives within `plugin_wait`, fleet
+by default), which may be another model of the same runtime before it is claude. A new model means a new opencode session (see above). If no plugin event arrives within `plugin_wait`, fleet
 files one review item `opencode_plugin`.
 
 The plugin source is `plugins/fleet-opencode/` (`bun test` runs its tests). It has no runtime

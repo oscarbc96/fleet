@@ -18,7 +18,7 @@ use fleet_orchestrator::clock::Clock;
 use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::opencode;
 use fleet_orchestrator::ops::{self};
-use fleet_orchestrator::protocol::SetParams;
+use fleet_orchestrator::protocol::{SetParams, SpawnOverrides};
 use fleet_orchestrator::spawn;
 use fleet_orchestrator::state::{Cause, RunState, WorkerState};
 use fleet_orchestrator::store::{ReviewFilter, SpoolOp, Store};
@@ -62,6 +62,80 @@ async fn launch_carries_persona_and_model_with_effort_in_config_content() {
             "agents": {"reviewer": {"model": "fake/model-a#high"}},
         })
     );
+}
+
+/// A resumed opencode session keeps its stored model and persona, so an override needs a new one.
+#[tokio::test]
+async fn relaunch_with_an_override_starts_a_new_session() {
+    let fx = Fx::new().await;
+    let run = fx.spawn(None).await;
+    let mut session = run.oc_session.clone().unwrap();
+    // each step: the override, the values the launch must then carry, a new session or not
+    let steps = [
+        (None, None, None, ("coder", "fake/model-a"), false),
+        (
+            Some("fake/model-b"),
+            None,
+            None,
+            ("coder", "fake/model-b"),
+            true,
+        ),
+        (None, Some("low"), None, ("coder", "fake/model-b#low"), true),
+        (
+            None,
+            None,
+            Some("reviewer"),
+            ("reviewer", "fake/model-b#low"),
+            true,
+        ),
+        (None, None, None, ("reviewer", "fake/model-b#low"), false),
+    ];
+    for (i, (model, effort, persona, want, new)) in steps.into_iter().enumerate() {
+        let o = SpawnOverrides {
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+            persona: persona.map(str::to_owned),
+            ..Default::default()
+        };
+        ops::relaunch(&fx.ctx, &fx.r(), true, false, &o)
+            .await
+            .unwrap();
+        let r = fx.store.get_run(run.id).await.unwrap();
+        let now = r.oc_session.clone().unwrap();
+        assert_eq!(now != session, new, "step {i}: {session} -> {now}");
+
+        let win = fs::read_to_string(fx.rex().join(format!("win.w{}", i + 2))).unwrap();
+        let (env, rest) = split_window(&win);
+        assert!(rest.contains(&format!("--session {now} ")), "{rest}");
+        let content = env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| serde_json::from_str::<serde_json::Value>(v).unwrap())
+            .unwrap();
+        assert_eq!(content["default_agent"], want.0, "step {i}");
+        assert_eq!(content["model"], want.1, "step {i}");
+        assert!(rest.contains("Continue ticket T-1"), "{rest}");
+        let brief = fx.run_dir().join("brief.md").display().to_string();
+        let report = fx.run_dir().join("report.md").display().to_string();
+        assert_eq!(
+            rest.contains("new conversation") && rest.contains(&brief),
+            new,
+            "step {i}: {rest}"
+        );
+        assert!(!new || rest.contains(&report), "{rest}");
+        // the store records what the launch really used
+        assert_eq!(r.persona.as_deref().unwrap_or("coder"), want.0);
+        let effort = r.effort.as_deref().map(|e| format!("#{e}"));
+        assert_eq!(
+            format!(
+                "{}{}",
+                r.model.unwrap_or("fake/model-a".into()),
+                effort.unwrap_or_default()
+            ),
+            want.1
+        );
+        session = now;
+    }
 }
 
 #[tokio::test]
