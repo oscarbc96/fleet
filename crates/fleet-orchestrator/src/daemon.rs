@@ -1731,6 +1731,10 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         hook: review_hook.clone(),
         gate: tokio::sync::Mutex::new(()),
     });
+    // Before reconcile, which sees only the tabs of this machine.
+    if !worker && let Err(e) = crate::ops::repair_moves(&spawn_ctx).await {
+        tracing::warn!(error = %e, "moves cut short not repaired");
+    }
     // Reconcile with Rex once, then follow its events (which reconcile again on reconnect).
     // The scheduler waits for the first reconcile: it must not requeue a run the scheduler is
     // spawning right now, nor spawn over a tab it has not matched yet.

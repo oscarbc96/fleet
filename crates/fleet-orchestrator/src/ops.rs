@@ -27,6 +27,7 @@ use crate::tracker::TicketState;
 use crate::{Error, Result};
 
 mod relocate;
+pub use relocate::repair_moves;
 
 fn err(msg: impl Into<String>) -> Error {
     Error::Other(msg.into())

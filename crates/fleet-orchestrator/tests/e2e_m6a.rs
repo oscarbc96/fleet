@@ -11,7 +11,7 @@ use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::rpc::client::Client;
 use fleet_orchestrator::state::RunState;
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{EventFilter, ImportedLaunch, NewRun, RunFilter, Store};
+use fleet_orchestrator::store::{EventFilter, ImportedLaunch, NewRun, RunFilter, Store, Verdict};
 use serde_json::{Value, json};
 
 use support::test_pair::{KEY_A, KEY_B, KEY_WRONG, TestPair, read, wait_for};
@@ -72,6 +72,11 @@ fn dump(pair: &TestPair) -> [Vec<String>; 4] {
 
 /// A closed run with a launch in the stopped hub's store, so that a dump has all four tables.
 fn seed_closed_run(pair: &TestPair) {
+    seed_run(pair, RunState::Closed);
+}
+
+/// A run with one launch, `seeded-launch`.
+fn seed_run(pair: &TestPair, state: RunState) {
     let dir = pair.hub.temp.path().join("state/runs/side-app/T-1/work-1");
     std::fs::create_dir_all(&dir).expect("run dir");
     rt().block_on(async {
@@ -97,7 +102,7 @@ fn seed_closed_run(pair: &TestPair) {
                 rounds: None,
                 oc_session: None,
             },
-            RunState::Closed,
+            state,
             None,
             Some(ImportedLaunch {
                 id: "seeded-launch".into(),
@@ -127,6 +132,35 @@ fn pair_links_up() {
 
     pair.start_vm();
     pair.wait_vm("up");
+}
+
+/// The hub died inside a move to `vm`: the launch here had ended, the next one was not made yet.
+#[test]
+fn a_move_cut_short_fails_when_the_hub_starts() {
+    let mut pair = TestPair::new();
+    seed_run(&pair, RunState::Running);
+    rt().block_on(async {
+        let s = hub_store(&pair).await;
+        let run = s.list_runs(RunFilter::default()).await.expect("runs")[0].id;
+        s.end_launch("seeded-launch", Verdict::Relaunched, None)
+            .await
+            .expect("end the launch");
+        assert!(s.place_run(run, Some("vm")).await.expect("place"));
+    });
+    // vm stays down; the second start has nothing more to say
+    for start in 1..=2 {
+        pair.start_hub();
+        pair.stop_hub();
+        let [runs, launches, _, events] = dump(&pair);
+        assert!(runs[0].contains("state: Failed"), "start {start}: {runs:?}");
+        assert_eq!(launches.len(), 1, "start {start}: {launches:?}");
+        let told: Vec<_> = events
+            .iter()
+            .filter(|e| e.contains("NEEDS_OWNER") || e.contains("NeedsOwner"))
+            .collect();
+        assert_eq!(told.len(), 1, "start {start}: {told:?}");
+        assert!(told[0].contains("fleet relaunch T-1 --host vm"), "{told:?}");
+    }
 }
 
 #[test]
