@@ -50,9 +50,13 @@ always runs with `--standalone`, `--auto`, and a session id that the run keeps a
 (`ses_fleet<ticket><epoch>`).
 
 The opencode 2.3+ TUI has no `--agent` or `--model` flag, so the launch adds the persona and the
-model to `OPENCODE_CONFIG_CONTENT`: `default_agent`, `model`, and `agents.<persona>.model`. The
-last one makes the run's model win over a `model` line in the persona's agent file. The launch
-does not pass `--prompt` either: fleet types the first message (see [First message](#first-message)).
+model to `OPENCODE_CONFIG_CONTENT`: `default_agent`, `model`, `agents.<persona>.model` and
+`agents.<persona>.mode`. `agents.<persona>.model` makes the run's model win over a `model` line in
+the persona's agent file. `mode` is `primary`, because opencode merges a project's agent of the
+same name (`.opencode/agents/<persona>.md`) over fleet's file: with `mode: subagent` there, the
+persona cannot be `default_agent` and opencode falls back to `Build` without a warning. Such a
+project file still replaces the prompt of fleet's persona; model and mode come from the launch. The
+launch does not pass `--prompt` either: fleet types the first message (see [First message](#first-message)).
 
 A resumed session keeps the model, effort and persona it started with, whatever the config says.
 So a relaunch that changes any of them (`fleet relaunch --model`, `--effort`, `--persona`, or a

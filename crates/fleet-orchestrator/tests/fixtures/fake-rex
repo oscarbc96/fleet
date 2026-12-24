@@ -91,6 +91,8 @@ hold() { # hold NAME: block while $d/hold.NAME exists
 #   oc.nomodel         the plugin does not find the model
 #   oc.stored          "agent|model json" stored instead of the asked ones
 #   oc.lost            a sent message never reaches the session
+# A project agent file in the tab's cwd with `mode: subagent` cannot be the default agent: the
+# footer shows Build unless the launch config sets `mode: primary` on it.
 oc_open() { # oc_open BLOCK ARGV...
   local b="$1" a run="" launch="" content="" data="" session="" prev=""
   shift
@@ -109,6 +111,11 @@ oc_open() { # oc_open BLOCK ARGV...
   persona=$(field default_agent "$content")
   model=$(field model "$content")
   case "$model" in *"#"*) effort="${model##*#}"; model="${model%#*}" ;; esac
+  local project="$cwd/.opencode/agents/$persona.md"
+  if grep -qx 'mode: subagent' "$project" 2>/dev/null &&
+    ! printf '%s' "$content" | grep -q "\"$persona\":{[^}]*\"mode\":\"primary\""; then
+    persona=build
+  fi
   local v
   for v in run launch data session persona model effort; do printf 'oc_%s=%q\n' "$v" "${!v}"; done > "$d/oc.$b"
   local name="\"Name of $model\""
@@ -164,11 +171,12 @@ case "$cmd" in
     [ "${1:-}" = new ] || { echo "unsupported window cmd" >&2; exit 2; }
     [ -e "$d/window.refused" ] && { echo 'Error: stream response "control-1" failed: bad input (status=400 code=bad_request)' >&2; exit 1; }
     shift
-    label=""
+    label="" cwd=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --) shift; break ;;
-        -s|-c|--env) shift 2 ;;
+        -c) cwd="$2"; shift 2 ;;
+        -s|--env) shift 2 ;;
         -*) shift ;;
         *) [ -z "$label" ] && label="$1"; shift ;;
       esac
