@@ -39,7 +39,7 @@ use crate::spool::SetHook;
 use crate::store::{HostRow, RunFilter, Store};
 use crate::{Error, Result};
 
-const SPAWN_TIMEOUT: Duration = Duration::from_secs(600);
+pub(super) const SPAWN_TIMEOUT: Duration = Duration::from_secs(600);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const LISTEN_RETRY: Duration = Duration::from_secs(30);

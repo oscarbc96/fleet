@@ -1,7 +1,8 @@
 //! Git worktrees next to the main clone, built warm (port of `wt-new`).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::{Error, Result};
 
@@ -124,10 +125,60 @@ fn ref_exists(dir: &Path, r: &str) -> bool {
     git_ok(dir, &["show-ref", "--verify", "--quiet", r])
 }
 
+/// Longest a run waits for the fetch of its branch from the remote.
+pub(crate) const FETCH_WAIT: Duration = Duration::from_secs(60);
+
+fn tracking(name: &str) -> String {
+    format!("+refs/heads/{name}:refs/remotes/origin/{name}")
+}
+
 fn fetch(dir: &Path, name: &str) -> bool {
-    let spec = format!("+refs/heads/{name}:refs/remotes/origin/{name}");
     let fetch = |what: &str| git_ok(dir, &["fetch", "-q", "--end-of-options", "origin", what]);
-    fetch(&spec) || fetch(name)
+    fetch(&tracking(name)) || fetch(name)
+}
+
+/// [`fetch`] whose process group is killed after `wait`.
+fn fetch_within(dir: &Path, name: &str, wait: Duration) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let until = Instant::now() + wait;
+    for what in [tracking(name).as_str(), name] {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["fetch", "-q", "--end-of-options", "origin", what])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| Error::Io {
+                path: dir.to_path_buf(),
+                source: e,
+            })?;
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) if st.success() => return Ok(()),
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                late => {
+                    // ssh runs under git: take the whole group down
+                    if let Ok(pid) = i32::try_from(child.id()) {
+                        // SAFETY: signal to the process group we created for this child.
+                        unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    }
+                    let _ = child.wait();
+                    return Err(err(match late {
+                        Err(e) => format!("branch {name} could not be fetched: {e}"),
+                        _ => format!("branch {name} could not be fetched in {}s", wait.as_secs()),
+                    }));
+                }
+            }
+        }
+    }
+    Err(err(format!("branch {name} could not be fetched")))
 }
 
 pub(crate) fn default_base(main: &Path) -> String {
@@ -252,7 +303,7 @@ fn check_name(clone: &Path, branch: &str) -> Result<()> {
 }
 
 /// Whether the remote itself has exactly this branch; an error when it does not say.
-pub async fn remote_has(clone: &Path, branch: &str, wait: std::time::Duration) -> Result<bool> {
+pub async fn remote_has(clone: &Path, branch: &str, wait: Duration) -> Result<bool> {
     check_name(clone, branch)?;
     let ask = tokio::process::Command::new("git")
         .arg("-C")
@@ -260,7 +311,7 @@ pub async fn remote_has(clone: &Path, branch: &str, wait: std::time::Duration) -
         .args(["ls-remote", "-q", "--exit-code", "--end-of-options"])
         .args(["origin", &format!("refs/heads/{branch}")])
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
     let out = tokio::time::timeout(wait, ask)
@@ -282,8 +333,8 @@ pub async fn remote_has(clone: &Path, branch: &str, wait: std::time::Duration) -
 
 /// Bring this repository's copy of a pushed `branch` up to the remote before [`ensure`] uses
 /// it. Commits that were never pushed are kept: a copy that is ahead stays, and one that went
-/// another way is an error.
-pub fn catch_up(clone: &Path, branch: &str) -> Result<()> {
+/// another way is an error. The fetch is given up after `wait`.
+pub fn catch_up(clone: &Path, branch: &str, wait: Duration) -> Result<()> {
     check_name(clone, branch)?;
     let main = main_dir(clone)?;
     let dir = sibling(&main, branch);
@@ -300,9 +351,7 @@ pub fn catch_up(clone: &Path, branch: &str) -> Result<()> {
             w.display()
         )));
     }
-    if !fetch(&main, branch) {
-        return Err(err(format!("branch {branch} could not be fetched")));
-    }
+    fetch_within(&main, branch, wait)?;
     let local = format!("refs/heads/{branch}");
     let remote = format!("refs/remotes/origin/{branch}");
     if !ref_exists(&main, &local) {
@@ -380,8 +429,8 @@ fn bun_install(dir: &Path) {
     let ok = Command::new("bun")
         .args(["install", "--frozen-lockfile"])
         .current_dir(dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
     if !ok {

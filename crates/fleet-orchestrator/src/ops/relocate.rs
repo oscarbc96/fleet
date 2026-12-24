@@ -198,10 +198,12 @@ pub(super) async fn plan(
                 branch: branch.clone(),
             });
             if hub {
-                tokio::task::spawn_blocking(move || crate::worktree::catch_up(&root, &branch))
-                    .await
-                    .map_err(|e| err(e.to_string()))?
-                    .map_err(|e| refuse(e.to_string()))?;
+                tokio::task::spawn_blocking(move || {
+                    crate::worktree::catch_up(&root, &branch, crate::worktree::FETCH_WAIT)
+                })
+                .await
+                .map_err(|e| err(e.to_string()))?
+                .map_err(|e| refuse(e.to_string()))?;
             }
         }
     }

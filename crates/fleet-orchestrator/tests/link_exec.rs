@@ -1125,3 +1125,72 @@ async fn relaunch_after_a_stopped_refusal_reuses_the_run() {
     assert!(!fx.t().join("rex/alive/b1").exists());
     assert_eq!(speaks_for(&fx).await, at(7, 3).launch_id);
 }
+
+/// `gh` that hangs for a clone of `side-app` and works for the rest.
+fn gh_hung_on_side(fx: &Fx) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let gh = fx.t().join("bin/gh");
+    let good = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/host-fakes/gh");
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\n\
+         case \"$3\" in */side-*) touch '{}'; exec sleep 60;; esac\nexec '{}' \"$@\"\n",
+        fx.t().join("hung").display(),
+        good.display()
+    );
+    fs::write(&gh, script).unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    // macOS checks a new executable on its first run, which may outlast the timeout
+    assert!(Command::new(&gh).arg("warm").status().unwrap().success());
+    gh
+}
+
+fn side(run: i64, project: &str) -> SpawnSpec {
+    SpawnSpec {
+        project: project.into(),
+        repo: format!("acme/{project}"),
+        ..spec(run, 1)
+    }
+}
+
+#[tokio::test]
+async fn the_wait_for_another_clone_counts_inside_the_limit() {
+    let mut fx = Fx::new().await;
+    let gh = gh_hung_on_side(&fx);
+    fx.exec = fx.exec.with_gh(gh).with_gh_timeout(Duration::from_secs(4));
+    let started = std::time::Instant::now();
+    let (a, b) = tokio::join!(fx.err(side(7, "side-app")), fx.err(side(8, "side-b")));
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(a.contains("gh repo clone timed out after 4s"), "{a}");
+    assert!(
+        b.contains("clone of side-b not started") || b.contains("timed out"),
+        "{b}"
+    );
+    assert_eq!(fx.tabs(), 0);
+}
+
+#[tokio::test]
+async fn a_cloned_project_waits_for_no_other_clone() {
+    let mut fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let gh = gh_hung_on_side(&fx);
+    fx.exec = fx.exec.with_gh(gh).with_gh_timeout(Duration::from_secs(20));
+    let ready = async {
+        while !fx.t().join("hung").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut s = spec(8, 1);
+        s.ticket = "T-2".into();
+        s.worktree.as_mut().unwrap().branch = "feat/t-2".into();
+        let started = std::time::Instant::now();
+        fx.spawn(s).await.unwrap();
+        started.elapsed()
+    };
+    tokio::select! {
+        e = fx.err(side(9, "side-app")) => panic!("the clone ended first: {e}"),
+        took = ready => assert!(took < Duration::from_secs(15), "{took:?}"),
+    }
+}
