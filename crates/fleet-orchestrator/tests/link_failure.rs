@@ -1419,6 +1419,37 @@ async fn lower_live_launch_adopted_and_heard() {
     assert_eq!(row.program_status.as_deref(), Some("busy"));
 }
 
+/// The host relaunched its worker under the number of the hub's own unanswered relaunch: the
+/// hello leaves it alone and its announcement is taken.
+#[tokio::test]
+async fn host_launch_under_an_unanswered_hub_number_is_adopted() {
+    let h = Hello::new().await;
+    let run = h.fx.placed("T-1").await;
+    let first = format!("l-{}", run.id);
+    let c = Cause::RelaunchReplace;
+    let moved = h.fx.store.transition(run.id, RunState::Spawning, c, None);
+    moved.await.unwrap();
+    h.sent(&run, "l-hub").await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let new = at(run.id, &id, 2);
+    assert!(h.hello(vec![open(new.clone(), "b2")]).await.is_empty());
+    h.settle().await;
+    assert!(h.told().await.is_empty(), "never lost");
+    let body = SignalBody::Launched {
+        replaces: first,
+        spawned: spawned("b2"),
+    };
+    assert!(h.signal(&new, body).await.is_empty());
+    let l = h.fx.store.list_launches(run.id).await.unwrap();
+    let mine = l.iter().find(|l| l.id == id).unwrap();
+    assert_eq!((mine.n, mine.block_id.as_deref()), (2, Some("b2")));
+    let hub = l.iter().find(|l| l.id == "l-hub").unwrap();
+    assert_eq!(hub.verdict, Some(Verdict::Abandoned));
+    assert!(h.hello(vec![open(new, "b2")]).await.is_empty());
+    h.settle().await;
+    assert_eq!(h.fx.run(run.id).await.state, RunState::Running);
+}
+
 #[tokio::test]
 async fn queued_leftover_on_host_is_stopped() {
     let h = Hello::new().await;

@@ -692,6 +692,50 @@ async fn a_failed_host_relaunch_tells_the_hub_once() {
     assert_eq!(fx.runs().await[0].state, RunState::Running);
 }
 
+/// The hub's launch 2 reached this host, which died before it wrote the launch down.
+async fn cut_second(fx: &Fx) -> RunRow {
+    let run = fx.runs().await.remove(0);
+    let mut row = links(fx).await.remove(0);
+    (row.launch_id, row.hub_n, row.spawned) = (at(7, 2).launch_id, 2, None);
+    fx.store.insert_link_launch(&row).await.unwrap();
+    fx.store.requeue_with_params(run.id, "{}", 0).await.unwrap();
+    run
+}
+
+#[tokio::test]
+async fn own_relaunch_takes_the_unanswered_hub_id_when_no_tab_ever_opened() {
+    let fx = Fx::new().await;
+    fx.rex("fail_new", true);
+    fx.err(spec(7, 1)).await;
+    fx.rex("fail_new", false);
+    let run = cut_second(&fx).await;
+    pass(&fx).await;
+    pass(&fx).await;
+    // the hub waits for launch 2 and knows no other
+    assert_eq!(links(&fx).await.len(), 2);
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l.id, at(7, 2).launch_id);
+    let mut held = fx.exec.held().await.unwrap();
+    held.retain(|h| h.alive);
+    assert_eq!((held.len(), &held[0].at), (1, &at(7, 2)));
+}
+
+#[tokio::test]
+async fn own_relaunch_beside_an_unanswered_hub_id_replaces_the_launch_that_opened() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    kill(&fx).await;
+    let run = cut_second(&fx).await;
+    pass(&fx).await;
+    pass(&fx).await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_ne!(l.id, at(7, 2).launch_id);
+    let got = signals(&fx).await;
+    let last = got.last().unwrap();
+    assert_eq!((&last.at.launch_id, last.at.launch_n), (&l.id, 2));
+    assert_eq!(launched(last).0, at(7, 1).launch_id);
+}
+
 #[tokio::test]
 async fn late_resend_does_not_replace_a_newer_launch() {
     let fx = Fx::new().await;
