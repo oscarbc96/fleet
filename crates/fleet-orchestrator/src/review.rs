@@ -7,12 +7,13 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{Config, ExecLevel, HostRole};
 use crate::events::{EventKind, raise_needs_owner};
-use crate::link::wire::{HostCall, HostReply, LaunchRef};
+use crate::link::wire::LaunchRef;
+use crate::ops::{self, OwedStop};
 use crate::paths::RunKind;
 use crate::protocol::{SetParams, WorktreeReq};
 use crate::spawn::{SpawnCtx, SpawnFile, enqueue_run};
 use crate::state::{Cause, RunState, WorkerState};
-use crate::store::{NewRun, Outcome, RunGate, RunId, RunRow, Verdict};
+use crate::store::{LaunchRow, NewRun, Outcome, RunGate, RunId, RunRow, Verdict};
 use crate::{Error, Result};
 
 const TEMPLATE: &str = include_str!("../templates/review-brief.md");
@@ -454,17 +455,40 @@ async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Optio
     {
         let _ = ctx.term.close_window(&session, w).await;
     }
-    // sent before the booking: a launch that cannot be ended must not leave the tab open
-    if let Some(host) = l.host.clone()
-        && l.block_id.is_some()
-    {
-        let at = LaunchRef {
-            run: run.id,
-            launch_id: l.id.clone(),
-            launch_n: l.n,
-        };
-        stop_on_host(ctx.clone(), host, at, verdict);
+    // owed before the booking: a stop that is not confirmed is sent again and told
+    let owed = match &l.host {
+        Some(host) if l.block_id.is_some() => {
+            let at = LaunchRef {
+                run: run.id,
+                launch_id: l.id.clone(),
+                launch_n: l.n,
+            };
+            let owed = OwedStop::new(host, &at, verdict);
+            if let Err(e) = ops::owe_stop(ctx, &owed).await {
+                tracing::warn!(error = %e, run = run.id, "could not record the reviewer's stop");
+            }
+            Some(owed)
+        }
+        _ => None,
+    };
+    record_launch(ctx, run, &l, verdict, note).await;
+    // after the booking, which writes the tokens the host's reply then raises; sent even when
+    // the booking failed, so the tab does not stay open
+    if let Some(owed) = owed {
+        let (ctx, run) = (ctx.clone(), run.clone());
+        // a task of its own: a hook never waits on the link
+        tokio::spawn(async move { Box::pin(ops::settle_and_tell(&ctx, &run, &owed)).await });
     }
+}
+
+/// End the reviewer's launch and record its outcome.
+async fn record_launch(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    l: &LaunchRow,
+    verdict: Verdict,
+    note: Option<String>,
+) {
     if let Err(e) = ctx.store.end_launch(&l.id, verdict, l.tokens).await {
         tracing::warn!(error = %e, run = run.id, "could not end the review launch");
         return;
@@ -496,33 +520,6 @@ async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Optio
     if let Err(e) = ctx.store.insert_outcome(outcome).await {
         tracing::warn!(error = %e, run = run.id, "could not record the review outcome");
     }
-}
-
-/// Close the reviewer's tab on its worker host. A task of its own: a hook never waits on the link.
-fn stop_on_host(ctx: SpawnCtx, host: String, at: LaunchRef, verdict: Verdict) {
-    tokio::spawn(async move {
-        let Some(link) = ctx.link.get() else {
-            return;
-        };
-        let (run, launch) = (at.run, at.launch_id.clone());
-        let call = HostCall::Stop {
-            at,
-            close: Some(verdict),
-            note: None,
-        };
-        match link.call(&host, call).await {
-            // only the host can count them
-            Ok(HostReply::Stopped { tokens: Some(t) }) => {
-                if let Err(e) = ctx.store.raise_launch_tokens(&launch, t).await {
-                    tracing::warn!(error = %e, run, host, "review tokens not booked");
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, run, host, "could not close the review tab on its host");
-            }
-        }
-    });
 }
 
 /// The reviewer reported done with a verdict: close its run, book its launch, store the verdict

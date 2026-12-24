@@ -223,6 +223,92 @@ async fn reviewer_done_on_host_books_stored_tokens() {
     assert_eq!(out[0].tokens, Some(tokens));
 }
 
+/// Poll `$cond`, which may await, until it holds.
+macro_rules! eventually {
+    ($what:expr, $cond:expr) => {{
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !$cond {
+            assert!(tokio::time::Instant::now() < deadline, "never: {}", $what);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }};
+}
+
+/// The stops owed to `vm`, as `(run, launch)`.
+async fn owed(fx: &Fx) -> Vec<(i64, String)> {
+    let owed = ops::owed_stops(&fx.ctx, "vm").await.unwrap();
+    owed.into_iter().map(|o| (o.run, o.launch)).collect()
+}
+
+/// A placed reviewer says pass and its host answers the stop with `reply`. The stop is not
+/// confirmed: it stays owed, the outcome says so and the owner hears of it once.
+async fn a_stop_that_fails(reply: Error) {
+    let fx = Fx::new().await;
+    let (_, rv) = placed_reviewer(&fx).await;
+    let launch = format!("l-{rv}");
+    fx.link.answer("stop", Err(reply));
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, Some("ok"))
+        .await
+        .unwrap();
+    owed_and_told(&fx, rv, &launch).await;
+}
+
+async fn owed_and_told(fx: &Fx, rv: i64, launch: &str) {
+    eventually!("the owner is told", !owner_events(fx).await.is_empty());
+    assert_eq!(owed(fx).await, [(rv, launch.to_owned())]);
+    let out = fx.store.list_outcomes(rv).await.unwrap();
+    let note = out[0].note.as_deref().unwrap_or_default();
+    assert!(note.starts_with("ok; "), "{note}");
+    assert!(note.contains("launch 1 not confirmed stopped"), "{note}");
+    let events = owner_events(fx).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+}
+
+#[tokio::test]
+async fn a_reviewer_stop_on_an_away_host_is_owed_and_told() {
+    a_stop_that_fails(Error::HostAway("host vm: not sent, x".into())).await;
+}
+
+#[tokio::test]
+async fn an_unclear_reviewer_stop_is_owed_and_told() {
+    a_stop_that_fails(Error::HostUnclear("vm: timed out".into())).await;
+}
+
+#[tokio::test]
+async fn a_refused_reviewer_stop_is_owed_and_told() {
+    a_stop_that_fails(Error::HostRefused("vm: no".into())).await;
+}
+
+#[tokio::test]
+async fn a_reviewer_stop_without_a_link_is_owed_and_told() {
+    let fx = Fx::new().await;
+    let (_, rv) = placed_reviewer(&fx).await;
+    let mut ctx = fx.ctx.clone();
+    ctx.link = Default::default();
+    review::on_reviewer_done(&ctx, rv, Verdict::Pass, Some("ok"))
+        .await
+        .unwrap();
+    owed_and_told(&fx, rv, &format!("l-{rv}")).await;
+}
+
+#[tokio::test]
+async fn a_confirmed_reviewer_stop_leaves_nothing_owed() {
+    let fx = Fx::new().await;
+    let (_, rv) = placed_reviewer(&fx).await;
+    fx.link
+        .answer("stop", Ok(HostReply::Stopped { tokens: None }));
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, Some("ok"))
+        .await
+        .unwrap();
+    eventually!(
+        "the stop is confirmed",
+        !fx.link.calls().is_empty() && owed(&fx).await.is_empty()
+    );
+    let out = fx.store.list_outcomes(rv).await.unwrap();
+    assert_eq!(out[0].note.as_deref(), Some("ok"));
+    assert_eq!(owner_events(&fx).await, Vec::<String>::new());
+}
+
 fn pr(sha: &str) -> PrInfo {
     PrInfo {
         number: 7,
