@@ -367,7 +367,7 @@ pub(crate) async fn owe_stop(ctx: &SpawnCtx, owed: &OwedStop) -> Result<()> {
 }
 
 /// Newest launch first: an older one is only stale once the newer one is confirmed.
-async fn all_owed(ctx: &SpawnCtx) -> Result<Vec<OwedStop>> {
+pub(crate) async fn all_owed(ctx: &SpawnCtx) -> Result<Vec<OwedStop>> {
     let rows = ctx.store.meta_prefix(OWED).await?;
     let mut owed: Vec<OwedStop> = rows
         .into_iter()
@@ -521,7 +521,7 @@ async fn tell_interrupted_close(ctx: &SpawnCtx, id: i64) -> Result<()> {
 }
 
 /// The `notified` slot that keeps the owner from hearing of one launch at every start.
-fn told_key(launch: &str) -> String {
+pub(crate) fn told_key(launch: &str) -> String {
     format!("stop_unconfirmed:{launch}")
 }
 
@@ -599,7 +599,7 @@ pub async fn send_owed_stops(ctx: &SpawnCtx, wait: std::time::Duration) -> Resul
 }
 
 /// Raise `stop_unconfirmed` for these launches.
-async fn tell_owner(ctx: &SpawnCtx, run: &RunRow, text: &str, launches: &[&str]) {
+pub(crate) async fn tell_owner(ctx: &SpawnCtx, run: &RunRow, text: &str, launches: &[&str]) {
     let notifier = ctx.notifier.as_ref();
     if let Err(e) = raise_needs_owner(&ctx.hub, notifier, run, "stop_unconfirmed", text).await {
         tracing::warn!(ticket = %run.ticket, error = %e, %text, "the owner was not told");
@@ -2121,7 +2121,7 @@ async fn stop_on_hosts(
 }
 
 /// The note given to a close with what it could not confirm.
-fn joined(note: Option<&str>, lost: &[(String, String)]) -> Option<String> {
+pub(crate) fn joined(note: Option<&str>, lost: &[(String, String)]) -> Option<String> {
     let all: Vec<&str> = note
         .into_iter()
         .chain(lost.iter().map(|(_, why)| why.as_str()))

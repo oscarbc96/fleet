@@ -496,6 +496,286 @@ async fn a_requeued_reviewer_owes_no_stop() {
     assert_eq!(owner_events(&fx).await, Vec::<String>::new());
 }
 
+// --- a reviewer with more than one launch ---
+
+fn counted(input: u64) -> Tokens {
+    Tokens {
+        input,
+        output: 1,
+        cache_read: 0,
+        cache_write: 0,
+    }
+}
+
+fn stopped_with(input: u64) -> Result<HostReply, Error> {
+    Ok(HostReply::Stopped {
+        tokens: Some(counted(input)),
+    })
+}
+
+/// A placed work run in review, its reviewer's worker open, and a relaunch of the reviewer that
+/// its host answered with `reply`: the first launch stays open. Returns the work run, the
+/// review run and its launches.
+async fn relaunched_reviewer(fx: &Fx, reply: Error, then: RunState) -> (RunRow, i64, [String; 2]) {
+    let work = fx.placed("T-1").await;
+    let work = fx.to_review(&work).await;
+    let new = fx.insert("T-1", RunKind::Review, Some(work.id)).await;
+    let rv = fx.launched(new, Some("vm"), "b2").await;
+    fx.spawnable(&rv);
+    let refused = matches!(reply, Error::HostRefused(_));
+    fx.link.answer("relaunch", Err(reply));
+    if refused {
+        fx.link.answer("stop", stopped());
+    }
+    fleet_orchestrator::spawn::launch(&fx.ctx, rv.id, Cause::RelaunchReplace)
+        .await
+        .unwrap();
+    let relaunched = |c: &(String, HostCall)| matches!(c.1, HostCall::Relaunch { .. });
+    eventually!("the relaunch is sent", {
+        fx.link.calls().iter().filter(|c| relaunched(c)).count() == 1
+    });
+    eventually!("the reply is applied", {
+        fx.run(rv.id).await.state == then && stops(fx).len() == usize::from(refused)
+    });
+    eventually!("nothing is owed", owed(fx).await.is_empty());
+    // the call counts as open for a moment after the reply
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let launches = fx.store.list_launches(rv.id).await.unwrap();
+    let [first, second] = &launches[..] else {
+        panic!("{launches:?}");
+    };
+    assert_eq!(
+        (first.ended_at, first.block_id.as_deref()),
+        (None, Some("b2"))
+    );
+    assert_eq!(second.block_id, None);
+    (work, rv.id, [first.id.clone(), second.id.clone()])
+}
+
+fn refused_launch() -> Error {
+    Error::HostRefused("host vm: every account is held".into())
+}
+
+fn unclear_launch() -> Error {
+    Error::HostUnclear("relaunch: timed out".into())
+}
+
+/// `launches` have an outcome with this verdict and these tokens, once, and so has the store;
+/// the stats count each of them once.
+async fn booked(fx: &Fx, rv: i64, verdict: Verdict, launches: &[(&String, u64)]) {
+    let out = fx.store.list_outcomes(rv).await.unwrap();
+    assert_eq!(out.len(), launches.len(), "{out:?}");
+    let rows = fx.store.list_launches(rv).await.unwrap();
+    for (launch, input) in launches {
+        let o = out.iter().find(|o| o.launch_id == **launch).unwrap();
+        assert_eq!(o.verdict, Some(verdict));
+        assert_eq!(o.tokens, Some(counted(*input)));
+        let l = rows.iter().find(|l| l.id == **launch).unwrap();
+        assert_eq!(l.tokens, o.tokens);
+        assert!(l.ended_at.is_some());
+    }
+    let stats = fleet_orchestrator::stats::compute(&out);
+    let n: u32 = stats.iter().map(|g| g.n).sum();
+    let tokens: u64 = stats.iter().map(|g| g.tokens).sum();
+    assert_eq!(n as usize, launches.len());
+    assert_eq!(tokens, launches.iter().map(|(_, t)| t + 1).sum::<u64>());
+}
+
+/// The worker of the first launch is stopped after what was asked before.
+async fn first_is_stopped(fx: &Fx, rv: i64, verdict: Verdict, [first, second]: &[String; 2]) {
+    eventually!("the first worker is stopped", {
+        stops(fx).contains(first) && owed(fx).await.is_empty()
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(stops(fx).iter().filter(|l| *l == first).count(), 1);
+    assert_eq!(fx.run(rv).await.state, RunState::Closed);
+    booked(fx, rv, verdict, &[(first, 40)]).await;
+    // a refused relaunch told the owner so itself
+    let mut told = owner_events(fx).await;
+    told.retain(|e| !e.contains(" spawn_failed: "));
+    assert_eq!(told, Vec::<String>::new());
+    assert!(stops(fx).iter().filter(|l| *l == second).count() <= 1);
+}
+
+#[tokio::test]
+async fn a_reviewer_done_after_a_refused_relaunch_is_stopped_and_booked() {
+    let fx = Fx::new().await;
+    let (_, rv, ids) = relaunched_reviewer(&fx, refused_launch(), RunState::Running).await;
+    fx.link.answer("stop", stopped_with(40));
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, Some("ok"))
+        .await
+        .unwrap();
+    first_is_stopped(&fx, rv, Verdict::Pass, &ids).await;
+}
+
+#[tokio::test]
+async fn a_reviewer_abandoned_after_a_refused_relaunch_is_stopped_and_booked() {
+    let fx = Fx::new().await;
+    let (work, rv, ids) = relaunched_reviewer(&fx, refused_launch(), RunState::Running).await;
+    fx.link.answer("stop", stopped_with(40));
+    review::on_changes_asked(&fx.ctx, work.id).await.unwrap();
+    first_is_stopped(&fx, rv, Verdict::Abandoned, &ids).await;
+}
+
+/// The relaunch never left the hub: the run is queued, its first worker is still there.
+#[tokio::test]
+async fn a_queued_reviewer_with_an_open_worker_is_stopped_and_booked() {
+    let fx = Fx::new().await;
+    let away = Error::HostAway("host vm down".into());
+    let (work, rv, ids) = relaunched_reviewer(&fx, away, RunState::Queued).await;
+    fx.link.answer("stop", stopped_with(40));
+    review::on_changes_asked(&fx.ctx, work.id).await.unwrap();
+    first_is_stopped(&fx, rv, Verdict::Abandoned, &ids).await;
+}
+
+#[tokio::test]
+async fn an_unclear_relaunch_and_the_worker_before_it_are_stopped_newest_first() {
+    let fx = Fx::new().await;
+    let (work, rv, [first, second]) =
+        relaunched_reviewer(&fx, unclear_launch(), RunState::Spawning).await;
+    fx.link.answer("stop", stopped_with(7));
+    fx.link.answer("stop", stopped_with(40));
+    review::on_changes_asked(&fx.ctx, work.id).await.unwrap();
+    eventually!("both are stopped", {
+        stops(&fx).len() == 2 && owed(&fx).await.is_empty()
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(stops(&fx), [second.clone(), first.clone()]);
+    booked(&fx, rv, Verdict::Abandoned, &[(&first, 40), (&second, 7)]).await;
+    assert_eq!(owner_events(&fx).await, Vec::<String>::new());
+}
+
+/// What `ops::close` does: one event that names every launch, on the outcome of each.
+#[tokio::test]
+async fn two_launches_not_confirmed_stopped_are_told_in_one_event() {
+    let closes = |by_review: bool| async move {
+        let fx = Fx::new().await;
+        let (work, rv, ids) = relaunched_reviewer(&fx, unclear_launch(), RunState::Spawning).await;
+        fx.link.away("vm", "host vm down");
+        if by_review {
+            review::on_changes_asked(&fx.ctx, work.id).await.unwrap();
+        } else {
+            let r = RunRef {
+                project: "demo".into(),
+                ticket: "T-1".into(),
+                kind: RunKind::Review,
+            };
+            let note = Some("abandoned");
+            ops::close(&fx.ctx, &r, Verdict::Abandoned, note)
+                .await
+                .unwrap();
+        }
+        eventually!("the owner is told", !owner_events(&fx).await.is_empty());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut left: Vec<String> = owed(&fx).await.into_iter().map(|(_, l)| l).collect();
+        left.sort();
+        let mut want = ids.to_vec();
+        want.sort();
+        assert_eq!(left, want);
+        let events = owner_events(&fx).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        for n in [1, 2] {
+            let text = format!("launch {n} not confirmed stopped");
+            assert!(events[0].contains(&text), "{events:?}");
+        }
+        let mut notes: Vec<_> = fx.store.list_outcomes(rv).await.unwrap();
+        notes.sort_by_key(|o| o.launches);
+        let notes: Vec<_> = notes
+            .into_iter()
+            .map(|o| (o.launches, o.verdict, o.note))
+            .collect();
+        assert_eq!(notes.len(), 2);
+        // the next start sends them again and tells nobody twice
+        ops::send_owed_stops(&fx.ctx, Duration::ZERO).await.unwrap();
+        assert_eq!(owner_events(&fx).await.len(), 1);
+        notes
+    };
+    assert_eq!(closes(true).await, closes(false).await);
+}
+
+// --- fleetd dies, or the store fails, around the close of a reviewer ---
+
+/// fleetd dies right after the review run is closed.
+async fn dies_after_the_close(fx: &mut Fx, rv: i64, work: Option<i64>) {
+    fx.store.stall_next_transition();
+    let ctx = fx.ctx.clone();
+    let task = tokio::spawn(async move {
+        match work {
+            Some(work) => review::on_changes_asked(&ctx, work).await,
+            None => review::on_reviewer_done(&ctx, rv, Verdict::Pass, None).await,
+        }
+    });
+    eventually!("closed", fx.run(rv).await.state == RunState::Closed);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    restart(fx);
+}
+
+#[tokio::test]
+async fn a_crash_after_the_close_of_a_reviewer_leaves_its_stop_owed() {
+    for (failed, by_work) in [(false, false), (false, true), (true, true)] {
+        let mut fx = Fx::new().await;
+        let (work, rv) = placed_reviewer(&fx).await;
+        if failed {
+            fx.store
+                .transition(rv, RunState::Failed, Cause::Daemon, None)
+                .await
+                .unwrap();
+        }
+        dies_after_the_close(&mut fx, rv, by_work.then_some(work)).await;
+        let launch = format!("l-{rv}");
+        assert_eq!(owed(&fx).await, [(rv, launch.clone())]);
+        fx.link.answer("stop", stopped());
+        ops::send_owed_stops(&fx.ctx, Duration::ZERO).await.unwrap();
+        assert_eq!(stops(&fx), [launch]);
+        assert_eq!(owed(&fx).await, []);
+    }
+}
+
+/// The close fails: the reviewer goes on, no later start stops it, and the next close does.
+#[tokio::test]
+async fn a_reviewer_whose_close_failed_owes_no_stop() {
+    for by_work in [false, true] {
+        let fx = Fx::new().await;
+        let (work, rv) = placed_reviewer(&fx).await;
+        let close = || async {
+            match by_work {
+                true => review::on_changes_asked(&fx.ctx, work).await,
+                false => review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, None).await,
+            }
+        };
+        fx.store.fail_next_transition();
+        close().await.unwrap_err();
+        assert_eq!(fx.run(rv).await.state, RunState::Running);
+        assert_eq!(owed(&fx).await, []);
+        ops::send_owed_stops(&fx.ctx, Duration::ZERO).await.unwrap();
+        assert_eq!(stops(&fx), Vec::<String>::new());
+        fx.link.answer("stop", stopped());
+        close().await.unwrap();
+        eventually!("stopped", stops(&fx) == [format!("l-{rv}")]);
+    }
+}
+
+/// The same for a queued reviewer and one whose launch is not decided.
+#[tokio::test]
+async fn a_relaunched_reviewer_whose_close_failed_owes_no_stop() {
+    let away = Error::HostAway("host vm down".into());
+    for (reply, state) in [
+        (away, RunState::Queued),
+        (unclear_launch(), RunState::Spawning),
+    ] {
+        let fx = Fx::new().await;
+        let (work, rv, _) = relaunched_reviewer(&fx, reply, state).await;
+        fx.store.fail_next_transition();
+        review::on_changes_asked(&fx.ctx, work.id)
+            .await
+            .unwrap_err();
+        assert_eq!(fx.run(rv).await.state, state);
+        assert_eq!(owed(&fx).await, []);
+        assert_eq!(stops(&fx), Vec::<String>::new());
+    }
+}
+
 /// The host counts the tokens with its stop reply: the launch and its outcome both get the
 /// larger number of each kind, and no number the database cannot sum.
 #[tokio::test]

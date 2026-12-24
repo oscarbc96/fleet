@@ -74,6 +74,9 @@ pub struct TursoStore {
     /// Test hook: fail the next `transition`.
     #[cfg(feature = "test-hooks")]
     fail_transition: std::sync::atomic::AtomicBool,
+    /// Test hook: the next `transition` or `transition_chain` commits and never returns.
+    #[cfg(feature = "test-hooks")]
+    stall_transition: std::sync::atomic::AtomicBool,
     /// Test hook: fail the next clearing of a waiting reason.
     #[cfg(feature = "test-hooks")]
     fail_clear_waiting: std::sync::atomic::AtomicBool,
@@ -1172,6 +1175,8 @@ impl TursoStore {
             #[cfg(feature = "test-hooks")]
             fail_transition: Default::default(),
             #[cfg(feature = "test-hooks")]
+            stall_transition: Default::default(),
+            #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
         })
     }
@@ -1204,6 +1209,8 @@ impl TursoStore {
             fail_list_launches: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_transition: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            stall_transition: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
         })
@@ -1284,6 +1291,23 @@ impl TursoStore {
     pub fn fail_next_transition(&self) {
         self.fail_transition
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The next `transition` or `transition_chain` commits and never returns: its caller dies
+    /// right after the write.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn stall_next_transition(&self) {
+        self.stall_transition
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    async fn stalled(&self) {
+        let stall = &self.stall_transition;
+        if stall.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// Make the next `set_waiting_reason(_, None)` fail, as a store error would.
@@ -1723,7 +1747,11 @@ impl Store for TursoStore {
         let c = self.begin().await?;
         let now = self.now();
         let r = transition_on(&c, (now, self.now_ms()), id, to, cause, note, None).await;
-        finish(&c, r).await
+        let r = finish(&c, r).await;
+        drop(c);
+        #[cfg(feature = "test-hooks")]
+        self.stalled().await;
+        r
     }
 
     async fn transition_chain(
@@ -1751,7 +1779,11 @@ impl Store for TursoStore {
             Ok(last)
         }
         .await;
-        finish(&c, r).await
+        let r = finish(&c, r).await;
+        drop(c);
+        #[cfg(feature = "test-hooks")]
+        self.stalled().await;
+        r
     }
 
     async fn requeue_with_params(&self, id: RunId, params: &str, now: i64) -> Result<bool> {
