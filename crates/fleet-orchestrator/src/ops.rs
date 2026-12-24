@@ -721,20 +721,25 @@ async fn say_inner(
         // The liveness check, the decision and the launch are one step under the run's lock: a
         // relaunch that raced in is seen as the live worker and is never retired by this one.
         let lock = ctx.run_locks.lock_for(run.id);
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
         let run = ctx.store.get_run(run.id).await?;
         if run.state == RunState::Closed {
             return Err(closed(&run.ticket));
         }
-        append(&dir.join("inbox.md"), &entry(ctx, text))?;
         if let Some((session, l)) = target(ctx, &run).await?
             && alive(ctx, &session, l.block_id.as_deref().unwrap_or("")).await?
         {
+            if keep {
+                // the relaunch did not have this message: say it to the new worker
+                drop(guard);
+                return Box::pin(say_inner(ctx, r, text, keep, may_relaunch)).await;
+            }
             return Ok(res(
                 SayOutcome::Inboxed,
-                "worker relaunched meanwhile: message saved to inbox".into(),
+                "worker relaunched meanwhile with the inbox".into(),
             ));
         }
+        append(&dir.join("inbox.md"), &entry(ctx, text))?;
         let cause = match run.state {
             RunState::Failed => Some(Cause::Relaunch),
             RunState::Running | RunState::Blocked => Some(Cause::RelaunchReplace),
@@ -787,7 +792,16 @@ async fn say_inner(
     if !(idle && (is_oc || prompt_is_empty(&screen))) {
         if keep {
             let lock = ctx.run_locks.lock_for(run.id);
-            let _guard = lock.lock().await;
+            let guard = lock.lock().await;
+            let run = ctx.store.get_run(run.id).await?;
+            if let Some((session, l)) = target(ctx, &run).await?
+                && l.id != launch.id
+                && alive(ctx, &session, l.block_id.as_deref().unwrap_or("")).await?
+            {
+                // relaunched while this waited, without this message: say it to the new worker
+                drop(guard);
+                return Box::pin(say_inner(ctx, r, text, keep, may_relaunch)).await;
+            }
             append(&dir.join("inbox.md"), &entry(ctx, text))?;
         }
         return Ok(res(
@@ -1829,7 +1843,8 @@ pub async fn close(
 }
 
 /// The tab of this machine that a close takes down: of the latest launch or, for a run that
-/// also ran on a worker host, of the last open launch here.
+/// also ran on a worker host, of the last launch here that is open or whose tab a relaunch
+/// could not close (ended as relaunched, not booked).
 async fn hub_tab(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(String, LaunchRow)>> {
     let launches = ctx.store.list_launches(run.id).await?;
     if launches.iter().all(LaunchRow::on_hub) {
@@ -1839,10 +1854,14 @@ async fn hub_tab(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(String, LaunchR
     let Some(session) = run.rex_session.clone().or(cfg.rex_session) else {
         return Ok(None);
     };
+    let booked = ctx.store.list_outcomes(run.id).await?;
+    let left = |l: &LaunchRow| {
+        l.verdict == Some(Verdict::Relaunched) && booked.iter().all(|o| o.launch_id != l.id)
+    };
     Ok(launches
         .into_iter()
         .rev()
-        .find(|l| l.on_hub() && l.ended_at.is_none() && l.block_id.is_some())
+        .find(|l| l.on_hub() && l.block_id.is_some() && (l.ended_at.is_none() || left(l)))
         .map(|l| (session, l)))
 }
 
