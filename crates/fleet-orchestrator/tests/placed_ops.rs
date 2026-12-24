@@ -3060,6 +3060,131 @@ async fn hello_after_a_host_relaunch_next_to_an_unopened_one() {
     assert!(p.tabs().is_empty(), "the worker outlived its run");
 }
 
+impl Pair {
+    /// Launch 1 runs, 2 was refused, 3 is on its way with a message when the host replaces its
+    /// dead worker by itself.
+    async fn own_relaunch_below_an_unanswered_one() -> Pair {
+        let p = Pair::new().await;
+        p.launch(Opens::Yes, Answer::Now).await;
+        p.fx.state(p.run.id, RunState::Running).await;
+        p.launch(Opens::Never, Answer::Now).await;
+        p.fx.state(p.run.id, RunState::Running).await;
+        fs::write(Path::new(&p.run.run_dir).join("inbox.md"), "one more\n").unwrap();
+        p.launch(Opens::Yes, Answer::HeldBefore).await;
+        assert!(p.host_relaunches().await);
+        assert_eq!(p.tabs(), ["b2"]);
+        p
+    }
+
+    /// The host's own worker is the run's, no stop is owed or told, and the message is there once.
+    async fn keeps_its_worker(&self) {
+        self.fx.state(self.run.id, RunState::Running).await;
+        self.fx.no_owed().await;
+        let state = self.both().await;
+        assert!(self.has_worker().await, "no live worker\n{state}");
+        assert_eq!(self.tabs(), ["b2"], "{state}");
+        let hub = self.fx.launches(self.run.id).await;
+        let open: Vec<_> = hub.iter().filter(|l| l.ended_at.is_none()).collect();
+        assert_eq!(open.len(), 1, "{state}");
+        let told = self.fx.needs_owner().await;
+        let of = |what: &str| told.iter().any(|t| t.contains(what));
+        assert!(!of("not confirmed") && !of("no longer knows"), "{told:?}");
+        let text = ["", "now.", "carried."].map(|name| {
+            let file = Path::new(&self.run.run_dir).join(format!("inbox.{name}md"));
+            fs::read_to_string(file).unwrap_or_default()
+        });
+        assert_eq!(text.concat().matches("one more").count(), 1, "{text:?}");
+        self.fx.close(&self.run).await;
+        self.fx.send_owed().await;
+        assert!(self.tabs().is_empty(), "the worker outlived its run");
+    }
+
+    /// A running run has a live worker on the host, under a launch that is open on the hub.
+    async fn has_worker(&self) -> bool {
+        if self.fx.run(self.run.id).await.state != RunState::Running {
+            return true;
+        }
+        let hub = self.fx.launches(self.run.id).await;
+        let held = self.link.exec.held().await.unwrap();
+        held.iter().any(|h| {
+            let mine = |l: &&LaunchRow| l.id == h.at.launch_id && l.ended_at.is_none();
+            h.alive && hub.iter().find(mine).is_some()
+        })
+    }
+}
+
+/// Found by `no_worker_outlives_its_run_unnoticed`, seed 1.
+#[tokio::test]
+async fn news_of_a_host_relaunch_before_the_answer_of_a_newer_one_keeps_the_worker() {
+    let p = Pair::own_relaunch_below_an_unanswered_one().await;
+    p.signals().await;
+    p.link.release();
+    p.quiet().await;
+    p.signals().await;
+    p.keeps_its_worker().await;
+}
+
+#[tokio::test]
+async fn news_of_a_host_relaunch_after_the_answer_of_a_newer_one_keeps_the_worker() {
+    let p = Pair::own_relaunch_below_an_unanswered_one().await;
+    p.link.release();
+    p.fx.state(p.run.id, RunState::Running).await;
+    p.quiet().await;
+    p.signals().await;
+    p.keeps_its_worker().await;
+}
+
+/// The host has the hub's launch 3 but did not open it. Its own relaunch is the run's by now when
+/// a resend of 3 arrives.
+#[tokio::test]
+async fn a_late_resend_never_replaces_the_hosts_own_relaunch() {
+    let p = Pair::new().await;
+    p.launch(Opens::Yes, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    p.launch(Opens::Never, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    p.launch(Opens::Never, Answer::Lost).await;
+    assert!(p.host_relaunches().await);
+    *p.link.plan.lock().unwrap() = (Opens::Yes, Answer::HeldBefore);
+    p.hello().await;
+    assert!(p.link.holds(), "nothing was sent again");
+    assert!(p.has_worker().await, "{}", p.both().await);
+    p.link.release();
+    p.quiet().await;
+    p.signals().await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    assert_eq!(p.tabs(), ["b2"]);
+    assert!(p.has_worker().await, "{}", p.both().await);
+}
+
+/// The host closed its run after launch 2 closed the worker and failed there. The resend of 2
+/// opens in a new run of the host, and the hub still reaches it. Found by
+/// `no_worker_outlives_its_run_unnoticed`, seeds 7, 24 and 26.
+#[tokio::test]
+async fn a_launch_sent_again_after_its_host_run_closed_can_be_stopped() {
+    let p = Pair::new().await;
+    p.launch(Opens::Yes, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    let first = p.fx.launches(p.run.id).await[0].clone();
+    p.launch(Opens::NeverAndRetires, Answer::Lost).await;
+    assert!(p.tabs().is_empty());
+    let at = LaunchRef {
+        run: p.run.id,
+        launch_id: first.id,
+        launch_n: first.n,
+    };
+    let (close, note) = (Some(Verdict::Stopped), None);
+    let stop = HostCall::Stop { at, close, note };
+    p.link.exec.handle(stop).await.unwrap();
+    p.hello().await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    assert_eq!(p.tabs().len(), 1);
+    assert!(p.has_worker().await, "{}", p.both().await);
+    p.fx.close(&p.run).await;
+    p.fx.send_owed().await;
+    assert!(p.tabs().is_empty(), "the worker outlived its run");
+}
+
 /// Random launches, host relaunches, hellos, lost replies, lost stops, resends and restarts of one run on one host, then
 /// a close. A tab that outlives the close is told to the owner, and once the owed stops get
 /// through no tab is left.
@@ -3137,6 +3262,23 @@ async fn random_run(seed: u64) -> Result<bool, String> {
                 "seed {seed}: running without a tab: {steps:?}\n{state}"
             ));
         }
+    }
+    // without a hello, which would find out
+    let mut works = false;
+    for _ in 0..50 {
+        p.quiet().await;
+        supervise(&p.host.ctx, p.host.dir.path()).await;
+        p.signals().await;
+        works = p.has_worker().await;
+        if works {
+            break;
+        }
+    }
+    if !works {
+        let state = p.both().await;
+        return Err(format!(
+            "seed {seed}: running without a live worker: {steps:?}\n{state}"
+        ));
     }
     let state = p.fx.run(p.run.id).await.state;
     steps.push(format!("close {state:?}"));
@@ -3316,7 +3458,7 @@ impl Pair {
         reply.stop
     }
 
-    /// What waits in the host's outbox reaches the hub.
+    /// What waits in the host's outbox reaches the hub, and the host stops what the hub answers.
     async fn signals(&self) {
         let out = self.host.store.link_outbox_head(100, 1 << 20).await;
         let out = out.unwrap();
@@ -3325,11 +3467,26 @@ impl Pair {
             .map(|e| serde_json::from_str(&e.body).unwrap())
             .collect();
         let ctx = &self.fx.ctx;
-        fleet_orchestrator::link::apply::apply_batch(ctx, None, Some(&**ctx), "vm", signals)
+        let reply = apply_batch(ctx, None, Some(&**ctx), "vm", signals)
             .await
             .unwrap();
         let ids: Vec<_> = out.into_iter().map(|e| e.uuid).collect();
         self.host.store.link_outbox_ack(&ids).await.unwrap();
+        for id in reply.stop {
+            // as the worker's link does
+            let link = self.host.store.link_launch(&id).await.unwrap();
+            let Some(l) = link.filter(|l| l.stopped_at.is_none()) else {
+                continue;
+            };
+            let at = LaunchRef {
+                run: l.hub_run,
+                launch_id: l.launch_id,
+                launch_n: l.hub_n,
+            };
+            let (close, note) = (None, None);
+            let stop = HostCall::Stop { at, close, note };
+            let _ = self.link.exec.handle(stop).await;
+        }
     }
 
     /// Both sides are up again after a crash. `Err` when the run stays stuck, has two tabs, or

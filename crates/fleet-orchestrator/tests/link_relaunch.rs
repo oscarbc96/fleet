@@ -2448,6 +2448,28 @@ async fn a_move_from_the_hub_cut_short_fails_at_the_next_start() {
     );
 }
 
+/// The old launch was over and the new machine not written yet.
+#[tokio::test]
+async fn a_move_cut_short_before_it_was_placed_names_no_machine() {
+    let fx = Moves::new().await;
+    let run = fx.on_vm().await;
+    let l = fx.launches(run.id).await[0].clone();
+    fx.store
+        .end_launch(&l.id, Verdict::Relaunched, None)
+        .await
+        .unwrap();
+    hub_starts(&fx).await;
+    assert_eq!(fx.run(run.id).await.state, RunState::Failed);
+    let told = fx.needs_owner().await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(!told[0].contains("to vm"), "{told:?}");
+    assert!(!told[0].contains("--host vm"), "{told:?}");
+    assert!(
+        told[0].contains("`fleet relaunch SIDE-1 --host NAME`"),
+        "{told:?}"
+    );
+}
+
 /// Runs that wait for something, or that no move left behind.
 #[tokio::test]
 async fn a_start_leaves_other_runs_alone() {

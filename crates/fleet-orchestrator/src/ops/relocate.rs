@@ -499,13 +499,21 @@ async fn repair_move(ctx: &SpawnCtx, id: i64) -> Result<()> {
         run.state,
         RunState::Running | RunState::Blocked | RunState::Review
     );
-    if !live || !cut_short(&run, &ctx.store.list_launches(id).await?) {
+    let launches = ctx.store.list_launches(id).await?;
+    if !live || !cut_short(&run, &launches) {
         return Ok(());
     }
     let cfg = (ctx.cfg_for)(&run.project);
     let name = run.host.as_deref().unwrap_or_else(|| hub_name(&cfg));
+    // cut short before the new machine was written: nothing says which one it was
+    let unplaced = launches.last().is_some_and(|l| l.host == run.host);
+    let (to, name) = if unplaced {
+        ("another machine", "NAME")
+    } else {
+        (name, name)
+    };
     let text = format!(
-        "{} (run {id}): its move to {name} was cut short when fleetd stopped, and it has no \
+        "{} (run {id}): its move to {to} was cut short when fleetd stopped, and it has no \
          worker; start it with `fleet relaunch {} --host {name}`",
         run.ticket, run.ticket
     );

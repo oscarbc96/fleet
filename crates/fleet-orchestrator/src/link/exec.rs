@@ -589,8 +589,9 @@ impl Executor {
                 if let Some(s) = self.repeated(&link, &spec).await? {
                     return Ok(s);
                 }
-                // a late resend of a launch that never opened replaces nothing newer
-                if self.superseded(at).await? {
+                // a late resend of a launch that never opened replaces nothing newer, also not the
+                // host's own relaunch of `from`, which may have a lower number
+                if self.superseded(at).await? || self.taken_over(from).await? {
                     return Err(err(STALE));
                 }
                 link

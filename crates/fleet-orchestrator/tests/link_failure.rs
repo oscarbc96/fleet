@@ -1895,7 +1895,7 @@ async fn host_relaunch_after_move_is_stopped() {
     h.fx.link.answer("stop", stopped());
     let own = at(run.id, "0b7e6c1a-2f3d-4c5b-8a69-0123456789ab", 2);
     let stop = h.hello("vm", vec![open(own.clone(), "b2")]).await;
-    assert_eq!(stop, [own.launch_id.clone()]);
+    assert_eq!(stop, std::slice::from_ref(&own.launch_id));
 
     let told = h.fx.needs_owner().await;
     let news = [
@@ -2256,6 +2256,9 @@ impl World {
         let live = self.here() + self.hosts.iter().map(|m| m.alive()).sum::<usize>();
         if live > 1 {
             return Err(format!("{live} live workers, {} on the hub", self.here()));
+        }
+        if live == 0 && self.h.fx.run(self.run.id).await.state == RunState::Running {
+            return Err("running without a live worker".into());
         }
         self.texts().await
     }

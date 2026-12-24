@@ -731,13 +731,13 @@ async fn adopt(
         return Ok(None);
     }
     let mut launches = ctx.store.list_launches(run.id).await?;
-    // the host opened its own launch under the number of the hub's unanswered relaunch: that
-    // one can no longer open there
+    // the host opened its own launch in place of the worker that the hub's unanswered relaunch
+    // is to replace: that relaunch, of the same number or a higher one, can no longer open there
     let taken = current_launch(&launches)
         .filter(|l| {
             unanswered(l)
                 && l.id != at.launch_id
-                && l.n == at.launch_n
+                && l.n >= at.launch_n
                 && kept_open(&launches, l).is_some_and(|k| k.id == replaces)
         })
         .map(|l| l.id.clone());
