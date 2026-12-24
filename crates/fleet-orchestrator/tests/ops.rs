@@ -416,6 +416,42 @@ async fn say_busy_goes_to_inbox() {
 }
 
 #[tokio::test]
+async fn say_idle_with_text_in_box_goes_to_inbox() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    fx.screen("b1", "some output\n\u{276f} run the tests\n");
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "later please")
+        .await
+        .unwrap();
+    assert_eq!(out.outcome, SayOutcome::Inboxed);
+    assert_eq!(
+        out.message,
+        "the input box holds text (see `fleet peek T-1`): message saved to inbox"
+    );
+    assert!(fx.sent().is_empty(), "nothing typed: {}", fx.sent());
+    let inbox = fs::read_to_string(fx.run_dir().join("inbox.md")).unwrap();
+    assert!(inbox.contains("later please"));
+}
+
+#[tokio::test]
+async fn say_in_a_turn_says_busy_even_with_text_in_box() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    fs::create_dir_all(fx.rex().join("status")).unwrap();
+    fs::write(
+        fx.rex().join("status/b1.json"),
+        r#"{"records":[{"state":"working"}]}"#,
+    )
+    .unwrap();
+    fx.screen("b1", "some output\n\u{276f} run the tests\n");
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "later please")
+        .await
+        .unwrap();
+    assert_eq!(out.message, "busy: message saved to inbox");
+    assert!(fx.sent().is_empty(), "nothing typed: {}", fx.sent());
+}
+
+#[tokio::test]
 async fn say_queued_saved() {
     let fx = Fx::new().await;
     let run = fx.queue("T-1").await;

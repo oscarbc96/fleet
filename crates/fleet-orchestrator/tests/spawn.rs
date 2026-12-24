@@ -216,6 +216,10 @@ async fn spawn_opens_one_tab() {
         "# Fix the thing\n\nDo it.\n"
     );
     assert!(rd.join("guard.json").exists() && rd.join("settings.json").exists());
+    let s: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(rd.join("settings.json")).unwrap()).unwrap();
+    // a grey suggestion in the input box reads as typed text to `say`
+    assert_eq!(s["env"]["CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"], "false");
     assert_eq!(fs::read_to_string(rd.join("inbox.md")).unwrap(), "");
 }
 
