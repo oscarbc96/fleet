@@ -19,7 +19,9 @@ use fleet_orchestrator::link::auth::LinkKey;
 use fleet_orchestrator::link::conn::{self, Backoff, Caps, HostKeys, Inbound, KnownHost, Peer};
 use fleet_orchestrator::link::coordinator::{Coordinator, Deps, Prober};
 use fleet_orchestrator::link::tailnet::Tailnet;
-use fleet_orchestrator::link::wire::{HostCall, HostReply, LaunchRef, OpState, SignalEnvelope};
+use fleet_orchestrator::link::wire::{
+    HostCall, HostReply, LaunchRef, OpState, SignalEnvelope, SpawnSpec,
+};
 use fleet_orchestrator::link::worker::{
     self, OpCliProbe, OpProbe, REPORT_MAX, Service, Timers, cap_report,
 };
@@ -315,6 +317,8 @@ struct FakeHub {
     /// The first signal batch is acked for its first entry only.
     partial_first: bool,
     stop: Vec<String>,
+    /// The launches a hello reply stops.
+    hello_stop: Vec<String>,
     /// The first signal batch is answered with an error.
     fail_first: bool,
     /// Every beat is answered with an error.
@@ -373,7 +377,7 @@ impl Inbound for FakeHub {
             "host.hello" if self.refuse_hello => {
                 return Err(fleet_orchestrator::Error::Other("bad hello".into()));
             }
-            "host.hello" => json!({"skewed": self.skewed, "stop": []}),
+            "host.hello" => json!({"skewed": self.skewed, "stop": self.hello_stop}),
             "host.beat" if self.refuse_beats => {
                 return Err(fleet_orchestrator::Error::Other("bad beat".into()));
             }
@@ -707,6 +711,216 @@ async fn a_batch_reply_stops_launches() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("not stopped");
+}
+
+impl Fx {
+    /// A worker whose launch has a live tab that takes no key until [`Fx::take_keys`].
+    async fn stuck_tab() -> Fx {
+        let fx = Fx::new().await;
+        let opened = fx.store.set_launch_rex(LAUNCH, Some("w1"), "b1").await;
+        opened.unwrap();
+        fs::create_dir_all(fx.t().join("rex/alive")).unwrap();
+        fs::write(fx.t().join("rex/alive/b1"), "").unwrap();
+        fs::write(fx.t().join("rex/fail_key"), "").unwrap();
+        fx
+    }
+
+    fn take_keys(&self) {
+        fs::remove_file(self.t().join("rex/fail_key")).unwrap();
+    }
+
+    /// How often the worker was interrupted, or tried to be.
+    fn tries(&self) -> usize {
+        let log = fs::read_to_string(self.t().join("rex/calls.log")).unwrap_or_default();
+        log.lines().filter(|l| l.contains("send-key")).count()
+    }
+
+    async fn stopped(&self) -> bool {
+        let l = self.store.link_launch(LAUNCH).await.unwrap().unwrap();
+        l.stopped_at.is_some()
+    }
+
+    async fn wait_stopped(&self) {
+        for _ in 0..1500 {
+            if self.stopped().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("not stopped after {} tries", self.tries());
+    }
+
+    async fn wait_tries(&self, n: usize) {
+        for _ in 0..1500 {
+            if self.tries() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{} tries, not {n}", self.tries());
+    }
+
+    /// The launch stays open although its tab takes keys now.
+    async fn is_left_alone(&self) {
+        let before = self.tries();
+        self.take_keys();
+        // longer than the next retry would wait: 1 s, then 2 s
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!self.stopped().await);
+        assert_eq!(self.tries(), before);
+    }
+}
+
+/// A hub whose connections the test holds.
+async fn accept(listener: &TcpListener, hub: &Arc<FakeHub>) -> Peer {
+    let (sock, _) = listener.accept().await.unwrap();
+    let (host, framed) = conn::accept(sock, &Keys, &Net).await.unwrap();
+    let role = fleet_orchestrator::link::auth::Role::Coordinator;
+    conn::run_conn(framed, host, role, hub.clone(), Caps::default())
+}
+
+fn stopping_hub() -> FakeHub {
+    FakeHub {
+        stop: vec![LAUNCH.into()],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_failed_stop_is_tried_again() {
+    let fx = Fx::stuck_tab().await;
+    let (addr, h) = hub(stopping_hub()).await;
+    let _stop = fx.start(addr);
+    fx.set(WorkerState::Working, 1).await;
+    fx.wait_tries(1).await;
+    assert!(!fx.stopped().await);
+    fx.take_keys();
+    fx.wait_stopped().await;
+    let sent = fs::read_to_string(fx.t().join("rex/sent.log")).unwrap();
+    assert_eq!(sent.matches("ctrl+c").count(), 1, "{sent}");
+    // the hub asked for it once
+    assert_eq!((h.calls("host.hello").len(), h.batches().len()), (1, 1));
+}
+
+#[tokio::test]
+async fn a_stop_waits_for_a_store_that_cannot_be_read() {
+    let fx = Fx::new().await;
+    fx.set(WorkerState::Working, 1).await;
+    let (addr, h) = hub(FakeHub {
+        fail_first: true,
+        ..stopping_hub()
+    })
+    .await;
+    let _stop = fx.start(addr);
+    h.wait("the first batch", |h| !h.batches().is_empty()).await;
+    sql(
+        &fx,
+        "ALTER TABLE link_launches RENAME TO link_launches_away",
+    )
+    .await;
+    fx.drained().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sql(
+        &fx,
+        "ALTER TABLE link_launches_away RENAME TO link_launches",
+    )
+    .await;
+    fx.wait_stopped().await;
+}
+
+#[tokio::test]
+async fn a_newer_hello_that_keeps_the_launch_ends_its_stop() {
+    let fx = Fx::stuck_tab().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub = Arc::new(stopping_hub());
+    let _stop = fx.start(listener.local_addr().unwrap());
+    let first = accept(&listener, &hub).await;
+    fx.set(WorkerState::Working, 1).await;
+    fx.wait_tries(1).await;
+    first.close("test");
+    let _second = accept(&listener, &hub).await;
+    // a beat follows once the reply to the hello was read
+    let beats = hub.calls("host.beat").len();
+    hub.wait("the second hello", |h| {
+        h.calls("host.hello").len() == 2 && h.calls("host.beat").len() > beats
+    })
+    .await;
+    fx.is_left_alone().await;
+}
+
+#[tokio::test]
+async fn a_launch_request_ends_the_stop_of_its_launch() {
+    let fx = Fx::stuck_tab().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub = Arc::new(stopping_hub());
+    let _stop = fx.start(listener.local_addr().unwrap());
+    let peer = accept(&listener, &hub).await;
+    fx.set(WorkerState::Working, 1).await;
+    fx.wait_tries(1).await;
+    let call = HostCall::Spawn(Box::new(SpawnSpec {
+        at: LaunchRef {
+            run: 7,
+            launch_id: LAUNCH.into(),
+            launch_n: 1,
+        },
+        project: "work-app".into(),
+        ticket: "T-1".into(),
+        title: "One".into(),
+        kind: RunKind::Work,
+        repo: "acme/work-app".into(),
+        worktree: None,
+        reuse_run: None,
+        review_sha: None,
+        brief: "# T-1".into(),
+        inbox: String::new(),
+        goal: None,
+        runtime: None,
+        persona: None,
+        model: None,
+        effort: None,
+        account: None,
+        rounds: None,
+        guard: serde_json::from_value(json!({"exec": "local"})).unwrap(),
+    }));
+    let v = serde_json::to_value(call).unwrap();
+    // the hub wants it, whatever the host answers
+    let _ = peer
+        .request("host.spawn", v["params"].clone(), Duration::from_secs(20))
+        .await;
+    fx.is_left_alone().await;
+}
+
+#[tokio::test]
+async fn one_launch_has_one_stop_at_a_time() {
+    let fx = Fx::stuck_tab().await;
+    let (addr, h) = hub(FakeHub {
+        hello_stop: vec![LAUNCH.into()],
+        ..stopping_hub()
+    })
+    .await;
+    let _stop = fx.start(addr);
+    // the hub asks nine times, with the hello and with every batch
+    for n in 1..=8 {
+        fx.set(WorkerState::Working, n).await;
+        fx.drained().await;
+    }
+    assert_eq!(h.batches().len(), 8);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // tries wait at least 0.5, 1 and 2 s
+    assert!((1..=4).contains(&fx.tries()), "{} tries", fx.tries());
+    fx.take_keys();
+    fx.wait_stopped().await;
+}
+
+#[tokio::test]
+async fn a_stop_ends_with_the_daemon() {
+    let fx = Fx::stuck_tab().await;
+    let (addr, _h) = hub(stopping_hub()).await;
+    let stop = fx.start(addr);
+    fx.set(WorkerState::Working, 1).await;
+    fx.wait_tries(1).await;
+    stop.send(true).unwrap();
+    fx.is_left_alone().await;
 }
 
 fn signal_kinds(outbox: &[OutboxEntry]) -> Vec<String> {
