@@ -1,7 +1,10 @@
 //! The resync decision table and the alert for a host that stays down.
 
 mod fake_store;
+mod link_fx;
+mod move_fx;
 mod placed_fx;
+mod queue_fx;
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +41,7 @@ use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{
     EventFilter, NewLaunch, NewRun, PlacedRow, RunId, RunRow, Store, Verdict,
 };
+use move_fx::Moves;
 use placed_fx::Fx;
 
 // ---- the table ----
@@ -117,6 +121,10 @@ fn resync_table() {
         )
     };
 
+    let unopened = |id, n| HeldLaunch {
+        alive: false,
+        ..held(1, id, n)
+    };
     let refused = |state| {
         on(
             1,
@@ -394,6 +402,36 @@ fn resync_table() {
                 held(1, "x", 2),
             ],
             [vec![at(1, "x", 2)], vec![], vec![at(1, "b", 2)], vec![]],
+        ),
+        (
+            "own relaunch that has not opened, next to the live worker",
+            vec![open(Running)],
+            vec![held(1, "a", 2), unopened("x", 3)],
+            adopt(at(1, "a", 2)),
+        ),
+        (
+            "the same when its worker is dead",
+            vec![open(Running)],
+            vec![
+                HeldLaunch {
+                    alive: false,
+                    ..held(1, "a", 2)
+                },
+                unopened("x", 3),
+            ],
+            adopt(at(1, "a", 2)),
+        ),
+        (
+            "own relaunch that opened, next to the worker it replaced",
+            vec![open(Running)],
+            vec![held(1, "a", 2), held(1, "x", 3)],
+            [vec![at(1, "x", 3)], vec![], vec![at(1, "a", 2)], vec![]],
+        ),
+        (
+            "own relaunch that has not opened, alone",
+            vec![open(Running)],
+            vec![unopened("x", 3)],
+            adopt(at(1, "x", 3)),
         ),
         (
             "own relaunch, not announced, below two refused",
@@ -1662,4 +1700,206 @@ async fn waiting_host_launch_leaves_the_run_live() {
         told.len() == 1 && told[0].contains("does not accept"),
         "{told:?}"
     );
+}
+
+/// The answer the hub never had comes with a hello while a resend of the same launch fails.
+#[tokio::test]
+async fn failed_resend_does_not_stop_a_worker_adopted_behind_it() {
+    let h = Hello::new().await;
+    h.stops_fail();
+    let run = h.spawning("T-1").await;
+    let l = h.sent(&run, "l-1").await;
+    std::fs::remove_file(h.fx.run_dir(&run).join("spawn.json")).unwrap();
+    let lock = h.fx.ctx.run_locks.lock_for(run.id);
+    let guard = lock.lock().await;
+    // the lock is fair: the resend gets it first, the adoption next
+    h.hello(vec![]).await;
+    h.settle().await;
+    h.hello(vec![open(l, "b9")]).await;
+    h.settle().await;
+    drop(guard);
+    h.settle().await;
+    let state = h.fx.run(run.id).await.state;
+    let stopped = !h.fx.link.calls().is_empty();
+    assert!(
+        !(state == RunState::Running && stopped),
+        "the worker of a running run was stopped"
+    );
+    assert_eq!(state, RunState::Failed);
+    assert_eq!(h.owed().await, ["l-1"]);
+}
+
+// ---- a host that comes back after its run moved ----
+
+/// A hub with the hosts `vm` and `vm2`, and their hellos.
+struct Two {
+    fx: Moves,
+    coord: Arc<Coordinator>,
+}
+
+impl Two {
+    async fn new() -> Two {
+        let fx = Moves::new().await;
+        let host = |name: &str| -> HostCfg {
+            toml::from_str(&format!(
+                "name='{name}'\nrex='{name}'\nrole='worker'\nkey_ref='op://vault/item/key'\n\
+                 tailnet='{name}.example.ts.net'\naccept=['*']"
+            ))
+            .unwrap()
+        };
+        let coord = Coordinator::load(Deps {
+            store: fx.store.clone(),
+            hub: fx.ctx.hub.clone(),
+            notifier: fx.ctx.notifier.clone(),
+            clock: fx.ctx.clock.clone(),
+            hosts: vec![host("vm"), host("vm2")],
+            secrets: Arc::new(Keys),
+            net: Arc::new(Net),
+            probe: Arc::new(Probe),
+            apply: Some((fx.ctx.clone(), Arc::new(NoHook))),
+            strand_after: Duration::from_secs(STRAND),
+        })
+        .await
+        .unwrap();
+        Two { fx, coord }
+    }
+
+    async fn hello(&self, host: &str, launches: Vec<HeldLaunch>) -> Vec<String> {
+        let p = HelloParams {
+            host: host.into(),
+            version: "0.6.0".into(),
+            link: (1, 0),
+            launches,
+        };
+        let reply = self
+            .coord
+            .open(host)
+            .on(host, "host.hello", serde_json::to_value(p).unwrap())
+            .await
+            .unwrap();
+        serde_json::from_value::<HelloReply>(reply).unwrap().stop
+    }
+
+    async fn signal(&self, host: &str, at: &LaunchRef, body: SignalBody) -> Vec<String> {
+        let s = Signal {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            at: at.clone(),
+            ts_ms: 1,
+            body,
+        };
+        let batch = vec![SignalEnvelope::try_from(s).unwrap()];
+        apply_batch(
+            &self.fx.ctx,
+            Some(&NoHook),
+            Some(&*self.fx.ctx),
+            host,
+            batch,
+        )
+        .await
+        .unwrap()
+        .stop
+    }
+
+    async fn calls(&self, n: usize) -> Vec<(String, HostCall)> {
+        for _ in 0..500 {
+            if self.fx.link.calls().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let calls = self.fx.link.calls();
+        assert_eq!(calls.len(), n, "{calls:?}");
+        calls
+    }
+}
+
+fn stopped() -> Result<HostReply> {
+    Ok(HostReply::Stopped { tokens: None })
+}
+
+/// The run was on `vm`, then on `vm2`, and is back: its old copy on `vm` misses the work of
+/// `vm2`, so a launch sent again is a spawn as it was the first time.
+#[tokio::test]
+async fn resend_after_a_return_is_the_same_call() {
+    let h = Two::new().await;
+    let run = h.fx.on_vm().await;
+    h.fx.push("feature-x", "one.txt");
+    for host in ["vm2", "vm"] {
+        h.fx.link.answer("stop", stopped());
+        let reply = match host {
+            "vm" => Err(Error::HostUnclear("spawn: timed out".into())),
+            _ => move_fx::opened("/srv/side-app"),
+        };
+        h.fx.link.answer("spawn", reply);
+        h.fx.relaunch_to(&run, host).await.unwrap();
+        if host == "vm2" {
+            h.fx.state(run.id, RunState::Running).await;
+        }
+    }
+    let first = h.calls(5).await.pop().unwrap();
+    assert!(matches!(first.1, HostCall::Spawn(_)), "{first:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_a, _b) = (h.fx.link.hold("spawn"), h.fx.link.hold("relaunch"));
+    h.hello("vm", vec![]).await;
+    let again = h.calls(6).await.pop().unwrap();
+    assert!(matches!(again.1, HostCall::Spawn(_)), "{again:?}");
+}
+
+/// `vm` replaced its worker by itself while it was away, and the run moved to `vm2` meanwhile.
+#[tokio::test]
+async fn host_relaunch_after_move_is_stopped() {
+    let h = Two::new().await;
+    let run = h.fx.on_vm().await;
+    h.fx.push("feature-x", "one.txt");
+    let first = move_fx::at_of(&run, &h.fx.launches(run.id).await[0]);
+    h.fx.link.away("vm", "host vm down");
+    h.fx.link.answer("spawn", move_fx::opened("/srv/side-app"));
+    h.fx.relaunch_to(&run, "vm2").await.unwrap();
+    h.fx.state(run.id, RunState::Running).await;
+    let (moved, launches) = (h.fx.run(run.id).await, h.fx.launches(run.id).await);
+    assert_eq!(launches.len(), 2);
+
+    h.fx.link.back("vm");
+    // what the host says to the stop it owes for the launch it replaced
+    h.fx.link.answer("stop", stopped());
+    let own = at(run.id, "0b7e6c1a-2f3d-4c5b-8a69-0123456789ab", 2);
+    let stop = h.hello("vm", vec![open(own.clone(), "b2")]).await;
+    assert_eq!(stop, [own.launch_id.clone()]);
+
+    let told = h.fx.needs_owner().await;
+    let news = [
+        SignalBody::Launched {
+            replaces: first.launch_id.clone(),
+            spawned: spawned("b2"),
+        },
+        SignalBody::Program {
+            status: "working".into(),
+        },
+        SignalBody::Exited { tokens: None },
+        SignalBody::NeedsOwner {
+            reason: "relaunch_cap".into(),
+            text: "it keeps dying".into(),
+        },
+    ];
+    for body in news {
+        h.signal("vm", &own, body).await;
+    }
+    // it has nothing left, and is asked for nothing more
+    assert!(h.hello("vm", vec![]).await.is_empty());
+    assert!(
+        h.hello("vm2", vec![open(move_fx::at_of(&run, &launches[1]), "b7")])
+            .await
+            .is_empty()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.fx.run(run.id).await, moved);
+    assert_eq!(h.fx.launches(run.id).await, launches);
+    assert_eq!(h.fx.needs_owner().await, told);
+    assert!(ops::owed_stops(&h.fx.ctx, "vm").await.unwrap().is_empty());
+    let stops = h.fx.link.calls();
+    let stops: Vec<_> = stops
+        .iter()
+        .filter(|(_, c)| matches!(c, HostCall::Stop { .. }))
+        .collect();
+    assert_eq!(stops.len(), 1, "{stops:?}");
 }

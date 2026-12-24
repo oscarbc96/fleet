@@ -497,6 +497,17 @@ pub fn resync(hub: &[RunOnHost], held: &[HeldLaunch]) -> Resync {
         .map(|h| h.at.launch_id.as_str())
         .collect();
     for (&run, refs) in &mut adoptable {
+        // the host was about to relaunch this worker itself: it goes on with that or drops it
+        let on_hub = |at: &LaunchRef| {
+            let launches = runs.get(&run).map(|r| r.launches.as_slice());
+            launches?.iter().find(|l| l.id == at.launch_id)
+        };
+        if refs
+            .iter()
+            .any(|at| on_hub(at).is_some_and(|l| l.opened && !l.ended))
+        {
+            refs.retain(|at| on_hub(at).is_some() || opened.contains(at.launch_id.as_str()));
+        }
         let current = runs.get(&run).and_then(|r| r.current()).map(|l| &l.id);
         refs.sort_by_key(|at| {
             (

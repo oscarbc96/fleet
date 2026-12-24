@@ -3044,7 +3044,9 @@ pub(crate) async fn resend_placed(ctx: &SpawnCtx, host: &str, at: &LaunchRef) ->
     let mut spec = match placed_spec(ctx, &cfg, &run, &Default::default()).await {
         Ok(s) => s,
         Err(e) => {
-            // as an answer: the launch fails, and the host is told to stop what it has of it
+            // as an answer: the launch fails, and the host is told to stop what it has of it.
+            // In its call until then, so that a hello behind this lock does not adopt it.
+            ctx.run_locks.set_call(&at.launch_id, true);
             drop(guard);
             return Box::pin(sent.on_reply(Err(err(e.to_string())), false)).await;
         }
@@ -3059,10 +3061,10 @@ pub(crate) async fn resend_placed(ctx: &SpawnCtx, host: &str, at: &LaunchRef) ->
     }
     sent.repo = spec.repo.clone();
     let spec = Box::new(spec);
-    let from = launches
-        .iter()
-        .rev()
-        .find(|l| l.n < at.launch_n && l.host.as_deref() == Some(host) && l.block_id.is_some());
+    // the same call as the first time: a run that came back to this host is spawned there
+    let before = launches.partition_point(|l| l.n < at.launch_n);
+    let from = crate::link::apply::current_launch(&launches[..before])
+        .filter(|l| l.host.as_deref() == Some(host) && l.block_id.is_some());
     let from = match from {
         Some(l) if ctx.store.meta_get(&lost_key(&l.id)).await?.is_some() => None,
         from => from,
