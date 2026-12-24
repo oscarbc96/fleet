@@ -470,19 +470,19 @@ async fn still_owed(ctx: &SpawnCtx, owed: &OwedStop) -> bool {
 }
 
 /// Close the run's open launch (booked with `verdict`) and its tab; best effort on the tab.
-/// `owed` is the stop the caller recorded before it closed the run, if it did.
+/// `owed` is the stop the caller recorded before it closed the run, if it did. Returns the stop
+/// that is now to be sent to the launch's host.
+#[must_use]
 async fn book_launch(
     ctx: &SpawnCtx,
     run: &RunRow,
     verdict: Verdict,
     note: Option<String>,
     owed: Option<OwedStop>,
-) {
-    let Ok(Some(l)) = ctx.store.latest_launch(run.id).await else {
-        return;
-    };
+) -> Option<OwedStop> {
+    let l = ctx.store.latest_launch(run.id).await.ok().flatten()?;
     if l.ended_at.is_some() {
-        return;
+        return None;
     }
     let cfg = (ctx.cfg_for)(&run.project);
     if let (Some(session), Some(w)) = (run.rex_session.clone().or(cfg.rex_session), &l.window_id)
@@ -504,14 +504,16 @@ async fn book_launch(
         Some(o) if before && !still_owed(ctx, &o).await => None,
         owed => owed,
     };
+    // before the stop: it writes the tokens the host's reply then raises. A booking that failed
+    // does not hold the stop back, so the tab does not stay open
     record_launch(ctx, run, &l, verdict, note).await;
-    // after the booking, which writes the tokens the host's reply then raises; sent even when
-    // the booking failed, so the tab does not stay open
-    if let Some(owed) = owed {
-        let (ctx, run) = (ctx.clone(), run.clone());
-        // a task of its own: a hook never waits on the link
-        tokio::spawn(async move { Box::pin(ops::settle_and_tell(&ctx, &run, &owed)).await });
-    }
+    owed
+}
+
+/// Send the stop of a booked reviewer in a task of its own: a hook never waits on the link.
+fn send_stop(ctx: &SpawnCtx, run: RunRow, owed: OwedStop) {
+    let ctx = ctx.clone();
+    tokio::spawn(async move { Box::pin(ops::settle_and_tell(&ctx, &run, &owed)).await });
 }
 
 /// End the reviewer's launch and record its outcome.
@@ -564,6 +566,35 @@ pub async fn on_reviewer_done(
     verdict: Verdict,
     note: Option<&str>,
 ) -> Result<()> {
+    if let Some((run, owed)) = close_reviewer(ctx, review_run, verdict, note).await? {
+        send_stop(ctx, run, owed);
+    }
+    Ok(())
+}
+
+/// [`on_reviewer_done`] for a run a fleetd before this one left `closing`. No host is connected
+/// yet: the stop stays owed, for [`ops::send_owed_stops`] to send after this.
+pub(crate) async fn finish_reviewer(
+    ctx: &SpawnCtx,
+    review_run: RunId,
+    verdict: Verdict,
+) -> Result<()> {
+    if let Some((run, owed)) = close_reviewer(ctx, review_run, verdict, None).await?
+        // one that could not be recorded would never be sent
+        && !still_owed(ctx, &owed).await
+    {
+        send_stop(ctx, run, owed);
+    }
+    Ok(())
+}
+
+/// Close the reviewer's run with its verdict; the stop that is now to be sent to its host.
+async fn close_reviewer(
+    ctx: &SpawnCtx,
+    review_run: RunId,
+    verdict: Verdict,
+    note: Option<&str>,
+) -> Result<Option<(RunRow, OwedStop)>> {
     if !matches!(verdict, Verdict::Pass | Verdict::Fail) {
         return Err(err("review runs must give --verdict pass|fail"));
     }
@@ -572,7 +603,7 @@ pub async fn on_reviewer_done(
         return Err(err(format!("run {review_run} is not a review run")));
     }
     if run.state == RunState::Closed {
-        return Ok(());
+        return Ok(None);
     }
     // Verdict and REVIEW_DONE first, the close last: a retry after a crash never loses the event.
     ctx.store.set_run_verdict(run.id, Some(verdict)).await?;
@@ -608,8 +639,8 @@ pub async fn on_reviewer_done(
         .store
         .transition(run.id, RunState::Closed, cause, None)
         .await?;
-    book_launch(ctx, &run, verdict, note.map(str::to_owned), None).await;
-    Ok(())
+    let owed = book_launch(ctx, &run, verdict, note.map(str::to_owned), None).await;
+    Ok(owed.map(|owed| (run, owed)))
 }
 
 /// The work run left `review` for work (changes asked): round N's verdict and pinned sha are
@@ -683,7 +714,9 @@ pub async fn on_worker_working(ctx: &SpawnCtx, work_run: RunId) -> Result<()> {
         .set_run_verdict(rv.id, Some(Verdict::Abandoned))
         .await?;
     let note = Some("abandoned".into());
-    book_launch(ctx, &rv, Verdict::Abandoned, note, owed).await;
+    if let Some(owed) = book_launch(ctx, &rv, Verdict::Abandoned, note, owed).await {
+        send_stop(ctx, rv, owed);
+    }
     Ok(())
 }
 
