@@ -285,7 +285,7 @@ the worker starts, on the hub:
 launchctl bootout gui/$(id -u)/dev.mise.fleetd
 sleep 600
 mise bootstrap services apply --yes
-sleep 60
+sleep 90
 "$FLEET" events --last 100
 ```
 
@@ -427,7 +427,14 @@ mise install github:oscarbc96/fleet
 To go back to the old version, on each machine that has a backup, follow the order of
 [Upgrading to 0.6.0](../README.md#upgrading-to-060). An older build refuses the upgraded database
 and the hub mode keys, so restoring the binaries alone is not enough. `B` is the backup directory
-of step 1:
+of step 1.
+
+First empty `HOST`, because the restored database does not know its workers and gives their run
+numbers out again. On the hub, run `"$(mise which fleet)" hosts drain HOST`, then
+`"$(mise which fleet)" close <ticket>` for every run that `"$(mise which fleet)" ls` shows with
+`@HOST`. Then stop the hub's `fleetd` with the command of step 2. Only after that, go through steps
+1 to 6 on each machine that has a backup, or the last paragraph of this section on a `HOST` that
+was new. On `HOST`, close any worker tab left in Rex once its `fleetd` is stopped.
 
 1. Remove the `[machine]` and `[hub]` tables from the fleet config, and the `role`, `tailnet`,
    `key_ref`, `key_ref_next` and `accept` keys from its `[[hosts]]` entries (or copy
@@ -450,5 +457,11 @@ of step 1:
    `mise install`.
 6. `mise bootstrap services apply --yes`
 
-A `HOST` that was new has no old version: stop its fleetd and remove the fleet tool and the
-`fleetd` service from its mise config.
+A `HOST` that was new has no old version. Stop its `fleetd` with the command of step 2, then
+close any worker tab left in Rex, then move its state directory to a new name:
+
+```sh
+mv "$HOME/Library/Application Support/fleet" "$HOME/Library/Application Support/fleet.$(date +%Y%m%d-%H%M%S)"
+```
+
+Remove the fleet tool and the `fleetd` service from its mise config.

@@ -264,21 +264,43 @@ host's is refused unless you pass `--allow-downgrade`. Restarting fleetd does no
 
 The hub numbers its runs, and each worker host records which number each of its runs has. A new or
 restored hub database gives numbers out again, and they collide with those records. A host can
-then refuse a new run with `stale launch` or `the hub run changed its project, ticket or kind`,
-and old workers can keep running.
+then refuse a new run with `stale launch`, `the hub run changed its project, ticket or kind` or
+`<ticket> already has an open run on this host`.
 
-If it happens, clear the records of each worker host before the hub places a run there again. On
-the host, close the tabs of its old workers in Rex, then:
+A hub that does not know a run interrupts its worker when the host connects: one ctrl+c, the run
+is closed on the host and the tab stays open. So a worker may already be stopped when you read
+this. A worker whose run number the hub has given out again can keep running with nothing
+managing it. A restored copy can also list a run that the host has no record of: the hub marks it
+`failed` and raises a `NEEDS_OWNER` notice.
 
-```sh
-launchctl bootout gui/$(id -u)/dev.mise.fleetd
-mv "$HOME/Library/Application Support/fleet" "$HOME/Library/Application Support/fleet.old"
-mise bootstrap services apply --yes
-```
+If it happens, clear the records of every worker host while the hub is stopped. Keep this order,
+and do not log out or restart these Macs until you are done, because that can start `fleetd`
+again.
 
-The host starts with an empty database. Its config, clones and worktrees stay. Its run history,
-token counts and signals not yet sent stay in `fleet.old`, and the hub does not get them. Push or
-copy unpushed work from the worktrees first if a new run may use the same branch.
+1. On the hub, stop `fleetd`:
+
+   ```sh
+   launchctl bootout gui/$(id -u)/dev.mise.fleetd
+   ```
+
+2. On each worker host, stop `fleetd` with the same command. Do this before you close any tab: a
+   running `fleetd` takes a closed tab for a dead worker and opens a new one.
+3. On each worker host, close the tabs of its workers in Rex and check that none is left. A tab
+   left open keeps a worker that no machine manages.
+4. Push or copy unpushed work from the worktrees if a new run may use the same branch.
+5. On each worker host, move the state directory to a new name and start `fleetd`:
+
+   ```sh
+   mv "$HOME/Library/Application Support/fleet" "$HOME/Library/Application Support/fleet.$(date +%Y%m%d-%H%M%S)"
+   mise bootstrap services apply --yes
+   ```
+
+6. When every worker host is done, start the hub with `mise bootstrap services apply --yes`.
+
+A host starts with an empty database. Its config, clones and worktrees stay. Its run history,
+token counts and signals not yet sent stay in the moved directory, and the hub does not get them.
+A host that you skip keeps the old records: it refuses runs as above, or its workers are
+interrupted when it connects.
 
 ## Keys
 
