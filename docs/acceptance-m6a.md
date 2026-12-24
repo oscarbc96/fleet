@@ -131,7 +131,9 @@ Result: ______
 Purpose: a run placed on `HOST` goes through signing, review and close.
 
 Before: the hub's config has `[machine]`, `[hub]` and the `[[hosts]]` entry of `HOST`
-([hub.md](hub.md#set-up-the-hub)).
+([hub.md](hub.md#set-up-the-hub)). If `HOST` already runs fleet, it has no open runs: on `HOST`, run
+`fleet ls` and finish every run it shows, or close it with `fleet close <ticket>`. A worker host does
+not work on its own runs any more.
 
 On the hub:
 

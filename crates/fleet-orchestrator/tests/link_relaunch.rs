@@ -619,6 +619,49 @@ async fn host_relaunch_after_a_failed_hub_one_takes_the_next_number() {
 }
 
 #[tokio::test]
+async fn text_of_a_launch_that_fails_waits_for_the_next_one() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    fx.rex("fail_new", true);
+    let mut second = spec(7, 2);
+    second.inbox = "use the new name\n".into();
+    relaunch(&fx, at(7, 1), second).await.unwrap_err();
+    let run = fx.runs().await.remove(0);
+    assert_eq!(run.state, RunState::Failed);
+    let file = |n: &str| fs::read_to_string(format!("{}/{n}", run.run_dir)).unwrap_or_default();
+    assert!(file("inbox.md").contains("use the new name"));
+    abandon(&fx, at(7, 2)).await;
+    fx.rex("fail_new", false);
+    relaunch(&fx, at(7, 2), spec(7, 3)).await.unwrap();
+    let run = fx.runs().await.into_iter().max_by_key(|r| r.id).unwrap();
+    let file = |n: &str| fs::read_to_string(format!("{}/{n}", run.run_dir)).unwrap_or_default();
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(file("inbox.md"), "");
+    assert!(file("inbox.now.md").contains("use the new name"));
+}
+
+#[tokio::test]
+async fn unread_text_of_a_closed_run_reaches_the_next_attempt_once() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let first = fx.runs().await.remove(0);
+    fs::write(format!("{}/inbox.md", first.run_dir), "HELD TEXT\n").unwrap();
+    fx.rex("fail_new", true);
+    relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap_err();
+    abandon(&fx, at(7, 2)).await;
+    fx.rex("fail_new", false);
+    relaunch(&fx, at(7, 2), spec(7, 3)).await.unwrap();
+    let next = fx.runs().await.into_iter().max_by_key(|r| r.id).unwrap();
+    assert_ne!(next.run_dir, first.run_dir);
+    assert_eq!(next.state, RunState::Running);
+    let got: String = ["inbox.md", "inbox.now.md"]
+        .iter()
+        .map(|n| fs::read_to_string(format!("{}/{n}", next.run_dir)).unwrap_or_default())
+        .collect();
+    assert_eq!(got.matches("HELD TEXT").count(), 1, "{got:?}");
+}
+
+#[tokio::test]
 async fn the_last_launch_number_is_refused() {
     let fx = Fx::new().await;
     let mut s = spec(7, 1);

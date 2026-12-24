@@ -565,7 +565,16 @@ async fn apply_one(
                     // the worker is gone and its host starts no other: the run must not look
                     // alive. Any other reason, as of a launch that only waits there, tells the
                     // owner and leaves the run as it is.
-                    let gone = matches!(reason.as_str(), "relaunch_cap" | "spawn_failed");
+                    let gone = matches!(
+                        reason.as_str(),
+                        "relaunch_cap" | "spawn_failed" | crate::link::worker::CLOSED_REASON
+                    );
+                    // a host raises these only once it gave the run up; its tab may still be
+                    // there, so the launch stays open for a later stop
+                    let failed = matches!(
+                        reason.as_str(),
+                        "spawn_interrupted" | "process_exited" | "tab_missing"
+                    );
                     // no later refusal may send the run back to this worker, also not one of
                     // a launch whose answer is still on its way
                     let opened = ctx.store.list_launches(run.id).await?.into_iter().any(|l| {
@@ -576,7 +585,7 @@ async fn apply_one(
                             .end_launch(&at.launch_id, Verdict::Abandoned, None)
                             .await?;
                     }
-                    if gone
+                    if (gone || failed)
                         && matches!(
                             run.state,
                             RunState::Running | RunState::Blocked | RunState::Review

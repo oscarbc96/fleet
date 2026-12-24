@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::clock::Clock;
 use crate::config::{NtfyCfg, NtfyWhen};
-use crate::hosts::{SKEWED_REASON, STRANDED_REASON};
+use crate::hosts::{OWN_RUNS_REASON, SKEWED_REASON, STRANDED_REASON, UNLISTED_REASON};
 use crate::redact::redact;
 use crate::reviewq::Reason;
 use crate::secrets::SecretSource;
@@ -150,7 +150,9 @@ pub fn push_for(e: &EventRow) -> Option<Push> {
             // alert, and the event id tells the periods apart.
             let subject = match key.as_str() {
                 _ if e.run_id.is_some() => None,
-                STRANDED_REASON | SKEWED_REASON => Some(&e.ticket),
+                STRANDED_REASON | SKEWED_REASON | UNLISTED_REASON | OWN_RUNS_REASON => {
+                    Some(&e.ticket)
+                }
                 k if k == Reason::ManagerCrashLoop.as_str() => Some(&e.project),
                 _ => None,
             };

@@ -1406,6 +1406,13 @@ async fn fail_launch(
         .await?;
     ctx.store.meta_delete(&open_unknown_key(run.id)).await?;
     undo_launch(ctx, run, &progress).await;
+    // the worker never started: its messages wait for the next launch. A worker that did read
+    // them may get them twice, which is better than never
+    if progress.delivered
+        && let Err(e) = redeliver_inbox(Path::new(&run.run_dir))
+    {
+        tracing::warn!(ticket = %run.ticket, "messages not put back in the inbox: {e}");
+    }
     // `spawning` fails by SpawnFailed, `running` (a late error) by Daemon; anything else was
     // closed meanwhile and stays as it is
     let cause = match ctx.store.get_run(run.id).await?.state {
@@ -3148,6 +3155,11 @@ pub(crate) async fn send_waiting(ctx: &SpawnCtx, host: &str, at: &LaunchRef) -> 
         ) && run.host.as_deref() == Some(host)
             && crate::link::apply::current_launch(&launches)
                 .is_some_and(|l| l.id == at.launch_id && l.ended_at.is_none());
+        // a relaunch that waits takes the text along: this worker is about to be replaced
+        let retry = crate::ops::relaunch_retry_key(at.run);
+        if ctx.store.meta_get(&retry).await?.is_some() {
+            return Ok(());
+        }
         let dir = Path::new(&run.run_dir);
         let waits = std::fs::read_to_string(dir.join("inbox.md")).is_ok_and(|t| !t.is_empty());
         if !runs || !waits || sent.link.ready(host).await.is_err() {

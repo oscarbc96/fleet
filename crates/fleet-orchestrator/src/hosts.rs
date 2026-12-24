@@ -560,6 +560,10 @@ pub fn resync(hub: &[RunOnHost], held: &[HeldLaunch]) -> Resync {
 
 /// Reason of the notice for a host that stays down with open runs.
 pub const STRANDED_REASON: &str = "host_stranded";
+/// A host that is gone from the config still has runs or stops of this hub.
+pub const UNLISTED_REASON: &str = "host_unlisted";
+/// A worker host has open runs of its own.
+pub const OWN_RUNS_REASON: &str = "own_runs_wait";
 /// Reason of the notice for a host with another link version.
 pub const SKEWED_REASON: &str = "host_skewed";
 
@@ -574,21 +578,28 @@ pub(crate) fn shown(s: &str) -> String {
     redact(&plain).chars().take(STRAND_NAME_MAX).collect()
 }
 
-/// The needs-owner text for a host that has been down for `down` with `runs` (id and label)
-/// open on it.
-pub fn strand_text(host: &str, down: Duration, runs: &[(RunId, String)]) -> String {
+/// `runs` (id and label) for a notice: the first `max`, then a count.
+pub(crate) fn named_runs(runs: &[(RunId, String)], max: usize) -> String {
     let named: Vec<String> = runs
         .iter()
-        .take(STRAND_NAMED)
+        .take(max)
         .map(|(id, label)| format!("#{id} {}", shown(label)))
         .collect();
-    let mut list = named.join(", ");
-    if runs.len() > STRAND_NAMED {
-        list = format!("{list} and {} more", runs.len() - STRAND_NAMED);
+    let list = named.join(", ");
+    match runs.len().saturating_sub(max) {
+        0 => list,
+        more => format!("{list} and {more} more"),
     }
+}
+
+/// The needs-owner text for a host that has been down for `down` with `runs` (id and label)
+/// open on it. `hub_ok`: each of them may move to the hub.
+pub fn strand_text(host: &str, down: Duration, runs: &[(RunId, String)], hub_ok: bool) -> String {
+    let list = named_runs(runs, STRAND_NAMED);
+    let to = if hub_ok { "local" } else { "NAME" };
     format!(
         "{STRANDED_REASON}: host {} down for {} min with open runs: {list}. Wait for it to come back, \
-         or move a run with `fleet relaunch RUN --host local`",
+         or move a run with `fleet relaunch RUN --host {to}`",
         shown(host),
         down.as_secs() / 60
     )

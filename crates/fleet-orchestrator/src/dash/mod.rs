@@ -27,7 +27,9 @@ pub use actions::{
 pub use osc::{Alerts, OscRecord, osc7501, record_for_row};
 
 use crate::capacity::Capacity;
-use crate::hosts::{HostView, SKEWED_REASON, STRANDED_REASON, shown};
+use crate::hosts::{
+    HostView, OWN_RUNS_REASON, SKEWED_REASON, STRANDED_REASON, UNLISTED_REASON, shown,
+};
 use crate::paths::{Paths, RunKind};
 use crate::placement::HostState;
 use crate::protocol::{
@@ -169,7 +171,7 @@ impl Row {
         let stranded = h.strand_notified_at.filter(|_| down && h.open_runs > 0);
         let (text, since) = if let Some(since) = stranded {
             let text = format!(
-                "host {name} down with open runs: wait, or `fleet relaunch RUN --host local`"
+                "host {name} down with open runs: wait, or `fleet relaunch RUN --host NAME`"
             );
             (text, since)
         } else if h.state == HostState::Skewed.as_str() {
@@ -557,9 +559,14 @@ impl Model {
         if ev.kind == "NEEDS_OWNER"
             && ev.run_id.is_none()
             && detail(ev.payload.as_ref()).is_some_and(|d| {
-                [STRANDED_REASON, SKEWED_REASON]
-                    .iter()
-                    .any(|r| d.split(": ").next() == Some(r))
+                [
+                    STRANDED_REASON,
+                    SKEWED_REASON,
+                    UNLISTED_REASON,
+                    OWN_RUNS_REASON,
+                ]
+                .iter()
+                .any(|r| d.split(": ").next() == Some(r))
             })
         {
             return true;

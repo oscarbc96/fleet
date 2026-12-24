@@ -39,7 +39,7 @@ use crate::spool::SetHook;
 use crate::store::{HostRow, RunFilter, Store};
 use crate::{Error, Result};
 
-const SPAWN_TIMEOUT: Duration = Duration::from_secs(600);
+pub(super) const SPAWN_TIMEOUT: Duration = Duration::from_secs(600);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const LISTEN_RETRY: Duration = Duration::from_secs(30);
@@ -396,8 +396,12 @@ impl Coordinator {
             ..Default::default()
         };
         let mut runs = Vec::new();
+        let mut hub_ok = true;
         for run in self.deps.store.list_runs(filter).await? {
             if run.host.as_deref() == Some(name) {
+                hub_ok &= self.deps.apply.as_ref().is_none_or(|(ctx, _)| {
+                    crate::ops::may_run_here(&(ctx.cfg_for)(&run.project), &run)
+                });
                 let label = self.deps.store.placed(run.id).await?.and_then(|p| p.label);
                 runs.push((run.id, label.unwrap_or(run.ticket)));
             }
@@ -407,7 +411,7 @@ impl Coordinator {
             return Ok(());
         }
         runs.sort_by_key(|r| r.0);
-        let text = hosts::strand_text(name, age, &runs);
+        let text = hosts::strand_text(name, age, &runs, hub_ok);
         let event = EventKind::NeedsOwner.new_event(None, None, Some(name), &text);
         // one transaction: a claimed alert always has its event
         if !self.deps.store.claim_strand_alert(name, now, event).await? {

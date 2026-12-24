@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 use fleet_orchestrator::clock::FakeClock;
-use fleet_orchestrator::config::{ExecLevel, HostCfg, embedded_default};
+use fleet_orchestrator::config::{ExecLevel, HostCfg, Requires, embedded_default};
 use fleet_orchestrator::events::Hub;
 use fleet_orchestrator::link::HostLink;
 use fleet_orchestrator::link::auth::{LinkKey, Role};
@@ -34,7 +34,7 @@ use fleet_orchestrator::spawn::SpawnCtx;
 use fleet_orchestrator::spool::SetHook;
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{EventFilter, HostRow, NewLaunch, NewRun, RunRow, Store};
+use fleet_orchestrator::store::{EventFilter, HostRow, NewLaunch, NewRun, RunGate, RunRow, Store};
 use fleet_orchestrator::{Error, Result};
 
 const KEY: &str = "0123456789abcdef0123456789abcdef";
@@ -1255,5 +1255,47 @@ async fn apply_errors_are_generic_to_the_peer() {
         let e = ask(&peer, method, params).await.unwrap_err().to_string();
         assert!(e.ends_with("not applied, retry later"), "{method}: {e}");
         assert!(!e.contains("SIDE-1") && !e.contains('/'), "{e}");
+    }
+}
+
+/// What the owner is told of a run on `vm`, whose project has `requires`, once `vm` is down.
+async fn strand_text(requires: Requires) -> String {
+    let r = rig_full(None, true).await;
+    let (run, _) = placed(&r).await;
+    let gate = RunGate {
+        source: "project".into(),
+        requires,
+    };
+    r.store.set_run_gates(run.id, &[gate]).await.unwrap();
+    let vm = r.coord.open("vm");
+    vm.on("vm", "host.beat", beat_json()).await.unwrap();
+    r.advance(120);
+    r.tick().await;
+    r.tick().await;
+    r.advance(1800);
+    r.tick().await;
+    let mut notes = r.notes.0.lock().unwrap().clone();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    notes.remove(0)
+}
+
+#[tokio::test]
+async fn a_strand_names_the_hub_only_for_runs_that_may_go_there() {
+    let text = strand_text(Requires::default()).await;
+    assert!(text.contains("fleet relaunch RUN --host local"), "{text}");
+    let refused = [
+        Requires {
+            not_hosts: vec!["local".into()],
+            ..Default::default()
+        },
+        Requires {
+            hosts: Some(vec!["vm".into(), "vm2".into()]),
+            ..Default::default()
+        },
+    ];
+    for requires in refused {
+        let text = strand_text(requires).await;
+        assert!(text.contains("fleet relaunch RUN --host NAME"), "{text}");
+        assert!(!text.contains("--host local"), "{text}");
     }
 }

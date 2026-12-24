@@ -73,6 +73,30 @@ fn earlier_choice(g: &RunGate) -> bool {
     g.source == "cli" && only.hosts.is_some() && g.requires == only
 }
 
+/// Whether `r` allows this machine, called `to` in the refusal.
+fn hub_allowed(r: &Requires, machine: Option<&str>, to: &str) -> std::result::Result<(), String> {
+    if placement::lists_hub(&r.not_hosts, machine) {
+        return Err(format!("{to} is excluded by requires.not_hosts"));
+    }
+    if r.hosts
+        .as_ref()
+        .is_some_and(|l| !placement::lists_hub(l, machine))
+    {
+        return Err(format!("{to} is not in requires.hosts"));
+    }
+    Ok(())
+}
+
+/// Whether the rules of the project and of `run` let it move to this machine.
+pub(crate) fn may_run_here(cfg: &Config, run: &RunRow) -> bool {
+    let machine = cfg.machine.name.as_deref();
+    let rules = run.requires.iter().filter(|g| !earlier_choice(g));
+    placement::narrow_to(cfg, "local").is_ok()
+        && rules
+            .map(|g| &g.requires)
+            .all(|r| hub_allowed(r, machine, "local").is_ok())
+}
+
 /// The launch whose worker had the run last.
 fn last_opened(launches: &[LaunchRow]) -> Option<&LaunchRow> {
     launches
@@ -107,17 +131,7 @@ pub(super) async fn plan(
     for r in gates.iter().map(|g| &g.requires) {
         match worker {
             Some(h) if !hub => host_allowed(r, h).map_err(refuse)?,
-            _ => {
-                if placement::lists_hub(&r.not_hosts, machine) {
-                    return Err(refuse(format!("{to} is excluded by requires.not_hosts")));
-                }
-                if r.hosts
-                    .as_ref()
-                    .is_some_and(|l| !placement::lists_hub(l, machine))
-                {
-                    return Err(refuse(format!("{to} is not in requires.hosts")));
-                }
-            }
+            _ => hub_allowed(r, machine, to).map_err(refuse)?,
         }
     }
     let target = (!hub).then(|| to.to_owned());
@@ -198,10 +212,12 @@ pub(super) async fn plan(
                 branch: branch.clone(),
             });
             if hub {
-                tokio::task::spawn_blocking(move || crate::worktree::catch_up(&root, &branch))
-                    .await
-                    .map_err(|e| err(e.to_string()))?
-                    .map_err(|e| refuse(e.to_string()))?;
+                tokio::task::spawn_blocking(move || {
+                    crate::worktree::catch_up(&root, &branch, crate::worktree::FETCH_WAIT)
+                })
+                .await
+                .map_err(|e| err(e.to_string()))?
+                .map_err(|e| refuse(e.to_string()))?;
             }
         }
     }
@@ -253,7 +269,7 @@ async fn has_room(
     let live = ctx.store.list_runs(open).await?;
     let live = live
         .iter()
-        .filter(|r| r.id != run.id && crate::queue::is_live(r.state))
+        .filter(|r| r.id != run.id && crate::queue::holds_slot(r))
         .count() as u32;
     let probes = crate::probe::all();
     let zoned = ctx

@@ -72,6 +72,11 @@ fleetd reads these tables when it starts. Restart it after every change to them.
 
 ## Set up a worker host
 
+If the Mac already runs fleet, empty it first: finish its open runs, or close them there with
+`fleet close <ticket>`. A worker host starts, checks and relaunches only the runs of its hub, so
+its own open runs, queued ones too, stop moving. Bootstrap warns when it finds open runs. If some
+are left after the change, `fleetd` on that host raises one `NEEDS_OWNER` notice that names them.
+
 From the hub:
 
 ```sh
@@ -91,9 +96,11 @@ changed: bootstrap names the directory to add when a tool is not reachable throu
 names `op`, `gh`, `git` or `rex` when the login shell does not find it.
 
 A tool that you install later in a new directory is not on that `PATH`, also after a new
-bootstrap. Run `fleet hosts bootstrap vm` to see the directory, add it to `environment.PATH` in
+bootstrap. Run `fleet hosts bootstrap vm` to see the directory (it stops before that when the
+host's `[hub]` has keys that you added, such as `root`: then run `command -v <tool>` in a login
+shell of the host). Add it to `environment.PATH` in
 `[bootstrap.services.fleetd]` in the host's mise config (not to a `PATH` key of the service
-itself), and run these on the host:
+itself). Then run these on the host:
 
 ```sh
 mise bootstrap services apply --yes
@@ -173,10 +180,20 @@ not up its state, `host vm down`. The dashboard marks the row `@vm down`.
 
 - The worker clones the repository with `gh` into `<root>/<project>` on first use. The clone's
   origin must be on github.com. A directory that exists with another origin is refused.
+- The first clone may take up to 7.5 minutes. A slower one is stopped, the run is marked `failed`
+  and you get a `NEEDS_OWNER` notice. Then clone the repository by hand on the host into
+  `<root>/<project>` and relaunch the run.
+- The clone in `<root>/<project>` becomes the root of the project on that host. If the host already
+  had a project of the same name in another directory, that root is replaced. The directory stays.
 - Guards come from the hub. The hub's `secrets_allow` is used as sent: the worker host does not
   narrow it. The host's own config can only add `block` entries.
 - A worker host has no queue of its own. `fleet spawn`, `fleet adopt` and auto start are refused
   there: spawn on the hub.
+- `fleet stop` and `fleet close` also work on the worker host. The run ends there and the hub is
+  told: it marks the run `failed` and raises one `NEEDS_OWNER` notice. Relaunch or close it on the
+  hub.
+- With `[power] caffeinate` on, the hub stays awake on AC power while placed runs work, not only for
+  its own workers.
 - While the hub is away, workers keep running and their signals wait on the host. They are sent
   in order when the link returns. A host relaunches its own dead workers, within the
   `liveness.relaunch_max` cap.
@@ -204,18 +221,20 @@ fleet hosts undrain vm
 fleet never moves a run by itself. The worktree and unpushed work are on its host. When a host
 stays `down` for `hub.strand_after` (default `30m`) with open runs, you get one `NEEDS_OWNER`
 notice per host and outage, naming them. The dashboard shows a line for the host while runs are
-open there. Wait for the host, or move the run:
+open there. If you remove a host from `[[hosts]]` while it has open runs, you get one notice that
+names them. Wait for the host, or move the run:
 
 ```sh
 fleet relaunch T-3 --host local
 ```
 
-`local` is the hub. You can also name another worker host that the project allows; it must be
-able to take the run now. The new launch starts from the pushed branch. **Unpushed work stays on
-the old host**: the command prints its directory there, when the hub knows it. A branch that was
-never pushed cannot move, and nothing changes. When the old host returns, its old tab is closed
-and its worktree stays. Until then, the old worker can still push to the branch, and you get a
-`NEEDS_OWNER` notice that it may still run.
+`local` is the hub. The notice names it only when the project lets the runs go there. You can also
+name another worker host that the project allows; it must be able to take the run now. The new
+launch starts from the pushed branch. **Unpushed work stays on the old host**: the command prints
+its directory there, when the hub knows it. A branch that was never pushed cannot move, and
+nothing changes. When the old host returns, its old tab is closed and its worktree stays. Until
+then, the old worker can still push to the branch, and you get a `NEEDS_OWNER` notice that it may
+still run.
 
 A move to the hub needs a Rex session for the new tab: run the command in a Rex tab, or set
 `rex_session` in the config. Without one nothing changes.
@@ -334,4 +353,9 @@ config. In a project file they are ignored with a warning.
   merges wait. `machine.mode = "federated"` is refused.
 - Do not delete or rebuild the hub's `fleet.db`, or restore an older copy, while worker hosts
   keep theirs. See [A rebuilt hub database](#a-rebuilt-hub-database).
+- fleet does not clean the worktrees of merged runs on a worker host yet, so its disk fills until
+  `min_disk_gb` holds new runs. Remove them by hand on the host, when the run is closed and nothing
+  in the worktree is needed: `git -C <root>/<project> worktree list` shows them, and
+  `git -C <root>/<project> worktree remove <dir>` removes one. It refuses a worktree with changes,
+  but deletes ignored files such as `.env.local`.
 - Worker hosts are Macs. A live run does not move with its worktree.

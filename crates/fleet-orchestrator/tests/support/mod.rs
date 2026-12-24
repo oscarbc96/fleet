@@ -373,7 +373,8 @@ if [ "$1" = install ]; then
 fi
 exit 0
 "#;
-    let fleet = r#"echo "fleet $*" >> 'LOG'
+    let fleet = r#"[ "$*" = "ls --json" ] && { cat "$HOME/runs.json" 2>/dev/null; exit 0; }
+echo "fleet $*" >> 'LOG'
 left=$(cat "$HOME/down-left" 2>/dev/null || echo 0)
 if [ "$1" = daemon ] && [ "$left" -gt 0 ]; then
   echo $((left - 1)) > "$HOME/down-left"; echo 'fleetd is not running' >&2; exit 1

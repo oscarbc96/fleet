@@ -31,10 +31,19 @@ use crate::state::{Cause, RunState};
 use crate::store::{
     LaunchRow, LinkLaunch, NewRun, OutboxEntry, RunId, RunParams, RunRow, Tokens, Verdict,
 };
-use crate::{Error, Result};
+use crate::{Error, Result, worktree};
 
 pub(crate) const STALE: &str = "stale launch";
-const GH_TIMEOUT: Duration = Duration::from_secs(600);
+/// Longest a spawn waits for its clone, the wait for another one included.
+const CLONE_TIMEOUT: Duration = Duration::from_secs(450);
+/// Longest the remote may take to say whether it has a branch.
+const REMOTE_WAIT: Duration = Duration::from_secs(30);
+// the hub must still wait when this host gives up, or it never hears why and asks again;
+// the last minute is for the launch itself
+const _: () = assert!(
+    CLONE_TIMEOUT.as_secs() + REMOTE_WAIT.as_secs() + worktree::FETCH_WAIT.as_secs() + 60
+        <= super::coordinator::SPAWN_TIMEOUT.as_secs()
+);
 const MAX_TITLE: usize = 200;
 /// Reads of the held launches before giving up on a quiet moment.
 const HELD_TRIES: usize = 3;
@@ -65,7 +74,7 @@ impl Executor {
             ctx,
             hub,
             gh,
-            gh_timeout: GH_TIMEOUT,
+            gh_timeout: CLONE_TIMEOUT,
             gh_host: std::env::var("GH_HOST").unwrap_or_else(|_| "github.com".into()),
             clone_lock: Default::default(),
         }
@@ -77,7 +86,7 @@ impl Executor {
         self
     }
 
-    /// Longest one `gh repo clone` may take.
+    /// Longest a spawn waits for its clone.
     pub fn with_gh_timeout(mut self, limit: Duration) -> Self {
         self.gh_timeout = limit;
         self
@@ -492,13 +501,14 @@ impl Executor {
         {
             return Ok(());
         }
-        let wait = std::time::Duration::from_secs(30);
-        match crate::worktree::remote_has(root, &w.branch, wait).await {
+        match worktree::remote_has(root, &w.branch, REMOTE_WAIT).await {
             Ok(true) => {
                 let root = root.to_path_buf();
-                tokio::task::spawn_blocking(move || crate::worktree::catch_up(&root, &w.branch))
-                    .await
-                    .map_err(|e| err(e.to_string()))?
+                tokio::task::spawn_blocking(move || {
+                    worktree::catch_up(&root, &w.branch, worktree::FETCH_WAIT)
+                })
+                .await
+                .map_err(|e| err(e.to_string()))?
             }
             Ok(false) => Ok(()),
             Err(e) => {
@@ -731,7 +741,20 @@ impl Executor {
     async fn clone_repo(&self, spec: &SpawnSpec) -> Result<PathBuf> {
         let root = hub_root(&self.hub, &self.ctx.paths.home);
         let dir = root.join(&spec.project);
-        let _g = self.clone_lock.lock().await;
+        let until = tokio::time::Instant::now() + self.gh_timeout;
+        // a finished clone is renamed into place: a run of it waits for no other project's clone
+        let _g = if dir.exists() {
+            None
+        } else {
+            let wait = tokio::time::timeout_at(until, self.clone_lock.lock());
+            Some(wait.await.map_err(|_| {
+                err(format!(
+                    "clone of {} not started: another clone still ran after {}s",
+                    spec.project,
+                    self.gh_timeout.as_secs()
+                ))
+            })?)
+        };
         if dir.exists() {
             let origin = if dir.join(".git").exists() {
                 git(&dir, &["config", "--get", "remote.origin.url"])
@@ -754,7 +777,7 @@ impl Executor {
             // cloned aside, so that a failed or killed clone never looks like the project
             let tmp = root.join(format!(".clone-{}", spec.project));
             let _ = std::fs::remove_dir_all(&tmp);
-            let cloned = match self.gh_clone(&spec.repo, &tmp).await {
+            let cloned = match self.gh_clone(&spec.repo, &tmp, until).await {
                 Ok(()) => std::fs::rename(&tmp, &dir).map_err(|e| Error::Io {
                     path: dir.clone(),
                     source: e,
@@ -772,8 +795,8 @@ impl Executor {
         })
     }
 
-    /// `gh repo clone`, its process group killed after `gh_timeout`.
-    async fn gh_clone(&self, repo: &str, dest: &Path) -> Result<()> {
+    /// `gh repo clone`, its process group killed at `until`.
+    async fn gh_clone(&self, repo: &str, dest: &Path, until: tokio::time::Instant) -> Result<()> {
         let mut child = tokio::process::Command::new(&self.gh)
             .args(["repo", "clone", repo])
             .arg(dest)
@@ -786,7 +809,7 @@ impl Executor {
             .map_err(|e| err(format!("gh repo clone: {e}")))?;
         let pid = child.id();
         let mut pipe = child.stderr.take();
-        let done = tokio::time::timeout(self.gh_timeout, async {
+        let done = tokio::time::timeout_at(until, async {
             let mut stderr = Vec::new();
             if let Some(p) = pipe.as_mut() {
                 p.read_to_end(&mut stderr).await?;
@@ -871,6 +894,17 @@ impl Executor {
             Some(l) => Some(ctx.store.get_run(l.local_run).await?),
             None => None,
         };
+        // text the last local run still had unread goes along to the new attempt
+        let mut unread = String::new();
+        if let Some(r) = mine.as_ref().filter(|r| r.state == RunState::Closed) {
+            match std::fs::read_to_string(Path::new(&r.run_dir).join("inbox.md")) {
+                Ok(text) => unread = text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(ticket = %r.ticket, error = %e, "unread messages not carried over");
+                }
+            }
+        }
         match mine.filter(|r| r.state != RunState::Closed) {
             Some(run) => {
                 if run.project != spec.project || run.ticket != spec.ticket || run.kind != spec.kind
@@ -938,6 +972,7 @@ impl Executor {
                 };
                 let run =
                     spawn::enqueue_run(ctx, new, Some(&link), &spec.brief, &guard, &sf).await?;
+                append_inbox(Path::new(&run.run_dir), &unread)?;
                 if spec.account.is_some() {
                     ctx.store
                         .set_run_account(run.id, spec.account.as_deref())
@@ -1251,16 +1286,15 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String> {
 /// created goes again, so that a retry after the push checks out the branch anew.
 async fn check_head(root: &Path, w: &WorktreeReq, sha: &str) -> Result<()> {
     let local = format!("refs/heads/{}", w.branch);
-    let had_dir = crate::worktree::sibling(root, &w.branch).exists();
+    let had_dir = worktree::sibling(root, &w.branch).exists();
     let had_branch = git(root, &["show-ref", "--verify", "--quiet", &local])
         .await
         .is_ok();
     let (clone, branch, base) = (root.to_owned(), w.branch.clone(), w.base.clone());
-    let dir = tokio::task::spawn_blocking(move || {
-        crate::worktree::ensure(&clone, &branch, base.as_deref())
-    })
-    .await
-    .map_err(|e| err(e.to_string()))??;
+    let dir =
+        tokio::task::spawn_blocking(move || worktree::ensure(&clone, &branch, base.as_deref()))
+            .await
+            .map_err(|e| err(e.to_string()))??;
     let head = git(&dir, &["rev-parse", "HEAD"]).await?;
     if head.eq_ignore_ascii_case(sha) {
         return Ok(());

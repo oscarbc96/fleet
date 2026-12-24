@@ -236,3 +236,49 @@ fn long_review_branches_keep_the_sha() {
         dir
     );
 }
+
+#[test]
+fn a_hung_fetch_is_killed_at_its_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let t = TempDir::new().unwrap();
+    let o = origin(t.path());
+    let c = clone(t.path(), &o, "proj");
+    let (ssh, pid) = (t.path().join("ssh"), t.path().join("pid"));
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\necho $$ > '{}'\nexec sleep 30\n",
+        pid.display()
+    );
+    fs::write(&ssh, script).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(Command::new(&ssh).arg("warm").status().unwrap().success());
+    git(&c, &["config", "core.sshCommand", ssh.to_str().unwrap()]);
+    git(&c, &["config", "ssh.variant", "simple"]);
+    git(
+        &c,
+        &["remote", "set-url", "origin", "git@example.com:a/proj.git"],
+    );
+
+    let started = Instant::now();
+    let e = worktree::catch_up(&c, "feat/x-1", Duration::from_secs(3)).unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(
+        e.to_string()
+            .contains("branch feat/x-1 could not be fetched in 3s"),
+        "{e}"
+    );
+    let pid = fs::read_to_string(pid).expect("ssh never ran");
+    let alive = || {
+        Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    while alive() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive(), "the transport of git still runs");
+}

@@ -27,6 +27,7 @@ use crate::tracker::TicketState;
 use crate::{Error, Result};
 
 mod relocate;
+pub(crate) use relocate::may_run_here;
 pub use relocate::repair_moves;
 
 fn err(msg: impl Into<String>) -> Error {
@@ -1014,6 +1015,8 @@ async fn say_placed(
         at: launch_ref(&run, &launch),
         text: text.to_owned(),
     };
+    let retry = relaunch_retry_key(run.id);
+    let retried = ctx.store.meta_get(&retry).await?.is_some();
     let reply = host_call(ctx, &run, &host, call).await;
     // the check and the record are one step: the run cannot leave between them
     let lock = ctx.run_locks.lock_for(run.id);
@@ -1040,6 +1043,27 @@ async fn say_placed(
     let HostReply::Said(said) = reply? else {
         return Err(unreadable(&host));
     };
+    let typed = matches!(
+        said.outcome,
+        SayOutcome::Typed | SayOutcome::InboxedRelaunched
+    );
+    if typed {
+        match replaced(ctx, &run, &before, &launch, &retry, retried).await {
+            // the worker that has it is gone: twice is better than lost
+            Ok(Replaced::Done) if !resent => {
+                drop(guard);
+                return say_again(ctx, r, text, true, true, may_relaunch).await;
+            }
+            // it is about to go: the next launch gets the text as well
+            Ok(Replaced::Soon) => {
+                append(&Path::new(&run.run_dir).join("inbox.md"), &entry(ctx, text))?;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(ticket = %run.ticket, error = %e, "not known if a relaunch waits");
+            }
+        }
+    }
     // in the host's own inbox: nobody here can tell when it is read
     if said.outcome == SayOutcome::Inboxed {
         let carried = Path::new(&run.run_dir).join("inbox.carried.md");
@@ -1047,15 +1071,42 @@ async fn say_placed(
             tracing::warn!(ticket = %run.ticket, error = %e, "the message was sent but not recorded");
         }
     }
-    if matches!(
-        said.outcome,
-        SayOutcome::Typed | SayOutcome::InboxedRelaunched
-    ) && let Err(e) = book_said(ctx, &run, &launch, text).await
-    {
+    if typed && let Err(e) = book_said(ctx, &run, &launch, text).await {
         // the host has the message: a failure here must not get it sent again
         tracing::warn!(ticket = %run.ticket, error = %e, "the message was sent but not recorded");
     }
     Ok(said)
+}
+
+enum Replaced {
+    No,
+    /// A relaunch waits for its next try.
+    Soon,
+    /// The one that waited when the message left replaced the worker meanwhile.
+    Done,
+}
+
+/// What a waiting relaunch does to the worker of `launch`, which just took a message. `before`
+/// are the launches and `retried` whether one waited when the message left. The caller holds
+/// the run's lock.
+async fn replaced(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    before: &[LaunchRow],
+    launch: &LaunchRow,
+    retry: &str,
+    retried: bool,
+) -> Result<Replaced> {
+    if ctx.store.meta_get(retry).await?.is_some() {
+        return Ok(Replaced::Soon);
+    }
+    let newer = |l: &LaunchRow| l.n > launch.n && before.iter().all(|b| b.id != l.id);
+    let launches = ctx.store.list_launches(run.id).await?;
+    Ok(if retried && launches.iter().any(newer) {
+        Replaced::Done
+    } else {
+        Replaced::No
+    })
 }
 
 /// Whether the run moved away from `launch` on `host` since `seen` and its launches `before`

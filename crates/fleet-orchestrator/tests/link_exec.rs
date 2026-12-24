@@ -23,9 +23,9 @@ use fleet_orchestrator::rex::{
     BlockInfo, OpenWindow, ProcState, ProgramStatus, Result as RexResult, ResumeRecord, RexEvent,
     SessionInfo, Terminal, WindowRef,
 };
-use fleet_orchestrator::state::RunState;
+use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{NewLaunch, NewRun, Store, Verdict};
+use fleet_orchestrator::store::{LinkLaunch, NewLaunch, NewRun, Store, Verdict};
 use link_fx::*;
 
 #[tokio::test]
@@ -445,51 +445,51 @@ fn rpc(socket: &Path, method: &str, params: serde_json::Value) -> serde_json::Va
     call(method, params)
 }
 
-#[tokio::test]
-async fn worker_role_does_not_schedule() {
+fn own_run(ticket: &str, run_dir: std::path::PathBuf) -> NewRun {
+    NewRun {
+        project: "work-app".into(),
+        ticket: ticket.into(),
+        kind: RunKind::Work,
+        parent_run: None,
+        exec: ExecLevel::Local,
+        exec_host: None,
+        runtime: None,
+        persona: None,
+        model: None,
+        effort: None,
+        cwd: None,
+        run_dir,
+        rex_session: None,
+        priority: 0,
+        review_sha: None,
+        rounds: None,
+        oc_session: None,
+        requires: Vec::new(),
+    }
+}
+
+fn worker_env() -> support::TestEnv {
     let env = support::parity_env();
-    let t = env.temp.path().to_path_buf();
     fs::write(
-        t.join("config/config.toml"),
+        env.temp.path().join("config/config.toml"),
         "[machine]\nname = \"vm\"\nmode = \"hub\"\n[hub]\nrole = \"worker\"\naddr = \"hub.example.com:4433\"\nkey_ref = \"op://dev/fleet/key\"\n[timers]\ntick = \"50ms\"\n",
     )
     .unwrap();
-    let paths = env.paths();
-    let id = {
-        let clock = Arc::new(FakeClock::new("2026-12-23T10:00:00Z".parse().unwrap()));
-        let store = fake_store::open(&paths.state_dir, clock).await;
-        assert_eq!(paths.db_path, paths.state_dir.join("fleet.db"));
-        store
-            .insert_run(NewRun {
-                project: "work-app".into(),
-                ticket: "T-1".into(),
-                kind: RunKind::Work,
-                parent_run: None,
-                exec: ExecLevel::Local,
-                exec_host: None,
-                runtime: None,
-                persona: None,
-                model: None,
-                effort: None,
-                cwd: None,
-                run_dir: paths.state_dir.join("runs/x"),
-                rex_session: None,
-                priority: 0,
-                review_sha: None,
-                rounds: None,
-                oc_session: None,
-                requires: Vec::new(),
-            })
-            .await
-            .unwrap()
-            .id
-    };
+    env
+}
+
+async fn open_store(env: &support::TestEnv) -> Arc<TursoStore> {
+    let clock = Arc::new(FakeClock::new("2026-12-23T10:00:00Z".parse().unwrap()));
+    fake_store::open(&env.paths().state_dir, clock).await
+}
+
+fn worker_daemon(env: &support::TestEnv) -> support::Fleetd {
     let mut cmd = env.fleetd_command();
     cmd.env(
         "FLEET_REX_BIN",
         concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-rex"),
     )
-    .env("FAKE_REX_DIR", t.join("rex"))
+    .env("FAKE_REX_DIR", env.temp.path().join("rex"))
     .env("PATH", std::env::var("PATH").unwrap());
     let child = cmd.spawn().unwrap();
     let socket = env.socket_path();
@@ -498,6 +498,20 @@ async fn worker_role_does_not_schedule() {
         socket: socket.clone(),
     };
     support::wait_ready(&mut daemon.child, &socket, Duration::from_secs(10));
+    daemon
+}
+
+#[tokio::test]
+async fn worker_role_does_not_schedule() {
+    let env = worker_env();
+    let paths = env.paths();
+    let id = {
+        let store = open_store(&env).await;
+        assert_eq!(paths.db_path, paths.state_dir.join("fleet.db"));
+        let new = own_run("T-1", paths.state_dir.join("runs/x"));
+        store.insert_run(new).await.unwrap().id
+    };
+    let mut daemon = worker_daemon(&env);
     for (method, params) in [
         (
             "spawn",
@@ -506,19 +520,90 @@ async fn worker_role_does_not_schedule() {
         ("adopt", serde_json::json!({"project_root": "/x"})),
         ("auto_start.run", serde_json::json!({})),
     ] {
-        let r = rpc(&socket, method, params);
+        let r = rpc(&daemon.socket, method, params);
         assert_eq!(
             r["error"]["message"], "this machine is a worker host: spawn on the hub",
             "{method}: {r}"
         );
     }
-    let drained = rpc(&socket, "drain", serde_json::json!({}));
+    let drained = rpc(&daemon.socket, "drain", serde_json::json!({}));
     assert!(drained["error"].is_null(), "{drained}");
     std::thread::sleep(Duration::from_millis(1500));
     assert!(daemon.stop().success());
-    let clock = Arc::new(FakeClock::new("2026-12-23T10:00:00Z".parse().unwrap()));
-    let store = fake_store::open(&paths.state_dir, clock).await;
-    assert_eq!(store.get_run(id).await.unwrap().state, RunState::Queued);
+    // a restart says nothing new
+    let mut daemon = worker_daemon(&env);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(daemon.stop().success());
+    let store = open_store(&env).await;
+    let run = store.get_run(id).await.unwrap();
+    assert_eq!(run.state, RunState::Queued);
+    assert_eq!(
+        run.waiting_reason.as_deref(),
+        Some("this machine is a worker host: it only starts runs of its hub")
+    );
+    let mut told = fake_store::events(&store).await;
+    // other notices depend on the machine, such as a low disk
+    told.retain(|e| e.kind == "NEEDS_OWNER" && format!("{e:?}").contains("own_runs_wait"));
+    assert_eq!(told.len(), 1, "{told:?}");
+}
+
+/// Its worker asks the owner.
+async fn block(store: &TursoStore, run: i64) {
+    for (to, cause) in [
+        (RunState::Spawning, Cause::Scheduler),
+        (RunState::Running, Cause::SpawnOk),
+        (RunState::Blocked, Cause::Worker),
+    ] {
+        store.transition(run, to, cause, None).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stop_and_close_typed_on_a_worker_host_tell_the_hub() {
+    let env = worker_env();
+    let dir = env.paths().state_dir.join("runs");
+    {
+        let store = open_store(&env).await;
+        for n in [1, 2] {
+            let link = LinkLaunch {
+                launch_id: at(i64::from(n), 1).launch_id,
+                local_run: 0,
+                hub_run: i64::from(n),
+                hub_n: 1,
+                spawned: None,
+                stopped_at: None,
+            };
+            let run_dir = dir.join(n.to_string());
+            fs::create_dir_all(&run_dir).unwrap();
+            let new = own_run(&format!("T-{n}"), run_dir);
+            let run = store.insert_linked_run(new, &link).await.unwrap();
+            block(&store, run.id).await;
+        }
+        // no hub knows this one
+        let run_dir = dir.join("3");
+        fs::create_dir_all(&run_dir).unwrap();
+        let run = store.insert_run(own_run("T-3", run_dir)).await.unwrap();
+        block(&store, run.id).await;
+    }
+    let mut daemon = worker_daemon(&env);
+    let run = |n: u32| serde_json::json!({"project": "work-app", "ticket": format!("T-{n}"), "kind": "work"});
+    for (method, params) in [
+        ("stop", run(1)),
+        (
+            "close",
+            serde_json::json!({"run": run(2), "verdict": "pass"}),
+        ),
+        ("stop", run(3)),
+    ] {
+        let r = rpc(&daemon.socket, method, params);
+        assert!(r["error"].is_null(), "{method}: {r}");
+    }
+    assert!(daemon.stop().success());
+    let store = open_store(&env).await;
+    let mut out = store.link_outbox_head(100, usize::MAX).await.unwrap();
+    out.retain(|e| e.body.contains("closed_on_host"));
+    let launches: Vec<&str> = out.iter().map(|e| e.launch_id.as_str()).collect();
+    assert_eq!(launches, [&at(1, 1).launch_id, &at(2, 1).launch_id]);
 }
 
 #[tokio::test]
@@ -1124,4 +1209,75 @@ async fn relaunch_after_a_stopped_refusal_reuses_the_run() {
     assert_eq!(fx.runs().await.len(), 1);
     assert!(!fx.t().join("rex/alive/b1").exists());
     assert_eq!(speaks_for(&fx).await, at(7, 3).launch_id);
+}
+
+/// `gh` that hangs for a clone of `side-app` and works for the rest.
+fn gh_hung_on_side(fx: &Fx) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let gh = fx.t().join("bin/gh");
+    let good = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/host-fakes/gh");
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\n\
+         case \"$3\" in */side-*) touch '{}'; exec sleep 60;; esac\nexec '{}' \"$@\"\n",
+        fx.t().join("hung").display(),
+        good.display()
+    );
+    fs::write(&gh, script).unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    // macOS checks a new executable on its first run, which may outlast the timeout
+    assert!(Command::new(&gh).arg("warm").status().unwrap().success());
+    gh
+}
+
+fn side(run: i64, project: &str) -> SpawnSpec {
+    SpawnSpec {
+        project: project.into(),
+        repo: format!("acme/{project}"),
+        ..spec(run, 1)
+    }
+}
+
+#[tokio::test]
+async fn the_wait_for_another_clone_counts_inside_the_limit() {
+    let mut fx = Fx::new().await;
+    let gh = gh_hung_on_side(&fx);
+    fx.exec = fx.exec.with_gh(gh).with_gh_timeout(Duration::from_secs(4));
+    let started = std::time::Instant::now();
+    let (a, b) = tokio::join!(fx.err(side(7, "side-app")), fx.err(side(8, "side-b")));
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "{:?}",
+        started.elapsed()
+    );
+    // either one may take the turn first
+    let timed_out = |e: &String| e.contains("gh repo clone timed out after 4s");
+    let not_started = |e: &String| e.contains("not started: another clone still ran after 4s");
+    assert!(timed_out(&a) || timed_out(&b), "{a} / {b}");
+    for e in [&a, &b] {
+        assert!(timed_out(e) || not_started(e), "{e}");
+    }
+    assert_eq!(fx.tabs(), 0);
+}
+
+#[tokio::test]
+async fn a_cloned_project_waits_for_no_other_clone() {
+    let mut fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let gh = gh_hung_on_side(&fx);
+    fx.exec = fx.exec.with_gh(gh).with_gh_timeout(Duration::from_secs(20));
+    let ready = async {
+        while !fx.t().join("hung").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut s = spec(8, 1);
+        s.ticket = "T-2".into();
+        s.worktree.as_mut().unwrap().branch = "feat/t-2".into();
+        let started = std::time::Instant::now();
+        fx.spawn(s).await.unwrap();
+        started.elapsed()
+    };
+    tokio::select! {
+        e = fx.err(side(9, "side-app")) => panic!("the clone ended first: {e}"),
+        took = ready => assert!(took < Duration::from_secs(15), "{took:?}"),
+    }
 }
