@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 
 use crate::Result;
-use crate::daemon::run_view;
 use crate::ops::{age, format_ls};
 use crate::protocol::{ManagerRow, ReviewCounts, RunView, TopReply};
 use crate::state::RunState;
@@ -50,8 +49,7 @@ pub async fn build<S: Store + ?Sized>(
         if is_open {
             *open.entry(r.project.clone()).or_default() += 1;
         }
-        let launch = store.latest_launch(r.id).await?;
-        views.push(run_view(r, launch));
+        views.push(crate::park::view(store, r).await?);
     }
     let mut counts = ReviewCounts::default();
     let items = store

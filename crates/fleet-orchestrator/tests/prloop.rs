@@ -1373,3 +1373,15 @@ async fn edit_after_following_a_discuss_comment_to_a_busy_worker_is_not_delivere
     .unwrap();
     edited_after_follow(&fx, &work).await;
 }
+
+#[tokio::test]
+async fn feedback_that_relaunches_a_dead_worker_arrives_once() {
+    let fx = Fx::pr_fx(|_| {}).await;
+    let work = fx.work().await;
+    let block = fx.store.latest_launch(work.id).await.unwrap().unwrap();
+    fs::remove_file(fx.rex().join("alive").join(block.block_id.unwrap())).unwrap();
+    fx.forge.push_note(&repo(), 7, ic(1, "alice", "one"));
+    fx.tick().await;
+    let now = fs::read_to_string(PathBuf::from(&work.run_dir).join("inbox.now.md")).unwrap();
+    assert_eq!(now.matches("Reviewers commented").count(), 1, "{now}");
+}

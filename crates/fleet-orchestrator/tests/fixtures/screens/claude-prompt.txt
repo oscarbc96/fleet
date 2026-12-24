@@ -1,0 +1,24 @@
+
+ ▐▛███▛█   Claude Code v2.1.357
+▝▜██████▀  Haiku 5.5 with medium effort · Claude
+ ▝▝   ▝▝   ~/demo
+
+  ✉ You've got mail · a letter from the Claude Code team · /letter to open
+
+❯ reply with exactly: ready
+
+⏺ ready
+
+✻ Cooked for 1s · done 16:51
+
+
+
+
+
+
+
+                                    Update available · run mise upgrade claude
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

@@ -1,0 +1,23 @@
+   The work is ready for review. +
+
+  ┃
+  ┃  say you are done
+  ┃
+
+     The w
+             Help                                         esc/enter
+     - one
+     - two   Press ctrl+p to see all available actions and commands
+             in any context.
+     Build
+
+                                                           ok enter
+
+
+
+  ┃
+  ┃
+  ┃
+  ┃  Build auto · Model A Fake
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ~/demo:main                                shift+tab agents  ctrl+p commands

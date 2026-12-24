@@ -1245,7 +1245,13 @@ async fn launch_inner(
         .clone()
         .unwrap_or_else(|| cfg.defaults.runtime.clone());
     let sticky = sticky_account(&cfg, &runtime, run.account.as_deref());
-    let requested = o.account.as_deref().or(sticky);
+    // a parked session goes on, on its own account, unless the caller names another one
+    let wake = match &o.resume_session {
+        Some(_) => None,
+        None => crate::park::wake(&*ctx.store, &cfg, run, &runtime).await?,
+    };
+    let parked_on = wake.as_ref().and_then(|w| w.account.as_deref());
+    let requested = o.account.as_deref().or(parked_on).or(sticky);
     let picked = pick_account(ctx, &cfg, &run.project, &runtime, requested).await?;
     // an account asked for with this launch sticks, also while the run is held
     if let Some(account) = &o.account
@@ -1348,16 +1354,21 @@ async fn launch_inner(
     // the session is carried over before the inbox is delivered: a failed copy starts fresh,
     // and its handoff note must reach this launch
     let mut resume = None;
-    if !is_oc && let Some(old) = &o.resume_session {
+    // opencode opens the session the run holds by itself
+    let old = o.resume_session.as_ref();
+    if !is_oc && let Some(old) = old.or(wake.as_ref().map(|w| &w.session)) {
         let home = bound
             .as_ref()
             .and_then(|b| b.claude_home.clone())
             .unwrap_or_else(|| ctx.paths.claude_home.clone());
         match carry_session(ctx, id, &launch_id, &home, old).await {
-            Ok(()) => resume = Some(old),
+            Ok(()) => {
+                if let Some(w) = &wake {
+                    crate::park::woke(&*ctx.store, id, w, &launch_id).await?;
+                }
+                resume = Some(old);
+            }
             Err(e) => {
-                let note = format!("resume failed: {e}; started fresh with handoff");
-                tracing::warn!(ticket = %run.ticket, "{note}");
                 let from = ctx
                     .store
                     .list_launches(id)
@@ -1366,24 +1377,18 @@ async fn launch_inner(
                     .rev()
                     .find(|l| l.id != launch_id && l.verdict != Some(Verdict::Abandoned))
                     .and_then(|l| l.account);
-                crate::switch::handoff_note(
-                    ctx,
-                    &cfg,
-                    run,
-                    from.as_deref().unwrap_or("default"),
-                    bound.as_ref().map_or("default", |b| b.name.as_str()),
-                )?;
-                ctx.store
-                    .append_event(EventKind::Failover.new_event(
-                        Some(&run.project),
-                        Some(id),
-                        Some(&run.ticket),
-                        &note,
-                    ))
-                    .await?;
-                ctx.hub.wake_followers();
+                let to = bound.as_ref().map(|b| b.name.as_str());
+                resume_failed(ctx, &cfg, run, from.as_deref(), to, &e.to_string()).await?;
+                crate::park::clear(&*ctx.store, id).await?;
             }
         }
+    } else if let Some(dead) = crate::park::failed_wake(&*ctx.store, id, &launch_id).await? {
+        // the copy was fine but Claude did not start on it: its messages were never read
+        redeliver_inbox(&run_dir)?;
+        let to = bound.as_ref().map(|b| b.name.as_str());
+        let why = "the resumed worker ended before its first turn";
+        resume_failed(ctx, &cfg, run, dead.account.as_deref(), to, why).await?;
+        crate::park::clear(&*ctx.store, id).await?;
     }
     deliver_inbox(&run_dir)?;
     progress.delivered = true;
@@ -1519,6 +1524,31 @@ async fn launch_inner(
         .await;
     }));
     Ok(None)
+}
+
+/// The launch cannot go on with the old session: it starts fresh, with the handoff note.
+async fn resume_failed(
+    ctx: &SpawnCtx,
+    cfg: &Config,
+    run: &RunRow,
+    from: Option<&str>,
+    to: Option<&str>,
+    why: &str,
+) -> Result<()> {
+    let note = format!("resume failed: {why}; started fresh with handoff");
+    tracing::warn!(ticket = %run.ticket, "{note}");
+    let name = |a: Option<&str>| a.unwrap_or("default").to_owned();
+    crate::switch::handoff_note(ctx, cfg, run, &name(from), &name(to))?;
+    ctx.store
+        .append_event(EventKind::Failover.new_event(
+            Some(&run.project),
+            Some(run.id),
+            Some(&run.ticket),
+            &note,
+        ))
+        .await?;
+    ctx.hub.wake_followers();
+    Ok(())
 }
 
 /// The run's own account, unless it belongs to another runtime than the one being launched.
@@ -1682,6 +1712,10 @@ impl Spawner for SpawnCtx {
         Ok(n)
     }
 
+    async fn park_one(&self, open: &[RunRow]) -> Result<Option<RunId>> {
+        crate::park::park_one(self, open, &crate::supervise::signals::ps_bin()).await
+    }
+
     async fn account_holds(&self, runs: &[RunRow]) -> Result<HashMap<RunId, String>> {
         let now = self.clock.now().as_second();
         let mut holds = HashMap::new();
@@ -1706,13 +1740,17 @@ impl Spawner for SpawnCtx {
                     .await?,
                 ),
             };
+            // a parked run waits for the account that has its session
+            let wake = crate::park::wake(&*self.store, &cfg, run, runtime).await?;
             let picked = accounts::pick(
                 &cfg,
                 &self.paths,
                 view,
                 runtime,
                 &run.project,
-                sticky_account(&cfg, runtime, run.account.as_deref()),
+                wake.as_ref()
+                    .and_then(|w| w.account.as_deref())
+                    .or_else(|| sticky_account(&cfg, runtime, run.account.as_deref())),
                 now,
             );
             // a run with a live launch is adopted, never held

@@ -1,0 +1,14 @@
+  while it's true. Set
+  CLAUDE_CODE_STOP_HOOK_BLOCK_CAP
+  to raise this limit.
+
+∷ Goal paused · goal checks kept
+  finding it unmet this turn ·
+  send a message to continue
+
+✻ Cooked for 12s · done 18:20
+   ◎ /goal paused · Update available ·…
+─────────────────────────────────────────
+❯ 
+─────────────────────────────────────────
+  ⏵⏵ bypass permissions on

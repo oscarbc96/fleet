@@ -47,6 +47,8 @@ pub enum EventKind {
     Merged,
     Janitor,
     Failover,
+    /// An idle worker in review was ended to free memory; its session is kept.
+    Parked,
     ReviewAdded,
     TicketClosed,
     TrackerSync,
@@ -111,6 +113,7 @@ impl EventKind {
             EventKind::Merged => "MERGED",
             EventKind::Janitor => "JANITOR",
             EventKind::Failover => "FAILOVER",
+            EventKind::Parked => "PARKED",
             EventKind::ReviewAdded => "review_added",
             EventKind::TicketClosed => "TICKET_CLOSED",
             EventKind::TrackerSync => "tracker_sync",

@@ -64,6 +64,7 @@ mod top_health_stats {
             run_dir: "/r".into(),
             updated_at: now - 125,
             stalled: false,
+            parked: false,
             host: None,
             review_auto: true,
             badge: None,

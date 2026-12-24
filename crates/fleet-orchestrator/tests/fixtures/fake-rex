@@ -206,6 +206,14 @@ case "$cmd" in
         ;;
       session.close_window)
         w=$(field window_id "$args")
+        if [ -e "$d/close.lost" ]; then # no answer came back; the tab may still close
+          echo "Error: call to session.close_window timed out" >&2
+          exit 4
+        fi
+        if [ -e "$d/close.refused" ]; then
+          echo 'Error: stream response "control-1" failed: bad input (status=400 code=bad_request)' >&2
+          exit 1
+        fi
         [ -f "$d/close.copies" ] && cp "$(cat "$d/close.copies")" "$d/close.copy"
         rm -f "$d/alive/b${w#w}"
         echo '{"revision":1}'
@@ -215,6 +223,11 @@ case "$cmd" in
         echo '{"revision":1}'
         ;;
       client.perform|block.event)
+        b=$(field block_id "$args")
+        if [ "$method" = block.event ] && [ ! -e "$d/alive/$b" ]; then
+          echo 'Error: stream response "control-1" failed: block not found (status=404 code=not_found)' >&2
+          exit 3
+        fi
         echo "$method $args" >> "$d/sent.log"
         if [ "$method" = client.perform ]; then
           echo '{"performed_by":"client:fake"}'
@@ -236,6 +249,8 @@ case "$cmd" in
           b=$(basename "$f")
           w="w${b#b}"
           l=$(cat "$d/labels/$w" 2>/dev/null)
+          [ -e "$d/split.$w" ] && # the owner's pane beside the worker
+            out="$out${out:+,}{\"block_id\":\"o$b\",\"label\":\"zsh\",\"placement\":\"placed\",\"window_id\":\"$w\"}"
           out="$out${out:+,}{\"block_id\":\"$b\",\"label\":\"$l\",\"placement\":\"placed\",\"window_id\":\"$w\"}"
         done
         echo "{\"blocks\":[$out]}"
@@ -262,6 +277,12 @@ case "$cmd" in
           program_status)
             cat "$d/status/$b.json" 2>/dev/null || echo '{"records":[]}'
             ;;
+          format) # only the cursor of the vt format: "row;col", or "hidden row;col"
+            cur=$(cat "$d/cursor.$b" 2>/dev/null || echo '2;6')
+            hide=""
+            case "$cur" in hidden*) hide='\u001b[?25l'; cur="${cur#hidden }" ;; esac
+            printf '{"content":"\\u001b[0m%s\\u001b[%sH"}\n' "$hide" "$cur"
+            ;;
           *) echo "unknown block method $m" >&2; exit 1 ;;
         esac
         ;;
@@ -285,7 +306,10 @@ case "$cmd" in
     done
     if [ -e "$d/screen.$b" ]; then cat "$d/screen.$b"
     elif [ -e "$d/oc.$b" ]; then oc_screen "$b"
-    else printf '❯ \n'; fi
+    else
+      line=$(printf '─%.0s' {1..80})
+      printf '\n%s\n❯ \n%s\n' "$line" "$line"
+    fi
     ;;
   events)
     [ -e "$d/events.jsonl" ] || : > "$d/events.jsonl"

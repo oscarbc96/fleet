@@ -29,6 +29,8 @@ Personas are agent definitions written once under `[persona.<name>]` and rendere
 
 Queued runs start by explicit priority, then reviews (a review run, or a run with the `reviewer` persona) because a finished review is what closes a worker, then fair share between projects, then age. A review still needs a free slot. When memory holds the queue while workers that wait in review are still alive, the waiting reason and `fleet capacity` say how many.
 
+When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
+
 ### Upgrading to 0.5.5
 
 - Bug fixes only: no database migration and no config change. opencode workers start again with opencode 2.3 and later, with the persona, model and effort of the run. A persona without an opencode agent file is refused, and a launch that does not get ready within 45 s fails with the reason; the queue waits for it meanwhile (see [docs/opencode.md](docs/opencode.md)).

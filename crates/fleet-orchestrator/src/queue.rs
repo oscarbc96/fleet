@@ -47,6 +47,12 @@ pub trait Spawner: Send + Sync {
     async fn idle_reviews(&self, _open: &[RunRow]) -> Result<u32> {
         Ok(0)
     }
+
+    /// End the agent process of one idle worker in review to free its memory, keeping its session
+    /// (see [`crate::park`]). Returns the parked run; asked only when memory alone holds a run.
+    async fn park_one(&self, _open: &[RunRow]) -> Result<Option<RunId>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -184,7 +190,13 @@ pub struct RecentSpawns {
     host_spawns: Mutex<Vec<(Timestamp, String)>>,
     /// The last idle review count and when it was taken; `None` inside means it failed.
     idle_reviews: Mutex<Option<(Timestamp, Option<u32>)>>,
+    /// When a pass last tried to park a worker.
+    park_try: Mutex<Option<Timestamp>>,
 }
+
+/// Shortest time between two tries to park a worker: the next sample has to show the memory the
+/// last one gave back.
+const PARK_EVERY: Duration = Duration::from_secs(10);
 
 /// Placements older than this are in any sample taken since; forget them.
 const HOST_SPAWN_KEEP: Duration = Duration::from_secs(900);
@@ -203,6 +215,16 @@ impl RecentSpawns {
 
     fn record_host(&self, at: Timestamp, host: &str) {
         self.host_spawns.lock().unwrap().push((at, host.to_owned()));
+    }
+
+    /// Whether a park may be tried now; a yes counts as the try.
+    fn park_due(&self, now: Timestamp) -> bool {
+        let mut g = self.park_try.lock().unwrap();
+        if g.is_some_and(|t| now.duration_since(t).unsigned_abs() < PARK_EVERY) {
+            return false;
+        }
+        *g = Some(now);
+        true
     }
 
     /// Runs placed on `host` at or after `since` (the host sample's time).
@@ -254,7 +276,7 @@ fn is_live(state: RunState) -> bool {
 }
 
 /// A review run, or a review a manager spawned by hand as a work run.
-fn is_review(r: &crate::store::RunRow) -> bool {
+pub(crate) fn is_review(r: &crate::store::RunRow) -> bool {
     r.kind == RunKind::Review || r.persona.as_deref() == Some("reviewer")
 }
 
@@ -475,6 +497,8 @@ pub async fn pass_with(
     }
     let holds = spawner.account_holds(&queued).await?;
     let mut remaining = queued;
+    // a run that would start if there were more free memory
+    let mut wants_memory = false;
     while !remaining.is_empty() {
         let share = |r: &crate::store::RunRow| -> f64 {
             let live = f64::from(per_project.get(&r.project).copied().unwrap_or(0));
@@ -505,16 +529,13 @@ pub async fn pass_with(
             };
             limit.as_deref() == Some("memory")
         };
-        let reason = 'decide: {
-            if free_local == 0 && free_light == 0 {
-                memory_held = memory_limit(class, &cap);
-                break 'decide Some(slot_reason(class, &cap));
-            }
+        // what holds the run besides the slots: its project, its host, its account
+        let other_gate = || -> Option<String> {
             let cfg = cfg_for(&run.project);
             let live_in_project = per_project.get(&run.project).copied().unwrap_or(0);
             for p in &probes {
                 if let Err(r) = p.check(&sample, &cfg.requires, zoned.clone(), live_in_project) {
-                    break 'decide Some(if p.name() == "max_workers" {
+                    return Some(if p.name() == "max_workers" {
                         r
                     } else {
                         format!("waiting: {r}")
@@ -528,15 +549,22 @@ pub async fn pass_with(
                 zoned.clone(),
                 live_in_project,
             ) {
-                break 'decide Some(format!("waiting: {r}"));
+                return Some(format!("waiting: {r}"));
             }
             if run.exec == ExecLevel::Remote
                 && let Some(r) = host_gate(&run, hosts, host_cfg, machine, &live_hosts, recent, now)
             {
-                break 'decide Some(r);
+                return Some(r);
             }
-            if let Some(r) = holds.get(&run.id) {
-                break 'decide Some(r.clone());
+            holds.get(&run.id).cloned()
+        };
+        let reason = 'decide: {
+            if free_local == 0 && free_light == 0 {
+                memory_held = memory_limit(class, &cap);
+                break 'decide Some(slot_reason(class, &cap));
+            }
+            if let Some(r) = other_gate() {
+                break 'decide Some(r);
             }
             if free(class, free_local, free_light) == 0 {
                 memory_held = memory_limit(class, &cap);
@@ -547,6 +575,7 @@ pub async fn pass_with(
 
         if let Some(mut reason) = reason {
             if memory_held {
+                wants_memory |= other_gate().is_none();
                 let n = idle_reviews_hint(spawner, &open, recent, now).await;
                 if n > 0 {
                     reason = format!("{reason}, {}", idle_reviews_note(n));
@@ -611,6 +640,24 @@ pub async fn pass_with(
                     .push(decision("START_FAILED", e.to_string()));
                 report.failed.push((run.id, e.to_string()));
             }
+        }
+    }
+    if wants_memory && machine.park_idle_review && recent.park_due(now) {
+        // the memory comes back a moment later: the next pass measures it and starts the run
+        match spawner.park_one(&open).await {
+            Ok(Some(id)) => {
+                *recent.idle_reviews.lock().unwrap() = None;
+                if let Some(r) = open.iter().find(|r| r.id == id) {
+                    report.decisions.push(Decision {
+                        project: r.project.clone(),
+                        ticket: r.ticket.clone(),
+                        kind: "PARKED".into(),
+                        detail: "idle in review, ended to free memory; its session is kept".into(),
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "parking an idle review worker failed"),
         }
     }
     Ok(report)

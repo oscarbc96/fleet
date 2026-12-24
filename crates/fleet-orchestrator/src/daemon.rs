@@ -108,6 +108,7 @@ struct ReviewHook(Arc<SpawnCtx>);
 impl crate::spool::SetHook for ReviewHook {
     async fn after_status(&self, p: &crate::protocol::HookStatusParams) {
         crate::failover::after_status(&self.0, p).await;
+        crate::park::after_status(&self.0, p).await;
         if p.state == "idle" {
             crate::opencode::driver::on_idle(&self.0, p).await;
         }
@@ -250,6 +251,7 @@ pub fn run_view(r: RunRow, launch: Option<crate::store::LaunchRow>) -> RunView {
         run_dir: r.run_dir,
         updated_at: r.updated_at.unwrap_or(0),
         stalled: r.stalled_at.is_some(),
+        parked: false,
         host: r.exec_host,
         review_auto: true,
         badge: badge_name(r.prog_state.as_deref(), r.prog_kind.as_deref()),
@@ -924,6 +926,10 @@ impl Spawner for StartSpawner {
 
     async fn idle_reviews(&self, open: &[RunRow]) -> crate::Result<u32> {
         self.0.idle_reviews(open).await
+    }
+
+    async fn park_one(&self, open: &[RunRow]) -> crate::Result<Option<RunId>> {
+        self.0.park_one(open).await
     }
 }
 
