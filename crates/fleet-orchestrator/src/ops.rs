@@ -22,7 +22,7 @@ use crate::review;
 use crate::rex::{ProcState, ProgStatus, RexError};
 use crate::spawn::{self, SpawnCtx, TrustTask};
 use crate::state::{Cause, RunState};
-use crate::store::{LaunchRow, Outcome, RunFilter, RunParams, RunRow, Tokens, Verdict};
+use crate::store::{LaunchRow, Outcome, RunFilter, RunId, RunParams, RunRow, Tokens, Verdict};
 use crate::tracker::TicketState;
 use crate::{Error, Result};
 
@@ -850,7 +850,13 @@ async fn say_inner(
     if !(idle && (is_oc || prompt_is_empty(&screen))) {
         if keep {
             let lock = ctx.run_locks.lock_for(run.id);
-            let guard = lock.lock().await;
+            let guard = match lock.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => match keep_while_launching(ctx, run.id, text).await? {
+                    Some(said) => return Ok(said),
+                    None => lock.lock().await,
+                },
+            };
             let run = ctx.store.get_run(run.id).await?;
             if routed(&run).is_some() {
                 drop(guard);
@@ -954,6 +960,32 @@ async fn say_inner(
         clear_needs_owner(ctx.notifier.as_ref(), &run, reason);
     }
     Ok(res(SayOutcome::Typed, format!("sent to {}", run.ticket)))
+}
+
+/// Keep `text` for a worker on this machine whose opencode launch still waits for its first
+/// message; `None` when there is no such launch. For a caller that found the run's lock taken:
+/// the launch holds it for up to a minute. It took its share of the inbox before the tab opened,
+/// so nothing moves the file under this message.
+pub(crate) async fn keep_while_launching(
+    ctx: &SpawnCtx,
+    id: RunId,
+    text: &str,
+) -> Result<Option<SayResult>> {
+    let open =
+        |l: &LaunchRow| l.on_hub() && l.block_id.is_some() && crate::opencode::launch::unstarted(l);
+    if !ctx.store.latest_launch(id).await?.is_some_and(|l| open(&l)) {
+        return Ok(None);
+    }
+    // a failed launch leaves this state before it gives its messages back to the inbox
+    let run = ctx.store.get_run(id).await?;
+    if run.state != RunState::Spawning {
+        return Ok(None);
+    }
+    append(&Path::new(&run.run_dir).join("inbox.md"), &entry(ctx, text))?;
+    Ok(Some(SayResult {
+        outcome: SayOutcome::Inboxed,
+        message: "busy: message saved to inbox".into(),
+    }))
 }
 
 /// [`say`] for a placed run: the worker host types or keeps the text, and the hub inbox only

@@ -14,6 +14,7 @@ use fleet_orchestrator::link::wire::{
 };
 use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::opencode;
+use fleet_orchestrator::ops::SayOutcome;
 use fleet_orchestrator::reconcile;
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::{Store, Verdict};
@@ -304,6 +305,41 @@ async fn persona_model_and_effort_of_the_hub_reach_opencode() {
     ] {
         assert!(win.contains(want), "{want} not in {win}");
     }
+}
+
+/// The hub gives a say 15 s, a launch takes up to a minute.
+#[tokio::test]
+async fn a_say_during_an_own_relaunch_does_not_wait_for_it() {
+    let fx = host(LONG).await;
+    fx.spawn(oc(7, 1)).await.unwrap();
+    die(&fx).await;
+    fx.rex("oc.notready", true);
+    let mut own = Box::pin(pass(&fx));
+    drive_until(&mut own, || waits_for_second(&fx)).await;
+    let say = fx.call(HostCall::Say {
+        at: at(7, 1),
+        text: "use the old API".into(),
+    });
+    let mut say = Box::pin(say);
+    let said = async {
+        tokio::select! {
+            r = &mut say => r,
+            _ = &mut own => panic!("the relaunch ended before the say was answered"),
+        }
+    };
+    let said = tokio::time::timeout(Duration::from_secs(10), said).await;
+    let said = said.expect("the say waits for the launch").unwrap();
+    assert!(
+        matches!(&said, HostReply::Said(s) if s.outcome == SayOutcome::Inboxed),
+        "{said:?}"
+    );
+    fx.rex("oc.notready", false);
+    own.await;
+    let run = fx.runs().await.remove(0);
+    assert_eq!(run.state, RunState::Running);
+    let inbox = fs::read_to_string(Path::new(&run.run_dir).join("inbox.md")).unwrap();
+    let all = format!("{inbox}{}", pastes(&fx));
+    assert_eq!(all.matches("use the old API").count(), 1, "{all}");
 }
 
 /// Rex restarted too: the same tab is back under new ids.

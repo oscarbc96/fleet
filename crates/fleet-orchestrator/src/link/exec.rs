@@ -130,7 +130,18 @@ impl Executor {
             }),
             HostCall::Say { at, text } => {
                 let lock = HUB_RUNS.lock_for(at.run);
-                let _g = lock.lock().await;
+                let _g = match lock.try_lock() {
+                    Ok(guard) => guard,
+                    // the host's own relaunch holds it for longer than the hub waits for a say
+                    Err(_) => {
+                        let (_, run) = self.current(&at).await?;
+                        self.latest_attempt(&run).await?;
+                        match ops::keep_while_launching(&self.ctx, run.id, &text).await? {
+                            Some(said) => return Ok(HostReply::Said(said)),
+                            None => lock.lock().await,
+                        }
+                    }
+                };
                 let (_, run) = self.current(&at).await?;
                 self.latest_attempt(&run).await?;
                 let accepted = || self.accepted(&run.project);
