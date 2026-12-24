@@ -247,6 +247,35 @@ impl Executor {
         }))
     }
 
+    /// The run waits only for `link`, which the hub gives up or sees refused: no pass may start
+    /// it now under a launch the hub never asked for. Failed and not closed, it can still get
+    /// the hub's next launch, or a stop of the one before. The caller holds the run's lock.
+    async fn unqueue(&self, link: &LinkLaunch) -> Result<()> {
+        let store = &self.ctx.store;
+        let links = links_of(&**store, link.local_run).await?;
+        let newest = newest(&**store, &links).await?;
+        if newest.is_none_or(|l| l.launch_id != link.launch_id)
+            || store.get_run(link.local_run).await?.state != RunState::Queued
+        {
+            return Ok(());
+        }
+        let why = "the hub gave up a launch that was held here".to_string();
+        // a queued run fails only as a claimed one; a crash in between queues it again, and the
+        // hub asks again
+        store
+            .transition(link.local_run, RunState::Spawning, Cause::Scheduler, None)
+            .await?;
+        store
+            .transition(
+                link.local_run,
+                RunState::Failed,
+                Cause::SpawnFailed,
+                Some(why),
+            )
+            .await?;
+        store.set_fail_kind(link.local_run, None).await
+    }
+
     /// Another launch the hub knows has this one's number, or a newer one: the hub's resend
     /// of `at` came too late.
     async fn superseded(&self, at: &LaunchRef) -> Result<bool> {
@@ -290,6 +319,11 @@ impl Executor {
                 || self.taken_over(at).await?
                 || self.holds_another(&link).await?
         };
+        if spare && link.stopped_at.is_none() {
+            let lock = self.ctx.run_locks.lock_for(link.local_run);
+            let _r = lock.lock().await;
+            self.unqueue(&link).await?;
+        }
         // superseded by a later attempt on this ticket: nothing left to stop
         if !spare && ops::find(&self.ctx, &run_ref(&run)).await?.id == run.id {
             let r = run_ref(&run);
@@ -367,6 +401,11 @@ impl Executor {
         validate(&spec).await?;
         let lock = HUB_RUNS.lock_for(spec.at.run);
         let _g = lock.lock().await;
+        self.spawn_locked(spec).await
+    }
+
+    /// `spawn` of a checked spec, with the hub run's lock held by the caller.
+    async fn spawn_locked(&self, spec: SpawnSpec) -> Result<Spawned> {
         let at = &spec.at;
         let known = self.ctx.store.link_launch(&at.launch_id).await?;
         if let Some(link) = &known
@@ -386,6 +425,7 @@ impl Executor {
                 root: root.clone(),
             })
             .await?;
+        self.catch_up(&spec, &root).await?;
         let run = self.local_run(&spec, &root).await?;
         // recorded before anything can fail, so that a stop reaches the run
         let link = LinkLaunch {
@@ -402,6 +442,35 @@ impl Executor {
         }
         let run = self.launch(&spec, run.id).await?;
         self.record(link, &spec, &run).await
+    }
+
+    /// A run that comes back to this host starts from what was pushed since, not from the copy
+    /// its last launch left here. Unpushed work in that copy is never dropped.
+    async fn catch_up(&self, spec: &SpawnSpec, root: &Path) -> Result<()> {
+        let Some(w) = spec.worktree.clone().filter(|_| spec.kind == RunKind::Work) else {
+            return Ok(());
+        };
+        let links = self.ctx.store.link_launches().await?;
+        if !links
+            .iter()
+            .any(|l| l.hub_run == spec.at.run && l.launch_id != spec.at.launch_id)
+        {
+            return Ok(());
+        }
+        let wait = std::time::Duration::from_secs(30);
+        match crate::worktree::remote_has(root, &w.branch, wait).await {
+            Ok(true) => {
+                let root = root.to_path_buf();
+                tokio::task::spawn_blocking(move || crate::worktree::catch_up(&root, &w.branch))
+                    .await
+                    .map_err(|e| err(e.to_string()))?
+            }
+            Ok(false) => Ok(()),
+            Err(e) => {
+                tracing::warn!(ticket = %spec.ticket, error = %e, "the branch was not updated");
+                Ok(())
+            }
+        }
     }
 
     /// The answer to a request whose launch id is already known: `None` when nothing was
@@ -480,13 +549,15 @@ impl Executor {
         };
         // nothing of the run changes under another launch of it
         let run_lock = self.ctx.run_locks.lock_for(link.local_run);
-        let _r = run_lock.lock().await;
+        let run_guard = run_lock.lock().await;
         let run = self.ctx.store.get_run(link.local_run).await?;
         if run.project != spec.project || run.ticket != spec.ticket || run.kind != spec.kind {
             return Err(err("the hub run changed its project, ticket or kind"));
         }
+        // the hub took its run away from this host and brings it back: a new attempt
         if run.state == RunState::Closed {
-            return Err(err(format!("{} is closed", run.ticket)));
+            drop(run_guard);
+            return Box::pin(self.spawn_locked(spec)).await;
         }
         self.latest_attempt(&run).await?;
         let cfg = (self.ctx.cfg_for)(&spec.project);
@@ -520,7 +591,16 @@ impl Executor {
         if !spec.inbox.is_empty() {
             append_inbox(Path::new(&run.run_dir), &spec.inbox)?;
         }
-        let run = self.launch_held(&spec, run.id).await?;
+        let run = match self.launch_held(&spec, run.id).await {
+            Ok(run) => run,
+            Err(e) => {
+                // a held one is refused for good; a run that never opened still waits here
+                if self.holds_another(&link).await? {
+                    Box::pin(self.unqueue(&link)).await?;
+                }
+                return Err(e);
+            }
+        };
         self.record(link, &spec, &run).await
     }
 

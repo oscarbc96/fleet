@@ -130,7 +130,7 @@ fn fetch(dir: &Path, name: &str) -> bool {
     fetch(&spec) || fetch(name)
 }
 
-fn default_base(main: &Path) -> String {
+pub(crate) fn default_base(main: &Path) -> String {
     git_text(
         main,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
@@ -230,6 +230,104 @@ pub fn ensure(clone: &Path, branch: &str, base: Option<&str>) -> Result<PathBuf>
     warm_target(&main, &dir, bare);
     bun_install(&dir);
     Ok(dir)
+}
+
+/// Whether `branch` is the one new work starts from.
+pub fn is_default(clone: &Path, branch: &str) -> bool {
+    matches!(branch, "main" | "master") || default_base(clone) == branch
+}
+
+/// A branch name that is safe as an argument and inside a refspec.
+fn check_name(clone: &Path, branch: &str) -> Result<()> {
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || !git_ok(
+            clone,
+            &["check-ref-format", &format!("refs/heads/{branch}")],
+        )
+    {
+        return Err(err(format!("invalid branch name {branch:?}")));
+    }
+    Ok(())
+}
+
+/// Whether the remote itself has exactly this branch; an error when it does not say.
+pub async fn remote_has(clone: &Path, branch: &str, wait: std::time::Duration) -> Result<bool> {
+    check_name(clone, branch)?;
+    let ask = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(clone)
+        .args(["ls-remote", "-q", "--exit-code", "--end-of-options"])
+        .args(["origin", &format!("refs/heads/{branch}")])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(wait, ask)
+        .await
+        .map_err(|_| err("the remote did not answer"))?
+        .map_err(|e| Error::Io {
+            path: clone.to_path_buf(),
+            source: e,
+        })?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(2) => Ok(false),
+        _ => Err(err(format!(
+            "git ls-remote failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))),
+    }
+}
+
+/// Bring this repository's copy of a pushed `branch` up to the remote before [`ensure`] uses
+/// it. Commits that were never pushed are kept: a copy that is ahead stays, and one that went
+/// another way is an error.
+pub fn catch_up(clone: &Path, branch: &str) -> Result<()> {
+    check_name(clone, branch)?;
+    let main = main_dir(clone)?;
+    let dir = sibling(&main, branch);
+    if dir.exists() && !on_branch(&dir, branch) {
+        return Err(err(format!("{} is not on {branch}", dir.display())));
+    }
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let used = worktrees(&main).into_iter().find(|w| on_branch(w, branch));
+    if let Some(w) = &used
+        && real(w) != real(&dir)
+    {
+        return Err(err(format!(
+            "branch {branch} is checked out in {}",
+            w.display()
+        )));
+    }
+    if !fetch(&main, branch) {
+        return Err(err(format!("branch {branch} could not be fetched")));
+    }
+    let local = format!("refs/heads/{branch}");
+    let remote = format!("refs/remotes/origin/{branch}");
+    if !ref_exists(&main, &local) {
+        return Ok(());
+    }
+    let before = |a: &str, b: &str| git_ok(&main, &["merge-base", "--is-ancestor", a, b]);
+    if before(&remote, &local) {
+        return Ok(());
+    }
+    if !before(&local, &remote) {
+        return Err(err(format!(
+            "branch {branch} in {} diverged from the pushed one",
+            main.display()
+        )));
+    }
+    match used {
+        Some(w) => {
+            let quiet = "core.hooksPath=/dev/null";
+            git_text(&w, &["-c", quiet, "merge", "-q", "--ff-only", &remote])?;
+        }
+        None => {
+            git_text(&main, &["update-ref", &local, &remote])?;
+        }
+    }
+    Ok(())
 }
 
 /// Worktree paths of the repository (porcelain list), bare entry excluded.

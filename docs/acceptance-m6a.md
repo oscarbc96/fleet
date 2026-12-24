@@ -300,8 +300,8 @@ Purpose: a lost host shows `down`, raises one notice and its run can move.
 
 On the hub set `[hub] strand_after = "5m"` and run `"$FLEET" daemon restart`. Set
 `requires.hosts = ["HOST", "local"]` in `SIDE`'s `.fleet.toml`: the move to the hub is refused
-with `HOST` alone. Spawn without `--host` (with it the run may only go to `HOST`), and let the
-brief tell the worker to commit and push its branch: a branch that was never pushed cannot move.
+with `HOST` alone. Let the brief tell the worker to commit and push its branch: a branch that was
+never pushed cannot move.
 
 ```sh
 "$FLEET" spawn TICKET --brief brief.md
@@ -338,8 +338,8 @@ repository of `SIDE` (`get` takes the project from the current directory):
 "$FLEET" get TICKET
 ```
 
-Must be seen: the command prints `unpushed work on HOST stays there`, and `launch_n` is one higher
-than before.
+Must be seen: the command prints `unpushed work on HOST stays there:` with the directory on `HOST`,
+and `launch_n` is one higher than before.
 
 Start `HOST` again:
 
@@ -351,7 +351,8 @@ Must be seen: the old tab on `HOST` closes and its worktree stays; only one tab 
 open.
 
 Remove `strand_after`, set `requires.hosts` back to `["HOST"]` (check 6 needs the run on `HOST`;
-"After" removes it) and restart the hub.
+"After" removes it) and restart the hub. The run now stays on the hub: once its branch is pushed,
+`"$FLEET" relaunch TICKET --host HOST` takes it back.
 
 Result: ______
 

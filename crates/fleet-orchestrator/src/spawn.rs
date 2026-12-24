@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -967,7 +968,21 @@ async fn scheduler_claim(ctx: &SpawnCtx, id: RunId) -> Result<Claim> {
 /// [`launch`] with the run's lock already held by the caller (`ops::relaunch`). With `defer`, a
 /// transient failure of a relaunch (Rex unreachable, a busy lock) leaves the run where it was
 /// instead of failing it: the error is returned and the caller schedules a retry.
-pub(crate) async fn launch_locked(
+///
+/// Boxed in a function of its own: a caller's poll frame holds a copy or more of every future it
+/// awaits (about ten times the future's size in a debug build), and this one is large and sits
+/// at the bottom of long chains, so unboxed it overflows a 2 MB thread stack.
+pub(crate) fn launch_locked<'a>(
+    ctx: &'a SpawnCtx,
+    id: RunId,
+    cause: Cause,
+    defer: bool,
+    o: &'a SpawnOverrides,
+) -> Pin<Box<dyn Future<Output = Result<Option<TrustTask>>> + Send + 'a>> {
+    Box::pin(launch_locked_inner(ctx, id, cause, defer, o))
+}
+
+async fn launch_locked_inner(
     ctx: &SpawnCtx,
     id: RunId,
     cause: Cause,
@@ -2102,7 +2117,7 @@ async fn ensure_worktree(root: PathBuf, w: WorktreeReq) -> Result<String> {
     Ok(dir.display().to_string())
 }
 
-async fn git(dir: &str, args: &[&str]) -> Option<String> {
+pub(crate) async fn git(dir: &str, args: &[&str]) -> Option<String> {
     let out = tokio::process::Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -2254,6 +2269,25 @@ pub(crate) async fn launch_placed(
     Ok(())
 }
 
+/// The dead tabs of earlier launches here go; another machine's ids are never used here. One
+/// already ended as relaunched but not booked is a tab whose close failed.
+pub(crate) async fn retire_hub_tabs(
+    ctx: &SpawnCtx,
+    cfg: &Config,
+    run: &RunRow,
+    launches: &[LaunchRow],
+) -> Result<()> {
+    let tabs: Vec<String> = launches
+        .iter()
+        .filter(|l| l.on_hub() && (l.ended_at.is_none() || l.verdict == Some(Verdict::Relaunched)))
+        .map(|l| l.id.clone())
+        .collect();
+    if let Some(session) = run.rex_session.clone().or_else(|| cfg.rex_session.clone()) {
+        retire_previous(ctx, run, &session, &tabs).await?;
+    }
+    Ok(())
+}
+
 /// Record the launch of a claimed run and build the call for its host.
 #[allow(clippy::too_many_arguments)]
 async fn prepare_placed(
@@ -2301,16 +2335,7 @@ async fn prepare_placed(
         redeliver_inbox(&run_dir)?;
     }
     let prev = crate::link::apply::current_launch(&launches).cloned();
-    // the dead tabs of earlier launches here go; another machine's ids are never used here. One
-    // already ended as relaunched but not booked is a tab whose close failed.
-    let tabs: Vec<String> = launches
-        .iter()
-        .filter(|l| l.on_hub() && (l.ended_at.is_none() || l.verdict == Some(Verdict::Relaunched)))
-        .map(|l| l.id.clone())
-        .collect();
-    if let Some(session) = run.rex_session.clone().or_else(|| cfg.rex_session.clone()) {
-        retire_previous(ctx, run, &session, &tabs).await?;
-    }
+    retire_hub_tabs(ctx, cfg, run, &launches).await?;
     let launch_id = match &o.launch_id {
         Some(l) => l.clone(),
         None => new_uuid()?,
@@ -2487,7 +2512,7 @@ async fn send_stop(
 
 /// Everything the host needs for a launch; `at` and `inbox` are filled in by the caller. No
 /// path of this machine goes into it.
-async fn placed_spec(
+pub(crate) async fn placed_spec(
     ctx: &SpawnCtx,
     cfg: &Config,
     run: &RunRow,

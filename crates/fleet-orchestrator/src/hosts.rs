@@ -16,7 +16,7 @@ use crate::protocol::RunView;
 use crate::queue::{SlotClass, holds_slot, slot_class};
 use crate::redact::redact;
 use crate::state::RunState;
-use crate::store::{HostRow, LaunchId, RunId, RunRow};
+use crate::store::{HostRow, LaunchId, RunFilter, RunId, RunRow, Store};
 
 /// `FLEET_TEST_LINK_TIMERS=<factor>` multiplies the link timers, so tests need not wait for
 /// minutes.
@@ -135,6 +135,40 @@ pub fn unlinked(cfgs: &[HostCfg]) -> Vec<WorkerHost> {
         .filter(|c| c.role == HostRole::Worker)
         .map(|c| worker_host(c, None))
         .collect()
+}
+
+/// `workers` with the load the store knows of.
+pub(crate) async fn loaded(store: &dyn Store, mut workers: Vec<WorkerHost>) -> Vec<WorkerHost> {
+    if workers.is_empty() {
+        return workers;
+    }
+    let read = async {
+        let rows = store.list_hosts().await?;
+        let open = RunFilter {
+            open_only: true,
+            ..Default::default()
+        };
+        let open = store.list_runs(open).await?;
+        let mut started = HashMap::new();
+        for run in open.iter().filter(|r| r.host.is_some()) {
+            let launch = store.latest_launch(run.id).await?;
+            if let Some(at) = launch.and_then(|l| l.started_at) {
+                started.insert(run.id, at);
+            }
+        }
+        Ok::<_, crate::Error>((rows, open, started))
+    };
+    match read.await {
+        Ok((rows, open, started)) => fill(&mut workers, &rows, &open, &started),
+        // a host with an unknown load takes nothing
+        Err(e) => {
+            tracing::warn!(error = %e, "worker hosts not read");
+            for w in &mut workers {
+                w.draining = true;
+            }
+        }
+    }
+    workers
 }
 
 /// Fill in what the store knows now: each host's load from the open runs, and its drain mark

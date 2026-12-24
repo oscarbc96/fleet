@@ -242,7 +242,7 @@ pub fn class_slot_free(
 }
 
 /// Live runs hold a worker; used for machine and per-project counts.
-fn is_live(state: RunState) -> bool {
+pub(crate) fn is_live(state: RunState) -> bool {
     matches!(
         state,
         RunState::Spawning
