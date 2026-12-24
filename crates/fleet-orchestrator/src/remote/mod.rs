@@ -127,6 +127,10 @@ fn quote(w: &str) -> String {
     format!("'{}'", w.replace('\'', "'\\''"))
 }
 
+/// Listings tried before the host reads unreachable, and the pause between two.
+const LIST_ATTEMPTS: u32 = 3;
+const LIST_PAUSE: Duration = Duration::from_millis(500);
+
 const SAMPLER: &str = r#"export LC_ALL=C LANG=C
 ps=$(vm_stat | sed -n 's/.*page size of \([0-9]*\).*/\1/p')
 vm_stat | awk -v ps="$ps" '/^Pages free/{f=$3} /^Pages inactive/{i=$3} END{printf "free_gb=%.2f\n", (f+i)*ps/1073741824}'
@@ -171,43 +175,43 @@ impl RemoteHost {
         }
     }
 
-    /// The `rex ls` of the host; `None` when `rex` did not run to the end.
-    fn list(&self) -> Option<Output> {
-        self.rex().arg("ls").stderr(Stdio::null()).output().ok()
-    }
-
-    fn listed(&self, ls: &Output) -> bool {
-        String::from_utf8_lossy(&ls.stdout)
-            .lines()
-            .skip(1)
-            .any(|l| l.split_whitespace().next() == Some(self.session.as_str()))
-    }
-
-    fn has_session(&self) -> bool {
-        self.list().is_some_and(|ls| self.listed(&ls))
+    /// Whether the host's `rex ls` shows the session. Only a listing that succeeded can say that
+    /// it is missing: a failed one (no run to the end, a non-zero exit, the deadline) is tried
+    /// again, and after the last attempt the host is unreachable.
+    fn has_session(&self) -> Result<bool, RemoteError> {
+        for attempt in 1..=LIST_ATTEMPTS {
+            let ls = self.rex().arg("ls").stderr(Stdio::null()).output();
+            if let Some(ls) = ls.ok().filter(|ls| ls.status.success()) {
+                return Ok(String::from_utf8_lossy(&ls.stdout)
+                    .lines()
+                    .skip(1)
+                    .any(|l| l.split_whitespace().next() == Some(self.session.as_str())));
+            }
+            // no attempt starts past the deadline
+            let late = self
+                .deadline
+                .is_some_and(|d| Instant::now() + LIST_PAUSE >= d);
+            if attempt == LIST_ATTEMPTS || late {
+                break;
+            }
+            std::thread::sleep(LIST_PAUSE);
+        }
+        Err(RemoteError::Unreachable(format!(
+            "cannot list the sessions on {}",
+            self.rex
+        )))
     }
 
     /// The remote session dies with its last window; keep one alive with a sleep window.
     pub fn ensure_session(&self) -> Result<(), RemoteError> {
-        if let Some(fix) = &self.session_fix {
-            // a listing that failed says nothing about the session
-            let Some(ls) = self.list().filter(|ls| ls.status.success()) else {
-                return Err(RemoteError::Unreachable(format!(
-                    "cannot list the sessions on {}",
-                    self.rex
-                )));
-            };
-            return if self.listed(&ls) {
-                Ok(())
-            } else {
-                Err(RemoteError::Unreachable(format!(
-                    "no session {} on {}; {fix}",
-                    self.session, self.rex
-                )))
-            };
-        }
-        if self.has_session() {
+        if self.has_session()? {
             return Ok(());
+        }
+        if let Some(fix) = &self.session_fix {
+            return Err(RemoteError::Unreachable(format!(
+                "no session {} on {}; {fix}",
+                self.session, self.rex
+            )));
         }
         let _ = self
             .rex()
@@ -215,7 +219,7 @@ impl RemoteHost {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        if self.has_session() {
+        if self.has_session()? {
             Ok(())
         } else {
             Err(RemoteError::Unreachable(format!(

@@ -21,12 +21,23 @@ if [ "${1:-}" = "-S" ]; then
     ls)
       # `lshold` leaves a helper behind that keeps stdout open
       [ -e "$h/lshold" ] && { sleep 30 2>/dev/null & }
+      # `lsfail` fails as many listings as the number in it says; empty: every one
+      if [ -e "$h/lsfail" ]; then
+        n=$(cat "$h/lsfail")
+        if [ -z "$n" ] || [ "$n" -gt 0 ]; then
+          [ -n "$n" ] && echo $((n - 1)) > "$h/lsfail"
+          echo "Error: cannot list" >&2
+          exit 1
+        fi
+      fi
       echo "NAME WINDOWS"
       for f in "$h"/sessions/*; do [ -e "$f" ] && echo "$(basename "$f") 1"; done
       exit 0
       ;;
     new)
       touch "$h/sessions/$1"
+      # `lsfail_new`: every listing fails once a session was opened
+      [ -e "$h/lsfail_new" ] && : > "$h/lsfail"
       exit 0
       ;;
     run)

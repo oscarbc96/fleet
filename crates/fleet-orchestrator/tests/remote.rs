@@ -131,6 +131,72 @@ fn session_reopened_when_missing() {
     assert!(fx.calls().contains("-S vm.example.com"));
 }
 
+/// The `rex` calls that are the command `cmd` on the host.
+fn host_calls(fx: &Fx, cmd: &str) -> usize {
+    let head = format!("-S {REX} {cmd}");
+    fx.calls()
+        .lines()
+        .filter(|l| *l == head || l.starts_with(&format!("{head} ")))
+        .count()
+}
+
+fn cannot_list() -> String {
+    format!("cannot list the sessions on {REX}")
+}
+
+#[test]
+fn a_listing_that_fails_once_opens_nothing() {
+    let fx = Fx::new();
+    let h = fx.host();
+    fs::create_dir_all(fx.hostdir().join("sessions")).unwrap();
+    fs::write(fx.hostdir().join("sessions/fleet"), "").unwrap();
+    fs::write(fx.hostdir().join("lsfail"), "1\n").unwrap();
+    h.ensure_session().unwrap();
+    assert_eq!(host_calls(&fx, "new"), 0, "{}", fx.calls());
+    assert_eq!(host_calls(&fx, "ls"), 2, "{}", fx.calls());
+}
+
+#[test]
+fn a_listing_that_always_fails_opens_nothing() {
+    let fx = Fx::new();
+    let h = fx.host();
+    fs::write(fx.hostdir().join("lsfail"), "").unwrap();
+    let e = h.ensure_session().unwrap_err();
+    assert_eq!(host_calls(&fx, "new"), 0, "{}", fx.calls());
+    assert!(matches!(e, RemoteError::Unreachable(_)), "{e:?}");
+    assert_eq!(e.to_string(), cannot_list());
+    assert_eq!(host_calls(&fx, "ls"), 3, "{}", fx.calls());
+}
+
+#[test]
+fn a_listing_without_the_session_opens_exactly_one() {
+    let fx = Fx::new();
+    let h = fx.host();
+    h.ensure_session().unwrap();
+    assert_eq!(host_calls(&fx, "new"), 1, "{}", fx.calls());
+}
+
+#[test]
+fn a_listing_that_fails_after_the_open_gives_the_listing_error() {
+    let fx = Fx::new();
+    let h = fx.host();
+    fs::write(fx.hostdir().join("lsfail_new"), "").unwrap();
+    let e = h.ensure_session().unwrap_err();
+    assert_eq!(e.to_string(), cannot_list());
+    assert_eq!(host_calls(&fx, "new"), 1, "{}", fx.calls());
+}
+
+#[test]
+fn a_listing_is_not_retried_past_the_deadline() {
+    let fx = Fx::new();
+    let h = fx.host().within(std::time::Duration::from_millis(400));
+    fs::write(fx.hostdir().join("lsfail"), "").unwrap();
+    let e = h.ensure_session().unwrap_err();
+    assert_eq!(e.to_string(), cannot_list());
+    assert_eq!(host_calls(&fx, "ls"), 1, "{}", fx.calls());
+    assert_eq!(host_calls(&fx, "new"), 0, "{}", fx.calls());
+}
+
 #[test]
 fn unreachable_host_exits_125() {
     let fx = Fx::new();
@@ -140,7 +206,7 @@ fn unreachable_host_exits_125() {
     let e = h.run("/tmp", &argv(&["true"]), &mut out).unwrap_err();
     assert!(matches!(e, RemoteError::Unreachable(_)), "{e:?}");
     assert_eq!(e.exit_code(), 125);
-    assert_eq!(e.to_string(), "cannot open session fleet on vm.example.com");
+    assert_eq!(e.to_string(), cannot_list());
 }
 
 #[test]

@@ -452,7 +452,7 @@ fn vm_unreachable_exit_125() {
     let o = fx.run(&["vm", "run", "-C", "/tmp", "--", "true"], fx.work.path());
     assert_eq!(o.status.code(), Some(125), "{}", text(&o));
     assert!(
-        text(&o).contains("cannot open session fleet"),
+        text(&o).contains("cannot list the sessions on"),
         "{}",
         text(&o)
     );
