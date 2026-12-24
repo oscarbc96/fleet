@@ -2091,3 +2091,182 @@ async fn a_move_that_breaks_half_way_leaves_no_running_run() {
     let moved = fx.state(run.id, RunState::Running).await;
     assert_eq!(moved.host.as_deref(), Some("vm2"));
 }
+
+const LATE: &str = "do not lose this";
+
+fn said(outcome: SayOutcome) -> fleet_orchestrator::Result<HostReply> {
+    Ok(HostReply::Said(ops::SayResult {
+        outcome,
+        message: "said".into(),
+    }))
+}
+
+fn refuses_say() -> fleet_orchestrator::Result<HostReply> {
+    Err(fleet_orchestrator::Error::HostRefused(
+        "host vm: stale launch".into(),
+    ))
+}
+
+/// One message to `run`. A resend without end fails here instead of hanging.
+async fn say_once(fx: &Moves, run: &RunRow) -> fleet_orchestrator::Result<ops::SayResult> {
+    let limit = std::time::Duration::from_secs(5);
+    let r = run_ref(run);
+    tokio::time::timeout(limit, ops::say(&fx.ctx, &r, LATE))
+        .await
+        .expect("the say does not end")
+}
+
+/// The hosts that were asked to say something, in order.
+fn says(fx: &Moves) -> Vec<String> {
+    let calls = fx.link.calls().into_iter();
+    calls
+        .filter(|(_, c)| matches!(c, HostCall::Say { .. }))
+        .map(|(h, _)| h)
+        .collect()
+}
+
+async fn said_to(fx: &Moves, n: usize) {
+    while says(fx).len() < n {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+async fn new_launch(fx: &Moves, run: &RunRow, n: u32, host: &str) -> String {
+    let l = NewLaunch {
+        id: uuid(n),
+        run_id: run.id,
+        account: None,
+        runtime: Some("claude".into()),
+        model: None,
+        claude_home: None,
+        host: Some(host.into()),
+    };
+    fx.store.insert_launch(l).await.unwrap().id
+}
+
+/// What a fleetd killed in the middle of a move leaves: the run is bound to `vm2` and live, its
+/// launch on `vm` has ended. `refused`: `vm2` had already refused launch 2.
+#[tokio::test]
+async fn say_after_a_move_that_was_cut_short_asks_the_host_once() {
+    for refused in [false, true] {
+        let fx = Moves::new().await;
+        let run = fx.on_vm().await;
+        let first = fx.launches(run.id).await.remove(0);
+        let ended = fx.store.end_launch(&first.id, Verdict::Relaunched, None);
+        ended.await.unwrap();
+        assert!(fx.store.place_run(run.id, Some("vm2")).await.unwrap());
+        if refused {
+            let second = new_launch(&fx, &run, 902, "vm2").await;
+            let ended = fx.store.end_launch(&second, Verdict::Abandoned, None);
+            ended.await.unwrap();
+        }
+        let before = fx.run(run.id).await;
+        assert_eq!(before.state, RunState::Running);
+        // slow enough for the time limit of `say_once` to work
+        let vm = |_: HostCall| -> std::pin::Pin<Box<dyn Future<Output = _> + Send>> {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                refuses_say()
+            })
+        };
+        fx.link.drive("vm", std::sync::Arc::new(vm));
+
+        let e = say_once(&fx, &run).await.unwrap_err().to_string();
+
+        assert!(e.contains("stale launch"), "{refused}: {e}");
+        assert_eq!(says(&fx), ["vm"], "{refused}");
+        assert_eq!(fx.run(run.id).await, before, "{refused}");
+    }
+}
+
+/// The run moves during the first call and again during the second.
+#[tokio::test]
+async fn a_say_is_sent_again_only_once() {
+    for refused in [false, true] {
+        let fx = Moves::new().await;
+        let run = fx.on_vm().await;
+        fx.push("feature-x", "pushed.txt");
+        let one = fx.link.hold("say");
+        let two = fx.link.hold("say");
+        // a third one would be typed
+        fx.link.answer("say", said(SayOutcome::Typed));
+        for cwd in ["/srv/side-app", "/home/w/side-app"] {
+            fx.link.answer("stop", stopped());
+            fx.link.answer("spawn", opened(cwd));
+        }
+        let (sent, ()) = tokio::join!(say_once(&fx, &run), async {
+            for (n, to, held) in [(1, "vm2", one), (2, "vm", two)] {
+                said_to(&fx, n).await;
+                fx.relaunch_to(&run, to).await.unwrap();
+                fx.state(run.id, RunState::Running).await;
+                let late = match refused {
+                    true => refuses_say(),
+                    false => said(SayOutcome::Typed),
+                };
+                assert!(held.send(late).is_ok());
+            }
+        });
+        // the sender keeps the text and is told so
+        let e = sent.unwrap_err().to_string();
+        let want = match refused {
+            true => "stale launch",
+            false => "send it again",
+        };
+        assert!(e.contains(want), "{refused}: {e}");
+        assert_eq!(says(&fx), ["vm", "vm2"], "{refused}");
+        assert_eq!(fx.file(&run, "inbox.delivered.md"), "", "{refused}");
+    }
+}
+
+/// A queued run is bound to no host, but its worker is still open on `vm` and exits while `vm`
+/// has the message. That is not a move.
+#[tokio::test]
+async fn a_worker_that_exits_during_a_say_is_not_a_move() {
+    for typed in [true, false] {
+        let fx = Moves::new().await;
+        let run = fx.queued().await;
+        let id = new_launch(&fx, &run, 901, "vm").await;
+        let open = fx.store.set_launch_rex(&id, Some("w7"), "b7");
+        open.await.unwrap();
+        let held = fx.link.hold("say");
+        let (sent, ()) = tokio::join!(say_once(&fx, &run), async {
+            said_to(&fx, 1).await;
+            let ended = fx.store.end_launch(&id, Verdict::Abandoned, None);
+            ended.await.unwrap();
+            let late = if typed {
+                said(SayOutcome::Typed)
+            } else {
+                refuses_say()
+            };
+            assert!(held.send(late).is_ok());
+        });
+        assert_eq!(fx.run(run.id).await.host, None);
+        let booked = fx.file(&run, "inbox.delivered.md").matches(LATE).count();
+        if typed {
+            assert_eq!(sent.unwrap().outcome, SayOutcome::Typed);
+            assert_eq!(booked, 1);
+        } else {
+            let e = sent.unwrap_err().to_string();
+            assert!(e.contains("stale launch"), "{e}");
+            assert_eq!(booked, 0);
+        }
+        assert_eq!(says(&fx), ["vm"]);
+        assert!(!fx.file(&run, "inbox.md").contains(LATE), "{typed}");
+    }
+}
+
+/// The host has the text: an error of the hub's own store must not make the sender repeat it.
+#[tokio::test]
+async fn a_store_error_after_the_host_answered_keeps_the_answer() {
+    let fx = Moves::new().await;
+    let run = fx.on_vm().await;
+    let held = fx.link.hold("say");
+    let (sent, ()) = tokio::join!(say_once(&fx, &run), async {
+        said_to(&fx, 1).await;
+        fx.store.fail_next_list_launches();
+        assert!(held.send(said(SayOutcome::Typed)).is_ok());
+    });
+    assert_eq!(sent.unwrap().outcome, SayOutcome::Typed);
+    assert_eq!(says(&fx), ["vm"]);
+    assert_eq!(fx.file(&run, "inbox.delivered.md").matches(LATE).count(), 1);
+}
