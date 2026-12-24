@@ -58,7 +58,7 @@ The hash covers the whole file without that line. A file is in one of these stat
 
 `fleet doctor` shows one `personas` line: ok when everything is current, else a warning naming the files and the command that fixes them.
 
-Before every launch fleet writes the missing or outdated persona into the launch's agent directory. It never overwrites a hand edited or unmanaged file (you get a warning instead), and leaves an undefined or disabled persona alone.
+Before every launch fleet writes the missing or outdated persona into the launch's agent directory. It never overwrites a hand edited or unmanaged file (you get a warning instead), and leaves an undefined or disabled persona alone. An opencode launch with such a persona fails (see [opencode.md](opencode.md#persona-and-accounts)).
 
 ## Setup
 

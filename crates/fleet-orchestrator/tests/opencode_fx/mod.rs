@@ -147,6 +147,16 @@ impl Fx {
         fs::read_to_string(self.rex().join("sent.log")).unwrap_or_default()
     }
 
+    /// The texts pasted into tabs, oldest first.
+    pub fn pastes(&self) -> Vec<String> {
+        self.sent()
+            .lines()
+            .filter_map(|l| l.strip_prefix("block.event "))
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| Some(v["event"]["payload"]["text"].as_str()?.to_owned()))
+            .collect()
+    }
+
     pub fn windows(&self) -> usize {
         fs::read_to_string(self.rex().join("calls.log"))
             .unwrap_or_default()

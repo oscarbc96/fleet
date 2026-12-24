@@ -570,7 +570,7 @@ async fn open_opencode_launch_counts_once() {
         let c = opencode_db::create(&db).await;
         opencode_db::exec(
             &c,
-            &format!("INSERT INTO session_v2 VALUES ('{session}', 30, 12, 0, 0, 0)"),
+            &format!("INSERT INTO session_v2 (id, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write) VALUES ('{session}', 30, 12, 0, 0, 0)"),
         )
         .await;
         c.finish().await;

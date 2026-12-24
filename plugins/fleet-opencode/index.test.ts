@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import plugin, { EVENTS, flush, setGuardTimeout } from "./index"
+import plugin, { EVENTS, MODEL_EVENTS, flush, modelsFlushed, setGuardTimeout } from "./index"
 
 let dir: string
 const saved = { run: process.env.FLEET_RUN, bin: process.env.FLEET_BIN, home: process.env.HOME }
@@ -40,26 +40,47 @@ function realFleet(): string | undefined {
   return undefined
 }
 
-/** A ctx whose event stream yields what the test pushes and whose tool.hook is captured. */
-function fakeCtx() {
+/** An event stream that yields what the test pushes. */
+function fakeStream() {
   const queue: any[] = []
   let wake: (() => void) | undefined
   let closed = false
+  return {
+    push(ev: any) {
+      queue.push(ev)
+      wake?.()
+    },
+    close() {
+      closed = true
+      wake?.()
+    },
+    async *[Symbol.asyncIterator]() {
+      while (true) {
+        if (queue.length) yield queue.shift()
+        else if (closed) return
+        else await new Promise<void>((r) => (wake = r))
+      }
+    },
+  }
+}
+
+/** A ctx with one stream for the forwarded events and one for the model events. */
+function fakeCtx() {
+  const events = fakeStream()
+  const changes = fakeStream()
   const hooks: Record<string, (e: any) => Promise<void> | void> = {}
-  let subscribed: any
+  const subscribed: any[] = []
+  let models: any[] = []
   const ctx = {
     event: {
       subscribe(opts: any) {
-        subscribed = opts
-        return {
-          async *[Symbol.asyncIterator]() {
-            while (true) {
-              if (queue.length) yield queue.shift()
-              else if (closed) return
-              else await new Promise<void>((r) => (wake = r))
-            }
-          },
-        }
+        subscribed.push(opts)
+        return opts.types === MODEL_EVENTS ? changes : events
+      },
+    },
+    model: {
+      async list() {
+        return { location: {}, data: models }
       },
     },
     tool: {
@@ -71,15 +92,16 @@ function fakeCtx() {
   return {
     ctx,
     hooks,
-    push(ev: any) {
-      queue.push(ev)
-      wake?.()
-    },
+    push: events.push,
     close() {
-      closed = true
-      wake?.()
+      events.close()
+      changes.close()
     },
-    subscribed: () => subscribed,
+    setModels(m: any[]) {
+      models = m
+      changes.push({ type: "model.updated", data: {} })
+    },
+    subscribed: () => subscribed[0],
   }
 }
 
@@ -103,6 +125,38 @@ describe("fleet-opencode", () => {
   test("is a v2 plugin definition", () => {
     expect(plugin.id).toBe("fleet-opencode")
     expect(typeof plugin.setup).toBe("function")
+  })
+
+  test("reports_the_name_of_the_launch_model_once_opencode_has_loaded_it", async () => {
+    process.env.FLEET_BIN = fakeBin()
+    process.env.FLEET_LAUNCH = "l1"
+    process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ model: "fake/org/model-a#high" })
+    const run = join(dir, "run")
+    mkdirSync(run)
+    const ready = () => JSON.parse(readFileSync(join(run, "oc-ready.json"), "utf8"))
+    const until = async (f: () => boolean) => {
+      for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 5))
+      expect(f()).toBe(true)
+    }
+    try {
+      const f = fakeCtx()
+      await plugin.setup(f.ctx)
+      await until(() => existsSync(join(run, "oc-ready.json")))
+      expect(ready()).toEqual({ launch: "l1", model: "fake/org/model-a#high", name: null })
+      f.setModels([
+        { id: "org/model-a", providerID: "other", name: "Wrong" },
+        { id: "org/model-a", providerID: "fake", name: "Model A" },
+      ])
+      await until(() => ready().name === "Model A")
+      f.close()
+      await modelsFlushed()
+      await flush()
+      // the model events are fleet's own business: nothing was forwarded
+      expect(existsSync(join(dir, "stdin"))).toBe(false)
+    } finally {
+      delete process.env.FLEET_LAUNCH
+      delete process.env.OPENCODE_CONFIG_CONTENT
+    }
   })
 
   test("forwards_event_as_json_line", async () => {

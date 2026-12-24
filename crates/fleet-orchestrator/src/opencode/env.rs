@@ -12,6 +12,17 @@ use crate::store::RunRow;
 /// run's config dir, so there is no plugin entry here).
 pub(crate) const CONFIG_CONTENT: &str = r#"{"lsp":false,"formatter":false}"#;
 
+/// [`CONFIG_CONTENT`] plus the launch's persona and model, which the TUI has no flags for. The
+/// model is repeated on the persona's agent: an agent file that names a model beats `model`.
+pub(crate) fn launch_config_content(persona: &str, model: &str) -> String {
+    let mut v: serde_json::Value =
+        serde_json::from_str(CONFIG_CONTENT).expect("CONFIG_CONTENT is JSON");
+    v["model"] = model.into();
+    v["default_agent"] = persona.into();
+    v["agents"] = serde_json::json!({ persona: { "model": model } });
+    v.to_string()
+}
+
 fn is_shim(p: &Path) -> bool {
     p.components().any(|c| c.as_os_str() == "shims") && p.to_string_lossy().contains("mise")
 }

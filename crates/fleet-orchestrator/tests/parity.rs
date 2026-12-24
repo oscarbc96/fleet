@@ -415,18 +415,30 @@ async fn p23_opencode_isolated_rounds() {
     let session = run_session(&fx, &run).await;
     assert!(session.starts_with("ses_fleett1"), "{session}");
     for want in [
-        "opencode-tui --standalone --auto --agent",
-        "--model fake/model-a",
+        "opencode-tui --standalone --auto",
         &format!("--session {session}"),
-        "--prompt",
-        "Do the task in the brief at",
     ] {
         assert!(rest.contains(want), "{want}: {rest}");
     }
-    // the seed was copied: the accounts are there, no sessions
+    assert!(!rest.contains("--prompt"), "{rest}");
+    let typed = fx.pastes();
+    assert_eq!(typed.len(), 1, "{typed:?}");
+    assert!(
+        typed[0].contains("Do the task in the brief at"),
+        "{typed:?}"
+    );
+    assert!(
+        !rest.contains("--agent ") && !rest.contains("--model "),
+        "{rest}"
+    );
+    let content: serde_json::Value =
+        serde_json::from_str(&get("OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
+    assert_eq!(content["model"], "fake/model-a", "{content}");
+    assert_eq!(content["default_agent"], "coder", "{content}");
+    // the seed was copied: the accounts are there, and only this run's session
     let db = opencode::driver::run_db(&rd);
     assert_eq!(opencode_db::count(&db, "account").await, 1);
-    assert_eq!(opencode_db::count(&db, "session_v2").await, 0);
+    assert_eq!(opencode_db::count(&db, "session_v2").await, 1);
     assert!(
         rd.join("config/opencode/plugins/fleet-opencode.ts")
             .is_file()
@@ -503,7 +515,9 @@ async fn p13_close_drops_oc_data() {
     let db = opencode_db::open(&opencode::driver::run_db(&rd)).await;
     opencode_db::exec(
         &db,
-        &format!("INSERT INTO session_v2 VALUES ('{session}', 120, 30, 0, 0, 0)"),
+        &format!(
+            "UPDATE session_v2 SET tokens_input = 120, tokens_output = 30 WHERE id = '{session}'"
+        ),
     )
     .await;
     db.finish().await;
@@ -530,7 +544,12 @@ async fn p10_say_all_routes() {
         .unwrap();
     let out = ops::say(&fx.ctx, &fx.r(), "later please").await.unwrap();
     assert_eq!(out.outcome, SayOutcome::Inboxed);
-    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert_eq!(
+        fx.pastes().len(),
+        1,
+        "only the first message: {}",
+        fx.sent()
+    );
     assert!(
         fs::read_to_string(fx.run_dir().join("inbox.md"))
             .unwrap()
@@ -553,8 +572,10 @@ async fn p10_say_all_routes() {
     assert_eq!(fx.windows(), 2);
     let win = fs::read_to_string(fx.rex().join("win.w2")).unwrap();
     assert!(win.contains(&format!("--session {session}")), "{win}");
-    assert!(win.contains("Continue ticket T-1"), "{win}");
-    assert!(win.contains("you were dead"), "{win}");
+    let typed = fx.pastes();
+    let first = typed.last().unwrap();
+    assert!(first.contains("Continue ticket T-1"), "{first}");
+    assert!(first.contains("you were dead"), "{first}");
     assert_eq!(run_session(&fx, &run).await, session);
     drop(fx);
 
@@ -1467,7 +1488,7 @@ fn p42_tokens_both_runtimes() {
         let c = opencode_db::create(&db).await;
         opencode_db::exec(
             &c,
-            "INSERT INTO session_v2 VALUES ('s1', 500, 60, 7, 30, 4)",
+            "INSERT INTO session_v2 (id, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write) VALUES ('s1', 500, 60, 7, 30, 4)",
         )
         .await;
         c.finish().await;

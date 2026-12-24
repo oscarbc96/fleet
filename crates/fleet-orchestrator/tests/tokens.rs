@@ -38,7 +38,7 @@ async fn tokens_read_session_v2_totals_first() {
     let c = opencode_db::open(&db).await;
     opencode_db::exec(
         &c,
-        "INSERT INTO session_v2 VALUES ('s1', 500, 60, 7, 30, 4)",
+        "INSERT INTO session_v2 (id, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write) VALUES ('s1', 500, 60, 7, 30, 4)",
     )
     .await;
     c.finish().await;

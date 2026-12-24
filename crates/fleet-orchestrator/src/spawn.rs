@@ -879,6 +879,19 @@ pub(crate) async fn adopt_live(
     if run.state != RunState::Spawning {
         return Ok(None);
     }
+    if crate::opencode::launch::unstarted(&live) {
+        let cfg = (ctx.cfg_for)(&run.project);
+        let session = run.rex_session.clone().or(cfg.rex_session);
+        let progress = Progress {
+            launch_id: Some(live.id),
+            window: session.zip(live.window_id),
+            delivered: true,
+            ..Default::default()
+        };
+        let why = crate::opencode::launch::UNSTARTED.to_owned();
+        fail_launch(ctx, &run, progress, why).await?;
+        return Ok(None);
+    }
     tracing::warn!(ticket = %run.ticket, launch = %live.id, "run has a live launch; adopting it");
     ctx.store
         .meta_delete(&crate::ops::relaunch_retry_key(run.id))
@@ -1393,6 +1406,24 @@ pub(crate) async fn unbooked_launches(ctx: &SpawnCtx, id: RunId) -> Result<Vec<S
         .collect())
 }
 
+/// The run goes to `failed`; `None` when it was closed or failed meanwhile and stays as it is.
+async fn record_failure(ctx: &SpawnCtx, run: &RunRow, text: &str) -> Result<Option<RunRow>> {
+    // `spawning` fails by SpawnFailed, `running` (a late error) by Daemon
+    let cause = match ctx.store.get_run(run.id).await?.state {
+        RunState::Spawning => Cause::SpawnFailed,
+        RunState::Running => Cause::Daemon,
+        _ => return Ok(None),
+    };
+    let _ = write(
+        &Path::new(&run.run_dir).join("status"),
+        &format!("failed\n{text}\n"),
+    );
+    ctx.store
+        .transition(run.id, RunState::Failed, cause, Some(text.to_owned()))
+        .await
+        .map(Some)
+}
+
 async fn fail_launch(
     ctx: &SpawnCtx,
     run: &RunRow,
@@ -1405,29 +1436,21 @@ async fn fail_launch(
         .meta_delete(&crate::ops::relaunch_retry_key(run.id))
         .await?;
     ctx.store.meta_delete(&open_unknown_key(run.id)).await?;
+    // before the tab closes: Rex reports that as an event, which would fail the run first with
+    // "window closed" as the reason
+    let failed = record_failure(ctx, run, &text).await;
     undo_launch(ctx, run, &progress).await;
-    // the worker never started: its messages wait for the next launch. A worker that did read
-    // them may get them twice, which is better than never
+    // the worker never started: its messages wait for the launch that does, also when Rex's
+    // event failed the run first. The run's lock keeps the next launch out until then. A worker
+    // that did read them may get them twice, which is better than never
     if progress.delivered
         && let Err(e) = redeliver_inbox(Path::new(&run.run_dir))
     {
         tracing::warn!(ticket = %run.ticket, "messages not put back in the inbox: {e}");
     }
-    // `spawning` fails by SpawnFailed, `running` (a late error) by Daemon; anything else was
-    // closed meanwhile and stays as it is
-    let cause = match ctx.store.get_run(run.id).await?.state {
-        RunState::Spawning => Cause::SpawnFailed,
-        RunState::Running => Cause::Daemon,
-        _ => return Ok(()),
+    let Some(failed) = failed? else {
+        return Ok(());
     };
-    let _ = write(
-        &Path::new(&run.run_dir).join("status"),
-        &format!("failed\n{text}\n"),
-    );
-    let failed = ctx
-        .store
-        .transition(run.id, RunState::Failed, cause, Some(text.clone()))
-        .await?;
     // a run of the hub tells the hub and nobody here; the reason stays on this host, as it can
     // name local paths
     let (notifier, text): (&dyn Notifier, &str) =
@@ -1872,11 +1895,14 @@ async fn launch_inner(
         &format!("working\nspawned {started}\n"),
     )?;
     write_meta(run, &launch_id, &started, None)?;
+    let mut first = None;
     if is_oc {
         // the real cwd (a worktree is known only now) and the session the run already holds
         let mut oc_run = ctx.store.get_run(id).await?;
         oc_run.cwd = Some(cwd.clone());
-        argv = crate::opencode::driver::prepare(ctx, &cfg, &oc_run, &launch).await?;
+        let (cmd, message) = crate::opencode::driver::prepare(ctx, &cfg, &oc_run, &launch).await?;
+        argv = cmd;
+        first = Some(message);
     }
 
     let fleet_bin =
@@ -1930,6 +1956,12 @@ async fn launch_inner(
     ctx.store
         .set_launch_rex(&launch_id, Some(&w.window_id), &w.block_id)
         .await?;
+    if let Some(first) = first {
+        let tab = (session.as_str(), w.block_id.as_str());
+        crate::opencode::launch::send(ctx, &cfg, run, &launch, first, tab).await?;
+        // the session holds the messages now: a late failure must not hand them out again
+        progress.delivered = false;
+    }
     if let Err(e) = ctx
         .term
         .set_label(

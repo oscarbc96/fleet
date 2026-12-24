@@ -1145,7 +1145,9 @@ async fn opencode_billing_error_moves_to_the_next_model_and_blocks_no_account() 
     .await;
     let run = fx.spawn("T-1").await;
     let mut ran = Vec::new();
+    let mut sessions = std::collections::HashSet::new();
     for _ in 0..3 {
+        sessions.insert(fx.row(run.id).await.oc_session.unwrap());
         let last = fx.store.latest_launch(run.id).await.unwrap().unwrap();
         ran.push(last.model.clone().unwrap_or_default());
         if ran.last().is_some_and(|m| m == "m2") {
@@ -1158,6 +1160,9 @@ async fn opencode_billing_error_moves_to_the_next_model_and_blocks_no_account() 
     }
     assert_eq!(ran.last().map(String::as_str), Some("m2"), "{ran:?}");
     assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    assert_eq!(fx.row(run.id).await.model.as_deref(), Some("m2"));
+    // a resumed session would stay on the exhausted model: every model step starts a new one
+    assert_eq!(sessions.len(), ran.len(), "{sessions:?} {ran:?}");
     let states = fx.store.account_states().await.unwrap();
     assert!(
         states.iter().all(|s| s.limited_until.is_none()),
