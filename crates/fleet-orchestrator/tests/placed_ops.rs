@@ -568,6 +568,48 @@ async fn close_while_spawning_stops_on_reply() {
     assert_eq!(fx.rex_calls(), "");
 }
 
+/// Hide a table from the store, or bring it back: every read of it fails meanwhile.
+async fn rename(fx: &Fx, from: &str, to: &str) {
+    let conn = fx.store.raw_connection().unwrap();
+    conn.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), ())
+        .await
+        .unwrap();
+}
+
+/// A run closed while its spawn is open; then the worker's reply arrives with `table` unreadable
+/// for `gone`. Its launch must be stopped all the same.
+async fn stopped_without(table: &str, gone: Duration) {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    let reply = fx.link.hold("spawn");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.calls(1).await;
+    ops::close(&fx.ctx, &run_ref(&run), Verdict::Pass, None)
+        .await
+        .unwrap();
+    fx.link.answer("stop", stopped());
+    rename(&fx, table, "hidden").await;
+    reply.send(ok()).ok();
+    tokio::time::sleep(gone).await;
+    rename(&fx, "hidden", table).await;
+    let calls = fx.calls(2).await;
+    let HostCall::Stop { close, .. } = &calls[1].1 else {
+        panic!("{:?}", calls[1]);
+    };
+    assert_eq!(*close, Some(Verdict::Stopped));
+    assert_eq!(fx.run(run.id).await.state, RunState::Closed);
+}
+
+#[tokio::test]
+async fn a_late_reply_waits_for_a_run_the_store_cannot_read() {
+    stopped_without("runs", Duration::from_millis(400)).await;
+}
+
+#[tokio::test]
+async fn a_late_reply_stops_its_launch_when_the_launches_cannot_be_read() {
+    stopped_without("launches", Duration::from_millis(1500)).await;
+}
+
 #[tokio::test]
 async fn text_during_spawn_is_said_after_it() {
     let fx = Fx::new().await;
