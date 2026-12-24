@@ -23,7 +23,9 @@ use fleet_orchestrator::protocol::WorktreeReq;
 use fleet_orchestrator::rpc::client::Client;
 use fleet_orchestrator::state::RunState;
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{EventFilter, ImportedLaunch, NewRun, RunFilter, Store};
+use fleet_orchestrator::store::{
+    EventFilter, ImportedLaunch, LaunchRow, NewRun, Outcome, RunFilter, Store, Tokens,
+};
 use serde_json::{Value, json};
 
 use support::TestEnv;
@@ -80,6 +82,21 @@ fn dump(pair: &TestPair) -> [Vec<String>; 4] {
             hosts.iter().map(|h| format!("{h:?}")).collect(),
             events.iter().map(|e| format!("{e:?}")).collect(),
         ]
+    })
+}
+
+/// The launches and outcomes of the stopped hub, by run.
+fn booked(pair: &TestPair) -> (Vec<LaunchRow>, Vec<Outcome>) {
+    rt().block_on(async {
+        let s = hub_store(pair).await;
+        let mut runs = s.list_runs(RunFilter::default()).await.expect("runs");
+        runs.sort_by_key(|r| r.id);
+        let (mut launches, mut outcomes) = (Vec::new(), Vec::new());
+        for r in &runs {
+            launches.extend(s.list_launches(r.id).await.expect("launches"));
+            outcomes.extend(s.list_outcomes(r.id).await.expect("outcomes"));
+        }
+        (launches, outcomes)
     })
 }
 
@@ -582,13 +599,18 @@ impl Worker {
     }
 }
 
-/// Spawn `T-1` of `project` and wait until it runs in a tab of the vm.
-fn placed_worker(pair: &TestPair, project: &Path) -> Worker {
-    // the hub places by the last beat; a run queued before it waits for the next queue tick
+/// Wait until the hub knows the vm can run a worker. The hub places by the last beat: a run
+/// queued before it goes elsewhere or waits for the next queue tick.
+fn wait_offered(pair: &TestPair) {
     wait_for("a beat that offers claude with op unlocked", || {
         let row = pair.vm_row();
         row["runtimes"] == json!(["claude"]) && row["op"] == "unlocked"
     });
+}
+
+/// Spawn `T-1` of `project` and wait until it runs in a tab of the vm.
+fn placed_worker(pair: &TestPair, project: &Path) -> Worker {
+    wait_offered(pair);
     spawn(pair, project);
     worker(pair, 1)
 }
@@ -645,6 +667,13 @@ fn side_ticket_end_to_end() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "close: {err}");
     wait_for("the vm's tabs to close", || tabs(&pair.vm).is_empty());
+    // the vm closes the reviewer's tab before it answers with the tokens
+    wait_for("the reviewer's tokens on the hub", || {
+        let out = pair.hub_cli_in(&project, &["stats", "--json"]);
+        let rows: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        rows.as_array()
+            .is_some_and(|a| a.iter().any(|g| g["tokens"] == 4321 + 765))
+    });
 
     let out = pair.hub_cli_in(&project, &["review", "ls", "--all"]);
     let queue = String::from_utf8_lossy(&out.stdout);
@@ -653,14 +682,24 @@ fn side_ticket_end_to_end() {
 
     vm_gone(&mut pair);
     pair.stop_hub();
-    let [runs, launches, _, _] = dump(&pair);
-    assert_eq!(launches.len(), 2, "{runs:#?}\n{launches:#?}");
+    let (launches, outcomes) = booked(&pair);
+    assert_eq!(launches.len(), 2, "{launches:#?}");
     for l in &launches {
-        assert!(!l.contains("ended_at: None"), "open: {launches:#?}");
+        assert!(l.ended_at.is_some(), "open: {launches:#?}");
     }
-    for n in ["1234", "567", "4321", "765"] {
-        assert_eq!(told(&launches, n), 1, "{n}: {launches:#?}");
-    }
+    // the work run first, then its reviewer
+    let used = |input, output| {
+        Some(Tokens {
+            input,
+            output,
+            ..Tokens::default()
+        })
+    };
+    let want = [used(1234, 567), used(4321, 765)];
+    let got: Vec<_> = launches.iter().map(|l| l.tokens).collect();
+    assert_eq!(got, want, "{launches:#?}");
+    let got: Vec<_> = outcomes.iter().map(|o| o.tokens).collect();
+    assert_eq!(got, want, "{outcomes:#?}");
     assert!(windows(&pair.hub).is_empty(), "{:?}", windows(&pair.hub));
 }
 
@@ -672,6 +711,8 @@ fn work_project_never_lands() {
         "work-app",
         "hosts = [\"vm\", \"mac\"]\nnot_hosts = [\"vm\"]",
     );
+    // only `not_hosts` keeps the run off a vm the hub would pick
+    wait_offered(&pair);
     spawn(&pair, &project);
     wait_for("the hub's own tab", || windows(&pair.hub).len() == 1);
     assert!(windows(&pair.vm).is_empty(), "{:?}", windows(&pair.vm));
@@ -867,6 +908,11 @@ fn placed_worker_survives_a_skewed_host() {
     }
     more_beats(&pair);
     assert_eq!(tabs(&pair.vm), tab);
+    // held on the vm until it speaks the hub's version again
+    let out = pair.hub_cli_in(&project, &["events", "--all", "--last", "500"]);
+    let feed = String::from_utf8_lossy(&out.stdout);
+    assert!(feed.contains("signal-before-end"), "{feed}");
+    assert!(!feed.contains("signal-skewed-"), "{feed}");
 
     pair.kill_vm();
     pair.start_vm();
