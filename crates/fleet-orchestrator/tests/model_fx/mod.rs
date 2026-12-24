@@ -274,7 +274,9 @@ impl Model {
         let Some(last) = self.latest(self.attempt).cloned() else {
             return false;
         };
-        let newest = self.launches.last().is_some_and(|l| l.stopped);
+        // as `link::worker::newest`: one that was stopped before it opened hides no other
+        let shown = |l: &&Launch| l.is_open() || !l.stopped;
+        let newest = self.launches.iter().rfind(shown).is_some_and(|l| l.stopped);
         if self.closed || self.given_up || last.stopped || newest {
             return false;
         }

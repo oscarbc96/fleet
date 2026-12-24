@@ -2946,6 +2946,41 @@ impl Sent {
     }
 }
 
+/// The host gave up launch `l`, whose answer never came: settle what that answer would have. The
+/// caller holds the run's lock.
+pub(crate) async fn settle_given_up(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    l: &LaunchRow,
+    reason: &str,
+) -> Result<()> {
+    let dir = Path::new(&run.run_dir);
+    // a worker that was cut off or closed as it started may not have read its text: it may come
+    // twice, never not at all
+    if matches!(
+        reason,
+        "spawn_interrupted" | crate::link::worker::CLOSED_REASON
+    ) {
+        redeliver_inbox(dir)?;
+    } else {
+        carry_now(dir)?;
+    }
+    let unbooked = unbooked_launches(ctx, run.id).await?;
+    for old in ctx.store.list_launches(run.id).await? {
+        if old.n < l.n && unbooked.contains(&old.id) {
+            book_relaunched(ctx, run, &old).await?;
+        }
+    }
+    for key in [
+        crate::ops::relaunch_retry_key(run.id),
+        crate::liveness::spawn_recovery_key(run.id),
+        from_review_key(run.id),
+    ] {
+        ctx.store.meta_delete(&key).await?;
+    }
+    Ok(())
+}
+
 /// Set for a launch its host no longer knows: a relaunch cannot start from it.
 fn lost_key(launch: &str) -> String {
     format!("launch_lost/{launch}")
@@ -3019,6 +3054,9 @@ fn sent(ctx: &SpawnCtx, host: &str, at: &LaunchRef, repo: String) -> Option<Sent
 
 /// A host opened this launch and its answer never came: apply it now, as that answer.
 pub(crate) async fn adopt_held(ctx: &SpawnCtx, host: &str, held: HeldLaunch) -> Result<()> {
+    if !held.alive && crate::link::apply::give_up_dead(ctx, &held.at).await? {
+        return Ok(());
+    }
     let run = ctx.store.get_run(held.at.run).await?;
     let cfg = (ctx.cfg_for)(&run.project);
     let repo = placed_spec(ctx, &cfg, &run, &Default::default())
