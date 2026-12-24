@@ -885,6 +885,17 @@ impl Executor {
             Some(l) => Some(ctx.store.get_run(l.local_run).await?),
             None => None,
         };
+        // text the last local run still had unread goes along to the new attempt
+        let mut unread = String::new();
+        if let Some(r) = mine.as_ref().filter(|r| r.state == RunState::Closed) {
+            match std::fs::read_to_string(Path::new(&r.run_dir).join("inbox.md")) {
+                Ok(text) => unread = text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(ticket = %r.ticket, error = %e, "unread messages not carried over");
+                }
+            }
+        }
         match mine.filter(|r| r.state != RunState::Closed) {
             Some(run) => {
                 if run.project != spec.project || run.ticket != spec.ticket || run.kind != spec.kind
@@ -952,6 +963,7 @@ impl Executor {
                 };
                 let run =
                     spawn::enqueue_run(ctx, new, Some(&link), &spec.brief, &guard, &sf).await?;
+                append_inbox(Path::new(&run.run_dir), &unread)?;
                 if spec.account.is_some() {
                     ctx.store
                         .set_run_account(run.id, spec.account.as_deref())

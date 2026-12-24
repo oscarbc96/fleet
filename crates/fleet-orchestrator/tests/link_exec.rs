@@ -542,7 +542,8 @@ async fn worker_role_does_not_schedule() {
         Some("this machine is a worker host: it only starts runs of its hub")
     );
     let mut told = fake_store::events(&store).await;
-    told.retain(|e| e.kind == "NEEDS_OWNER");
+    // other notices depend on the machine, such as a low disk
+    told.retain(|e| e.kind == "NEEDS_OWNER" && format!("{e:?}").contains("own_runs_wait"));
     assert_eq!(told.len(), 1, "{told:?}");
 }
 
