@@ -567,6 +567,61 @@ async fn add_launch_tokens_on(c: &Connection, launch: &str, t: Tokens) -> Result
     .await
 }
 
+/// The largest token count a host's total is taken as: far above any real one, and small enough
+/// that sums over many rows stay integers.
+const TOTAL_TOKENS_MAX: u64 = 1_000_000_000_000_000;
+
+/// Raise the launch and its outcome, if it has one, to at least `total`, kind by kind.
+async fn raise_launch_tokens_on(c: &Connection, launch: &str, total: Tokens) -> Result<()> {
+    let total = Tokens {
+        input: total.input.min(TOTAL_TOKENS_MAX),
+        output: total.output.min(TOTAL_TOKENS_MAX),
+        cache_read: total.cache_read.min(TOTAL_TOKENS_MAX),
+        cache_write: total.cache_write.min(TOTAL_TOKENS_MAX),
+    };
+    update_launch_on(
+        c,
+        launch,
+        "tokens_in=max(coalesce(tokens_in,0),?1), tokens_out=max(coalesce(tokens_out,0),?2), \
+         tokens_cache_read=max(coalesce(tokens_cache_read,0),?3), \
+         tokens_cache_write=max(coalesce(tokens_cache_write,0),?4)",
+        token_values(total),
+    )
+    .await?;
+    let id = || Value::Text(launch.into());
+    let Some(row) = one(
+        c,
+        "SELECT tokens FROM outcomes WHERE launch_id=?1",
+        vec![id()],
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let db = |e: serde_json::Error| Error::Db(e.to_string());
+    let old: Tokens = row
+        .os(0)?
+        .map(|t| serde_json::from_str(&t).map_err(db))
+        .transpose()?
+        .unwrap_or_default();
+    let raised = Tokens {
+        input: old.input.max(total.input),
+        output: old.output.max(total.output),
+        cache_read: old.cache_read.max(total.cache_read),
+        cache_write: old.cache_write.max(total.cache_write),
+    };
+    exec(
+        c,
+        "UPDATE outcomes SET tokens=?1 WHERE launch_id=?2",
+        vec![
+            Value::Text(serde_json::to_string(&raised).map_err(db)?),
+            id(),
+        ],
+    )
+    .await
+    .map(drop)
+}
+
 /// Apply a spooled op inside the caller's transaction. Refusals are decided before
 /// any write, so they leave nothing behind.
 async fn apply_op(
@@ -3438,15 +3493,7 @@ impl Store for TursoStore {
 
     async fn raise_launch_tokens(&self, launch: &str, total: Tokens) -> Result<()> {
         let c = self.begin().await?;
-        let r = update_launch_on(
-            &c,
-            launch,
-            "tokens_in=max(coalesce(tokens_in,0),?1), tokens_out=max(coalesce(tokens_out,0),?2), \
-             tokens_cache_read=max(coalesce(tokens_cache_read,0),?3), \
-             tokens_cache_write=max(coalesce(tokens_cache_write,0),?4)",
-            token_values(total),
-        )
-        .await;
+        let r = raise_launch_tokens_on(&c, launch, total).await;
         finish(&c, r).await
     }
 
