@@ -315,7 +315,7 @@ async fn host_stop(
 
 /// An open launch with no tab on record and no call of this process waiting for its host: the
 /// reply was unclear, or a restart lost it. Its host may have opened a worker.
-fn is_unclear(ctx: &SpawnCtx, l: &LaunchRow) -> bool {
+pub(crate) fn is_unclear(ctx: &SpawnCtx, l: &LaunchRow) -> bool {
     l.block_id.is_none() && !ctx.run_locks.call_open(&l.id)
 }
 

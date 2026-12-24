@@ -441,8 +441,43 @@ async fn close_failed(ctx: &SpawnCtx, run: &RunRow) -> Result<RunRow> {
         .await
 }
 
+/// The stop of the reviewer's launch `l` on its worker host; `None` for a launch of the hub.
+fn reviewer_stop(run: &RunRow, l: &LaunchRow, verdict: Verdict) -> Option<OwedStop> {
+    let at = LaunchRef {
+        run: run.id,
+        launch_id: l.id.clone(),
+        launch_n: l.n,
+    };
+    Some(OwedStop::new(l.host.as_deref()?, &at, verdict))
+}
+
+/// Owe the stop; whether it is on record.
+async fn record_stop(ctx: &SpawnCtx, owed: &OwedStop) -> bool {
+    ops::owe_stop(ctx, owed)
+        .await
+        .inspect_err(|e| {
+            tracing::warn!(error = %e, run = owed.run, "could not record the reviewer's stop");
+        })
+        .is_ok()
+}
+
+/// Whether the stop is still owed; yes when the store cannot say.
+async fn still_owed(ctx: &SpawnCtx, owed: &OwedStop) -> bool {
+    match ops::owed_stops(ctx, &owed.host).await {
+        Ok(all) => all.iter().any(|o| o.launch == owed.launch),
+        Err(_) => true,
+    }
+}
+
 /// Close the run's open launch (booked with `verdict`) and its tab; best effort on the tab.
-async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Option<String>) {
+/// `owed` is the stop the caller recorded before it closed the run, if it did.
+async fn book_launch(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    verdict: Verdict,
+    note: Option<String>,
+    owed: Option<OwedStop>,
+) {
     let Ok(Some(l)) = ctx.store.latest_launch(run.id).await else {
         return;
     };
@@ -456,20 +491,18 @@ async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Optio
         let _ = ctx.term.close_window(&session, w).await;
     }
     // owed before the booking: a stop that is not confirmed is sent again and told
-    let owed = match &l.host {
-        Some(host) if l.block_id.is_some() => {
-            let at = LaunchRef {
-                run: run.id,
-                launch_id: l.id.clone(),
-                launch_n: l.n,
-            };
-            let owed = OwedStop::new(host, &at, verdict);
-            if let Err(e) = ops::owe_stop(ctx, &owed).await {
-                tracing::warn!(error = %e, run = run.id, "could not record the reviewer's stop");
-            }
-            Some(owed)
-        }
-        _ => None,
+    let before = owed.is_some();
+    let owed = owed.or_else(|| reviewer_stop(run, &l, verdict));
+    if !before && let Some(owed) = &owed {
+        record_stop(ctx, owed).await;
+    }
+    // Without a tab on record the host may have opened one all the same. A call still open
+    // leaves the stop to the task that waits for the reply; one whose reply came since the stop
+    // was recorded has settled it when it is gone.
+    let owed = match owed {
+        Some(_) if l.block_id.is_none() && !ops::is_unclear(ctx, &l) => None,
+        Some(o) if before && !still_owed(ctx, &o).await => None,
+        owed => owed,
     };
     record_launch(ctx, run, &l, verdict, note).await;
     // after the booking, which writes the tokens the host's reply then raises; sent even when
@@ -575,7 +608,7 @@ pub async fn on_reviewer_done(
         .store
         .transition(run.id, RunState::Closed, cause, None)
         .await?;
-    book_launch(ctx, &run, verdict, note.map(str::to_owned)).await;
+    book_launch(ctx, &run, verdict, note.map(str::to_owned), None).await;
     Ok(())
 }
 
@@ -599,6 +632,7 @@ pub async fn on_worker_working(ctx: &SpawnCtx, work_run: RunId) -> Result<()> {
     else {
         return Ok(());
     };
+    let mut owed = None;
     let rv = match rv.state {
         RunState::Closed => return Ok(()),
         RunState::Failed => close_failed(ctx, &rv).await?,
@@ -613,20 +647,43 @@ pub async fn on_worker_working(ctx: &SpawnCtx, work_run: RunId) -> Result<()> {
                 .await?
         }
         _ => {
-            ctx.store
+            // Recorded first, as `ops::close` does: the reply of a launch still in its call
+            // settles the stop once the run is closed.
+            if rv.state == RunState::Spawning
+                && let Some(l) = ctx.store.latest_launch(rv.id).await?
+                && l.ended_at.is_none()
+            {
+                owed = reviewer_stop(&rv, &l, Verdict::Abandoned);
+                if let Some(o) = &owed
+                    && !record_stop(ctx, o).await
+                {
+                    owed = None;
+                }
+            }
+            let closed = ctx
+                .store
                 .transition(
                     rv.id,
                     RunState::Closed,
                     Cause::Stop,
                     Some("abandoned".into()),
                 )
-                .await?
+                .await;
+            // the reviewer goes on: a later start must not stop it
+            if closed.is_err()
+                && let Some(o) = &owed
+                && ctx.store.get_run(rv.id).await?.state != RunState::Closed
+            {
+                ops::clear_owed_stop(ctx, &o.launch).await?;
+            }
+            closed?
         }
     };
     ctx.store
         .set_run_verdict(rv.id, Some(Verdict::Abandoned))
         .await?;
-    book_launch(ctx, &rv, Verdict::Abandoned, Some("abandoned".into())).await;
+    let note = Some("abandoned".into());
+    book_launch(ctx, &rv, Verdict::Abandoned, note, owed).await;
     Ok(())
 }
 

@@ -250,15 +250,15 @@ async fn a_stop_that_fails(reply: Error) {
     review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, Some("ok"))
         .await
         .unwrap();
-    owed_and_told(&fx, rv, &launch).await;
+    owed_and_told(&fx, rv, &launch, "ok; ").await;
 }
 
-async fn owed_and_told(fx: &Fx, rv: i64, launch: &str) {
+async fn owed_and_told(fx: &Fx, rv: i64, launch: &str, head: &str) {
     eventually!("the owner is told", !owner_events(fx).await.is_empty());
     assert_eq!(owed(fx).await, [(rv, launch.to_owned())]);
     let out = fx.store.list_outcomes(rv).await.unwrap();
     let note = out[0].note.as_deref().unwrap_or_default();
-    assert!(note.starts_with("ok; "), "{note}");
+    assert!(note.starts_with(head), "{note}");
     assert!(note.contains("launch 1 not confirmed stopped"), "{note}");
     let events = owner_events(fx).await;
     assert_eq!(events.len(), 1, "{events:?}");
@@ -288,7 +288,7 @@ async fn a_reviewer_stop_without_a_link_is_owed_and_told() {
     review::on_reviewer_done(&ctx, rv, Verdict::Pass, Some("ok"))
         .await
         .unwrap();
-    owed_and_told(&fx, rv, &format!("l-{rv}")).await;
+    owed_and_told(&fx, rv, &format!("l-{rv}"), "ok; ").await;
 }
 
 #[tokio::test]
@@ -306,6 +306,193 @@ async fn a_confirmed_reviewer_stop_leaves_nothing_owed() {
     );
     let out = fx.store.list_outcomes(rv).await.unwrap();
     assert_eq!(out[0].note.as_deref(), Some("ok"));
+    assert_eq!(owner_events(&fx).await, Vec::<String>::new());
+}
+
+/// A placed work run in review and its reviewer, whose `host.spawn` was just sent. The reply is
+/// what the test queued or holds.
+async fn reviewer_sent(fx: &Fx) -> (RunRow, i64) {
+    let work = fx.placed("T-1").await;
+    let work = fx.to_review(&work).await;
+    let new = fx.insert("T-1", RunKind::Review, Some(work.id)).await;
+    let rv = fx.store.insert_run(new).await.unwrap();
+    assert!(fx.store.place_run(rv.id, Some("vm")).await.unwrap());
+    fx.spawnable(&rv);
+    fleet_orchestrator::spawn::start(&fx.ctx, rv.id)
+        .await
+        .unwrap();
+    eventually!("the reviewer is sent", fx.link.calls().len() == 1);
+    assert_eq!(fx.run(rv.id).await.state, RunState::Spawning);
+    (work, rv.id)
+}
+
+/// The same, once its host gave no clear answer.
+async fn unclear_reviewer(fx: &Fx) -> (RunRow, i64) {
+    let lost = Err(Error::HostUnclear("spawn: timed out".into()));
+    fx.link.answer("spawn", lost);
+    let (work, rv) = reviewer_sent(fx).await;
+    let r = RunRef {
+        project: "demo".into(),
+        ticket: "T-1".into(),
+        kind: RunKind::Review,
+    };
+    // `stop` is refused either way; its text says whether the call is still open
+    eventually!("the call is over", {
+        let e = ops::stop(&fx.ctx, &r).await.unwrap_err().to_string();
+        e.contains("did not say whether the worker started")
+    });
+    (work, rv)
+}
+
+/// fleetd restarted: the store stays, what was only in memory is gone.
+fn restart(fx: &mut Fx) {
+    fx.ctx.run_locks = Default::default();
+}
+
+async fn launch_id(fx: &Fx, run: i64) -> String {
+    fx.store.latest_launch(run).await.unwrap().unwrap().id
+}
+
+/// The launches a host was asked to stop, in order.
+fn stops(fx: &Fx) -> Vec<String> {
+    fx.link
+        .calls()
+        .into_iter()
+        .filter_map(|(_, c)| match c {
+            HostCall::Stop { at, .. } => Some(at.launch_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The reviewer's launch is stopped once, nothing stays owed and nobody is told.
+async fn stopped_once(fx: &Fx, rv: i64) {
+    let launch = launch_id(fx, rv).await;
+    eventually!(
+        "the reviewer is stopped",
+        stops(fx).contains(&launch) && owed(fx).await.is_empty()
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(stops(fx).iter().filter(|l| **l == launch).count(), 1);
+    untold(fx, rv).await;
+}
+
+async fn untold(fx: &Fx, rv: i64) {
+    let out = fx.store.list_outcomes(rv).await.unwrap();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].note.as_deref(), Some("abandoned"));
+    assert_eq!(owner_events(fx).await, Vec::<String>::new());
+    assert_eq!(fx.run(rv).await.state, RunState::Closed);
+}
+
+fn stopped() -> Result<HostReply, Error> {
+    Ok(HostReply::Stopped { tokens: None })
+}
+
+#[tokio::test]
+async fn an_unclear_reviewer_is_stopped_when_changes_are_asked() {
+    let fx = Fx::new().await;
+    let (work, rv) = unclear_reviewer(&fx).await;
+    fx.link.answer("stop", stopped());
+    review::on_changes_asked(&fx.ctx, work.id).await.unwrap();
+    stopped_once(&fx, rv).await;
+}
+
+#[tokio::test]
+async fn an_unclear_reviewer_is_stopped_when_its_work_run_closes() {
+    let fx = Fx::new().await;
+    let (work, rv) = unclear_reviewer(&fx).await;
+    // the worker, then its reviewer
+    fx.link.answer("stop", stopped());
+    fx.link.answer("stop", stopped());
+    let r = RunRef {
+        project: work.project.clone(),
+        ticket: work.ticket.clone(),
+        kind: work.kind,
+    };
+    ops::close(&fx.ctx, &r, Verdict::Pass, None).await.unwrap();
+    stopped_once(&fx, rv).await;
+}
+
+#[tokio::test]
+async fn an_unclear_reviewer_that_is_not_confirmed_stopped_is_owed_and_told() {
+    let fx = Fx::new().await;
+    let (work, rv) = unclear_reviewer(&fx).await;
+    fx.link.away("vm", "host vm down");
+    review::on_changes_asked(&fx.ctx, work.id).await.unwrap();
+    let launch = launch_id(&fx, rv).await;
+    owed_and_told(&fx, rv, &launch, "abandoned; ").await;
+}
+
+/// The reply was lost with the fleetd that waited for it.
+#[tokio::test]
+async fn a_reviewer_whose_reply_a_restart_lost_is_stopped() {
+    let mut fx = Fx::new().await;
+    let _reply = fx.link.hold("spawn");
+    let (work, rv) = reviewer_sent(&fx).await;
+    restart(&mut fx);
+    fx.link.answer("stop", stopped());
+    review::on_changes_asked(&fx.ctx, work.id).await.unwrap();
+    stopped_once(&fx, rv).await;
+}
+
+/// Abandoned while its call was open, and the fleetd that waited for the reply is gone.
+#[tokio::test]
+async fn an_abandoned_reviewer_in_its_call_is_stopped_after_a_restart() {
+    let mut fx = Fx::new().await;
+    let _reply = fx.link.hold("spawn");
+    let (work, rv) = reviewer_sent(&fx).await;
+    review::on_changes_asked(&fx.ctx, work.id).await.unwrap();
+    assert_eq!(owed(&fx).await, [(rv, launch_id(&fx, rv).await)]);
+    restart(&mut fx);
+    fx.link.answer("stop", stopped());
+    ops::send_owed_stops(&fx.ctx, Duration::ZERO).await.unwrap();
+    stopped_once(&fx, rv).await;
+}
+
+#[tokio::test]
+async fn an_abandoned_reviewer_in_its_call_is_stopped_once_by_the_reply() {
+    let lost = Err(Error::HostUnclear("spawn: timed out".into()));
+    for reply in [opened(), lost] {
+        let fx = Fx::new().await;
+        let held = fx.link.hold("spawn");
+        let (work, rv) = reviewer_sent(&fx).await;
+        review::on_changes_asked(&fx.ctx, work.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(stops(&fx), Vec::<String>::new());
+        fx.link.answer("stop", stopped());
+        held.send(reply).ok();
+        stopped_once(&fx, rv).await;
+    }
+}
+
+#[tokio::test]
+async fn an_abandoned_reviewer_that_never_started_tells_nobody() {
+    let fx = Fx::new().await;
+    let held = fx.link.hold("spawn");
+    let (work, rv) = reviewer_sent(&fx).await;
+    review::on_changes_asked(&fx.ctx, work.id).await.unwrap();
+    fx.link.away("vm", "host vm down");
+    held.send(Err(Error::HostAway("host vm down".into()))).ok();
+    eventually!("nothing is owed", owed(&fx).await.is_empty());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(stops(&fx), Vec::<String>::new());
+    untold(&fx, rv).await;
+}
+
+/// Its launch was not sent, so the reviewer waits in the queue when it is abandoned.
+#[tokio::test]
+async fn a_requeued_reviewer_owes_no_stop() {
+    let fx = Fx::new().await;
+    let held = fx.link.hold("spawn");
+    let (work, rv) = reviewer_sent(&fx).await;
+    held.send(Err(Error::HostAway("host vm down".into()))).ok();
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    review::on_changes_asked(&fx.ctx, work.id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fx.run(rv).await.state, RunState::Closed);
+    assert_eq!(stops(&fx), Vec::<String>::new());
+    assert_eq!(owed(&fx).await, []);
     assert_eq!(owner_events(&fx).await, Vec::<String>::new());
 }
 
