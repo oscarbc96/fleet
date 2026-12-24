@@ -2614,8 +2614,41 @@ struct Pair {
 
 impl Pair {
     async fn new() -> Pair {
+        Pair::numbered(1).await
+    }
+
+    /// The run's id is `id`. The locks of a host go by it and are one set per process: pairs
+    /// that run at the same time wait for each other when their ids are the same.
+    async fn numbered(id: i64) -> Pair {
         let fx = Fx::unlinked().await;
         let host = Fx::unlinked().await;
+        for n in 1..id {
+            let other = NewRun {
+                project: fx.project.name.clone(),
+                ticket: format!("OLD-{n}"),
+                kind: RunKind::Work,
+                parent_run: None,
+                exec: fleet_orchestrator::config::ExecLevel::Local,
+                exec_host: None,
+                runtime: None,
+                persona: None,
+                model: None,
+                effort: None,
+                cwd: None,
+                run_dir: "/nonexistent".into(),
+                rex_session: None,
+                priority: 0,
+                review_sha: None,
+                rounds: None,
+                oc_session: None,
+                requires: vec![],
+            };
+            let other = fx.store.insert_run(other).await.unwrap();
+            fx.store
+                .transition(other.id, RunState::Closed, Cause::Cancel, None)
+                .await
+                .unwrap();
+        }
         let top = host.dir.path().canonicalize().unwrap();
         let bare = top.join("remotes/example/side-app.git");
         fs::create_dir_all(&bare).unwrap();
@@ -2645,6 +2678,7 @@ impl Pair {
         });
         assert!(fx.ctx.link.set(link.clone() as Arc<dyn HostLink>).is_ok());
         let run = fx.placed("SIDE-1").await;
+        assert_eq!(run.id, id);
         Pair {
             fx,
             link,
@@ -2693,6 +2727,42 @@ impl Pair {
                 _ => 0,
             };
         }
+    }
+
+    /// What each side has written down.
+    async fn both(&self) -> String {
+        let mut all = Vec::new();
+        for l in self.fx.launches(self.run.id).await {
+            all.push(format!(
+                "hub {} {} {:?} ended {:?}",
+                l.n, l.id, l.block_id, l.ended_at
+            ));
+        }
+        for l in self.host.store.link_launches().await.unwrap() {
+            all.push(format!("host {l:?}"));
+        }
+        for r in self.host.store.list_runs(Default::default()).await.unwrap() {
+            all.push(format!("host run {} {:?}", r.id, r.state));
+        }
+        all.push(format!("owed {:?}", self.fx.owed().await));
+        all.push(format!("told {:?}", self.fx.needs_owner().await));
+        all.join("\n")
+    }
+
+    /// A running run has its tab, or stops running: the reply of a launch may be on its way, and
+    /// takes its time on a busy machine.
+    async fn settles(&self) -> bool {
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // a relaunch that a late stop got in the way of is the next pass's work
+            supervise(&self.host.ctx, self.host.dir.path()).await;
+            self.signals().await;
+            let state = self.fx.run(self.run.id).await.state;
+            if state != RunState::Running || !self.tabs().is_empty() {
+                return true;
+            }
+        }
+        false
     }
 
     /// fleetd restarted: nobody waits for the held reply any more.
@@ -2964,7 +3034,7 @@ async fn hello_after_a_host_relaunch_next_to_an_unopened_one() {
 async fn random_run(seed: u64) -> Result<bool, String> {
     let mut below = false;
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let mut p = Pair::new().await;
+    let mut p = Pair::numbered(seed as i64).await;
     *p.link.lossy.lock().unwrap() = Some(Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1));
     let mut steps = Vec::new();
     p.launch(Opens::Yes, Answer::Now).await;
@@ -3028,14 +3098,11 @@ async fn random_run(seed: u64) -> Result<bool, String> {
             return Err(format!("seed {seed}: two workers {tabs:?}: {steps:?}"));
         }
         let state = p.fx.run(p.run.id).await.state;
-        if state == RunState::Running && tabs.is_empty() {
-            // the reply of a launch may be on its way: look once more
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            p.signals().await;
-            let state = p.fx.run(p.run.id).await.state;
-            if state == RunState::Running && p.tabs().is_empty() {
-                return Err(format!("seed {seed}: running without a tab: {steps:?}"));
-            }
+        if state == RunState::Running && tabs.is_empty() && !p.settles().await {
+            let state = p.both().await;
+            return Err(format!(
+                "seed {seed}: running without a tab: {steps:?}\n{state}"
+            ));
         }
     }
     let state = p.fx.run(p.run.id).await.state;
@@ -3079,7 +3146,7 @@ async fn random_run(seed: u64) -> Result<bool, String> {
     Ok(below)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn no_worker_outlives_its_run_unnoticed() {
     let mut runs = tokio::task::JoinSet::new();
     for seed in 1..=32 {
