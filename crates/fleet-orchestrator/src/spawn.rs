@@ -1482,6 +1482,8 @@ async fn launch_inner(
     if let Some(first) = first {
         let tab = (session.as_str(), w.block_id.as_str());
         crate::opencode::launch::send(ctx, &cfg, run, &launch, first, tab).await?;
+        // the session holds the messages now: a late failure must not hand them out again
+        progress.delivered = false;
     }
     if let Err(e) = ctx
         .term

@@ -271,6 +271,59 @@ async fn manager_message_survives_a_tab_that_goes_away_during_the_launch() {
     }
 }
 
+/// The session has the message already, so the relaunch that resumes it must not send it again.
+#[tokio::test]
+async fn manager_message_is_not_repeated_when_the_tab_goes_away_after_it_arrived() {
+    let fx = Fx::new().await;
+    // the label update sits between the stored message and `running`
+    let hold = fx.rex().join("hold.session.set_window_label");
+    fs::write(&hold, "").unwrap();
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &fx.params(None))
+        .await
+        .unwrap();
+    ops::say(&fx.ctx, &fx.r(), "use the old API").await.unwrap();
+    let mut start = Box::pin(spawn::start(&fx.ctx, run.id));
+    let held = fx.rex().join("held.session.set_window_label");
+    drive_until(&mut start, || held.exists()).await;
+    assert_message_typed_once(&fx);
+    tab_goes_away(&fx, &run, window_closed()).await;
+    fs::remove_file(&hold).unwrap();
+    start.await.unwrap();
+    let session = opencode_fx::run_session(&fx, &run).await;
+
+    ops::relaunch(&fx.ctx, &fx.r(), false, false, &SpawnOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_eq!(opencode_fx::run_session(&fx, &run).await, session);
+    let typed = fx.pastes();
+    assert_eq!(typed.len(), 2, "{typed:?}");
+    let all = typed.concat();
+    assert_eq!(all.matches("use the old API").count(), 1, "{typed:?}");
+}
+
+/// Nobody waits for the launch any more, though opencode itself still runs.
+#[tokio::test]
+async fn launch_whose_run_failed_meanwhile_stops_waiting() {
+    let fx = Fx::new().await;
+    fs::write(fx.rex().join("oc.notready"), "").unwrap();
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &fx.params(None))
+        .await
+        .unwrap();
+    let mut start = Box::pin(spawn::start(&fx.ctx, run.id));
+    drive_until(&mut start, || captures(&fx) > 0).await;
+    let (hub, notifier, term) = (&fx.ctx.hub, &*fx.ctx.notifier, &*fx.ctx.term);
+    reconcile::on_event(hub, notifier, term, window_closed())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), start)
+        .await
+        .expect("the launch waits for a failed run")
+        .unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Failed);
+    assert_eq!(fx.sent(), "");
+}
+
 /// The event fails the run between the launch's look at the state and its own failure.
 #[tokio::test]
 async fn manager_message_survives_a_refused_failure_transition() {
@@ -718,6 +771,63 @@ async fn launch_cut_off_before_its_first_message_is_not_adopted() {
     assert_eq!(typed.len(), 1);
     assert!(typed[0].contains("use the old API"), "{typed:?}");
     assert!(!fx.rex().join("alive/b1").exists());
+}
+
+/// The same, when the queue finds the run instead of the startup reconcile.
+#[tokio::test]
+async fn queue_does_not_adopt_a_launch_without_its_first_message() {
+    let fx = Fx::new().await;
+    fs::write(fx.rex().join("oc.notready"), "").unwrap();
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &fx.params(None))
+        .await
+        .unwrap();
+    ops::say(&fx.ctx, &fx.r(), "use the old API").await.unwrap();
+    {
+        let mut start = Box::pin(spawn::start(&fx.ctx, run.id));
+        drive_until(&mut start, || captures(&fx) > 0).await;
+    }
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Failed);
+    assert!(!fx.rex().join("alive/b1").exists(), "the tab stays open");
+    relaunch_after_failure(&fx).await;
+}
+
+/// Rex comes back while a launch waits for the composer: the launch goes on.
+#[tokio::test]
+async fn rex_reconnect_leaves_a_waiting_launch_alone() {
+    let fx = Fx::new().await;
+    let knob = fx.rex().join("oc.notready");
+    fs::write(&knob, "").unwrap();
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &fx.params(None))
+        .await
+        .unwrap();
+    let (hub, notifier) = (fx.ctx.hub.clone(), fx.ctx.notifier.clone());
+    let (term, clock) = (fx.ctx.term.clone(), fx.clock.clone());
+    let events =
+        tokio::spawn(async move { reconcile::run_events(&hub, &*notifier, &*term, &*clock).await });
+    let mut start = Box::pin(spawn::start(&fx.ctx, run.id));
+    let pid = fx.rex().join("events.pid");
+    drive_until(&mut start, || captures(&fx) > 0 && pid.exists()).await;
+    let lists = || {
+        let calls = fs::read_to_string(fx.rex().join("calls.log")).unwrap();
+        calls.matches("session.list_blocks").count()
+    };
+    let before = lists();
+    let id = fs::read_to_string(&pid).unwrap();
+    std::process::Command::new("kill")
+        .arg(id.trim())
+        .status()
+        .unwrap();
+    drive_until(&mut start, || lists() > before).await;
+    // the reconcile that listed the tabs gets time to finish
+    let seen = captures(&fx);
+    drive_until(&mut start, || captures(&fx) > seen + 10).await;
+    assert_eq!(fx.state(&run).await, RunState::Spawning);
+    fs::remove_file(&knob).unwrap();
+    start.await.unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_eq!(fx.pastes().len(), 1);
+    events.abort();
 }
 
 /// A resumed opencode session keeps its stored model and persona, so an override needs a new one.
