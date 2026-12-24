@@ -6,7 +6,7 @@ Add this to the global mise config, `~/.config/mise/config.toml`. It must be the
 
 ```toml
 [tools]
-"github:oscarbc96/fleet" = { version = "0.5.3", postinstall = "ln -sf fleet \"$MISE_TOOL_INSTALL_PATH/fleet-next\"; mise reshim; fleet daemon restart || true" }
+"github:oscarbc96/fleet" = { version = "0.6.0", postinstall = "ln -sf fleet \"$MISE_TOOL_INSTALL_PATH/fleet-next\"; mise reshim; fleet daemon restart || true" }
 
 [bootstrap.services.fleetd]
 scope = "user"
@@ -72,13 +72,30 @@ Its version follows fleet's; after upgrading fleet run `claude plugin update fle
 The state database upgrades itself the first time a newer build opens it. Before applying a
 migration to an existing database, fleet copies it to `<state dir>/fleet.db.v<old>.bak`
 (for example `fleet.db.v3.bak`); only the latest copy is kept. An older build refuses a
-newer database, so to downgrade:
+newer database, so to downgrade, follow the steps below.
+
+In [hub mode](hub.md), empty the worker hosts first. The restored database does not know their
+workers and gives their run numbers out again:
+
+- On the hub, run `fleet hosts drain <host>` for every worker host, then `fleet close <ticket>`, in
+  the repository of each run's project, for every run that `fleet ls` shows with `@<host>`.
+- Stop `fleetd` on the hub (step 1 below).
+- On every worker host: stop `fleetd`, then close any worker tab left in Rex. On a host that does
+  not restore its own `.bak`, also move `~/Library/Application Support/fleet` to a name that does
+  not exist yet.
+- Remove the hub mode tables and keys from the config, as
+  [Upgrading to 0.6.0](../README.md#upgrading-to-060) lists them: older builds refuse them.
+
+Do not log out or restart these Macs until you are done, because that can start `fleetd` again.
+
+Then, on each machine that goes back:
 
 1. Stop `fleetd`: `launchctl bootout gui/$(id -u)/dev.mise.fleetd`.
-2. Delete `<state dir>/fleet.db-wal` and `<state dir>/fleet.db-shm`. A clean stop can leave them, and they would overlay the restored file.
-3. Copy `<state dir>/fleet.db.v<old>.bak` over `<state dir>/fleet.db`.
-4. Install the older version.
-5. Run `mise bootstrap services apply` to load `fleetd` again.
+2. Check that `<state dir>/fleet.db.v<old>.bak` exists for the schema of the version you go back to. If it does not, stop here and keep the database files.
+3. Move `<state dir>/fleet.db`, `<state dir>/fleet.db-wal` and `<state dir>/fleet.db-shm` (those that exist) into a new directory. Delete nothing. A `-wal` or `-shm` file left in place would overlay the restored file.
+4. Copy `<state dir>/fleet.db.v<old>.bak` to `<state dir>/fleet.db`.
+5. Install the older version.
+6. Run `mise bootstrap services apply` to load `fleetd` again.
 
 `<state dir>` is `~/Library/Application Support/fleet`. Changes made after the upgrade are lost.
 

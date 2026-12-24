@@ -151,6 +151,9 @@ A run goes to a worker host only when all of these are true:
 - the hub's `[[hosts]]` `accept` matches the project;
 - the worker's own `[hub] accept` matches the project.
 
+The host must also be `up` or `locked`, not drained, with room, and have the runtime and account
+of the run. A run that needs `op` waits while `op` there is locked or missing.
+
 `accept` is a list of globs. It matches the project name only, not the path, repository or
 ticket. An empty list accepts nothing. The hub's list and the worker's list must both match.
 
@@ -207,11 +210,12 @@ open there. Wait for the host, or move the run:
 fleet relaunch T-3 --host local
 ```
 
-`local` is the hub. You can also name another worker host that the project allows. The new launch
-starts from the pushed branch. **Unpushed work stays on the old host**: the command prints its
-directory there. A branch that was never pushed cannot move, and nothing changes. When the old
-host returns, its old tab is closed and its worktree stays. Until then, the old worker can still
-push to the branch, and you get a `NEEDS_OWNER` notice that says so.
+`local` is the hub. You can also name another worker host that the project allows; it must be
+able to take the run now. The new launch starts from the pushed branch. **Unpushed work stays on
+the old host**: the command prints its directory there, when the hub knows it. A branch that was
+never pushed cannot move, and nothing changes. When the old host returns, its old tab is closed
+and its worktree stays. Until then, the old worker can still push to the branch, and you get a
+`NEEDS_OWNER` notice that it may still run.
 
 A move to the hub needs a Rex session for the new tab: run the command in a Rex tab, or set
 `rex_session` in the config. Without one nothing changes.
@@ -256,6 +260,48 @@ hub's CLI, so pass `--to` when the hub is still on the old version. A version ol
 host's is refused unless you pass `--allow-downgrade`. Restarting fleetd does not close tabs.
 `fleet doctor` flags a host whose version differs from the hub's.
 
+## A rebuilt hub database
+
+The hub numbers its runs, and each worker host records which number each of its runs has. A new or
+restored hub database gives numbers out again, and they collide with those records. A host can
+then refuse a new run with `stale launch`, `the hub run changed its project, ticket or kind` or
+`<ticket> already has an open run on this host`.
+
+A hub that does not know a run interrupts its worker when the host connects: one ctrl+c, the run
+is closed on the host and the tab stays open. So a worker may already be stopped when you read
+this. A worker whose run number the hub has given out again can keep running with nothing
+managing it. A restored copy can also list a run that the host has no record of: the hub marks it
+`failed` and raises a `NEEDS_OWNER` notice.
+
+If it happens, clear the records of every worker host while the hub is stopped. Keep this order,
+and do not log out or restart these Macs until you are done, because that can start `fleetd`
+again.
+
+1. On the hub, stop `fleetd`:
+
+   ```sh
+   launchctl bootout gui/$(id -u)/dev.mise.fleetd
+   ```
+
+2. On each worker host, stop `fleetd` with the same command. Do this before you close any tab: a
+   running `fleetd` takes a closed tab for a dead worker and opens a new one.
+3. On each worker host, close the tabs of its workers in Rex and check that none is left. A tab
+   left open keeps a worker that no machine manages.
+4. Push or copy unpushed work from the worktrees if a new run may use the same branch.
+5. On each worker host, move the state directory to a new name and start `fleetd`:
+
+   ```sh
+   mv "$HOME/Library/Application Support/fleet" "$HOME/Library/Application Support/fleet.$(date +%Y%m%d-%H%M%S)"
+   mise bootstrap services apply --yes
+   ```
+
+6. When every worker host is done, start the hub with `mise bootstrap services apply --yes`.
+
+A host starts with an empty database. Its config, clones and worktrees stay. Its run history,
+token counts and signals not yet sent stay in the moved directory, and the hub does not get them.
+A host that you skip keeps the old records: it refuses runs as above, or its workers are
+interrupted when it connects.
+
 ## Keys
 
 | Key | Where | Default | Meaning |
@@ -277,9 +323,10 @@ config. In a project file they are ignored with a warning.
 ## Limits
 
 - Jumping to a tab on a worker host is best effort.
-- Closing a run while its host is away books no tokens for it.
+- Closing a run while its host is away books no tokens for a worker that is still running there,
+  also not after the host returns.
 - There is no federated mode: when the hub sleeps, no new runs start and pull request checks and
   merges wait. `machine.mode = "federated"` is refused.
-- Do not delete or rebuild the hub's `fleet.db` while worker hosts keep theirs. Run numbers start
-  again and collide with the hosts' old records.
+- Do not delete or rebuild the hub's `fleet.db`, or restore an older copy, while worker hosts
+  keep theirs. See [A rebuilt hub database](#a-rebuilt-hub-database).
 - Worker hosts are Macs. A live run does not move with its worktree.
