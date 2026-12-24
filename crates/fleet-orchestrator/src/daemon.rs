@@ -713,12 +713,13 @@ impl Handler for DaemonHandler {
                         })
                         .await
                         .map_err(internal)?;
-                    cap.idle_review = self
-                        .sched
-                        .spawner
-                        .idle_reviews(&open)
-                        .await
-                        .map_err(internal)?;
+                    cap.idle_review = queue::idle_reviews_hint(
+                        &self.sched.spawner,
+                        &open,
+                        &self.sched.recent,
+                        self.sched.clock.now(),
+                    )
+                    .await;
                 }
                 reply.hosts =
                     host_capacities(&self.store, &self.sched.global.hosts, &self.sched.hosts)

@@ -1042,3 +1042,85 @@ async fn other_limits_do_not_name_idle_review_workers() {
     assert!(why.starts_with("waiting: cpu load"), "{why}");
     assert!(!why.contains("idle worker"), "{why}");
 }
+
+/// `idle_reviews` that fails, or answers after `delay`; counts the calls.
+#[derive(Default)]
+struct BadIdle {
+    fail: bool,
+    delay: std::time::Duration,
+    calls: std::sync::atomic::AtomicU32,
+    started: FakeSpawner,
+}
+
+#[async_trait::async_trait]
+impl Spawner for BadIdle {
+    async fn start(&self, run: RunId) -> fleet_orchestrator::Result<()> {
+        self.started.start(run).await
+    }
+
+    async fn idle_reviews(&self, _: &[RunRow]) -> fleet_orchestrator::Result<u32> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        if self.fail {
+            return Err(fleet_orchestrator::Error::Other("rex gone".into()));
+        }
+        Ok(1)
+    }
+}
+
+/// Two passes at the same instant: one local run starts, the next waits for memory, a light
+/// run behind it still fits.
+async fn passes_with_bad_idle(sp: &BadIdle) {
+    let store = MemStore::new().await;
+    let first = store
+        .add("p", "T-1", RunState::Queued, ExecLevel::Local, 0, 1)
+        .await;
+    let held = store
+        .add("p", "T-2", RunState::Queued, ExecLevel::Local, 0, 2)
+        .await;
+    let light = store
+        .add("p", "T-3", RunState::Queued, ExecLevel::Light, 0, 3)
+        .await;
+    let recent = RecentSpawns::default();
+    for _ in 0..2 {
+        pass_with(
+            &store.s,
+            &FakeSampler(sample(5.0, 0.0)),
+            &|_| cfg(),
+            &clock(),
+            sp,
+            &cfg().capacity,
+            &recent,
+            &NoHosts,
+            &|_| None,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(sp.started.started(), vec![first, light]);
+    let why = store.get(held).await.waiting_reason.unwrap();
+    assert!(why.starts_with("waiting: memory "), "{why}");
+    assert!(!why.contains("idle worker"), "{why}");
+    // cached, a failure too
+    assert_eq!(sp.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn failing_idle_count_leaves_the_pass_alone() {
+    passes_with_bad_idle(&BadIdle {
+        fail: true,
+        ..Default::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn slow_idle_count_is_cut_off() {
+    let began = std::time::Instant::now();
+    passes_with_bad_idle(&BadIdle {
+        delay: std::time::Duration::from_secs(60),
+        ..Default::default()
+    })
+    .await;
+    assert!(began.elapsed() < std::time::Duration::from_secs(20));
+}

@@ -43,7 +43,7 @@ pub trait Spawner: Send + Sync {
     }
 
     /// How many of these open runs wait in review with a worker still alive; asked only when
-    /// memory holds a run.
+    /// memory holds a run, through [`idle_reviews_hint`], which bounds it.
     async fn idle_reviews(&self, _open: &[RunRow]) -> Result<u32> {
         Ok(0)
     }
@@ -182,6 +182,8 @@ pub struct RecentSpawns {
     spawns: Mutex<Vec<(Timestamp, SlotClass)>>,
     /// Remote runs placed per host, to count those started after the host's last sample.
     host_spawns: Mutex<Vec<(Timestamp, String)>>,
+    /// The last idle review count and when it was taken; `None` inside means it failed.
+    idle_reviews: Mutex<Option<(Timestamp, Option<u32>)>>,
 }
 
 /// Placements older than this are in any sample taken since; forget them.
@@ -344,6 +346,40 @@ fn host_gate(
     }
 }
 
+/// How long one idle review count is reused.
+const IDLE_REVIEWS_TTL: Duration = Duration::from_secs(60);
+/// All of the counting: it runs when the machine is loaded and Rex slow.
+const IDLE_REVIEWS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The count for the memory note. Only a hint, so it never fails and never takes longer than
+/// [`IDLE_REVIEWS_TIMEOUT`]: a timeout or an error counts as none. Both are cached as well.
+pub async fn idle_reviews_hint(
+    spawner: &dyn Spawner,
+    open: &[crate::store::RunRow],
+    recent: &RecentSpawns,
+    now: Timestamp,
+) -> u32 {
+    let cached = *recent.idle_reviews.lock().unwrap();
+    if let Some((at, n)) = cached
+        && now.duration_since(at).unsigned_abs() < IDLE_REVIEWS_TTL
+    {
+        return n.unwrap_or(0);
+    }
+    let n = match tokio::time::timeout(IDLE_REVIEWS_TIMEOUT, spawner.idle_reviews(open)).await {
+        Ok(Ok(n)) => Some(n),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "counting idle review workers failed");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("counting idle review workers timed out");
+            None
+        }
+    };
+    *recent.idle_reviews.lock().unwrap() = Some((now, n));
+    n.unwrap_or(0)
+}
+
 /// One drain pass. `machine` is the global capacity config; `recent` is owned by the daemon.
 #[allow(clippy::too_many_arguments)]
 pub async fn pass_with(
@@ -438,8 +474,6 @@ pub async fn pass_with(
             .or_insert_with(|| cfg_for(&r.project).weight);
     }
     let holds = spawner.account_holds(&queued).await?;
-    // asked once, and only if memory holds a run
-    let mut idle_reviews: Option<u32> = None;
     let mut remaining = queued;
     while !remaining.is_empty() {
         let share = |r: &crate::store::RunRow| -> f64 {
@@ -513,10 +547,7 @@ pub async fn pass_with(
 
         if let Some(mut reason) = reason {
             if memory_held {
-                let n = match idle_reviews {
-                    Some(n) => n,
-                    None => *idle_reviews.insert(spawner.idle_reviews(&open).await?),
-                };
+                let n = idle_reviews_hint(spawner, &open, recent, now).await;
                 if n > 0 {
                     reason = format!("{reason}, {}", idle_reviews_note(n));
                 }
