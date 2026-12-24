@@ -19,9 +19,10 @@ use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::opencode;
 use fleet_orchestrator::ops::{self};
 use fleet_orchestrator::protocol::{SetParams, SpawnOverrides};
+use fleet_orchestrator::reconcile;
 use fleet_orchestrator::spawn;
 use fleet_orchestrator::state::{Cause, RunState, WorkerState};
-use fleet_orchestrator::store::{ReviewFilter, SpoolOp, Store};
+use fleet_orchestrator::store::{ReviewFilter, RunRow, SpoolOp, Store};
 use uuid::Uuid;
 
 use opencode_fx::{Fx, host_fake, split_window};
@@ -215,6 +216,106 @@ async fn manager_message_waits_for_the_launch_that_starts() {
     let typed = fx.pastes();
     assert_eq!(typed.len(), 1);
     assert_eq!(typed[0].matches("use the old API").count(), 1, "{typed:?}");
+}
+
+/// The next launch starts, and carries the message that waited for the failed one.
+async fn relaunch_after_failure(fx: &Fx) {
+    fs::remove_file(fx.rex().join("oc.notready")).unwrap();
+    ops::relaunch(&fx.ctx, &fx.r(), false, false, &SpawnOverrides::default())
+        .await
+        .unwrap();
+    assert_message_typed_once(fx);
+}
+
+fn assert_message_typed_once(fx: &Fx) {
+    let typed = fx.pastes();
+    assert_eq!(typed.len(), 1, "{typed:?}");
+    assert_eq!(typed[0].matches("use the old API").count(), 1, "{typed:?}");
+}
+
+/// Rex reports that the first tab is gone, while its launch still waits.
+async fn tab_goes_away(fx: &Fx, run: &RunRow, ev: RexEvent) {
+    reconcile::on_event(&fx.ctx.hub, &*fx.ctx.notifier, &*fx.ctx.term, ev)
+        .await
+        .unwrap();
+    assert_eq!(fx.state(run).await, RunState::Failed);
+    fs::remove_file(fx.rex().join("alive/b1")).unwrap();
+}
+
+fn window_closed() -> RexEvent {
+    RexEvent::WindowClosed {
+        session: Some("S-test".into()),
+        window_id: "w1".into(),
+    }
+}
+
+/// The event fails the run before the launch notices.
+#[tokio::test]
+async fn manager_message_survives_a_tab_that_goes_away_during_the_launch() {
+    let exited = RexEvent::BlockClosed {
+        session: Some("S-test".into()),
+        block_id: "b1".into(),
+    };
+    for ev in [window_closed(), exited] {
+        let fx = Fx::new().await;
+        fs::write(fx.rex().join("oc.notready"), "").unwrap();
+        let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &fx.params(None))
+            .await
+            .unwrap();
+        ops::say(&fx.ctx, &fx.r(), "use the old API").await.unwrap();
+        let mut start = Box::pin(spawn::start(&fx.ctx, run.id));
+        drive_until(&mut start, || captures(&fx) > 0).await;
+        tab_goes_away(&fx, &run, ev).await;
+        start.await.unwrap();
+        relaunch_after_failure(&fx).await;
+    }
+}
+
+/// The event fails the run between the launch's look at the state and its own failure.
+#[tokio::test]
+async fn manager_message_survives_a_refused_failure_transition() {
+    let fx = short_wait().await;
+    fs::write(fx.rex().join("oc.notready"), "").unwrap();
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &fx.params(None))
+        .await
+        .unwrap();
+    ops::say(&fx.ctx, &fx.r(), "use the old API").await.unwrap();
+    fx.store.lose_next_failure_race();
+    let e = spawn::start(&fx.ctx, run.id).await.unwrap_err();
+    assert!(e.to_string().contains("Failed -> Failed"), "{e}");
+    assert_eq!(fx.state(&run).await, RunState::Failed);
+    relaunch_after_failure(&fx).await;
+}
+
+/// The run's lock keeps the second launch out until the first has put the message back.
+#[tokio::test]
+async fn relaunch_during_a_failing_launch_keeps_its_messages() {
+    let fx = Fx::new().await;
+    let knob = fx.rex().join("oc.notready");
+    fs::write(&knob, "").unwrap();
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &fx.params(None))
+        .await
+        .unwrap();
+    ops::say(&fx.ctx, &fx.r(), "use the old API").await.unwrap();
+    let mut start = Box::pin(spawn::start(&fx.ctx, run.id));
+    drive_until(&mut start, || captures(&fx) > 0).await;
+    tab_goes_away(&fx, &run, window_closed()).await;
+
+    let (r, o) = (fx.r(), SpawnOverrides::default());
+    let mut second = Box::pin(ops::relaunch(&fx.ctx, &r, false, false, &o));
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut second).await;
+    assert!(early.is_err(), "the second launch did not wait");
+    assert_eq!(fx.windows(), 1, "two launches at once");
+    let first = async {
+        start.await.unwrap();
+        fs::remove_file(&knob).unwrap();
+    };
+    let ((), second) = tokio::join!(first, second);
+    second.unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_message_typed_once(&fx);
+    let now = fs::read_to_string(fx.run_dir().join("inbox.now.md")).unwrap();
+    assert!(now.contains("use the old API"), "{now}");
 }
 
 #[tokio::test]

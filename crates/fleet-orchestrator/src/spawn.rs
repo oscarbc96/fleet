@@ -1047,15 +1047,16 @@ async fn fail_launch(
     // "window closed" as the reason
     let failed = record_failure(ctx, run, &text).await;
     undo_launch(ctx, &progress).await;
-    let Some(failed) = failed? else {
-        return Ok(());
-    };
-    // the worker never started: its messages wait for the launch that does
+    // the worker never started: its messages wait for the launch that does, also
+    // when Rex's event failed the run first. The run's lock keeps the next launch out until then.
     if progress.delivered
         && let Err(e) = redeliver_inbox(Path::new(&run.run_dir))
     {
         tracing::warn!(ticket = %run.ticket, error = %e, "messages not put back in the inbox");
     }
+    let Some(failed) = failed? else {
+        return Ok(());
+    };
     raise_needs_owner(
         &ctx.hub,
         ctx.notifier.as_ref(),
