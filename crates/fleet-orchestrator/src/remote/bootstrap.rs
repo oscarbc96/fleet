@@ -587,6 +587,37 @@ impl Plan {
     }
 }
 
+fn is_worker(fleet_config: &str) -> bool {
+    let doc: toml::Table = fleet_config.parse().unwrap_or_default();
+    let role = doc.get("hub").and_then(|h| h.get("role")?.as_str());
+    role == Some("worker")
+}
+
+/// A warning about the open runs the host has before it becomes a worker host, which starts none
+/// of them. `None` too when its fleet does not tell.
+async fn open_runs_note(host: &RemoteHost) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Open {
+        id: i64,
+        ticket: String,
+    }
+    let (code, out) = host.control(&["fleet", "ls", "--json"], QUICK).await.ok()?;
+    // a notice may come before it
+    let rows = out.lines().rfind(|l| l.starts_with('['))?;
+    let rows: Vec<Open> = serde_json::from_str(rows).ok()?;
+    if code != 0 || rows.is_empty() {
+        return None;
+    }
+    let mut runs: Vec<_> = rows.into_iter().map(|r| (r.id, r.ticket)).collect();
+    runs.sort_by_key(|r| r.0);
+    Some(format!(
+        "warning: {} has open runs of its own: {}. A worker host starts only runs of its hub: \
+         finish them or close them there with `fleet close` first",
+        host.name,
+        crate::hosts::named_runs(&runs, 5)
+    ))
+}
+
 /// Read both files of the host and work out the new ones. An older `version` than the host has
 /// is refused unless `allow_downgrade`; `reported` is the one the host last told the hub, which
 /// may be behind the one it pins.
@@ -610,8 +641,12 @@ pub async fn plan(
         check_downgrade(&host.name, [reported, pinned(current)], version)?;
     }
     let new_fleet = worker_config(old_fleet.as_deref().unwrap_or_default(), cfg, hub_addr)?;
+    let mut notes = tool_notes(&host.name, &new_mise, &home, &found);
+    if !is_worker(old_fleet.as_deref().unwrap_or_default()) {
+        notes.extend(open_runs_note(host).await);
+    }
     Ok(Plan {
-        notes: tool_notes(&host.name, &new_mise, &home, &found),
+        notes,
         version: version.to_owned(),
         fleet: FileChange {
             path: fleet,

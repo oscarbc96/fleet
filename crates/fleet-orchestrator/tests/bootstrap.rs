@@ -917,3 +917,39 @@ fn a_missing_op_is_not_reported_as_signed_out() {
         assert_eq!(checks[0].detail, "`op` is not on fleetd's PATH");
     }
 }
+
+#[tokio::test]
+async fn bootstrap_warns_of_the_open_runs_of_the_host() {
+    let warned = |notes: Vec<String>| {
+        let of = |n: &String| n.contains("open runs");
+        notes.into_iter().find(of)
+    };
+    let plan = async |fake: &Fake| {
+        bootstrap::plan(
+            &fake.host("vm"),
+            &cfg(),
+            "a:1",
+            "1.0.0",
+            None,
+            false,
+            &limits(),
+        )
+        .await
+        .unwrap()
+    };
+    let fake = Fake::new();
+    assert_eq!(warned(plan(&fake).await.notes().to_vec()), None);
+    let row = |n: u32| serde_json::json!({"id": n, "ticket": format!("SIDE-{n}")});
+    let rows: Vec<_> = (1..=7).map(row).collect();
+    let rows = format!("a notice\n{}\n", serde_json::to_string(&rows).unwrap());
+    fake.put_home("vm", "runs.json", &rows);
+    let note = warned(plan(&fake).await.notes().to_vec()).unwrap();
+    for part in ["vm", "#1 SIDE-1", "#5 SIDE-5", "and 2 more", "fleet close"] {
+        assert!(note.contains(part), "{part}: {note}");
+    }
+    // a worker host has runs of its hub
+    let old = "[machine]\nname = \"vm\"\nmode = \"hub\"\n";
+    let old = bootstrap::worker_config(old, &cfg(), "a:1").unwrap();
+    fake.put_home("vm", FLEET, &old);
+    assert_eq!(warned(plan(&fake).await.notes().to_vec()), None);
+}
