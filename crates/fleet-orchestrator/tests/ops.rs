@@ -1578,3 +1578,31 @@ async fn manual_relaunch_refused_while_no_spawn_unless_forced() {
     }
     assert_eq!(fx.state(&run).await, RunState::Running);
 }
+
+#[tokio::test]
+async fn idle_reviews_counts_review_runs_with_a_live_worker() {
+    use fleet_orchestrator::queue::Spawner;
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    let count = async || {
+        let open = fx
+            .store
+            .list_runs(fleet_orchestrator::store::RunFilter {
+                open_only: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        fx.ctx.idle_reviews(&open).await.unwrap()
+    };
+    assert_eq!(count().await, 0, "a running worker is not idle");
+    fx.store
+        .transition(run.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    assert_eq!(count().await, 1);
+    // the tab is gone: the run stays in review, nothing holds memory
+    fs::remove_dir_all(fx.rex().join("alive")).unwrap();
+    fs::create_dir_all(fx.rex().join("alive")).unwrap();
+    assert_eq!(count().await, 0);
+}
