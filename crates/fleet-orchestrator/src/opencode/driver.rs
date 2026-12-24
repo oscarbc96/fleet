@@ -171,6 +171,22 @@ pub(crate) async fn prepare(
         .persona
         .clone()
         .unwrap_or_else(|| cfg.defaults.persona.clone());
+    // the isolated config dir never sees the owner's agents: `default_agent` needs the file here.
+    // Without it opencode runs a plain agent under the persona's name and does not complain.
+    let agents = run_dir.join("config/opencode/agent");
+    crate::persona::ensure(
+        cfg,
+        &ctx.paths,
+        &persona,
+        crate::persona::Runtime::Opencode,
+        &agents,
+    )?;
+    if !agents.join(format!("{persona}.md")).is_file() {
+        return Err(crate::Error::Other(format!(
+            "persona `{persona}` has no opencode agent file: define [persona.{persona}] in the \
+             fleet config, without `disable` for opencode"
+        )));
+    }
     let choice = Choice {
         persona: persona.clone(),
         model: model.clone(),
@@ -232,15 +248,6 @@ pub(crate) async fn prepare(
     ctx.store.set_launch_oc_base(&launch.id, base).await?;
     let before = super::launch::stored(&db, &session).await?.user_messages;
 
-    // the isolated config dir never sees the owner's agents: `default_agent` needs the file here
-    crate::persona::ensure(
-        cfg,
-        &ctx.paths,
-        &persona,
-        crate::persona::Runtime::Opencode,
-        &run_dir.join("config/opencode/agent"),
-    )?;
-
     // round 1: the protocol, the brief and what the manager said before the start; a relaunch
     // gets the protocol again with the continue text
     let inbox = std::fs::read_to_string(run_dir.join("inbox.now.md")).unwrap_or_default();
@@ -257,7 +264,9 @@ pub(crate) async fn prepare(
             "{proto}\n\n{}",
             continue_text(&cfg.templates, &run.ticket, &run_dir, 1, rounds)
         );
-        if changed {
+        // a new session, or one that never got a message: after a changed value, a switch from
+        // another runtime or a launch that failed
+        if before == 0 {
             text.push_str(&format!(
                 "\n\nThis is a new conversation: the earlier one is not in it. Before going on, read \
                  the brief at {} and, if it exists, {}.",

@@ -162,6 +162,7 @@ case "$cmd" in
     ;;
   window)
     [ "${1:-}" = new ] || { echo "unsupported window cmd" >&2; exit 2; }
+    [ -e "$d/window.refused" ] && { echo 'Error: stream response "control-1" failed: bad input (status=400 code=bad_request)' >&2; exit 1; }
     shift
     label=""
     while [ $# -gt 0 ]; do

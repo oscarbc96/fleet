@@ -56,11 +56,15 @@ does not pass `--prompt` either: fleet types the first message (see [First messa
 
 A resumed session keeps the model, effort and persona it started with, whatever the config says.
 So a relaunch that changes any of them (`fleet relaunch --model`, `--effort`, `--persona`, or a
-failover to another model) starts a new session, with a fresh conversation: its first prompt
-points the worker at the brief and `report.md` in the run dir. A relaunch that changes none of
-them resumes the same session. fleet compares with `<run dir>/oc_launch.json`, written once a
-launch is confirmed. Without that file it compares with the session row in the run's db, and
+failover to another model) starts a new session. A relaunch that changes none of them resumes the
+same session. fleet compares with `<run dir>/oc_launch.json`, written once a launch is confirmed.
+When that file is missing or unreadable, it compares with the session row in the run's db, and
 starts a new session when a value differs or cannot be read.
+
+Whenever the session of a relaunch holds no message yet, its first message says that the
+conversation is new and points the worker at the brief and `report.md` in the run dir. That is the
+case after a changed value, after a switch from another runtime (`--runtime opencode` or a
+failover), and after a launch that failed before its first message.
 
 ### First message
 
@@ -79,11 +83,12 @@ runs:
    counts as started when the new message is there and the three values are the requested ones.
    An effort is compared only when the launch asked for one.
 
-Anything else fails the launch with `spawn failed: <reason>` and closes the tab:
+Anything else fails the launch with `spawn failed: <reason>` and closes the tab, if one is open:
 
 | Reason | Usual cause |
 | --- | --- |
-| `opencode was not ready after Ns: asked for ...` | The text goes on with what the composer shows. A model the account does not cover, an effort the model does not have, an unknown persona, or a plugin that did not load. Nothing was sent. |
+| `opencode was not ready after Ns: asked for ...` | The text goes on with what the composer shows. A model the account does not cover, an effort the model does not have, or a plugin that did not load. Nothing was sent. |
+| `persona ... has no opencode agent file` | The persona is not defined in the fleet config, or is disabled for opencode. No tab was opened. |
 | `opencode started with ...; asked for ...` | The session has other values. The message was sent, and closing the tab ends that turn. |
 | `opencode did not record the first message within Ns` | The message did not arrive. |
 | `opencode exited while starting` | The process ended before the composer was ready. |
@@ -96,7 +101,7 @@ carries them.
 
 ### Persona and accounts
 
-The isolated config dir never sees the owner's own agents, so fleet renders the run's persona into `<run dir>/config/opencode/agent` before the launch (see [personas.md](personas.md)).
+The isolated config dir never sees the owner's own agents, so fleet renders the run's persona into `<run dir>/config/opencode/agent` before the launch (see [personas.md](personas.md)). opencode does not reject an agent name it does not know: it runs a plain agent under that name. So fleet refuses to launch a persona that has no file there, also one that exists only in the repo's own `.opencode` dir.
 
 With an opencode [account](accounts.md) that has `integration` and `credential`, fleet runs `opencode auth switch --standalone <integration> <credential>` in the run's data dir before the launch; a failure fails the launch.
 
