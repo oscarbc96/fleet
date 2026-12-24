@@ -14,12 +14,14 @@ pub(crate) const CONFIG_CONTENT: &str = r#"{"lsp":false,"formatter":false}"#;
 
 /// [`CONFIG_CONTENT`] plus the launch's persona and model, which the TUI has no flags for. The
 /// model is repeated on the persona's agent: an agent file that names a model beats `model`.
+/// `mode` is set there too: opencode merges a project's agent of the same name over fleet's
+/// file, and as `mode: subagent` it cannot be `default_agent`, so opencode silently runs `build`.
 pub(crate) fn launch_config_content(persona: &str, model: &str) -> String {
     let mut v: serde_json::Value =
         serde_json::from_str(CONFIG_CONTENT).expect("CONFIG_CONTENT is JSON");
     v["model"] = model.into();
     v["default_agent"] = persona.into();
-    v["agents"] = serde_json::json!({ persona: { "model": model } });
+    v["agents"] = serde_json::json!({ persona: { "model": model, "mode": "primary" } });
     v.to_string()
 }
 
