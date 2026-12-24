@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -967,7 +968,21 @@ async fn scheduler_claim(ctx: &SpawnCtx, id: RunId) -> Result<Claim> {
 /// [`launch`] with the run's lock already held by the caller (`ops::relaunch`). With `defer`, a
 /// transient failure of a relaunch (Rex unreachable, a busy lock) leaves the run where it was
 /// instead of failing it: the error is returned and the caller schedules a retry.
-pub(crate) async fn launch_locked(
+///
+/// Boxed in a function of its own: a caller's poll frame holds a copy or more of every future it
+/// awaits (about ten times the future's size in a debug build), and this one is large and sits
+/// at the bottom of long chains, so unboxed it overflows a 2 MB thread stack.
+pub(crate) fn launch_locked<'a>(
+    ctx: &'a SpawnCtx,
+    id: RunId,
+    cause: Cause,
+    defer: bool,
+    o: &'a SpawnOverrides,
+) -> Pin<Box<dyn Future<Output = Result<Option<TrustTask>>> + Send + 'a>> {
+    Box::pin(launch_locked_inner(ctx, id, cause, defer, o))
+}
+
+async fn launch_locked_inner(
     ctx: &SpawnCtx,
     id: RunId,
     cause: Cause,

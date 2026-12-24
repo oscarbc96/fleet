@@ -777,7 +777,7 @@ async fn say_inner(
                 may_relaunch()?;
                 // the trust watcher runs detached
                 let o = SpawnOverrides::default();
-                Box::pin(spawn::launch_locked(ctx, run.id, c, false, &o)).await?;
+                spawn::launch_locked(ctx, run.id, c, false, &o).await?;
                 Ok(res(
                     SayOutcome::InboxedRelaunched,
                     format!(
@@ -945,14 +945,7 @@ async fn say_placed(
                 let before = std::fs::read_to_string(&inbox).ok();
                 append(&inbox, &entry(ctx, text))?;
                 let o = SpawnOverrides::default();
-                if let Err(e) = Box::pin(spawn::launch_locked(
-                    ctx,
-                    run.id,
-                    Cause::Relaunch,
-                    false,
-                    &o,
-                ))
-                .await
+                if let Err(e) = spawn::launch_locked(ctx, run.id, Cause::Relaunch, false, &o).await
                 {
                     // the link dropped since `ready`: then nothing is written
                     if matches!(e, Error::HostAway(_)) {
@@ -1234,7 +1227,16 @@ fn still_starting(run: &RunRow, host: &str) -> Error {
 }
 
 /// One ctrl+c: Claude interrupts the turn; the run is booked `stopped` and closed, the tab stays.
-pub async fn stop(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
+///
+/// Boxed, see [`spawn::launch_locked`].
+pub fn stop<'a>(
+    ctx: &'a SpawnCtx,
+    r: &'a RunRef,
+) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(stop_inner(ctx, r))
+}
+
+async fn stop_inner(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
     let run = find(ctx, r).await?;
     // a worker may be left open on a host whatever the run's state
     let hosted = open_on_hosts(ctx, &run).await?;
@@ -1379,7 +1381,17 @@ pub fn parse_relaunch_retry(v: &str) -> Option<(u32, i64)> {
 /// by the liveness tick); the first one of a streak files the review item `failover_relaunch`
 /// once. A permanent refusal (config, unknown runtime or model, missing brief) ends the run
 /// `failed` and raises NEEDS_OWNER.
-pub async fn relaunch_or_fail(
+///
+/// Boxed, see [`spawn::launch_locked`].
+pub fn relaunch_or_fail<'a>(
+    ctx: &'a SpawnCtx,
+    r: &'a RunRef,
+    o: &'a SpawnOverrides,
+) -> Pin<Box<dyn Future<Output = Result<Option<TrustTask>>> + Send + 'a>> {
+    Box::pin(relaunch_or_fail_inner(ctx, r, o))
+}
+
+async fn relaunch_or_fail_inner(
     ctx: &SpawnCtx,
     r: &RunRef,
     o: &SpawnOverrides,
@@ -1831,7 +1843,7 @@ async fn relaunch_inner(
         if let Err(e) = Box::pin(relocate::apply(ctx, &cfg, &run, m, stay, notes)).await {
             return Err(Box::pin(relocate::broken(ctx, run.id, notes, e)).await);
         }
-        let launched = Box::pin(spawn::launch_locked(ctx, run.id, cause, defer, o)).await;
+        let launched = spawn::launch_locked(ctx, run.id, cause, defer, o).await;
         return match launched {
             Ok(trust) => Ok(trust),
             Err(e) => Err(Box::pin(relocate::stranded(ctx, run.id, m, notes, e)).await),
@@ -1862,7 +1874,18 @@ fn queued_for_elsewhere(ctx: &SpawnCtx, run: &RunRow) -> bool {
 /// closing; a queued run is cancelled (nothing to book). Every unbooked launch gets its outcome
 /// once; `*.log` files in the run dir are redacted; the tab closes; `brief.md` and `report.md`
 /// stay. Returns the tab that could not be closed (id and why); the run is closed all the same.
-pub async fn close(
+///
+/// Boxed, see [`spawn::launch_locked`].
+pub fn close<'a>(
+    ctx: &'a SpawnCtx,
+    r: &'a RunRef,
+    verdict: Verdict,
+    note: Option<&'a str>,
+) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
+    Box::pin(close_inner(ctx, r, verdict, note))
+}
+
+async fn close_inner(
     ctx: &SpawnCtx,
     r: &RunRef,
     verdict: Verdict,

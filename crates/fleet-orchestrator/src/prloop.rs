@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
@@ -914,7 +915,18 @@ async fn say_placed(ctx: &SpawnCtx, run: &RunRow, mut f: Flight, text: &str) -> 
 /// One fix round for the pending `comments` (several in one tick make one round), and the
 /// delivery of the round in flight. The comments become `followed` only once the worker has the
 /// message; until then new ones join that round and each call tries again.
-pub async fn fix_round(
+///
+/// Boxed, see [`crate::spawn::launch_locked`].
+pub fn fix_round<'a>(
+    ctx: &'a SpawnCtx,
+    run: &'a RunRow,
+    comments: &'a [PrComment],
+    cfg: &'a Config,
+) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(fix_round_inner(ctx, run, comments, cfg))
+}
+
+async fn fix_round_inner(
     ctx: &SpawnCtx,
     run: &RunRow,
     comments: &[PrComment],
