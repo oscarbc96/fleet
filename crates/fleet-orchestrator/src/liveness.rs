@@ -134,7 +134,22 @@ async fn recover_spawning(ctx: &SpawnCtx, id: i64, now_s: i64) -> Result<()> {
         return Ok(());
     }
     let launch = ctx.store.latest_launch(id).await?;
-    if let Some(launch) = launch.filter(|l| l.ended_at.is_none()) {
+    if let Some(host) = run.host.as_deref() {
+        // Rex here knows nothing of it. A launch its host has not answered is asked about again,
+        // now or when the host says hello; without one nothing was sent, so it is requeued
+        let launches = ctx.store.list_launches(id).await?;
+        if let Some(l) = crate::link::apply::current_launch(&launches)
+            .filter(|l| l.host.as_deref() == Some(host) && l.ended_at.is_none())
+        {
+            let at = crate::link::wire::LaunchRef {
+                run: id,
+                launch_id: l.id.clone(),
+                launch_n: l.n,
+            };
+            drop(_guard);
+            return crate::spawn::resend_placed(ctx, host, &at).await;
+        }
+    } else if let Some(launch) = launch.filter(|l| l.ended_at.is_none()) {
         // Rex unreachable: cannot tell whether a tab is open, look again next pass
         let Ok(blocks) = ctx.term.list_blocks(None).await else {
             return Ok(());
@@ -788,6 +803,9 @@ impl Liveness {
             }
             // the rest judges a tab and files of this machine: a placed run belongs to its host
             if run.host.is_some() {
+                if run.state == RunState::Spawning {
+                    recover_spawning(ctx, run.id, now_s).await?;
+                }
                 continue;
             }
             match self.status_file(ctx, &run).await {

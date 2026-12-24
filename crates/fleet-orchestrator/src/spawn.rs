@@ -16,7 +16,7 @@ use crate::config::{Config, ExecLevel, ExecSpec, Templates, host_allowed};
 use crate::cswap::CswapSource;
 use crate::events::{EventKind, Hub, raise_needs_owner};
 use crate::guard::{GuardSpec, write_run_files};
-use crate::link::wire::{HostCall, HostReply, LaunchRef, SpawnSpec};
+use crate::link::wire::{HeldLaunch, HostCall, HostReply, LaunchRef, SpawnSpec};
 use crate::link::worker;
 use crate::notify::{Notifier, Quiet};
 use crate::ops::SayOutcome;
@@ -2247,7 +2247,7 @@ pub(crate) async fn launch_placed(
     };
     tokio::spawn(async move {
         let reply = sent.link.call(&sent.host, call).await;
-        if let Err(e) = sent.on_reply(reply).await {
+        if let Err(e) = sent.on_reply(reply, false).await {
             tracing::warn!(run = sent.at.run, error = %e, "the launch reply was not applied");
         }
     });
@@ -2344,14 +2344,19 @@ async fn prepare_placed(
         launch_n: launch.n,
     };
     stop_elsewhere(ctx, run, Some(host)).await?;
-    // only a launch that opened on this host can be relaunched there
-    let from = prev
-        .filter(|p| p.host.as_deref() == Some(host) && p.block_id.is_some())
-        .map(|p| LaunchRef {
-            run: id,
-            launch_id: p.id,
-            launch_n: p.n,
-        });
+    // only a launch that opened on this host can be relaunched there, unless the host lost it
+    let known = match prev {
+        Some(p) if p.host.as_deref() == Some(host) && p.block_id.is_some() => {
+            let lost = ctx.store.meta_get(&lost_key(&p.id)).await?.is_some();
+            (!lost).then_some(p)
+        }
+        _ => None,
+    };
+    let from = known.map(|p| LaunchRef {
+        run: id,
+        launch_id: p.id,
+        launch_n: p.n,
+    });
     let (at, repo) = (spec.at.clone(), spec.repo.clone());
     let call = match from {
         Some(from) => HostCall::Relaunch {
@@ -2578,12 +2583,21 @@ enum Then {
 impl Sent {
     /// Apply what the host answered, with the run read again under its lock. Whatever it is, the
     /// launch is decided now: stops of older launches that waited for it are sent again.
-    async fn on_reply(&self, reply: Result<HostReply>) -> Result<()> {
+    /// `claim`: the answer comes from a hello, so the run may wait in another state for it.
+    async fn on_reply(&self, reply: Result<HostReply>, claim: bool) -> Result<()> {
         let ctx = &self.ctx;
         let lock = ctx.run_locks.lock_for(self.at.run);
         let guard = lock.lock().await;
         let mut then = Then::Nothing;
-        let read = ctx.store.get_run(self.at.run).await;
+        if claim
+            && (ctx.run_locks.call_open(&self.at.launch_id)
+                || claim_silent(ctx, &self.host, &self.at, true)
+                    .await?
+                    .is_none())
+        {
+            return Ok(());
+        }
+        let read = again(|| ctx.store.get_run(self.at.run)).await;
         let mut done = match &read {
             Ok(run) => self.apply(run, reply, &mut then).await,
             Err(_) => Ok(()),
@@ -2610,7 +2624,17 @@ impl Sent {
 
     async fn apply(&self, run: &RunRow, reply: Result<HostReply>, then: &mut Then) -> Result<()> {
         let (ctx, id) = (&self.ctx, self.at.run);
-        let launches = ctx.store.list_launches(id).await?;
+        let launches = match again(|| ctx.store.list_launches(id)).await {
+            Ok(l) => l,
+            Err(e) => {
+                // surely not the run's any more: its stop does not wait for the store
+                let left = run.state != RunState::Spawning || self.moved(run);
+                if left && !matches!(reply, Err(Error::HostAway(_))) {
+                    *then = self.stop_left(run, Verdict::Stopped, true).await;
+                }
+                return Err(e);
+            }
+        };
         let current = run.state == RunState::Spawning
             && run.host.as_deref() == Some(self.host.as_str())
             && crate::link::apply::current_launch(&launches)
@@ -2629,14 +2653,7 @@ impl Sent {
                     return Ok(());
                 };
                 self.running(run, &launches, facts, &block).await?;
-                let text = std::fs::read_to_string(run_dir.join("inbox.md")).unwrap_or_default();
-                if !text.is_empty() {
-                    // into the call before the lock goes: a crash between the two repeats it
-                    ctx.store
-                        .meta_set(&late_say_key(id), &self.at.launch_id)
-                        .await?;
-                    append(&run_dir.join(NOW), &text)?;
-                    write(&run_dir.join("inbox.md"), "")?;
+                if let Some(text) = self.take_waiting(&run_dir).await? {
                     *then = Then::Say(text);
                 }
                 Ok(())
@@ -2681,6 +2698,22 @@ impl Sent {
         }
     }
 
+    /// The text waiting on the hub, now inside a call: before the lock goes, so that a crash
+    /// between the two repeats it.
+    async fn take_waiting(&self, run_dir: &Path) -> Result<Option<String>> {
+        let text = std::fs::read_to_string(run_dir.join("inbox.md")).unwrap_or_default();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        self.ctx
+            .store
+            .meta_set(&late_say_key(self.at.run), &self.at.launch_id)
+            .await?;
+        append(&run_dir.join(NOW), &text)?;
+        write(&run_dir.join("inbox.md"), "")?;
+        Ok(Some(text))
+    }
+
     /// Owe the stop of this launch. It is sent even when it cannot be recorded.
     async fn stop_left(&self, run: &RunRow, close: Verdict, tell: bool) -> Then {
         let owed = crate::ops::OwedStop::new(&self.host, &self.at, close);
@@ -2719,12 +2752,14 @@ impl Sent {
                 repo: old
                     .as_ref()
                     .and_then(|p| p.repo.clone())
-                    .or_else(|| Some(self.repo.clone())),
+                    .or_else(|| Some(self.repo.clone()).filter(|r| !r.is_empty())),
                 branch: s
                     .branch
                     .or_else(|| old.as_ref().and_then(|p| p.branch.clone())),
+                host_cwd: s
+                    .cwd
+                    .or_else(|| old.as_ref().and_then(|p| p.host_cwd.clone())),
                 head_sha: old.and_then(|p| p.head_sha),
-                host_cwd: s.cwd,
                 rex_session: s.session,
                 label: s.label,
                 program_status: None,
@@ -2735,7 +2770,8 @@ impl Sent {
         carry_now(Path::new(&run.run_dir))?;
         let unbooked = unbooked_launches(ctx, id).await?;
         for l in launches {
-            if l.id != *launch && unbooked.contains(&l.id) {
+            // a newer one was refused: booked as replaced, it would count as the current one
+            if l.n < self.at.launch_n && unbooked.contains(&l.id) {
                 book_relaunched(ctx, run, l).await?;
             }
         }
@@ -2868,6 +2904,229 @@ impl Sent {
         Ok((run, waits))
     }
 }
+
+/// Set for a launch its host no longer knows: a relaunch cannot start from it.
+fn lost_key(launch: &str) -> String {
+    format!("launch_lost/{launch}")
+}
+
+/// A store read, tried again for a second: the answer of a host comes once.
+async fn again<'a, T>(
+    read: impl Fn() -> std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
+) -> Result<T> {
+    for _ in 0..4 {
+        match read().await {
+            Err(e) if !matches!(e, Error::NotFound(_)) => {
+                tracing::warn!(error = %e, "store read failed, trying again");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            done => return done,
+        }
+    }
+    read().await
+}
+
+/// The run, `spawning`, when `at` is its current launch on `host` and the hub still waits for
+/// what became of it. The caller holds the run's lock.
+async fn claim_silent(
+    ctx: &SpawnCtx,
+    host: &str,
+    at: &LaunchRef,
+    opened: bool,
+) -> Result<Option<RunRow>> {
+    let id = at.run;
+    let run = ctx.store.get_run(id).await?;
+    let launches = ctx.store.list_launches(id).await?;
+    let Some(l) = crate::link::apply::current_launch(&launches).filter(|l| {
+        l.id == at.launch_id
+            && l.n == at.launch_n
+            && l.host.as_deref() == Some(host)
+            && l.ended_at.is_none()
+    }) else {
+        return Ok(None);
+    };
+    if run.host.as_deref() != Some(host) {
+        return Ok(None);
+    }
+    match run.state {
+        RunState::Spawning => {}
+        RunState::Queued if l.block_id.is_none() => {
+            if !ctx.store.claim_queued(id).await? {
+                return Ok(None);
+            }
+        }
+        RunState::Failed if l.block_id.is_none() && opened => {
+            ctx.store
+                .transition(id, RunState::Spawning, Cause::Relaunch, None)
+                .await?;
+        }
+        _ => return Ok(None),
+    }
+    ctx.store.get_run(id).await.map(Some)
+}
+
+fn sent(ctx: &SpawnCtx, host: &str, at: &LaunchRef, repo: String) -> Option<Sent> {
+    Some(Sent {
+        ctx: ctx.clone(),
+        link: ctx.link.get().cloned()?,
+        host: host.to_owned(),
+        at: at.clone(),
+        repo,
+    })
+}
+
+/// A host opened this launch and its answer never came: apply it now, as that answer.
+pub(crate) async fn adopt_held(ctx: &SpawnCtx, host: &str, held: HeldLaunch) -> Result<()> {
+    let run = ctx.store.get_run(held.at.run).await?;
+    let cfg = (ctx.cfg_for)(&run.project);
+    let repo = placed_spec(ctx, &cfg, &run, &Default::default())
+        .await
+        .map(|s| s.repo)
+        .unwrap_or_default();
+    match (held.spawned, sent(ctx, host, &held.at, repo)) {
+        (Some(s), Some(sent)) => sent.on_reply(Ok(HostReply::Spawned(s)), true).await,
+        _ => Ok(()),
+    }
+}
+
+/// Send a launch whose answer never came once more, under the same id: a host that has it
+/// answers with the tab it opened, and one that does not opens it. Nothing happens while the
+/// host is away: its hello comes here again.
+pub(crate) async fn resend_placed(ctx: &SpawnCtx, host: &str, at: &LaunchRef) -> Result<()> {
+    let lock = ctx.run_locks.lock_for(at.run);
+    let _guard = lock.lock().await;
+    let Some(mut sent) = sent(ctx, host, at, String::new()) else {
+        return Ok(());
+    };
+    if ctx.run_locks.call_open(&at.launch_id) || sent.link.ready(host).await.is_err() {
+        return Ok(());
+    }
+    let Some(run) = claim_silent(ctx, host, at, false).await? else {
+        return Ok(());
+    };
+    let cfg = (ctx.cfg_for)(&run.project);
+    let mut spec = match placed_spec(ctx, &cfg, &run, &Default::default()).await {
+        Ok(s) => s,
+        Err(e) => return sent.failed(&run, e.to_string()).await,
+    };
+    spec.at = at.clone();
+    let launches = ctx.store.list_launches(run.id).await?;
+    if launches
+        .iter()
+        .any(|l| l.id == at.launch_id && l.block_id.is_none())
+    {
+        spec.inbox = std::fs::read_to_string(Path::new(&run.run_dir).join(NOW)).unwrap_or_default();
+    }
+    sent.repo = spec.repo.clone();
+    let spec = Box::new(spec);
+    let from = launches
+        .iter()
+        .rev()
+        .find(|l| l.n < at.launch_n && l.host.as_deref() == Some(host) && l.block_id.is_some());
+    let from = match from {
+        Some(l) if ctx.store.meta_get(&lost_key(&l.id)).await?.is_some() => None,
+        from => from,
+    };
+    let call = match from {
+        Some(p) => HostCall::Relaunch {
+            from: LaunchRef {
+                run: run.id,
+                launch_id: p.id.clone(),
+                launch_n: p.n,
+            },
+            spec,
+        },
+        None => HostCall::Spawn(spec),
+    };
+    ctx.run_locks.set_call(&at.launch_id, true);
+    tokio::spawn(async move {
+        let reply = sent.link.call(&sent.host, call).await;
+        if let Err(e) = sent.on_reply(reply, false).await {
+            tracing::warn!(run = sent.at.run, error = %e, "the launch reply was not applied");
+        }
+    });
+    Ok(())
+}
+
+/// The host no longer knows a launch that opened there. Nothing is started for it: the run
+/// fails, so that the owner can look at the host and relaunch.
+pub(crate) async fn lose_placed(ctx: &SpawnCtx, host: &str, at: &LaunchRef) -> Result<()> {
+    let lock = ctx.run_locks.lock_for(at.run);
+    let _guard = lock.lock().await;
+    let run = ctx.store.get_run(at.run).await?;
+    let launches = ctx.store.list_launches(at.run).await?;
+    let current = crate::link::apply::current_launch(&launches).filter(|l| {
+        l.id == at.launch_id && (l.ended_at.is_none() || l.verdict == Some(Verdict::Abandoned))
+    });
+    let live = matches!(
+        run.state,
+        RunState::Running | RunState::Blocked | RunState::Review
+    );
+    let Some(launch) = current.filter(|_| live && run.host.as_deref() == Some(host)) else {
+        return Ok(());
+    };
+    ctx.store.meta_set(&lost_key(&at.launch_id), "1").await?;
+    // ended first: the next resync finishes what a crash cuts short here
+    if launch.ended_at.is_none() {
+        ctx.store
+            .end_launch(&at.launch_id, Verdict::Abandoned, None)
+            .await?;
+    }
+    let text = format!(
+        "{} (run {}): host {host} no longer knows launch {}; its work may still be there,          start it again with `fleet relaunch`",
+        run.ticket, run.id, at.launch_n
+    );
+    let _ = write(
+        &Path::new(&run.run_dir).join("status"),
+        &format!("failed\n{text}\n"),
+    );
+    // told first: a crash between the two tells it again, and never hides it
+    raise_needs_owner(&ctx.hub, ctx.notifier.as_ref(), &run, "launch_lost", &text).await?;
+    ctx.store
+        .transition(at.run, RunState::Failed, Cause::Daemon, Some(text))
+        .await?;
+    Ok(())
+}
+
+/// Send the text that waits on the hub to the worker that runs as `at`. A message still inside
+/// another call is waited for, so that each has its own answer.
+pub(crate) async fn send_waiting(ctx: &SpawnCtx, host: &str, at: &LaunchRef) -> Result<()> {
+    let Some(sent) = sent(ctx, host, at, String::new()) else {
+        return Ok(());
+    };
+    for _ in 0..SAY_TRIES {
+        let lock = ctx.run_locks.lock_for(at.run);
+        let guard = lock.lock().await;
+        let run = ctx.store.get_run(at.run).await?;
+        let launches = ctx.store.list_launches(at.run).await?;
+        let runs = matches!(
+            run.state,
+            RunState::Running | RunState::Blocked | RunState::Review
+        ) && run.host.as_deref() == Some(host)
+            && crate::link::apply::current_launch(&launches)
+                .is_some_and(|l| l.id == at.launch_id && l.ended_at.is_none());
+        let dir = Path::new(&run.run_dir);
+        let waits = std::fs::read_to_string(dir.join("inbox.md")).is_ok_and(|t| !t.is_empty());
+        if !runs || !waits || sent.link.ready(host).await.is_err() {
+            return Ok(());
+        }
+        if dir.join(NOW).exists() {
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
+        let text = sent.take_waiting(dir).await?;
+        drop(guard);
+        return match text {
+            Some(text) => sent.say_late(&run, text).await,
+            None => Ok(()),
+        };
+    }
+    Ok(())
+}
+
+/// Half seconds a waiting text gives an earlier one: longer than a say may take.
+const SAY_TRIES: u32 = 40;
 
 #[async_trait]
 impl Spawner for SpawnCtx {

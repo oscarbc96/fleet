@@ -23,6 +23,7 @@ use crate::link::HostLink;
 use crate::link::apply::{apply_batch, apply_report};
 use crate::link::auth::{LinkKey, Role};
 use crate::link::conn::{self, Caps, HostKeys, Inbound, KnownHost, Peer};
+use crate::link::resync;
 use crate::link::tailnet::{Tailnet, TailscaleCli};
 use crate::link::wire::{
     Ack, Beat, Compat, HelloParams, HelloReply, HostCall, HostReply, LINK_VERSION, ReportParams,
@@ -211,7 +212,8 @@ fn check_beat(b: &Beat) -> Result<()> {
 
 /// A notification to send once the writer is free.
 enum Notice {
-    Clear(String),
+    /// Host and reason of a notice that no longer holds.
+    Clear(String, &'static str),
     NeedsOwner {
         host: String,
         reason: &'static str,
@@ -539,10 +541,11 @@ impl Coordinator {
         if new.state == old.state {
             return Ok(None);
         }
-        self.changed(&new, &old.state).await
+        let stranded = old.strand_notified_at.is_some();
+        self.changed(&new, &old.state, stranded).await
     }
 
-    async fn changed(&self, row: &HostRow, was: &str) -> Result<Option<Notice>> {
+    async fn changed(&self, row: &HostRow, was: &str, stranded: bool) -> Result<Option<Notice>> {
         let name = row.name.as_str();
         tracing::info!(host = name, from = was, to = %row.state, "host state");
         let detail = format!("{was} -> {}", row.state);
@@ -566,15 +569,19 @@ impl Coordinator {
                 text,
             }));
         }
+        // the store drops the mark of a stranded host when it is back
+        if stranded && matches!(row.state.as_str(), "up" | "locked") {
+            return Ok(Some(Notice::Clear(name.to_owned(), STRANDED_REASON)));
+        }
         let skew_over = was == HostState::Skewed.as_str();
-        Ok(skew_over.then(|| Notice::Clear(name.to_owned())))
+        Ok(skew_over.then(|| Notice::Clear(name.to_owned(), SKEWED_REASON)))
     }
 
     /// Outside the writer: the notifier runs a command and must not hold up the other hosts.
     async fn send(&self, notice: Option<Notice>) -> Result<()> {
         match notice {
-            Some(Notice::Clear(host)) => {
-                let _ = self.deps.notifier.clear(&host, SKEWED_REASON);
+            Some(Notice::Clear(host, reason)) => {
+                let _ = self.deps.notifier.clear(&host, reason);
             }
             Some(Notice::NeedsOwner {
                 host,
@@ -622,6 +629,7 @@ impl Coordinator {
     async fn hello(&self, host: &str, generation: Option<u64>, params: Value) -> Result<Value> {
         let link = peer_link(&params)?;
         let skewed = compat(link) == Compat::Skewed;
+        let mut held = Vec::new();
         let version = if skewed {
             params
                 .get("version")
@@ -631,6 +639,7 @@ impl Coordinator {
         } else {
             let p = HelloParams::deserialize(&params).map_err(|_| bad_params())?;
             let ids = p.launches.iter().all(|l| is_id(&l.at.launch_id));
+            held = p.launches;
             Some(p.version)
                 .filter(|v| ids && is_version(v))
                 .ok_or_else(bad_params)?
@@ -657,11 +666,16 @@ impl Coordinator {
             counts
         })
         .await?;
-        // which launches to stop is decided when the hub routes runs to hosts
-        let reply = HelloReply {
-            skewed,
-            stop: Vec::new(),
-        };
+        let mut stop = Vec::new();
+        if !skewed && let Some((ctx, _)) = &self.deps.apply {
+            // an error ends the session: the host connects and says hello again
+            let mut plan = resync::plan(ctx, host, &held)
+                .await
+                .map_err(|e| internal(host, e))?;
+            stop = std::mem::take(&mut plan.stop);
+            resync::start(ctx.clone(), host.to_owned(), plan);
+        }
+        let reply = HelloReply { skewed, stop };
         serde_json::to_value(reply).map_err(|e| internal(host, e))
     }
 

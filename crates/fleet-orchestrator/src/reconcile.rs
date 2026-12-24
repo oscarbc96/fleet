@@ -200,8 +200,9 @@ async fn plan(hub: &Hub, term: &dyn Terminal, reconnect: bool) -> Result<Option<
         if reconnect && run.state == RunState::Spawning && launch.block_id.is_none() {
             continue;
         }
-        // a host's window and block ids name nothing here
-        if !launch.on_hub() {
+        // a host's window and block ids name nothing here, and a placed run whose launch is not
+        // recorded yet is not run by the hub tab it had before
+        if !launch.on_hub() || (run.host.is_some() && run.state == RunState::Spawning) {
             continue;
         }
         live.push((run.clone(), launch));

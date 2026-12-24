@@ -362,6 +362,11 @@ fn judge(run: Option<&RunOnHost>, at: &LaunchRef) -> Verdict {
         return Verdict::Stop;
     };
     let closing = run.state == RunState::Closing;
+    let own = run.launches.iter().find(|l| l.id == at.launch_id);
+    if !closing && own.is_some_and(|l| l.ended && !l.opened) {
+        // the hub refused it for good: what the host kept of it must not open later
+        return Verdict::Stop;
+    }
     if at.launch_id == current.id {
         // the close is under way
         return if closing {
@@ -381,7 +386,13 @@ fn judge(run: Option<&RunOnHost>, at: &LaunchRef) -> Verdict {
     if at.launch_n == current.n {
         // the hub refused its own launch with that number
         let refused = !current.opened && current.ended;
-        return if refused && !closing {
+        // or the host relaunched its worker first: the hub's relaunch cannot open there
+        let beaten = !current.opened
+            && run
+                .launches
+                .iter()
+                .any(|l| l.n < current.n && l.opened && !l.ended);
+        return if (refused || beaten) && !closing {
             Verdict::Adopt
         } else {
             Verdict::Stop
@@ -394,7 +405,16 @@ fn judge(run: Option<&RunOnHost>, at: &LaunchRef) -> Verdict {
         .launches
         .iter()
         .any(|l| l.n > at.launch_n && (l.opened || !l.ended));
-    if unanswered || !superseded {
+    if !superseded {
+        // the hub may not have its answer yet, or was cut short while it put the run back
+        let pending = run.state == RunState::Spawning || own.is_some_and(|l| !l.opened && !l.ended);
+        return if pending && !closing {
+            Verdict::Adopt
+        } else {
+            Verdict::Leave
+        };
+    }
+    if unanswered {
         Verdict::Leave
     } else {
         Verdict::Stop
@@ -455,6 +475,8 @@ pub fn resync(hub: &[RunOnHost], held: &[HeldLaunch]) -> Resync {
         };
         match run.state {
             RunState::Spawning if !current.ended => out.resend.push(at),
+            // the hub put it back in the queue without an answer: no new launch is made for it
+            RunState::Queued if !current.opened && !current.ended => out.resend.push(at),
             RunState::Running | RunState::Blocked | RunState::Review
                 if current.opened && !current.ended =>
             {

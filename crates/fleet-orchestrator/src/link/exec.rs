@@ -146,7 +146,8 @@ impl Executor {
             .map_err(|_| err("the host checks failed"))
     }
 
-    /// The hub launches this host still holds: not stopped, and the latest of their local run.
+    /// The hub launches this host still holds: not stopped, and the latest of their local run or
+    /// not opened yet (`alive` is false then, and `spawned` empty).
     /// Fails as a whole when Rex does not answer: a launch is never reported dead on a guess.
     pub async fn held(&self) -> Result<Vec<HeldLaunch>> {
         let mut held = Vec::new();
@@ -155,11 +156,17 @@ impl Executor {
                 continue;
             }
             let latest = self.ctx.store.latest_launch(l.local_run).await?;
-            if latest.is_none_or(|x| x.id != l.launch_id) {
-                continue;
-            }
             let run = self.ctx.store.get_run(l.local_run).await?;
-            let alive = self.live(&run).await?.is_some();
+            let alive = if latest.is_some_and(|x| x.id == l.launch_id) {
+                self.live(&run).await?.is_some()
+            } else if self.ctx.store.launch_run(&l.launch_id).await?.is_none()
+                && l.spawned.is_none()
+                && run.state != RunState::Closed
+            {
+                false
+            } else {
+                continue;
+            };
             held.push(HeldLaunch {
                 spawned: stored(&l),
                 at: LaunchRef {
@@ -363,10 +370,11 @@ impl Executor {
     }
 
     async fn spawn(&self, spec: SpawnSpec) -> Result<Spawned> {
-        self.accepted(&spec.project)?;
-        validate(&spec).await?;
+        // first: a stop that arrives after this spawn waits until the launch is known
         let lock = HUB_RUNS.lock_for(spec.at.run);
         let _g = lock.lock().await;
+        self.accepted(&spec.project)?;
+        validate(&spec).await?;
         let at = &spec.at;
         let known = self.ctx.store.link_launch(&at.launch_id).await?;
         if let Some(link) = &known
@@ -400,8 +408,45 @@ impl Executor {
         if !spec.inbox.is_empty() {
             append_inbox(Path::new(&run.run_dir), &spec.inbox)?;
         }
-        let run = self.launch(&spec, run.id).await?;
+        let run = match self.launch(&spec, run.id).await {
+            Ok(run) => run,
+            Err(e) => {
+                self.tell_if_retired(&link).await;
+                return Err(e);
+            }
+        };
         self.record(link, &spec, &run).await
+    }
+
+    /// The launch `failed` did not start. The hub keeps the run on the worker before it, so tell
+    /// it when that one's tab was closed for this launch.
+    async fn tell_if_retired(&self, failed: &LinkLaunch) {
+        if let Err(e) = self.retired(failed).await {
+            tracing::warn!(error = %e, run = failed.hub_run, "telling the hub of a closed worker failed");
+        }
+    }
+
+    async fn retired(&self, failed: &LinkLaunch) -> Result<()> {
+        let store = &*self.ctx.store;
+        let links = links_of(store, failed.local_run).await?;
+        let before = links
+            .iter()
+            .filter(|l| l.launch_id != failed.launch_id && l.stopped_at.is_none());
+        let Some((old, tab)) = before.filter_map(|l| Some((l, stored(l)?))).next_back() else {
+            return Ok(());
+        };
+        let block = tab.block_id.as_deref().unwrap_or("");
+        // a silent Rex is an error: nothing is told on a guess
+        if ops::alive(&self.ctx, &tab.session, block).await? {
+            return Ok(());
+        }
+        let body = SignalBody::NeedsOwner {
+            reason: "spawn_failed".into(),
+            text: "the launch failed on this host after its last worker was closed".into(),
+        };
+        let once = format!("link_retired/{}", old.launch_id);
+        worker::push_signal_once(store, old, &once, body).await?;
+        Ok(())
     }
 
     /// The answer to a request whose launch id is already known: `None` when nothing was
@@ -440,13 +485,13 @@ impl Executor {
     /// End the launch `from` and start `spec.at` for the same run, in the worktree and run_dir
     /// this host already has.
     async fn relaunch(&self, from: &LaunchRef, spec: SpawnSpec) -> Result<Spawned> {
+        let lock = HUB_RUNS.lock_for(spec.at.run);
+        let _g = lock.lock().await;
         validate(&spec).await?;
         self.accepted(&spec.project)?;
         if from.run != spec.at.run || spec.at.launch_n <= from.launch_n {
             return Err(err("refused: not a later launch of the same run"));
         }
-        let lock = HUB_RUNS.lock_for(spec.at.run);
-        let _g = lock.lock().await;
         let at = &spec.at;
         let known = self.ctx.store.link_launch(&at.launch_id).await?;
         let link = match known {
@@ -520,7 +565,13 @@ impl Executor {
         if !spec.inbox.is_empty() {
             append_inbox(Path::new(&run.run_dir), &spec.inbox)?;
         }
-        let run = self.launch_held(&spec, run.id).await?;
+        let run = match self.launch_held(&spec, run.id).await {
+            Ok(run) => run,
+            Err(e) => {
+                self.tell_if_retired(&link).await;
+                return Err(e);
+            }
+        };
         self.record(link, &spec, &run).await
     }
 

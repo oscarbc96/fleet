@@ -600,11 +600,14 @@ async fn host_relaunch_after_a_failed_hub_one_takes_the_next_number() {
     .await
     .unwrap();
     let got = signals(&fx).await;
-    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got.len(), 3, "{got:?}");
     assert_eq!(got[0].at, at(7, 2));
     assert_eq!(needs_owner(&got[0]), "spawn_failed");
+    // the hub would go back to launch 1, whose tab was closed for launch 2
+    assert_eq!(got[1].at, at(7, 1));
+    assert_eq!(needs_owner(&got[1]), "spawn_failed");
     assert_eq!(
-        (got[1].at.launch_n, launched(&got[1]).0),
+        (got[2].at.launch_n, launched(&got[2]).0),
         (3, at(7, 2).launch_id.as_str())
     );
 }
@@ -698,7 +701,9 @@ async fn late_resend_does_not_replace_a_newer_launch() {
     let tabs = fx.tabs();
     let e = relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap_err();
     assert_eq!(fx.tabs(), tabs, "{e}");
-    assert_eq!(fx.exec.held().await.unwrap()[0].at, at(7, 3));
+    let mut held = fx.exec.held().await.unwrap();
+    held.retain(|h| h.alive);
+    assert_eq!((held.len(), &held[0].at), (1, &at(7, 3)));
 }
 
 #[tokio::test]
