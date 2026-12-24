@@ -233,6 +233,12 @@ fn prompt_is_empty(screen: &str) -> bool {
     prompt_row(screen).is_some_and(|l| l == "\u{276f}" || l == ">")
 }
 
+/// The prompt row has text after its marker. A plain capture cannot tell a grey suggestion
+/// from a draft, so it is never typed over.
+fn prompt_holds_text(screen: &str) -> bool {
+    !prompt_is_empty(screen) && prompt_row(screen).is_some_and(|l| l.starts_with(['\u{276f}', '>']))
+}
+
 /// The manager asked a `review` run for changes: back to `running`, and the open reviewer of
 /// the ticket is abandoned, so the next `review` gets a fresh one (the worker `set` path does
 /// the same through `review::after_set`).
@@ -354,9 +360,14 @@ async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result
         if keep {
             append(&dir.join("inbox.md"), &entry(ctx, text))?;
         }
+        let why = if idle && prompt_holds_text(&screen) {
+            format!("the input box holds text (see `fleet peek {}`)", run.ticket)
+        } else {
+            "busy".into()
+        };
         return Ok(res(
             SayOutcome::Inboxed,
-            "busy: message saved to inbox".into(),
+            format!("{why}: message saved to inbox"),
         ));
     }
     // the answer ends the wait: blocked -> running (spec "answered"); review -> running

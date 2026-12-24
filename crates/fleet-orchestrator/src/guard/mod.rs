@@ -746,7 +746,11 @@ pub(crate) fn sh_quote(s: &str) -> String {
 pub fn write_run_files(run_dir: &Path, spec: &GuardSpec, fleet_bin: &Path) -> FleetResult<()> {
     std::fs::create_dir_all(run_dir).map_err(|e| io_err(run_dir, e))?;
     let deny: Vec<String> = OP_DENY.iter().map(|s| format!("Bash(op {s}:*)")).collect();
-    let mut env = serde_json::json!({"FLEET_EXEC": spec.exec.as_str()});
+    let mut env = serde_json::json!({
+        "FLEET_EXEC": spec.exec.as_str(),
+        // Claude's grey suggestion in the input box reads as typed text to `fleet say`
+        "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION": "false",
+    });
     if let (ExecLevel::Remote, Some(h)) = (spec.exec, &spec.host) {
         env["FLEET_HOST"] = serde_json::Value::String(h.clone());
     }
