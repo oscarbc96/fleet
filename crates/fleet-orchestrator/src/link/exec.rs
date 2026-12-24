@@ -617,6 +617,14 @@ impl Executor {
         // nothing of the run changes under another launch of it
         let run_lock = self.ctx.run_locks.lock_for(link.local_run);
         let run_guard = run_lock.lock().await;
+        // A relaunch made on this host holds only the run's lock: it may have opened while this
+        // one waited, under this launch's own id or, known to the hub, in place of `from`.
+        if let Some(s) = self.repeated(&link, &spec).await? {
+            return Ok(s);
+        }
+        if self.superseded(at).await? || self.taken_over(from).await? {
+            return Err(err(STALE));
+        }
         let run = self.ctx.store.get_run(link.local_run).await?;
         if run.project != spec.project || run.ticket != spec.ticket || run.kind != spec.kind {
             return Err(err("the hub run changed its project, ticket or kind"));

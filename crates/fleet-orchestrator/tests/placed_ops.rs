@@ -3157,6 +3157,139 @@ async fn a_late_resend_never_replaces_the_hosts_own_relaunch() {
     assert!(p.has_worker().await, "{}", p.both().await);
 }
 
+impl Pair {
+    /// A relaunch typed on the host and then `hub`, a launch from the hub, both wait for the lock
+    /// of the host's run `local`, in this order, and get it.
+    async fn local_relaunch_then(&self, local: RunId, cause: Cause, hub: impl Future<Output = ()>) {
+        let lock = self.host.ctx.run_locks.lock_for(local);
+        let guard = lock.lock().await;
+        let free = Arc::strong_count(&lock);
+        let waiting = async |n: usize| {
+            for _ in 0..1000 {
+                if Arc::strong_count(&lock) == free + n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{n} launches never waited for the run's lock");
+        };
+        let ctx = self.host.ctx.clone();
+        let own = tokio::spawn(async move { spawn::launch(&ctx, local, cause).await.map(drop) });
+        waiting(1).await;
+        // together: a hello ends only once the host has done its launch
+        let release = async {
+            waiting(2).await;
+            drop(guard);
+            own.await.unwrap().unwrap();
+        };
+        tokio::join!(hub, release);
+    }
+
+    /// Launch 1 runs, 2 was refused, and 3, with a message, was past the host's stale checks when
+    /// the host's own relaunch opened. The answer to 3 is held back.
+    async fn own_relaunch_ahead_of_a_waiting_one() -> Pair {
+        let p = Pair::new().await;
+        p.launch(Opens::Yes, Answer::Now).await;
+        p.fx.state(p.run.id, RunState::Running).await;
+        p.launch(Opens::Never, Answer::Now).await;
+        p.fx.state(p.run.id, RunState::Running).await;
+        p.fx.no_owed().await;
+        fs::write(Path::new(&p.run.run_dir).join("inbox.md"), "one more\n").unwrap();
+        let links = p.host.store.link_launches().await.unwrap();
+        *p.link.plan.lock().unwrap() = (Opens::Yes, Answer::HeldAfter);
+        p.local_relaunch_then(links[0].local_run, Cause::RelaunchReplace, async {
+            spawn::launch(&p.fx.ctx, p.run.id, Cause::RelaunchReplace)
+                .await
+                .map(drop)
+                .unwrap();
+        })
+        .await;
+        for _ in 0..1000 {
+            if p.link.holds() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(p.link.holds(), "launch 3 has no answer");
+        p
+    }
+
+    /// The host kept nothing of the hub's launch 3.
+    async fn left_nothing_of_3(&self) {
+        let links = self.host.store.link_launches().await.unwrap();
+        assert!(links.iter().all(|l| l.hub_n != 3), "{links:?}");
+        let local = links[0].local_run;
+        assert_eq!(self.host.launches(local).await.len(), 2);
+        let inbox = self.host.inbox(&self.host.run(local).await);
+        assert!(!inbox.contains("one more"), "{inbox}");
+    }
+}
+
+/// The hub hears of the host's own worker before the answer to its launch.
+#[tokio::test]
+async fn a_relaunch_that_waited_for_the_hosts_own_never_replaces_it() {
+    let p = Pair::own_relaunch_ahead_of_a_waiting_one().await;
+    p.signals().await;
+    p.link.release();
+    p.quiet().await;
+    p.signals().await;
+    p.keeps_its_worker().await;
+    p.left_nothing_of_3().await;
+}
+
+/// As above, with the answer first.
+#[tokio::test]
+async fn a_relaunch_refused_behind_the_hosts_own_ends_with_that_worker() {
+    let p = Pair::own_relaunch_ahead_of_a_waiting_one().await;
+    p.link.release();
+    p.fx.state(p.run.id, RunState::Running).await;
+    p.quiet().await;
+    p.signals().await;
+    p.keeps_its_worker().await;
+    p.left_nothing_of_3().await;
+}
+
+/// A relaunch typed on the host opens the hub's own launch 2, which had failed there in a new run
+/// of the host, while a resend of 2 waits: the resend is answered with that worker.
+#[tokio::test]
+async fn a_resend_that_waited_while_its_launch_opened_gets_that_worker() {
+    let p = Pair::new().await;
+    p.launch(Opens::Yes, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    let first = p.fx.launches(p.run.id).await[0].clone();
+    p.launch(Opens::NeverAndRetires, Answer::Lost).await;
+    let at = LaunchRef {
+        run: p.run.id,
+        launch_id: first.id,
+        launch_n: first.n,
+    };
+    let (close, note) = (Some(Verdict::Stopped), None);
+    let stop = HostCall::Stop { at, close, note };
+    p.link.exec.handle(stop).await.unwrap();
+    git(&p.link.clone, &["branch", "-D", "nope-2"]);
+    *p.link.plan.lock().unwrap() = (Opens::NeverAndRetires, Answer::Lost);
+    p.hello().await;
+    p.quiet().await;
+    assert!(p.tabs().is_empty());
+    let second = p.fx.launches(p.run.id).await[1].id.clone();
+    let link = p.host.store.link_launch(&second).await.unwrap().unwrap();
+    let there = p.host.run(link.local_run).await.state;
+    assert_eq!(there, RunState::Failed, "{}", p.both().await);
+    p.local_relaunch_then(link.local_run, Cause::Relaunch, async {
+        p.hello().await;
+    })
+    .await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    p.quiet().await;
+    p.signals().await;
+    assert_eq!(p.tabs().len(), 1, "{}", p.both().await);
+    assert!(p.has_worker().await, "{}", p.both().await);
+    p.fx.no_owed().await;
+    p.fx.close(&p.run).await;
+    p.fx.send_owed().await;
+    assert!(p.tabs().is_empty(), "the worker outlived its run");
+}
+
 /// The host closed its run after launch 2 closed the worker and failed there. The resend of 2
 /// opens in a new run of the host, and the hub still reaches it. Found by
 /// `no_worker_outlives_its_run_unnoticed`, seeds 7, 24 and 26.
