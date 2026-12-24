@@ -1406,6 +1406,13 @@ async fn fail_launch(
         .await?;
     ctx.store.meta_delete(&open_unknown_key(run.id)).await?;
     undo_launch(ctx, run, &progress).await;
+    // the worker never started: its messages wait for the next launch. A worker that did read
+    // them may get them twice, which is better than never
+    if progress.delivered
+        && let Err(e) = redeliver_inbox(Path::new(&run.run_dir))
+    {
+        tracing::warn!(ticket = %run.ticket, "messages not put back in the inbox: {e}");
+    }
     // `spawning` fails by SpawnFailed, `running` (a late error) by Daemon; anything else was
     // closed meanwhile and stays as it is
     let cause = match ctx.store.get_run(run.id).await?.state {

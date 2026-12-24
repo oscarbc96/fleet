@@ -619,6 +619,24 @@ async fn host_relaunch_after_a_failed_hub_one_takes_the_next_number() {
 }
 
 #[tokio::test]
+async fn text_of_a_launch_that_fails_waits_for_the_next_one() {
+    let fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    fx.rex("fail_new", true);
+    let mut second = spec(7, 2);
+    second.inbox = "use the new name\n".into();
+    relaunch(&fx, at(7, 1), second).await.unwrap_err();
+    let run = fx.runs().await.remove(0);
+    assert_eq!(run.state, RunState::Failed);
+    let file = |n: &str| fs::read_to_string(format!("{}/{n}", run.run_dir)).unwrap_or_default();
+    assert!(file("inbox.md").contains("use the new name"));
+    fx.rex("fail_new", false);
+    relaunch(&fx, at(7, 2), spec(7, 3)).await.unwrap();
+    assert_eq!(file("inbox.md"), "");
+    assert!(file("inbox.now.md").contains("use the new name"));
+}
+
+#[tokio::test]
 async fn the_last_launch_number_is_refused() {
     let fx = Fx::new().await;
     let mut s = spec(7, 1);
