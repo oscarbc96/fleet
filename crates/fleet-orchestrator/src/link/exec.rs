@@ -1319,8 +1319,9 @@ pub(crate) fn accepted(paths: &Paths, accept: &[String], project: &str) -> Resul
 }
 
 /// The launch id of the next launch of `run` this host starts itself, its link row written:
-/// `None` for a run no hub placed. A row that never got a launch keeps its id; any other launch
-/// replaces the last one the hub knows and takes the number after it.
+/// `None` for a run no hub placed. A row that never got a launch keeps its id if it is this
+/// host's own or the run never opened; any other launch replaces the last one the hub knows and
+/// takes the number after it.
 pub(crate) async fn next_launch(ctx: &SpawnCtx, run: RunId) -> Result<Option<String>> {
     let links = links_of(&*ctx.store, run).await?;
     let Some(last) = newest(&*ctx.store, &links).await? else {
@@ -1330,7 +1331,9 @@ pub(crate) async fn next_launch(ctx: &SpawnCtx, run: RunId) -> Result<Option<Str
         return Ok(None);
     }
     let launches = ctx.store.list_launches(run).await?;
-    if last.spawned.is_none() && launches.iter().all(|l| l.id != last.launch_id) {
+    // an id the hub gave may be one it saw refused here, once another launch had opened
+    let free = launches.is_empty() || !known(&*ctx.store, &last).await?;
+    if last.spawned.is_none() && free && launches.iter().all(|l| l.id != last.launch_id) {
         return Ok(Some(last.launch_id.clone()));
     }
     let hub = last_known(&*ctx.store, &links).await?;

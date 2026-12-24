@@ -16,8 +16,12 @@ use fleet_orchestrator::clock::FakeClock;
 use fleet_orchestrator::config::{self, Config, HostRole, HubCfg};
 use fleet_orchestrator::guard::GuardSpec;
 use fleet_orchestrator::link::HostLink;
+use fleet_orchestrator::link::apply::apply_batch;
 use fleet_orchestrator::link::exec::Executor;
-use fleet_orchestrator::link::wire::{Beat, HostCall, HostReply, OpState, SpawnSpec, Spawned};
+use fleet_orchestrator::link::wire::{
+    Beat, HostCall, HostReply, LaunchRef, OpState, SpawnSpec, Spawned,
+};
+use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::placement::{HostState as WorkerState, WorkerHost};
 use fleet_orchestrator::project::Project;
@@ -1334,6 +1338,60 @@ async fn close_stops_each_launch_on_its_own_machine() {
     assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 2);
 }
 
+/// The run was on a host before; a relaunch here ended the launch but could not close its tab.
+#[tokio::test]
+async fn close_takes_down_the_hub_tab_a_relaunch_left() {
+    let fx = Fx::new().await;
+    let run = fx.queued("SIDE-1").await;
+    fx.open_launch(&run, "l-vm", "vm").await;
+    let ended = fx.store.end_launch("l-vm", Verdict::Relaunched, None);
+    ended.await.unwrap();
+    fx.store
+        .insert_launch(NewLaunch {
+            id: "l-hub".into(),
+            run_id: run.id,
+            account: None,
+            claude_home: None,
+            runtime: Some("claude".into()),
+            model: None,
+            host: None,
+        })
+        .await
+        .unwrap();
+    let opened = fx.store.set_launch_rex("l-hub", Some("w1"), "b1");
+    opened.await.unwrap();
+    let rex = fx.dir.path().join("rex");
+    fs::create_dir_all(rex.join("alive")).unwrap();
+    fs::write(rex.join("alive/b1"), "").unwrap();
+    for (state, cause) in [
+        (RunState::Spawning, Cause::Scheduler),
+        (RunState::Running, Cause::SpawnOk),
+    ] {
+        fx.store
+            .transition(run.id, state, cause, None)
+            .await
+            .unwrap();
+    }
+    fs::write(rex.join("fail_close"), "").unwrap();
+    ops::relaunch(&fx.ctx, &run_ref(&run), true, false, &Default::default())
+        .await
+        .map(drop)
+        .unwrap_err();
+    let l = fx.launches(run.id).await.pop().unwrap();
+    assert_eq!(
+        (l.id.as_str(), l.verdict),
+        ("l-hub", Some(Verdict::Relaunched))
+    );
+    assert!(rex.join("alive/b1").exists());
+
+    fs::remove_file(rex.join("fail_close")).unwrap();
+    fx.close(&run).await;
+    assert!(
+        !rex.join("alive/b1").exists(),
+        "the worker outlived its run"
+    );
+}
+
 #[tokio::test]
 async fn stop_with_host_down_changes_nothing() {
     let fx = Fx::new().await;
@@ -2634,6 +2692,75 @@ async fn a_close_after_two_refused_relaunches_stops_the_first_worker() {
     p.fx.close(&p.run).await;
     assert!(p.tabs().is_empty(), "the worker outlived its run");
     assert!(p.fx.owed().await.is_empty());
+}
+
+/// Launch 2 is refused by the host, its stop is lost, then worker 1 dies there.
+#[tokio::test]
+async fn own_relaunch_after_a_refused_launch_is_known_to_the_hub() {
+    let p = Pair::new().await;
+    p.launch(Opens::Yes, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    p.link.lose_stops.store(true, Ordering::SeqCst);
+    p.launch(Opens::Never, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    let refused = p.fx.launches(p.run.id).await[1].id.clone();
+    assert_eq!(p.fx.owed().await, vec![refused.clone()]);
+
+    let local = p.host.store.list_runs(Default::default()).await.unwrap()[0].id;
+    fs::remove_file(p.host.dir.path().join("rex/alive/b1")).unwrap();
+    p.host
+        .store
+        .transition(local, RunState::Failed, Cause::Daemon, Some("died".into()))
+        .await
+        .unwrap();
+    p.host
+        .store
+        .set_fail_kind(local, Some("process_exited"))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        Liveness::new()
+            .pass(&p.host.ctx, &Default::default())
+            .await
+            .unwrap();
+    }
+    assert_eq!(p.tabs(), ["b2"]);
+
+    // what the host says reaches the hub, and the host does what the hub answers
+    let out = p.host.store.link_outbox_head(100, usize::MAX).await;
+    let signals = out.unwrap().into_iter().map(|e| e.body);
+    let signals = signals.map(|b| serde_json::from_str(&b).unwrap()).collect();
+    let hub = &p.fx.ctx;
+    let reply = apply_batch(hub, None, Some(&**hub), "vm", signals)
+        .await
+        .unwrap();
+    for l in p.host.store.link_launches().await.unwrap() {
+        if reply.stop.contains(&l.launch_id) {
+            let at = LaunchRef {
+                run: l.hub_run,
+                launch_id: l.launch_id,
+                launch_n: l.hub_n,
+            };
+            let (close, note) = (None, None);
+            let stop = HostCall::Stop { at, close, note };
+            p.link.exec.handle(stop).await.unwrap();
+        }
+    }
+    p.link.lose_stops.store(false, Ordering::SeqCst);
+    p.fx.send_owed().await;
+
+    assert_eq!(p.tabs(), ["b2"], "the new worker was stopped");
+    assert_eq!(p.fx.run(p.run.id).await.state, RunState::Running);
+    assert!(p.fx.owed().await.is_empty());
+    let open: Vec<_> = p.fx.launches(p.run.id).await;
+    let open: Vec<_> = open.iter().filter(|l| l.ended_at.is_none()).collect();
+    let there = p.host.launches(local).await.pop().unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!((&open[0].id, open[0].n), (&there.id, 2));
+    assert_ne!(open[0].id, refused);
+
+    p.fx.close(&p.run).await;
+    assert!(p.tabs().is_empty(), "the worker outlived its run");
 }
 
 /// Random launches, lost replies, lost stops, resends and restarts of one run on one host, then

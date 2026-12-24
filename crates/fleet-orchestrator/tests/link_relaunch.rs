@@ -267,6 +267,9 @@ async fn crash_before_the_tab_opens_recovers() {
     row.launch_id = uuid(999);
     row.hub_n = 2;
     row.spawned = None;
+    // `next_launch` marks an id of its own before it writes the row
+    let own = format!("link_own:{}", row.launch_id);
+    fx.store.meta_set(&own, "1").await.unwrap();
     fx.store.insert_link_launch(&row).await.unwrap();
     pass(&fx).await;
     pass(&fx).await;

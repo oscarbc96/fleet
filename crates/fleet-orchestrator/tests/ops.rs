@@ -467,6 +467,56 @@ async fn say_writes_the_inbox_only_under_the_run_lock() {
 }
 
 #[tokio::test]
+async fn say_behind_a_relaunch_reaches_the_new_worker_once() {
+    for state in ["queued", "busy", "dead"] {
+        let fx = Fx::new().await;
+        let (run, block) = match state {
+            "queued" => (fx.queue("T-1").await, "b1"),
+            _ => (fx.spawn("T-1").await, "b2"),
+        };
+        match state {
+            "busy" => fx.screen("b1", "\u{273b} Working\u{2026}\n"),
+            "dead" => fs::remove_file(fx.rex().join("alive/b1")).unwrap(),
+            _ => {}
+        }
+        let lock = fx.ctx.run_locks.lock_for(run.id);
+        let held = lock.lock().await;
+        let r = fx.r("T-1");
+        let o = SpawnOverrides::default();
+        // both wait for the lock, the relaunch first
+        let (relaunched, said, ()) = tokio::join!(
+            ops::relaunch(&fx.ctx, &r, true, false, &o),
+            async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let say = ops::say(&fx.ctx, &r, "later please");
+                tokio::time::timeout(Duration::from_secs(60), say).await
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                drop(held);
+            }
+        );
+        relaunched.unwrap();
+        let out = said.expect("no deadlock").unwrap();
+        assert_eq!(out.outcome, SayOutcome::Typed, "{state}: {}", out.message);
+        let sent = fx.sent();
+        let typed: Vec<_> = sent
+            .lines()
+            .filter(|l| l.contains("later please"))
+            .collect();
+        assert_eq!(typed.len(), 1, "{state}: {sent}");
+        assert!(
+            typed[0].contains(&format!("\"{block}\"")),
+            "{state}: {sent}"
+        );
+        let read = |f| fs::read_to_string(fx.run_dir().join(f)).unwrap_or_default();
+        assert!(!read("inbox.md").contains("later please"), "{state}");
+        let delivered = read("inbox.delivered.md");
+        assert_eq!(delivered.matches("later please").count(), 1, "{state}");
+    }
+}
+
+#[tokio::test]
 async fn say_closed_refused() {
     let fx = Fx::new().await;
     fx.spawn("T-1").await;
