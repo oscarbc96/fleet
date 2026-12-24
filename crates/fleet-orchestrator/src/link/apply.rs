@@ -562,6 +562,33 @@ async fn apply_one(
                     )
                     .await?;
                     crate::reviewq::file_notice(&ctx.hub, &run, &reason, &text).await?;
+                    // the worker is gone and its host starts no other: the run must not look
+                    // alive. Any other reason, as of a launch that only waits there, tells the
+                    // owner and leaves the run as it is.
+                    let gone = matches!(reason.as_str(), "relaunch_cap" | "spawn_failed");
+                    // no later refusal may send the run back to this worker, also not one of
+                    // a launch whose answer is still on its way
+                    let opened = ctx.store.list_launches(run.id).await?.into_iter().any(|l| {
+                        l.id == at.launch_id && l.block_id.is_some() && l.ended_at.is_none()
+                    });
+                    if gone && opened {
+                        ctx.store
+                            .end_launch(&at.launch_id, Verdict::Abandoned, None)
+                            .await?;
+                    }
+                    if gone
+                        && matches!(
+                            run.state,
+                            RunState::Running | RunState::Blocked | RunState::Review
+                        )
+                    {
+                        ctx.store
+                            .transition(run.id, RunState::Failed, Cause::Worker, Some(text))
+                            .await?;
+                        if reason == "relaunch_cap" {
+                            ctx.store.set_fail_kind(run.id, Some(&reason)).await?;
+                        }
+                    }
                 }
                 SignalBody::Exited { tokens: None }
                 | SignalBody::Spool { .. }
@@ -704,13 +731,13 @@ async fn adopt(
         return Ok(None);
     }
     let mut launches = ctx.store.list_launches(run.id).await?;
-    // the host opened its own launch under the number of the hub's unanswered relaunch: that
-    // one can no longer open there
+    // the host opened its own launch in place of the worker that the hub's unanswered relaunch
+    // is to replace: that relaunch, of the same number or a higher one, can no longer open there
     let taken = current_launch(&launches)
         .filter(|l| {
             unanswered(l)
                 && l.id != at.launch_id
-                && l.n == at.launch_n
+                && l.n >= at.launch_n
                 && kept_open(&launches, l).is_some_and(|k| k.id == replaces)
         })
         .map(|l| l.id.clone());
@@ -749,9 +776,12 @@ async fn adopt(
     ctx.store
         .set_launch_cause(&at.launch_id, Cause::Scheduler.as_str())
         .await?;
-    let booked = ctx.store.list_outcomes(run.id).await?;
-    if booked.iter().all(|o| o.launch_id != old.id) {
-        crate::spawn::book_relaunched(ctx, &run, old).await?;
+    // not only the one it replaces: when that one's answer was lost, the one before it is open too
+    let unbooked = crate::spawn::unbooked_launches(ctx, run.id).await?;
+    for l in &launches {
+        if l.n < at.launch_n && unbooked.contains(&l.id) {
+            crate::spawn::book_relaunched(ctx, &run, l).await?;
+        }
     }
     let facts = checked(&spawned);
     if let Some(block) = &facts.block_id {
@@ -760,7 +790,7 @@ async fn adopt(
             .await?;
     }
     update_placed(ctx, &run, host, ts_ms, |p| {
-        p.host_cwd = facts.cwd;
+        p.host_cwd = facts.cwd.or_else(|| p.host_cwd.take());
         p.branch = facts.branch.or_else(|| p.branch.take());
         p.rex_session = facts.session;
         p.label = facts.label;
@@ -792,6 +822,13 @@ async fn adopt(
             .await?;
     }
     settle_kept(ctx, run.id);
+    // the caller holds the run's lock, which this takes itself
+    let (ctx, host, at) = (ctx.clone(), host.to_owned(), at.clone());
+    tokio::spawn(async move {
+        if let Err(e) = crate::spawn::send_waiting(&ctx, &host, &at).await {
+            tracing::warn!(run = at.run, error = %e, "waiting text not sent");
+        }
+    });
     Ok(None)
 }
 

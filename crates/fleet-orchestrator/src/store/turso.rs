@@ -980,13 +980,13 @@ async fn insert_link_on(c: &Conn, l: &LinkLaunch) -> Result<()> {
     )
     .await?;
     if known {
-        // A run that was closed before any launch (its files failed) gives its launch id up to
-        // the run a resend creates; a run that launched keeps it for good.
+        // A run that was closed before this launch opened gives its launch id up to the run a
+        // resend creates, also when an older launch opened in it; an opened one stays for good.
         let moved = exec(
             c,
             "UPDATE link_launches SET local_run=?2 WHERE launch_id=?1 AND local_run<>?2 \
              AND local_run IN (SELECT id FROM runs WHERE state='closed') \
-             AND local_run NOT IN (SELECT run_id FROM launches)",
+             AND launch_id NOT IN (SELECT id FROM launches)",
             vec![
                 Value::Text(l.launch_id.clone()),
                 Value::Integer(l.local_run),

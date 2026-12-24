@@ -8,17 +8,24 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fleet_orchestrator::clock::FakeClock;
 use fleet_orchestrator::config::{ExecGuard, ExecLevel};
 use fleet_orchestrator::guard::GuardSpec;
+use fleet_orchestrator::link::exec::Executor;
 use fleet_orchestrator::link::wire::{HostCall, HostReply, LaunchRef, SpawnSpec};
 use fleet_orchestrator::ops::SayOutcome;
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::protocol::WorktreeReq;
+use fleet_orchestrator::rex::{
+    BlockInfo, OpenWindow, ProcState, ProgramStatus, Result as RexResult, ResumeRecord, RexEvent,
+    SessionInfo, Terminal, WindowRef,
+};
 use fleet_orchestrator::state::RunState;
-use fleet_orchestrator::store::{NewRun, Store, Verdict};
+use fleet_orchestrator::store::turso::TursoStore;
+use fleet_orchestrator::store::{NewLaunch, NewRun, Store, Verdict};
 use link_fx::*;
 
 #[tokio::test]
@@ -621,6 +628,114 @@ async fn held_fails_when_rex_does_not_answer() {
     fs::write(fx.t().join("rex/down"), "").unwrap();
     let got = fx.exec.held().await;
     assert!(got.is_err(), "{got:?}");
+}
+
+/// The fake Rex; the host starts the worker of the last run again during the first `times` looks
+/// at a process.
+struct Relaunches {
+    inner: Arc<dyn Terminal>,
+    store: Arc<TursoStore>,
+    times: usize,
+    seen: AtomicUsize,
+}
+
+impl Relaunches {
+    async fn relaunch(&self, n: usize) {
+        let mut row = self.store.link_launches().await.unwrap().pop().unwrap();
+        row.launch_id = uuid::Uuid::new_v4().to_string();
+        row.hub_n = n as u32 + 2;
+        row.spawned = None;
+        let own = format!("link_own:{}", row.launch_id);
+        self.store.meta_set(&own, "1").await.unwrap();
+        self.store.insert_link_launch(&row).await.unwrap();
+        self.store
+            .insert_launch(NewLaunch {
+                id: row.launch_id,
+                run_id: row.local_run,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[async_trait::async_trait]
+impl Terminal for Relaunches {
+    async fn sessions(&self) -> RexResult<Vec<SessionInfo>> {
+        self.inner.sessions().await
+    }
+    async fn whoami(&self) -> RexResult<String> {
+        self.inner.whoami().await
+    }
+    async fn open_window(&self, w: OpenWindow) -> RexResult<WindowRef> {
+        self.inner.open_window(w).await
+    }
+    async fn set_label(&self, s: &str, w: &str, l: &str) -> RexResult<()> {
+        self.inner.set_label(s, w, l).await
+    }
+    async fn close_window(&self, s: &str, w: &str) -> RexResult<()> {
+        self.inner.close_window(s, w).await
+    }
+    async fn focus(&self, s: &str, w: &str) -> RexResult<()> {
+        self.inner.focus(s, w).await
+    }
+    async fn list_blocks(&self, s: Option<&str>) -> RexResult<Vec<BlockInfo>> {
+        self.inner.list_blocks(s).await
+    }
+    async fn process(&self, s: &str, b: &str) -> RexResult<ProcState> {
+        let n = self.seen.fetch_add(1, Ordering::SeqCst);
+        if n < self.times {
+            self.relaunch(n).await;
+        }
+        self.inner.process(s, b).await
+    }
+    async fn resume_records(&self, s: &str, b: &str) -> RexResult<Vec<ResumeRecord>> {
+        self.inner.resume_records(s, b).await
+    }
+    async fn program_status(&self, s: &str, b: &str) -> RexResult<Vec<ProgramStatus>> {
+        self.inner.program_status(s, b).await
+    }
+    async fn capture(&self, s: &str, b: &str, n: u32) -> RexResult<String> {
+        self.inner.capture(s, b, n).await
+    }
+    async fn paste(&self, s: &str, b: &str, t: &str) -> RexResult<()> {
+        self.inner.paste(s, b, t).await
+    }
+    async fn key(&self, s: &str, b: &str, k: &str) -> RexResult<()> {
+        self.inner.key(s, b, k).await
+    }
+    async fn events(&self) -> RexResult<tokio::sync::mpsc::Receiver<RexEvent>> {
+        self.inner.events().await
+    }
+}
+
+/// What a host with two runs holds, when the second is relaunched during the look at the first.
+async fn held_during(times: usize) -> fleet_orchestrator::Result<Vec<(i64, u32)>> {
+    let mut fx = Fx::new().await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    let mut other = spec(8, 1);
+    other.ticket = "T-2".into();
+    other.worktree = None;
+    fx.spawn(other).await.unwrap();
+    let mut ctx = (*fx.ctx).clone();
+    ctx.term = Arc::new(Relaunches {
+        inner: ctx.term.clone(),
+        store: fx.store.clone(),
+        times,
+        seen: AtomicUsize::new(0),
+    });
+    fx.ctx = Arc::new(ctx);
+    let exec = Executor::new(fx.ctx.clone(), Default::default());
+    let held = exec.held().await?;
+    Ok(held.iter().map(|h| (h.at.run, h.at.launch_n)).collect())
+}
+
+#[tokio::test]
+async fn held_never_leaves_out_a_run_relaunched_meanwhile() {
+    assert_eq!(held_during(0).await.unwrap(), [(7, 1), (8, 1)]);
+    assert_eq!(held_during(1).await.unwrap(), [(7, 1), (8, 2)]);
+    // never quiet: no list is better than one with a hole
+    assert!(held_during(usize::MAX).await.is_err());
 }
 
 #[tokio::test]

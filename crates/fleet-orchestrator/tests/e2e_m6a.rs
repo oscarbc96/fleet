@@ -24,7 +24,7 @@ use fleet_orchestrator::rpc::client::Client;
 use fleet_orchestrator::state::RunState;
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{
-    EventFilter, ImportedLaunch, LaunchRow, NewRun, Outcome, RunFilter, Store, Tokens,
+    EventFilter, ImportedLaunch, LaunchRow, NewRun, Outcome, RunFilter, Store, Tokens, Verdict,
 };
 use serde_json::{Value, json};
 
@@ -102,6 +102,11 @@ fn booked(pair: &TestPair) -> (Vec<LaunchRow>, Vec<Outcome>) {
 
 /// A closed run with a launch in the stopped hub's store, so that a dump has all four tables.
 fn seed_closed_run(pair: &TestPair) {
+    seed_run(pair, RunState::Closed);
+}
+
+/// A run with one launch, `seeded-launch`.
+fn seed_run(pair: &TestPair, state: RunState) {
     let dir = pair.hub.temp.path().join("state/runs/side-app/T-1/work-1");
     std::fs::create_dir_all(&dir).expect("run dir");
     rt().block_on(async {
@@ -127,7 +132,7 @@ fn seed_closed_run(pair: &TestPair) {
                 rounds: None,
                 oc_session: None,
             },
-            RunState::Closed,
+            state,
             None,
             Some(ImportedLaunch {
                 id: "seeded-launch".into(),
@@ -157,6 +162,35 @@ fn pair_links_up() {
 
     pair.start_vm();
     pair.wait_vm("up");
+}
+
+/// The hub died inside a move to `vm`: the launch here had ended, the next one was not made yet.
+#[test]
+fn a_move_cut_short_fails_when_the_hub_starts() {
+    let mut pair = TestPair::new();
+    seed_run(&pair, RunState::Running);
+    rt().block_on(async {
+        let s = hub_store(&pair).await;
+        let run = s.list_runs(RunFilter::default()).await.expect("runs")[0].id;
+        s.end_launch("seeded-launch", Verdict::Relaunched, None)
+            .await
+            .expect("end the launch");
+        assert!(s.place_run(run, Some("vm")).await.expect("place"));
+    });
+    // vm stays down; the second start has nothing more to say
+    for start in 1..=2 {
+        pair.start_hub();
+        pair.stop_hub();
+        let [runs, launches, _, events] = dump(&pair);
+        assert!(runs[0].contains("state: Failed"), "start {start}: {runs:?}");
+        assert_eq!(launches.len(), 1, "start {start}: {launches:?}");
+        let told: Vec<_> = events
+            .iter()
+            .filter(|e| e.contains("NEEDS_OWNER") || e.contains("NeedsOwner"))
+            .collect();
+        assert_eq!(told.len(), 1, "start {start}: {told:?}");
+        assert!(told[0].contains("fleet relaunch T-1 --host vm"), "{told:?}");
+    }
 }
 
 #[test]
@@ -927,6 +961,58 @@ fn placed_worker_survives_a_skewed_host() {
     pair.stop_hub();
     let [_, _, _, events] = dump(&pair);
     assert_once_in_order(&events, &texts);
+}
+
+/// The host dies with a worker on it, the run moves to the hub, and the host comes back: its
+/// worker is stopped and the one on the hub goes on.
+#[test]
+fn host_killed_then_moved_then_back() {
+    let mut pair = linked();
+    let project = project(&pair, "side-app", "hosts = [\"vm\", \"mac\"]");
+    support::script(&pair.hub.temp.path().join("bin/claude"), "exit 0\n");
+    wait_offered(&pair);
+    let args = ["spawn", "T-1", "--worktree", "fleet/T-1", "--base", "main"];
+    let args = [&args[..], &["--host", "vm"]].concat();
+    let out = pair.hub_cli_in(&project, &args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "spawn: {err}\n{}", pair.hub_log());
+    let work = worker(&pair, 1);
+    work.fleet(&pair, &["ask", "signal-before-end"]);
+    wait_event(&pair, &project, "signal-before-end");
+    let old = tabs(&pair.vm);
+    assert_eq!(old.len(), 1, "{old:?}");
+
+    // the worker pushed its branch; from here on the hub's git reads that remote from disk
+    let bare = pair.vm.temp.path().join("remotes/acme/side-app.git");
+    let bare = bare.to_str().expect("utf8");
+    git(&project, &["push", "-q", bare, "main:refs/heads/fleet/T-1"]);
+    let url = "https://github.com/acme/side-app.git";
+    git(&project, &["config", &format!("url.{bare}.insteadOf"), url]);
+
+    vm_gone(&mut pair);
+    let args = ["relaunch", "T-1", "--host", "mac", "--replace"];
+    let out = pair.hub_cli_in(&project, &args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "relaunch: {err}\n{}", pair.hub_log());
+    wait_for("the tab on the hub", || tabs(&pair.hub).len() == 1);
+    let new = tabs(&pair.hub);
+    assert_eq!(tabs(&pair.vm), old, "nothing can stop it yet");
+    wait_event(&pair, &project, "not confirmed stopped");
+
+    pair.start_vm();
+    pair.wait_vm("up");
+    wait_for("the old worker to stop", || tabs(&pair.vm).is_empty());
+    more_beats(&pair);
+    assert_eq!(tabs(&pair.hub), new);
+    assert_eq!(windows(&pair.hub).len(), 1, "{:?}", windows(&pair.hub));
+    assert_eq!(windows(&pair.vm).len(), 1, "{:?}", windows(&pair.vm));
+
+    vm_gone(&mut pair);
+    pair.stop_hub();
+    let (launches, _) = booked(&pair);
+    let open: Vec<_> = launches.iter().filter(|l| l.ended_at.is_none()).collect();
+    assert_eq!((launches.len(), open.len()), (2, 1), "{launches:#?}");
+    assert_eq!(open[0].host, None, "{launches:#?}");
 }
 
 /// The window of `T-1`'s run as the hub lists it.

@@ -36,6 +36,8 @@ use crate::{Error, Result};
 pub(crate) const STALE: &str = "stale launch";
 const GH_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_TITLE: usize = 200;
+/// Reads of the held launches before giving up on a quiet moment.
+const HELD_TRIES: usize = 3;
 
 /// Keyed by the hub's run id: the executor and the liveness pass of one process never launch
 /// the same hub run at once. Always taken before the run's own lock.
@@ -146,20 +148,43 @@ impl Executor {
             .map_err(|_| err("the host checks failed"))
     }
 
-    /// The hub launches this host still holds: not stopped, and the latest of their local run.
+    /// The hub launches this host still holds: not stopped, and the latest of their local run or
+    /// not opened yet (`alive` is false then, and `spawned` empty).
     /// Fails as a whole when Rex does not answer: a launch is never reported dead on a guess.
+    /// So does a list this host changes all the time while it is read.
     pub async fn held(&self) -> Result<Vec<HeldLaunch>> {
+        for _ in 0..HELD_TRIES {
+            let links = self.ctx.store.link_launches().await?;
+            let ids: Vec<_> = links.iter().map(|l| l.launch_id.clone()).collect();
+            let held = self.held_of(links).await?;
+            // a relaunch in between is not in `links`, and the launch it replaced not in `held`:
+            // the hub would take the run as lost
+            let now = self.ctx.store.link_launches().await?;
+            if now.iter().map(|l| &l.launch_id).eq(&ids) {
+                return Ok(held);
+            }
+        }
+        Err(err("launches keep changing on this host"))
+    }
+
+    async fn held_of(&self, links: Vec<LinkLaunch>) -> Result<Vec<HeldLaunch>> {
         let mut held = Vec::new();
-        for l in self.ctx.store.link_launches().await? {
+        for l in links {
             if l.stopped_at.is_some() {
                 continue;
             }
+            // read first: one that opens in between is then seen as the latest
+            let unopened =
+                l.spawned.is_none() && self.ctx.store.launch_run(&l.launch_id).await?.is_none();
             let latest = self.ctx.store.latest_launch(l.local_run).await?;
-            if latest.is_none_or(|x| x.id != l.launch_id) {
-                continue;
-            }
             let run = self.ctx.store.get_run(l.local_run).await?;
-            let alive = self.live(&run).await?.is_some();
+            let alive = if latest.is_some_and(|x| x.id == l.launch_id) {
+                self.live(&run).await?.is_some()
+            } else if unopened && run.state != RunState::Closed {
+                false
+            } else {
+                continue;
+            };
             held.push(HeldLaunch {
                 spawned: stored(&l),
                 at: LaunchRef {
@@ -249,7 +274,9 @@ impl Executor {
 
     /// The run waits only for `link`, which the hub gives up or sees refused: no pass may start
     /// it now under a launch the hub never asked for. Failed and not closed, it can still get
-    /// the hub's next launch, or a stop of the one before. The caller holds the run's lock.
+    /// the hub's next launch, or a stop of the one before. It may have waited to replace a dead
+    /// worker, which nothing starts now: the hub is told first, so that an error leaves the run
+    /// queued and the hub asks again. The caller holds the run's lock.
     async fn unqueue(&self, link: &LinkLaunch) -> Result<()> {
         let store = &self.ctx.store;
         let links = links_of(&**store, link.local_run).await?;
@@ -259,6 +286,7 @@ impl Executor {
         {
             return Ok(());
         }
+        self.retired(link).await?;
         let why = "the hub gave up a launch that was held here".to_string();
         // a queued run fails only as a claimed one; a crash in between queues it again, and the
         // hub asks again
@@ -397,10 +425,11 @@ impl Executor {
     }
 
     async fn spawn(&self, spec: SpawnSpec) -> Result<Spawned> {
-        self.accepted(&spec.project)?;
-        validate(&spec).await?;
+        // first: a stop that arrives after this spawn waits until the launch is known
         let lock = HUB_RUNS.lock_for(spec.at.run);
         let _g = lock.lock().await;
+        self.accepted(&spec.project)?;
+        validate(&spec).await?;
         self.spawn_locked(spec).await
     }
 
@@ -440,7 +469,13 @@ impl Executor {
         if !spec.inbox.is_empty() {
             append_inbox(Path::new(&run.run_dir), &spec.inbox)?;
         }
-        let run = self.launch(&spec, run.id).await?;
+        let run = match self.launch(&spec, run.id).await {
+            Ok(run) => run,
+            Err(e) => {
+                self.tell_if_retired(&link).await;
+                return Err(e);
+            }
+        };
         self.record(link, &spec, &run).await
     }
 
@@ -471,6 +506,37 @@ impl Executor {
                 Ok(())
             }
         }
+    }
+
+    /// The launch `failed` did not start. The hub keeps the run on the worker before it, so tell
+    /// it when that one's tab was closed for this launch.
+    async fn tell_if_retired(&self, failed: &LinkLaunch) {
+        if let Err(e) = self.retired(failed).await {
+            tracing::warn!(error = %e, run = failed.hub_run, "telling the hub of a closed worker failed");
+        }
+    }
+
+    async fn retired(&self, failed: &LinkLaunch) -> Result<()> {
+        let store = &*self.ctx.store;
+        let links = links_of(store, failed.local_run).await?;
+        let before = links
+            .iter()
+            .filter(|l| l.launch_id != failed.launch_id && l.stopped_at.is_none());
+        let Some((old, tab)) = before.filter_map(|l| Some((l, stored(l)?))).next_back() else {
+            return Ok(());
+        };
+        let block = tab.block_id.as_deref().unwrap_or("");
+        // a silent Rex is an error: nothing is told on a guess
+        if ops::alive(&self.ctx, &tab.session, block).await? {
+            return Ok(());
+        }
+        let body = SignalBody::NeedsOwner {
+            reason: "spawn_failed".into(),
+            text: "the launch failed on this host after its last worker was closed".into(),
+        };
+        let once = format!("link_retired/{}", old.launch_id);
+        worker::push_signal_once(store, old, &once, body).await?;
+        Ok(())
     }
 
     /// The answer to a request whose launch id is already known: `None` when nothing was
@@ -509,13 +575,13 @@ impl Executor {
     /// End the launch `from` and start `spec.at` for the same run, in the worktree and run_dir
     /// this host already has.
     async fn relaunch(&self, from: &LaunchRef, spec: SpawnSpec) -> Result<Spawned> {
+        let lock = HUB_RUNS.lock_for(spec.at.run);
+        let _g = lock.lock().await;
         validate(&spec).await?;
         self.accepted(&spec.project)?;
         if from.run != spec.at.run || spec.at.launch_n <= from.launch_n {
             return Err(err("refused: not a later launch of the same run"));
         }
-        let lock = HUB_RUNS.lock_for(spec.at.run);
-        let _g = lock.lock().await;
         let at = &spec.at;
         let known = self.ctx.store.link_launch(&at.launch_id).await?;
         let link = match known {
@@ -523,8 +589,9 @@ impl Executor {
                 if let Some(s) = self.repeated(&link, &spec).await? {
                     return Ok(s);
                 }
-                // a late resend of a launch that never opened replaces nothing newer
-                if self.superseded(at).await? {
+                // a late resend of a launch that never opened replaces nothing newer, also not the
+                // host's own relaunch of `from`, which may have a lower number
+                if self.superseded(at).await? || self.taken_over(from).await? {
                     return Err(err(STALE));
                 }
                 link
@@ -550,6 +617,14 @@ impl Executor {
         // nothing of the run changes under another launch of it
         let run_lock = self.ctx.run_locks.lock_for(link.local_run);
         let run_guard = run_lock.lock().await;
+        // A relaunch made on this host holds only the run's lock: it may have opened while this
+        // one waited, under this launch's own id or, known to the hub, in place of `from`.
+        if let Some(s) = self.repeated(&link, &spec).await? {
+            return Ok(s);
+        }
+        if self.superseded(at).await? || self.taken_over(from).await? {
+            return Err(err(STALE));
+        }
         let run = self.ctx.store.get_run(link.local_run).await?;
         if run.project != spec.project || run.ticket != spec.ticket || run.kind != spec.kind {
             return Err(err("the hub run changed its project, ticket or kind"));
@@ -594,6 +669,7 @@ impl Executor {
         let run = match self.launch_held(&spec, run.id).await {
             Ok(run) => run,
             Err(e) => {
+                self.tell_if_retired(&link).await;
                 // a held one is refused for good; a run that never opened still waits here
                 if self.holds_another(&link).await? {
                     Box::pin(self.unqueue(&link)).await?;
@@ -1336,8 +1412,8 @@ pub(crate) fn accepted(paths: &Paths, accept: &[String], project: &str) -> Resul
 
 /// The launch id of the next launch of `run` this host starts itself, its link row written:
 /// `None` for a run no hub placed. A row that never got a launch keeps its id if it is this
-/// host's own or the run never opened; any other launch replaces the last one the hub knows and
-/// takes the number after it.
+/// host's own or no launch of the run ever opened a tab; any other launch replaces the last one
+/// the hub knows and takes the number after it.
 pub(crate) async fn next_launch(ctx: &SpawnCtx, run: RunId) -> Result<Option<String>> {
     let links = links_of(&*ctx.store, run).await?;
     let Some(last) = newest(&*ctx.store, &links).await? else {
@@ -1348,7 +1424,10 @@ pub(crate) async fn next_launch(ctx: &SpawnCtx, run: RunId) -> Result<Option<Str
     }
     let launches = ctx.store.list_launches(run).await?;
     // an id the hub gave may be one it saw refused here, once another launch had opened
-    let free = launches.is_empty() || !known(&*ctx.store, &last).await?;
+    let tab = launches
+        .iter()
+        .any(|l| l.window_id.is_some() || l.block_id.is_some());
+    let free = !tab || !known(&*ctx.store, &last).await?;
     if last.spawned.is_none() && free && launches.iter().all(|l| l.id != last.launch_id) {
         return Ok(Some(last.launch_id.clone()));
     }
@@ -1523,7 +1602,7 @@ async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
         return Ok(());
     }
     let body = SignalBody::NeedsOwner {
-        reason: "spawn_failed".into(),
+        reason: worker::WAITS_REASON.into(),
         text,
     };
     worker::push_signal(&*ctx.store, &link, body).await?;
