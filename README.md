@@ -29,6 +29,11 @@ Personas are agent definitions written once under `[persona.<name>]` and rendere
 
 Queued runs start by explicit priority, then reviews (a review run, or a run with the `reviewer` persona) because a finished review is what closes a worker, then fair share between projects, then age. A review still needs a free slot. When memory holds the queue while workers that wait in review are still alive, the waiting reason and `fleet capacity` say how many.
 
+### Upgrading to 0.5.5
+
+- Bug fixes only: no database migration and no config change. opencode workers start again with opencode 2.3 and later, with the persona, model and effort of the run. A persona without an opencode agent file is refused, and a launch that does not get ready within 45 s fails with the reason; the queue waits for it meanwhile (see [docs/opencode.md](docs/opencode.md)).
+- `fleet say` reaches idle Claude workers again: fleet turns off Claude Code's prompt suggestions for the workers it launches. Runs created before the upgrade keep them, also after a relaunch; for those the reply now says that the input box holds text.
+
 ### Upgrading to 0.5.4
 
 - Bug fixes only: no database migration and no config change. `fleet lock` gives a free build slot to the oldest waiter and prints your place in the queue; callers on an older fleet still take a slot without queueing, so upgrade every install. Queued reviews start before other work of the same priority, and a run held by memory says when idle workers in review are holding it.
