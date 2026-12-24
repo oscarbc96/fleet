@@ -83,6 +83,75 @@ hold() { # hold NAME: block while $d/hold.NAME exists
   while [ -e "$d/hold.$1" ]; do sleep 0.02; done
 }
 
+# An opencode tab behaves like the opencode 2.6 TUI, as far as a launch can see it: the plugin's
+# oc-ready.json, the composer footer, and the session rows its db gets once a message is sent.
+# The knobs are files in $d, read at each call:
+#   oc.notready        the footer never gets past "No provider selected" while it exists
+#   oc.shown           "persona|model name provider|effort" shown instead of the asked ones
+#   oc.nomodel         the plugin does not find the model
+#   oc.stored          "agent|model json" stored instead of the asked ones
+#   oc.lost            a sent message never reaches the session
+oc_open() { # oc_open BLOCK ARGV...
+  local b="$1" a run="" launch="" content="" data="" session="" prev=""
+  shift
+  for a in "$@"; do
+    case "$a" in
+      FLEET_RUN=*) run="${a#*=}" ;;
+      FLEET_LAUNCH=*) launch="${a#*=}" ;;
+      XDG_DATA_HOME=*) data="${a#*=}" ;;
+      OPENCODE_CONFIG_CONTENT=*) content="${a#*=}" ;;
+    esac
+    [ "$prev" = --session ] && session="$a"
+    prev="$a"
+  done
+  [ -n "$content" ] || return 0
+  local persona model effort=""
+  persona=$(field default_agent "$content")
+  model=$(field model "$content")
+  case "$model" in *"#"*) effort="${model##*#}"; model="${model%#*}" ;; esac
+  local v
+  for v in run launch data session persona model effort; do printf 'oc_%s=%q\n' "$v" "${!v}"; done > "$d/oc.$b"
+  local name="\"Name of $model\""
+  [ -e "$d/oc.nomodel" ] && name=null
+  printf '{"launch":"%s","model":"%s","name":%s,"efforts":["low","high"]}' \
+    "$launch" "$model${effort:+#$effort}" "$name" > "$run/oc-ready.json"
+}
+
+oc_screen() { # oc_screen BLOCK
+  . "$d/oc.$1"
+  local shown="$oc_persona|Name of $oc_model Fake|$oc_effort"
+  [ -e "$d/oc.shown" ] && shown=$(cat "$d/oc.shown")
+  [ -e "$d/oc.notready" ] && shown="build|No provider selected Connect a provider|"
+  local p="${shown%%|*}" rest="${shown#*|}"
+  local first
+  first=$(printf '%s' "$p" | cut -c1 | tr '[:lower:]' '[:upper:]')
+  local e="${rest##*|}"
+  printf '  \342\224\203\n  \342\224\203  Ask anything...\n  \342\224\203\n  \342\224\203  %s auto \302\267 %s%s\n  \342\225\271\n  ctrl+p commands\n' \
+    "$first${p#?}" "${rest%|*}" "${e:+ · $e}"
+}
+
+oc_enter() { # oc_enter BLOCK: the composed message becomes a turn of the session
+  . "$d/oc.$1"
+  [ -e "$d/oc.lost" ] && return 0
+  local db="$oc_data/opencode/opencode.db"
+  [ -f "$db" ] || return 0
+  local agent="$oc_persona" model
+  local provider=""
+  case "$oc_model" in */*) provider=",\"providerID\":\"${oc_model%%/*}\"" ;; esac
+  model="{\"id\":\"${oc_model#*/}\"$provider${oc_effort:+,\"variant\":\"$oc_effort\"}}"
+  if [ -e "$d/oc.stored" ]; then
+    agent=$(cut -d'|' -f1 "$d/oc.stored")
+    model=$(cut -d'|' -f2 "$d/oc.stored")
+  fi
+  /usr/bin/sqlite3 -cmd '.timeout 5000' "$db" "
+    CREATE TABLE IF NOT EXISTS session_v2 (id text PRIMARY KEY, agent text, model text);
+    CREATE TABLE IF NOT EXISTS session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, data text NOT NULL);
+    INSERT INTO session_v2 (id, agent, model) VALUES ('$oc_session', '$agent', '$model')
+      ON CONFLICT(id) DO UPDATE SET agent = excluded.agent, model = excluded.model;
+    INSERT INTO session_message (id, session_id, type, data)
+      VALUES ('msg_' || hex(randomblob(8)), '$oc_session', 'user', '{}');" >> "$d/oc.sql.log" 2>&1
+}
+
 cmd="${1:-}"
 shift || true
 case "$cmd" in
@@ -108,6 +177,7 @@ case "$cmd" in
     printf '%s\n' "$*" > "$d/win.w$n"
     printf '%s' "$label" > "$d/labels/w$n"
     touch "$d/alive/b$n"
+    oc_open "b$n" "$@"
     echo "{\"window_id\":\"w$n\",\"block_ids\":[\"b$n\"]}"
     ;;
   api)
@@ -127,6 +197,7 @@ case "$cmd" in
         ;;
       session.close_window)
         w=$(field window_id "$args")
+        [ -f "$d/close.copies" ] && cp "$(cat "$d/close.copies")" "$d/close.copy"
         rm -f "$d/alive/b${w#w}"
         echo '{"revision":1}'
         ;;
@@ -190,6 +261,12 @@ case "$cmd" in
     ;;
   send-key)
     echo "send-key $*" >> "$d/sent.log"
+    b=""
+    key="${*: -1}"
+    while [ $# -gt 0 ]; do
+      case "$1" in -b) b="$2"; shift 2 ;; *) shift ;; esac
+    done
+    if [ "$key" = enter ] && [ -e "$d/oc.$b" ]; then oc_enter "$b"; fi
     ;;
   capture)
     hold capture
@@ -197,7 +274,9 @@ case "$cmd" in
     while [ $# -gt 0 ]; do
       case "$1" in -b) b="$2"; shift 2 ;; *) shift ;; esac
     done
-    if [ -e "$d/screen.$b" ]; then cat "$d/screen.$b"; else printf '❯ \n'; fi
+    if [ -e "$d/screen.$b" ]; then cat "$d/screen.$b"
+    elif [ -e "$d/oc.$b" ]; then oc_screen "$b"
+    else printf '❯ \n'; fi
     ;;
   events)
     [ -e "$d/events.jsonl" ] || : > "$d/events.jsonl"

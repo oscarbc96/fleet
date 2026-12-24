@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 
+use super::launch::{Choice, First};
 use crate::Result;
 use crate::config::{Config, Templates};
 use crate::events::raise_needs_owner;
@@ -101,7 +102,8 @@ fn resolve_bin(bin: &Path) -> PathBuf {
 
 /// Everything an opencode launch needs besides the tab: the run's seeded data dir, its config
 /// dir with the plugin, the guard shim and the session. Returns the tab's argv: `env -i` with
-/// the isolated environment (the owner's environment never leaks in), then opencode.
+/// the isolated environment (the owner's environment never leaks in), then opencode; and the
+/// first message, which [`super::launch::send`] types once opencode is ready.
 ///
 /// `run` carries the real cwd (a worktree is known only at launch). `meta.json` must already
 /// hold the launch id. `first` is true for the run's first launch.
@@ -110,7 +112,7 @@ pub(crate) async fn prepare(
     cfg: &Config,
     run: &RunRow,
     launch: &LaunchRow,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, First)> {
     let run_dir = PathBuf::from(&run.run_dir);
     let kit = ctx.paths.clone().with_oc_kit(&cfg.opencode.kit_dir);
     let oc_bin = resolve_bin(&kit.opencode_bin);
@@ -164,19 +166,44 @@ pub(crate) async fn prepare(
                 "opencode run has no model: pass --model or set opencode.default_model".into(),
             )
         })?;
-    let model = match run.effort.as_deref().filter(|e| !e.is_empty()) {
-        Some(e) => format!("{model}#{e}"),
-        None => model,
-    };
+    let effort = run.effort.clone().filter(|e| !e.is_empty());
     let persona = run
         .persona
         .clone()
         .unwrap_or_else(|| cfg.defaults.persona.clone());
+    let choice = Choice {
+        persona: persona.clone(),
+        model: model.clone(),
+        effort: effort.clone(),
+    };
+    let model = match effort {
+        Some(e) => format!("{model}#{e}"),
+        None => model,
+    };
     // the session this run keeps across launches. A resumed one keeps its stored model and
     // persona whatever the config says, so a launch that changes either starts a new one.
     let record = run_dir.join("oc_launch.json");
     let used = serde_json::json!({"persona": persona, "model": model}).to_string();
-    let changed = std::fs::read_to_string(&record).is_ok_and(|previous| previous != used);
+    let db = run_db(&run_dir);
+    let changed = match (&run.oc_session, std::fs::read_to_string(&record)) {
+        (None, _) => false,
+        (Some(_), Ok(previous)) => previous != used,
+        // no launch recorded what the session runs (an older fleet, or a failed launch): its own
+        // row says so, and without one the session is not trusted
+        (Some(s), Err(_)) => {
+            super::launch::stored(&db, s)
+                .await
+                .ok()
+                .and_then(|s| s.choice)
+                != Some(choice.clone())
+        }
+    };
+    // written again when this launch is known to run as asked
+    if let Err(e) = std::fs::remove_file(&record)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(io(&record, e));
+    }
     let session = match &run.oc_session {
         Some(s) if !changed => s.clone(),
         old => {
@@ -197,14 +224,13 @@ pub(crate) async fn prepare(
             s
         }
     };
-    std::fs::write(&record, used).map_err(|e| io(&record, e))?;
     // tokens already in the session belong to earlier launches
-    let base = match super::opencode_tokens(&run_db(&run_dir), &session).await {
+    let base = match super::opencode_tokens(&db, &session).await {
         Ok(Some(t)) => i64::try_from(t.input + t.output).unwrap_or(0),
         _ => 0,
     };
     ctx.store.set_launch_oc_base(&launch.id, base).await?;
-    ctx.store.set_launch_round(&launch.id, 1).await?;
+    let before = super::launch::stored(&db, &session).await?.user_messages;
 
     // the isolated config dir never sees the owner's agents: `default_agent` needs the file here
     crate::persona::ensure(
@@ -249,18 +275,15 @@ pub(crate) async fn prepare(
     let mut argv: Vec<String> = vec!["/usr/bin/env".into(), "-i".into()];
     argv.extend(env.into_iter().map(|(k, v)| format!("{k}={v}")));
     argv.push(oc_bin.display().to_string());
-    argv.extend(
-        [
-            "--standalone",
-            "--auto",
-            "--session",
-            session.as_str(),
-            "--prompt",
-            prompt.as_str(),
-        ]
-        .map(String::from),
-    );
-    Ok(argv)
+    argv.extend(["--standalone", "--auto", "--session", session.as_str()].map(String::from));
+    let first = First {
+        text: prompt,
+        choice,
+        oc_session: session,
+        before,
+        record: (record, used),
+    };
+    Ok((argv, first))
 }
 
 /// `opencode auth switch --standalone <integration> <credential>` in the run's isolated environment.

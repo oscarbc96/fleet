@@ -43,7 +43,7 @@ async fn launch_carries_persona_and_model_with_effort_in_config_content() {
     let win = fs::read_to_string(fx.rex().join("win.w1")).unwrap();
     let (env, rest) = split_window(&win);
     assert!(
-        !rest.contains("--agent ") && !rest.contains("--model "),
+        !rest.contains("--agent") && !rest.contains("--model"),
         "{rest}"
     );
     let content = env
@@ -62,6 +62,354 @@ async fn launch_carries_persona_and_model_with_effort_in_config_content() {
             "agents": {"reviewer": {"model": "fake/model-a#high"}},
         })
     );
+}
+
+/// `fut` driven until `done` says so; a launch that ends before that is a failure of the test.
+async fn drive_until<F: std::future::Future + Unpin>(fut: &mut F, done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut *fut)
+                .await
+                .is_err(),
+            "the launch ended too early"
+        );
+        if done() {
+            return;
+        }
+    }
+    panic!("condition never met");
+}
+
+fn captures(fx: &Fx) -> usize {
+    let calls = fs::read_to_string(fx.rex().join("calls.log")).unwrap_or_default();
+    calls.lines().filter(|l| l.contains("capture ")).count()
+}
+
+fn enters(fx: &Fx) -> usize {
+    let sent = fx.sent();
+    sent.lines()
+        .filter(|l| l.starts_with("send-key") && l.ends_with("enter"))
+        .count()
+}
+
+/// opencode runs a `--prompt` before it has loaded its agents and models, as `build` on another
+/// model. So the message is typed, and only into a composer that shows what was asked.
+#[tokio::test]
+async fn first_message_is_typed_once_and_only_when_the_composer_is_ready() {
+    let fx = Fx::new().await;
+    let knob = fx.rex().join("oc.notready");
+    fs::write(&knob, "").unwrap();
+    let mut params = fx.params(None);
+    params.effort = Some("high".into());
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &params)
+        .await
+        .unwrap();
+    let mut start = Box::pin(spawn::start(&fx.ctx, run.id));
+    drive_until(&mut start, || captures(&fx) > 5).await;
+    assert_eq!(fx.sent(), "", "typed before opencode was ready");
+    assert_eq!(fx.state(&run).await, RunState::Spawning);
+    let win = fs::read_to_string(fx.rex().join("win.w1")).unwrap();
+    assert!(!win.contains("--prompt"), "{win}");
+
+    fs::remove_file(&knob).unwrap();
+    start.await.unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    let pastes = fx.pastes();
+    assert_eq!(pastes.len(), 1, "{pastes:?}");
+    let brief = fx.run_dir().join("brief.md").display().to_string();
+    assert!(pastes[0].contains(&brief), "{pastes:?}");
+    assert_eq!(enters(&fx), 1);
+}
+
+#[tokio::test]
+async fn composer_that_never_gets_ready_fails_the_launch() {
+    let fx = short_wait().await;
+    fs::write(fx.rex().join("oc.notready"), "").unwrap();
+    let status = failed_spawn(&fx, None).await;
+    assert!(
+        status.contains("was not ready") && status.contains("No provider selected"),
+        "{status}"
+    );
+    assert_eq!(fx.sent(), "", "nothing may be sent");
+    assert!(!fx.rex().join("alive/b1").exists(), "the tab stays open");
+}
+
+async fn short_wait() -> Fx {
+    Fx::with("opencode-tui", |c| {
+        c.opencode.plugin_wait = Duration::from_millis(1500)
+    })
+    .await
+}
+
+/// Spawn a run whose launch must fail; returns its status file.
+async fn failed_spawn(fx: &Fx, effort: Option<&str>) -> String {
+    let mut params = fx.params(None);
+    params.effort = effort.map(str::to_owned);
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &params)
+        .await
+        .unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Failed);
+    fs::read_to_string(fx.run_dir().join("status")).unwrap()
+}
+
+/// An account that does not cover the model: opencode picks another one and says so only in the
+/// composer. The brief must not go there.
+#[tokio::test]
+async fn composer_with_other_values_fails_the_launch_before_anything_is_sent() {
+    for (knob, text, effort, want) in [
+        (
+            "oc.shown",
+            "coder|Name of other Fake|",
+            None,
+            "Name of other",
+        ),
+        (
+            "oc.shown",
+            "build|Name of fake/model-a Fake|",
+            None,
+            "Build",
+        ),
+        (
+            "oc.shown",
+            "coder|Name of fake/model-a Fake|",
+            Some("high"),
+            "effort `high`",
+        ),
+        ("oc.nomodel", "", None, "does not offer the model"),
+    ] {
+        let fx = short_wait().await;
+        fs::write(fx.rex().join(knob), text).unwrap();
+        let status = failed_spawn(&fx, effort).await;
+        assert!(status.contains(want), "{text}: {status}");
+        assert_eq!(fx.sent(), "", "{text}");
+    }
+}
+
+/// Rex reports the closed tab as an event, and its "window closed" must not become the reason.
+#[tokio::test]
+async fn failed_launch_is_recorded_before_its_tab_closes() {
+    let fx = short_wait().await;
+    fs::write(fx.rex().join("oc.nomodel"), "").unwrap();
+    let status = fx.run_dir().join("status");
+    fs::write(fx.rex().join("close.copies"), status.to_str().unwrap()).unwrap();
+    failed_spawn(&fx, None).await;
+    let at_close = fs::read_to_string(fx.rex().join("close.copy")).unwrap();
+    assert!(at_close.contains("does not offer the model"), "{at_close}");
+}
+
+#[tokio::test]
+async fn manager_message_waits_for_the_launch_that_starts() {
+    let fx = short_wait().await;
+    fs::write(fx.rex().join("oc.notready"), "").unwrap();
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &fx.params(None))
+        .await
+        .unwrap();
+    ops::say(&fx.ctx, &fx.r(), "use the old API").await.unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Failed);
+    fs::remove_file(fx.rex().join("oc.notready")).unwrap();
+    ops::relaunch(&fx.ctx, &fx.r(), false, false, &SpawnOverrides::default())
+        .await
+        .unwrap();
+    let typed = fx.pastes();
+    assert_eq!(typed.len(), 1);
+    assert_eq!(typed[0].matches("use the old API").count(), 1, "{typed:?}");
+}
+
+#[tokio::test]
+async fn opencode_that_exits_while_starting_fails_the_launch_at_once() {
+    let fx = Fx::new().await;
+    fs::write(fx.rex().join("oc.notready"), "").unwrap();
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &fx.params(None))
+        .await
+        .unwrap();
+    let mut start = Box::pin(spawn::start(&fx.ctx, run.id));
+    drive_until(&mut start, || captures(&fx) > 0).await;
+    fs::remove_file(fx.rex().join("alive/b1")).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), start)
+        .await
+        .expect("the launch waits for a dead process")
+        .unwrap();
+    let status = fs::read_to_string(fx.run_dir().join("status")).unwrap();
+    assert!(status.contains("opencode exited"), "{status}");
+}
+
+/// The composer looked right, but the session recorded something else.
+#[tokio::test]
+async fn session_stored_with_other_values_fails_the_launch() {
+    let model =
+        |id: &str, v: &str| format!(r#"{{"id":"{id}","providerID":"fake","variant":"{v}"}}"#);
+    for (stored, want) in [
+        (
+            format!("build|{}", model("model-a", "high")),
+            "persona `build`",
+        ),
+        (
+            format!("coder|{}", model("model-b", "high")),
+            "model `fake/model-b`",
+        ),
+        (format!("coder|{}", model("model-a", "low")), "effort `low`"),
+        (
+            r#"coder|{"id":"model-a","providerID":"fake"}"#.into(),
+            "effort none",
+        ),
+    ] {
+        let fx = Fx::new().await;
+        fs::write(fx.rex().join("oc.stored"), &stored).unwrap();
+        let status = failed_spawn(&fx, Some("high")).await;
+        assert!(status.contains(want), "{stored}: {status}");
+        assert!(status.contains("asked for"), "{status}");
+        assert_eq!(fx.pastes().len(), 1);
+        assert!(!fx.rex().join("alive/b1").exists(), "the tab stays open");
+    }
+}
+
+/// A resumed session already has rows: only a new message counts.
+#[tokio::test]
+async fn message_that_never_reaches_the_session_fails_the_launch() {
+    let fx = short_wait().await;
+    let run = fx.spawn(None).await;
+    fs::write(fx.rex().join("oc.lost"), "").unwrap();
+    let e = ops::relaunch(&fx.ctx, &fx.r(), true, false, &SpawnOverrides::default())
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("did not record"), "{e}");
+    assert_eq!(fx.state(&run).await, RunState::Failed);
+    assert_eq!(fx.pastes().len(), 2, "a message is never sent twice");
+}
+
+#[tokio::test]
+async fn long_multi_line_first_message_is_sent_whole() {
+    let fx = Fx::new().await;
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &fx.params(None))
+        .await
+        .unwrap();
+    let notes: String = (0..400)
+        .map(|i| format!("line {i}: \"quoted\" and a \\ and ünïcode\n"))
+        .collect();
+    fs::write(fx.run_dir().join("inbox.md"), &notes).unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let pastes = fx.pastes();
+    assert_eq!(pastes.len(), 1);
+    assert!(pastes[0].ends_with(notes.trim_end()), "{}", pastes[0]);
+    assert_eq!(enters(&fx), 1);
+}
+
+#[tokio::test]
+async fn say_during_the_launch_never_overtakes_the_first_message() {
+    let fx = Fx::new().await;
+    let knob = fx.rex().join("oc.notready");
+    fs::write(&knob, "").unwrap();
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &fx.params(None))
+        .await
+        .unwrap();
+    let mut start = Box::pin(spawn::start(&fx.ctx, run.id));
+    drive_until(&mut start, || captures(&fx) > 0).await;
+    ops::say(&fx.ctx, &fx.r(), "use the helper").await.unwrap();
+    // also when a status of the tab makes the worker look idle: then `say` waits for the launch
+    fx.store
+        .set_program_status(run.id, Some("idle"), None, None)
+        .await
+        .unwrap();
+    let r = fx.r();
+    let mut say = Box::pin(ops::say(&fx.ctx, &r, "and the other one"));
+    assert!(pending_after_grace(&mut say).await);
+    assert_eq!(fx.sent(), "");
+    fs::remove_file(&knob).unwrap();
+    let (started, said) = tokio::join!(start, say);
+    started.unwrap();
+    said.unwrap();
+    let pastes = fx.pastes();
+    assert!(pastes[0].contains("Do the task in the brief"), "{pastes:?}");
+    assert!(!pastes[0].contains("other one"), "{pastes:?}");
+    // both messages are kept: typed after the first one, or waiting in the inbox
+    let inbox = fs::read_to_string(fx.run_dir().join("inbox.md")).unwrap_or_default();
+    let later = format!("{}{inbox}", pastes[1..].concat());
+    assert!(
+        later.contains("use the helper") && later.contains("and the other one"),
+        "{later}"
+    );
+}
+
+/// Runs opened before fleet recorded what a launch used: the session's own row decides.
+#[tokio::test]
+async fn relaunch_without_a_launch_record_compares_the_stored_session() {
+    for (stored, model, new) in [
+        // nothing changed: the conversation goes on
+        (None, None, false),
+        (None, Some("fake/model-b"), true),
+        // the old launch silently ran as something else
+        (Some("build"), None, true),
+        // no row to compare with
+        (Some(""), None, true),
+    ] {
+        let fx = Fx::new().await;
+        let run = fx.spawn(None).await;
+        let old = run.oc_session.clone().unwrap();
+        fs::remove_file(fx.run_dir().join("oc_launch.json")).unwrap();
+        let db = opencode_db::open(&opencode::driver::run_db(&fx.run_dir())).await;
+        match stored {
+            Some("") => opencode_db::exec(&db, "DELETE FROM session_v2").await,
+            Some(a) => {
+                opencode_db::exec(&db, &format!("UPDATE session_v2 SET agent = '{a}'")).await
+            }
+            None => {}
+        }
+        db.finish().await;
+        let o = SpawnOverrides {
+            model: model.map(str::to_owned),
+            ..Default::default()
+        };
+        ops::relaunch(&fx.ctx, &fx.r(), true, false, &o)
+            .await
+            .unwrap();
+        let now = opencode_fx::run_session(&fx, &run).await;
+        assert_eq!(now != old, new, "{stored:?} {model:?}");
+        assert_eq!(
+            fx.pastes()[1].contains("new conversation"),
+            new,
+            "{stored:?} {model:?}"
+        );
+    }
+}
+
+/// fleetd died between opening the tab and sending the first message: the worker sits at an
+/// empty composer, so the run must not pass as running.
+#[tokio::test]
+async fn launch_cut_off_before_its_first_message_is_not_adopted() {
+    let fx = Fx::new().await;
+    fs::write(fx.rex().join("oc.notready"), "").unwrap();
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &fx.params(None))
+        .await
+        .unwrap();
+    ops::say(&fx.ctx, &fx.r(), "use the old API").await.unwrap();
+    {
+        let mut start = Box::pin(spawn::start(&fx.ctx, run.id));
+        drive_until(&mut start, || captures(&fx) > 0).await;
+    }
+    // a Rex reconnect while the launch is under way leaves it alone, a restart does not
+    let rep = fleet_orchestrator::reconcile::startup(
+        &fx.ctx.hub,
+        &*fx.ctx.notifier,
+        &*fx.ctx.term,
+        &*fx.clock,
+    )
+    .await
+    .unwrap();
+    assert!(rep.reattached.is_empty(), "{rep:?}");
+    let r = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(r.state, RunState::Failed);
+    // a relaunch replaces the idle tab
+    fs::remove_file(fx.rex().join("oc.notready")).unwrap();
+    ops::relaunch(&fx.ctx, &fx.r(), true, false, &SpawnOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    let typed = fx.pastes();
+    assert_eq!(typed.len(), 1);
+    assert!(typed[0].contains("use the old API"), "{typed:?}");
+    assert!(!fx.rex().join("alive/b1").exists());
 }
 
 /// A resumed opencode session keeps its stored model and persona, so an override needs a new one.
@@ -106,7 +454,9 @@ async fn relaunch_with_an_override_starts_a_new_session() {
 
         let win = fs::read_to_string(fx.rex().join(format!("win.w{}", i + 2))).unwrap();
         let (env, rest) = split_window(&win);
-        assert!(rest.contains(&format!("--session {now} ")), "{rest}");
+        assert!(rest.ends_with(&format!("--session {now}")), "{rest}");
+        assert!(!rest.contains("--prompt"), "{rest}");
+        let first = fx.pastes().remove(i + 1);
         let content = env
             .iter()
             .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
@@ -114,15 +464,15 @@ async fn relaunch_with_an_override_starts_a_new_session() {
             .unwrap();
         assert_eq!(content["default_agent"], want.0, "step {i}");
         assert_eq!(content["model"], want.1, "step {i}");
-        assert!(rest.contains("Continue ticket T-1"), "{rest}");
+        assert!(first.contains("Continue ticket T-1"), "{first}");
         let brief = fx.run_dir().join("brief.md").display().to_string();
         let report = fx.run_dir().join("report.md").display().to_string();
         assert_eq!(
-            rest.contains("new conversation") && rest.contains(&brief),
+            first.contains("new conversation") && first.contains(&brief),
             new,
-            "step {i}: {rest}"
+            "step {i}: {first}"
         );
-        assert!(!new || rest.contains(&report), "{rest}");
+        assert!(!new || first.contains(&report), "{first}");
         // the store records what the launch really used
         assert_eq!(r.persona.as_deref().unwrap_or("coder"), want.0);
         let effort = r.effort.as_deref().map(|e| format!("#{e}"));
@@ -202,7 +552,12 @@ async fn say_and_idle_are_serialized() {
         pending_after_grace(&mut say).await,
         "say pasted while the run lock was held"
     );
-    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert_eq!(
+        fx.pastes().len(),
+        1,
+        "only the first message: {}",
+        fx.sent()
+    );
     drop(guard);
     let (_, out) = tokio::join!(idle, say);
     out.unwrap();
