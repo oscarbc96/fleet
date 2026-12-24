@@ -48,6 +48,8 @@ if [ "${1:-}" = "-S" ]; then
       ;;
     new)
       touch "$h/sessions/$1"
+      # the next listing shows the new session
+      rm -f "$h/ls.json"
       # `lsfail_new`: every listing fails once a session was opened
       [ -e "$h/lsfail_new" ] && : > "$h/lsfail"
       exit 0

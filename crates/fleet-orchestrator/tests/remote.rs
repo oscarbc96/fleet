@@ -302,6 +302,15 @@ fn a_listing_that_cannot_be_read_opens_nothing() {
 }
 
 #[test]
+fn a_null_session_list_is_an_empty_one() {
+    let fx = Fx::new();
+    let h = fx.host();
+    fs::write(fx.hostdir().join("ls.json"), r#"{"sessions":null}"#).unwrap();
+    assert_eq!(h.ensure_session().unwrap(), "session:fleet");
+    assert_eq!(host_calls(&fx, "new"), 1, "{}", fx.calls());
+}
+
+#[test]
 fn unreachable_host_exits_125() {
     let fx = Fx::new();
     fs::write(fx.hostdir().join("down"), "").unwrap();

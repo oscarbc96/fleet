@@ -162,10 +162,13 @@ fn str_field(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_owned)
 }
 
-/// The entries of a `{"sessions":[...]}` listing, `None` for one without a session id; no list
-/// at all when `v` has another shape.
+/// The entries of a `{"sessions":[...]}` listing, `None` for one without a session id. A null
+/// list is an empty one (Rex's schema allows it); no list at all when `v` has another shape.
 pub(crate) fn session_entries(v: &Value) -> Option<Vec<Option<SessionInfo>>> {
-    let all = v.get("sessions")?.as_array()?;
+    let all = match v.get("sessions")? {
+        Value::Null => return Some(Vec::new()),
+        all => all.as_array()?,
+    };
     let entry = |s: &Value| {
         Some(SessionInfo {
             id: str_field(s, "session_id")?,
