@@ -27,6 +27,8 @@ fleet config show --ticket T-1 --explain exec
 
 Personas are agent definitions written once under `[persona.<name>]` and rendered for Claude and opencode with `fleet setup personas` ([docs/personas.md](docs/personas.md)). Accounts under `[accounts.<name>]` let fleet spread launches over several logins and wait or move on at their limits; `[switch] claude` chooses how a Claude worker moves between them ([docs/accounts.md](docs/accounts.md)). The skills ship as a Claude plugin ([docs/plugin.md](docs/plugin.md)).
 
+Queued runs start by explicit priority, then reviews (a review run, or a run with the `reviewer` persona) because a finished review is what closes a worker, then fair share between projects, then age. A review still needs a free slot. When memory holds the queue while workers that wait in review are still alive, the waiting reason and `fleet capacity` say how many.
+
 ### Upgrading to 0.5.3
 
 - Bug fixes only: no database migration and no config change. A configured Rex session label is now resolved to its id, also for open runs, and `fleet doctor` warns when a different fleet comes first on `PATH`.

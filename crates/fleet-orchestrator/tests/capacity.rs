@@ -363,3 +363,42 @@ fn block_slots_zeroes_both_classes_with_reason() {
         Some("battery 19% (no spawn until AC or 25%)")
     );
 }
+
+#[test]
+fn idle_review_workers_rendered_only_under_a_memory_limit() {
+    use fleet_orchestrator::capacity::render;
+    let mut s = sample();
+    s.free_gb = 1.0;
+    let mut c = compute(&s, &cfg(), 0, 0, 0, 0);
+    assert!(!render(&c, &s).contains("idle worker"));
+    c.idle_review = 2;
+    let line = render(&c, &s);
+    assert!(
+        line.contains("2 idle workers in review hold memory"),
+        "{line}"
+    );
+    let s = sample();
+    let mut c = compute(&s, &cfg(), 0, 0, 0, 0);
+    c.idle_review = 2;
+    assert!(!render(&c, &s).contains("idle worker"));
+}
+
+/// The reply of a fleetd or CLI without `idle_review` reads here, and ours reads there.
+#[test]
+fn capacity_reply_is_compatible_both_ways() {
+    use fleet_orchestrator::protocol::CapacityReply;
+    #[derive(serde::Deserialize)]
+    struct Old {
+        slots: u32,
+        live: u32,
+        free_gb: f64,
+    }
+    let old = r#"{"slots":1,"light_slots":2,"limit":null,"light_limit":null,"live":3,"light_live":0,"free_gb":4.0}"#;
+    let r: CapacityReply = serde_json::from_str(old).unwrap();
+    assert_eq!((r.capacity.live, r.capacity.idle_review), (3, 0));
+    let mut new = CapacityReply::default();
+    new.capacity.slots = 1;
+    new.capacity.idle_review = 2;
+    let o: Old = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+    assert_eq!((o.slots, o.live, o.free_gb), (1, 0, 0.0));
+}
