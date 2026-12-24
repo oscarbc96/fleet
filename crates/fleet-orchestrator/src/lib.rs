@@ -1,3 +1,8 @@
+// A future is copied into the poll frame of every caller (about ten times its size in a debug
+// build), so a chain of large ones overflows the 2 MB stack of a Tokio worker. Box the callee as
+// `spawn::launch_locked` does.
+#![warn(clippy::large_futures)]
+
 pub mod accounts;
 pub mod adopt;
 pub mod automanage;

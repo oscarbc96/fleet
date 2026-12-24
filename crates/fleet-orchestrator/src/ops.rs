@@ -4,6 +4,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -659,7 +660,7 @@ async fn cancel_review(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
 }
 
 pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
-    say_inner(ctx, r, text, true, &|| Ok(())).await
+    say_again(ctx, r, text, true, &|| Ok(())).await
 }
 
 /// [`say`] that asks `may_relaunch` before a worker that is not there gets the message or a
@@ -670,13 +671,26 @@ pub(crate) async fn say_guarded(
     text: &str,
     may_relaunch: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<SayResult> {
-    say_inner(ctx, r, text, true, may_relaunch).await
+    say_again(ctx, r, text, true, may_relaunch).await
 }
 
 /// [`say`] for a message already in the inbox: a busy worker is left alone, so a retry every
 /// poll does not pile up copies.
 pub(crate) async fn say_retry(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
-    say_inner(ctx, r, text, false, &|| Ok(())).await
+    say_again(ctx, r, text, false, &|| Ok(())).await
+}
+
+/// [`say_inner`] on the heap; also how a say starts again when the run moved or was relaunched
+/// while it waited. Not an `async fn`: the large future is built here, not in the frame of the
+/// caller, which is close to the stack limit.
+fn say_again<'a>(
+    ctx: &'a SpawnCtx,
+    r: &'a RunRef,
+    text: &'a str,
+    keep: bool,
+    may_relaunch: &'a (dyn Fn() -> Result<()> + Sync),
+) -> Pin<Box<dyn Future<Output = Result<SayResult>> + Send + 'a>> {
+    Box::pin(say_inner(ctx, r, text, keep, may_relaunch))
 }
 
 async fn say_inner(
@@ -709,7 +723,7 @@ async fn say_inner(
         return Err(closed(&run.ticket));
     }
     if on_host || routed(&run).is_some() {
-        return say_placed(ctx, run, text).await;
+        return Box::pin(say_placed(ctx, run, text)).await;
     }
     let tgt = target(ctx, &run).await?;
     let live = match &tgt {
@@ -732,7 +746,7 @@ async fn say_inner(
             if keep {
                 // the relaunch did not have this message: say it to the new worker
                 drop(guard);
-                return Box::pin(say_inner(ctx, r, text, keep, may_relaunch)).await;
+                return say_again(ctx, r, text, keep, may_relaunch).await;
             }
             return Ok(res(
                 SayOutcome::Inboxed,
@@ -800,7 +814,7 @@ async fn say_inner(
             {
                 // relaunched while this waited, without this message: say it to the new worker
                 drop(guard);
-                return Box::pin(say_inner(ctx, r, text, keep, may_relaunch)).await;
+                return say_again(ctx, r, text, keep, may_relaunch).await;
             }
             append(&dir.join("inbox.md"), &entry(ctx, text))?;
         }
@@ -1156,7 +1170,16 @@ fn still_starting(run: &RunRow, host: &str) -> Error {
 }
 
 /// One ctrl+c: Claude interrupts the turn; the run is booked `stopped` and closed, the tab stays.
-pub async fn stop(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
+///
+/// Boxed, see [`spawn::launch_locked`].
+pub fn stop<'a>(
+    ctx: &'a SpawnCtx,
+    r: &'a RunRef,
+) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(stop_inner(ctx, r))
+}
+
+async fn stop_inner(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
     let run = find(ctx, r).await?;
     // a worker may be left open on a host whatever the run's state
     let hosted = open_on_hosts(ctx, &run).await?;
@@ -1301,7 +1324,17 @@ pub fn parse_relaunch_retry(v: &str) -> Option<(u32, i64)> {
 /// by the liveness tick); the first one of a streak files the review item `failover_relaunch`
 /// once. A permanent refusal (config, unknown runtime or model, missing brief) ends the run
 /// `failed` and raises NEEDS_OWNER.
-pub async fn relaunch_or_fail(
+///
+/// Boxed, see [`spawn::launch_locked`].
+pub fn relaunch_or_fail<'a>(
+    ctx: &'a SpawnCtx,
+    r: &'a RunRef,
+    o: &'a SpawnOverrides,
+) -> Pin<Box<dyn Future<Output = Result<Option<TrustTask>>> + Send + 'a>> {
+    Box::pin(relaunch_or_fail_inner(ctx, r, o))
+}
+
+async fn relaunch_or_fail_inner(
     ctx: &SpawnCtx,
     r: &RunRef,
     o: &SpawnOverrides,
@@ -1705,7 +1738,18 @@ fn queued_for_elsewhere(ctx: &SpawnCtx, run: &RunRow) -> bool {
 /// closing; a queued run is cancelled (nothing to book). Every unbooked launch gets its outcome
 /// once; `*.log` files in the run dir are redacted; the tab closes; `brief.md` and `report.md`
 /// stay. Returns the tab that could not be closed (id and why); the run is closed all the same.
-pub async fn close(
+///
+/// Boxed, see [`spawn::launch_locked`].
+pub fn close<'a>(
+    ctx: &'a SpawnCtx,
+    r: &'a RunRef,
+    verdict: Verdict,
+    note: Option<&'a str>,
+) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
+    Box::pin(close_inner(ctx, r, verdict, note))
+}
+
+async fn close_inner(
     ctx: &SpawnCtx,
     r: &RunRef,
     verdict: Verdict,
