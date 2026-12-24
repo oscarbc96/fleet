@@ -36,6 +36,8 @@ use crate::{Error, Result};
 pub(crate) const STALE: &str = "stale launch";
 const GH_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_TITLE: usize = 200;
+/// Reads of the held launches before giving up on a quiet moment.
+const HELD_TRIES: usize = 3;
 
 /// Keyed by the hub's run id: the executor and the liveness pass of one process never launch
 /// the same hub run at once. Always taken before the run's own lock.
@@ -149,20 +151,36 @@ impl Executor {
     /// The hub launches this host still holds: not stopped, and the latest of their local run or
     /// not opened yet (`alive` is false then, and `spawned` empty).
     /// Fails as a whole when Rex does not answer: a launch is never reported dead on a guess.
+    /// So does a list this host changes all the time while it is read.
     pub async fn held(&self) -> Result<Vec<HeldLaunch>> {
+        for _ in 0..HELD_TRIES {
+            let links = self.ctx.store.link_launches().await?;
+            let ids: Vec<_> = links.iter().map(|l| l.launch_id.clone()).collect();
+            let held = self.held_of(links).await?;
+            // a relaunch in between is not in `links`, and the launch it replaced not in `held`:
+            // the hub would take the run as lost
+            let now = self.ctx.store.link_launches().await?;
+            if now.iter().map(|l| &l.launch_id).eq(&ids) {
+                return Ok(held);
+            }
+        }
+        Err(err("launches keep changing on this host"))
+    }
+
+    async fn held_of(&self, links: Vec<LinkLaunch>) -> Result<Vec<HeldLaunch>> {
         let mut held = Vec::new();
-        for l in self.ctx.store.link_launches().await? {
+        for l in links {
             if l.stopped_at.is_some() {
                 continue;
             }
+            // read first: one that opens in between is then seen as the latest
+            let unopened =
+                l.spawned.is_none() && self.ctx.store.launch_run(&l.launch_id).await?.is_none();
             let latest = self.ctx.store.latest_launch(l.local_run).await?;
             let run = self.ctx.store.get_run(l.local_run).await?;
             let alive = if latest.is_some_and(|x| x.id == l.launch_id) {
                 self.live(&run).await?.is_some()
-            } else if self.ctx.store.launch_run(&l.launch_id).await?.is_none()
-                && l.spawned.is_none()
-                && run.state != RunState::Closed
-            {
+            } else if unopened && run.state != RunState::Closed {
                 false
             } else {
                 continue;
@@ -1497,7 +1515,7 @@ async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
         return Ok(());
     }
     let body = SignalBody::NeedsOwner {
-        reason: "spawn_failed".into(),
+        reason: worker::WAITS_REASON.into(),
         text,
     };
     worker::push_signal(&*ctx.store, &link, body).await?;

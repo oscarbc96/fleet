@@ -60,6 +60,8 @@ const ENVELOPE: usize = 4096;
 const GIT_LIMIT: Duration = Duration::from_secs(10);
 const OP_LIMIT: Duration = Duration::from_secs(30);
 
+/// Reason of a notice for a launch that waits on this host: the hub leaves the run as it is.
+pub(crate) const WAITS_REASON: &str = "launch_waits";
 const REPORT: &str = "report";
 const SIGNAL: &str = "signal";
 

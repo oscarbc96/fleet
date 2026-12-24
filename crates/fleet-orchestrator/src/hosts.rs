@@ -1,7 +1,7 @@
 //! Hub-side state of worker hosts.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -408,7 +408,9 @@ fn judge(run: Option<&RunOnHost>, at: &LaunchRef) -> Verdict {
     if !superseded {
         // the hub may not have its answer yet, or was cut short while it put the run back
         let pending = run.state == RunState::Spawning || own.is_some_and(|l| !l.opened && !l.ended);
-        return if pending && !closing {
+        // a relaunch of the host's own, whose `Launched` signal has not come yet
+        let relaunched = own.is_none() && run.live().is_some_and(|l| at.launch_n > l.n);
+        return if (pending || relaunched) && !closing {
             Verdict::Adopt
         } else {
             Verdict::Leave
@@ -453,10 +455,22 @@ pub fn resync(hub: &[RunOnHost], held: &[HeldLaunch]) -> Resync {
             Verdict::Leave => {}
         }
     }
-    // one worker per run: the highest number, the hub's own id before another
+    // One worker per run: the highest number, then one that opened before one the host only
+    // received (it cannot open next to the other), then the hub's own id.
+    let opened: HashSet<&str> = held
+        .iter()
+        .filter(|h| h.alive || h.spawned.is_some())
+        .map(|h| h.at.launch_id.as_str())
+        .collect();
     for (&run, refs) in &mut adoptable {
         let current = runs.get(&run).and_then(|r| r.current()).map(|l| &l.id);
-        refs.sort_by_key(|at| (Reverse(at.launch_n), Some(&at.launch_id) != current));
+        refs.sort_by_key(|at| {
+            (
+                Reverse(at.launch_n),
+                !opened.contains(at.launch_id.as_str()),
+                Some(&at.launch_id) != current,
+            )
+        });
         out.adopt.push(refs[0].clone());
         out.stop.extend(refs[1..].iter().map(|&at| at.clone()));
     }

@@ -479,7 +479,7 @@ async fn sweep_leaves_an_unaccepted_project_and_tells_the_hub_once() {
     let got = signals(&fx).await;
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].at, at(7, 1));
-    needs_owner(&got[0]);
+    assert_eq!(needs_owner(&got[0]), "launch_waits");
     stop(&fx, at(7, 1)).await.unwrap();
     assert_eq!(fx.runs().await[0].state, RunState::Closed);
 }
@@ -939,6 +939,22 @@ async fn a_failed_close_is_retried_before_a_new_open() {
     pass(&fx).await;
     assert_eq!(fx.tabs(), 3);
     assert_eq!(workers(&fx), 1);
+}
+
+#[tokio::test]
+async fn a_launch_that_waits_for_an_old_tab_tells_the_hub_it_waits() {
+    let fx = Fx::with(&["work-app"], |c| c.liveness.relaunch_max = 1).await;
+    fx.spawn(spec(7, 1)).await.unwrap();
+    kill(&fx).await;
+    fx.rex("fail_close", true);
+    for _ in 0..4 {
+        pass(&fx).await;
+        later(&fx);
+    }
+    assert_eq!(fx.runs().await[0].state, RunState::Queued);
+    let got = signals(&fx).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(needs_owner(&got[0]), "launch_waits");
 }
 
 #[tokio::test]

@@ -28,9 +28,9 @@ use fleet_orchestrator::link::wire::{
     SignalEnvelope, Spawned,
 };
 use fleet_orchestrator::notify::{Handoff, Notifier};
-use fleet_orchestrator::ops::{SayOutcome, SayResult};
+use fleet_orchestrator::ops::{self, SayOutcome, SayResult};
 use fleet_orchestrator::paths::RunKind;
-use fleet_orchestrator::protocol::SetParams;
+use fleet_orchestrator::protocol::{RunRef, SetParams};
 use fleet_orchestrator::secrets::{SecretError, SecretSource};
 use fleet_orchestrator::spool::SetHook;
 use fleet_orchestrator::state::{Cause, RunState};
@@ -380,6 +380,40 @@ fn resync_table() {
             [vec![at(7, "c", 1)], vec![], vec![at(7, "a", 2)], vec![]],
         ),
         (
+            "own relaunch, next to an unopened one of the hub",
+            vec![on(
+                1,
+                Spawning,
+                vec![lo("a", 1, true, false), lo("b", 2, false, false)],
+            )],
+            vec![
+                HeldLaunch {
+                    alive: false,
+                    ..held(1, "b", 2)
+                },
+                held(1, "x", 2),
+            ],
+            [vec![at(1, "x", 2)], vec![], vec![at(1, "b", 2)], vec![]],
+        ),
+        (
+            "own relaunch, not announced, below two refused",
+            vec![refused(Running)],
+            vec![held(1, "z", 2)],
+            adopt(at(1, "z", 2)),
+        ),
+        (
+            "the same, closing",
+            vec![refused(Closing)],
+            vec![held(1, "z", 2)],
+            nothing(),
+        ),
+        (
+            "own number of the live launch",
+            vec![refused(Running)],
+            vec![held(1, "a", 1), held(1, "z", 1)],
+            nothing(),
+        ),
+        (
             "duplicates",
             vec![open(Running)],
             vec![held(1, "a", 2), held(1, "a", 2)],
@@ -452,7 +486,9 @@ fn left_alone(hub: &[RunOnHost], at: &LaunchRef) -> bool {
         .all(|l| l.ended && !l.opened);
     if refused {
         let pending = r.state == RunState::Spawning || own.is_some_and(|l| !l.opened && !l.ended);
-        return closing || !pending;
+        let live = r.launches.iter().filter(|l| l.opened || !l.ended);
+        let relaunched = own.is_none() && live.map(|l| l.n).max().is_some_and(|n| at.launch_n > n);
+        return closing || !(pending || relaunched);
     }
     !current.opened && !current.ended
 }
@@ -1237,6 +1273,7 @@ async fn lost_launch_alerts_and_never_respawns() {
     let told = h.told().await;
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("T-1") && told[0].contains("no longer knows launch 1"));
+    assert!(told[0].contains("may still be there, start it again with"));
     assert!(h.fx.link.calls().is_empty(), "nothing is started for it");
     // the owner can start it again; the host is not asked about a launch it does not know
     h.fx.link
@@ -1493,4 +1530,136 @@ async fn worker_its_host_gave_up_leaves_running() {
     let run = h.fx.run(run.id).await;
     assert_eq!(run.state, RunState::Failed);
     assert_eq!(run.fail_kind.as_deref(), Some("relaunch_cap"));
+}
+
+// ---- an unanswered launch sent again ----
+
+impl Hello {
+    /// Launch `l-1` unanswered, its text in the call, and sent once more by a hello.
+    async fn resent(&self) -> (RunRow, LaunchRef, Answer) {
+        let run = self.spawning("T-1").await;
+        let l = self.sent(&run, "l-1").await;
+        std::fs::write(self.now(&run), "in the call\n").unwrap();
+        let answer = self.fx.link.hold("spawn");
+        self.hello(vec![]).await;
+        self.calls(1).await;
+        (run, l, answer)
+    }
+
+    fn now(&self, run: &RunRow) -> PathBuf {
+        self.fx.run_dir(run).join("inbox.now.md")
+    }
+
+    /// No stop gets through: an owed one stays owed.
+    fn stops_fail(&self) {
+        for _ in 0..5 {
+            let away = Err(Error::HostAway("host vm down".into()));
+            self.fx.link.answer("stop", away);
+        }
+    }
+
+    async fn owed(&self) -> Vec<String> {
+        let owed = ops::owed_stops(&self.fx.ctx, "vm").await.unwrap();
+        owed.into_iter().map(|o| o.launch).collect()
+    }
+
+    async fn close(&self, run: &RunRow) {
+        let r = RunRef {
+            project: run.project.clone(),
+            ticket: run.ticket.clone(),
+            kind: run.kind,
+        };
+        ops::close(&self.fx.ctx, &r, Verdict::Pass, None)
+            .await
+            .unwrap();
+    }
+}
+
+type Answer = tokio::sync::oneshot::Sender<Result<HostReply>>;
+
+fn link_closed() -> Result<HostReply> {
+    Err(Error::HostAway("link closed".into()))
+}
+
+#[tokio::test]
+async fn away_resend_keeps_the_open_worker() {
+    let h = Hello::new().await;
+    let (run, l, answer) = h.resent().await;
+    answer.send(link_closed()).ok();
+    h.settle().await;
+    // the first call may have opened it
+    assert_eq!(h.fx.run(run.id).await.state, RunState::Spawning);
+    let launches = h.fx.store.list_launches(run.id).await.unwrap();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].ended_at, None);
+    let text = std::fs::read_to_string(h.now(&run)).unwrap();
+    assert_eq!(text, "in the call\n");
+    assert!(h.hello(vec![open(l, "b9")]).await.is_empty());
+    h.becomes(run.id, RunState::Running).await;
+}
+
+#[tokio::test]
+async fn failed_resend_of_a_closed_run_keeps_its_owed_stop() {
+    let too_large = || Err(Error::Other("the call is too large".into()));
+    for reply in [link_closed(), too_large()] {
+        let h = Hello::new().await;
+        h.stops_fail();
+        let (run, _, answer) = h.resent().await;
+        h.close(&run).await;
+        assert_eq!(h.owed().await, ["l-1"]);
+        let what = format!("{reply:?}");
+        answer.send(reply).ok();
+        h.settle().await;
+        assert_eq!(h.owed().await, ["l-1"], "{what}");
+    }
+}
+
+#[tokio::test]
+async fn permanent_error_of_a_resend_owes_the_stop() {
+    let h = Hello::new().await;
+    h.stops_fail();
+    let (run, _, answer) = h.resent().await;
+    let too_large = Error::Other("the call is too large".into());
+    answer.send(Err(too_large)).ok();
+    h.becomes(run.id, RunState::Failed).await;
+    h.settle().await;
+    assert_eq!(h.owed().await, ["l-1"]);
+}
+
+#[tokio::test]
+async fn resend_that_cannot_be_built_owes_the_stop() {
+    let h = Hello::new().await;
+    h.stops_fail();
+    let run = h.spawning("T-1").await;
+    h.sent(&run, "l-1").await;
+    std::fs::remove_file(h.fx.run_dir(&run).join("spawn.json")).unwrap();
+    h.hello(vec![]).await;
+    h.becomes(run.id, RunState::Failed).await;
+    h.settle().await;
+    assert_eq!(h.owed().await, ["l-1"]);
+    let calls = h.fx.link.calls();
+    assert!(
+        calls.iter().all(|c| matches!(c.1, HostCall::Stop { .. })),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn waiting_host_launch_leaves_the_run_live() {
+    let h = Hello::new().await;
+    let run = h.fx.placed("T-1").await;
+    let l = h.fx.store.list_launches(run.id).await.unwrap().remove(0);
+    let body = SignalBody::NeedsOwner {
+        reason: "launch_waits".into(),
+        text: "this host does not accept side-app".into(),
+    };
+    h.signal(&at(run.id, &l.id, l.n), body).await;
+    assert_eq!(h.fx.run(run.id).await.state, RunState::Running);
+    let l = h.fx.store.list_launches(run.id).await.unwrap().remove(0);
+    assert_eq!(l.ended_at, None);
+    let told = h.told().await;
+    assert!(
+        told.len() == 1 && told[0].contains("does not accept"),
+        "{told:?}"
+    );
 }

@@ -2550,8 +2550,10 @@ impl PairLink {
         if let Some(inbox) = blocked {
             fs::remove_dir(&inbox).unwrap();
         }
+        // the host started a newer one by itself
+        let stale = matches!(&reply, Err(e) if e.to_string().ends_with("stale launch"));
         // a host that died in a launch may refuse the same one later
-        if !self.died.load(Ordering::SeqCst) {
+        if !stale && !self.died.load(Ordering::SeqCst) {
             assert_eq!(reply.is_ok(), opens == Opens::Yes, "{opens:?}: {reply:?}");
         }
         match answer {
@@ -2857,17 +2859,117 @@ async fn own_relaunch_after_a_refused_launch_is_known_to_the_hub() {
     assert!(p.tabs().is_empty(), "the worker outlived its run");
 }
 
-/// Random launches, lost replies, lost stops, resends and restarts of one run on one host, then
+impl Pair {
+    /// The worker dies and its host starts another one by itself. False when there is none.
+    async fn host_relaunches(&self) -> bool {
+        let tabs = self.tabs();
+        let [tab] = &tabs[..] else {
+            return false;
+        };
+        let store = &self.host.store;
+        let mut local = None;
+        for run in store.list_runs(Default::default()).await.unwrap() {
+            let l = store.latest_launch(run.id).await.unwrap();
+            let here = l.is_some_and(|l| l.block_id.as_deref() == Some(tab));
+            if here && run.state == RunState::Running {
+                local = Some(run.id);
+            }
+        }
+        let Some(local) = local else {
+            return false;
+        };
+        fs::remove_file(self.host.dir.path().join("rex/alive").join(tab)).unwrap();
+        let died = Some("died".into());
+        store
+            .transition(local, RunState::Failed, Cause::Daemon, died)
+            .await
+            .unwrap();
+        store
+            .set_fail_kind(local, Some("process_exited"))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            supervise(&self.host.ctx, self.host.dir.path()).await;
+        }
+        true
+    }
+
+    /// The host holds a launch of its own, not announced, and the hub has a newer one that never
+    /// opened.
+    async fn below_a_refused_one(&self) -> bool {
+        let hub = self.fx.launches(self.run.id).await;
+        let held = self.link.exec.held().await.unwrap();
+        let below = |n| hub.iter().any(|l| l.n > n);
+        held.iter()
+            .any(|h| hub.iter().all(|l| l.id != h.at.launch_id) && below(h.at.launch_n))
+    }
+
+    async fn called_lost(&self) -> bool {
+        let told = self.fx.needs_owner().await;
+        told.iter().any(|t| t.contains("no longer knows"))
+    }
+}
+
+/// The host replaced its dead worker, and says hello before the hub has the news.
+#[tokio::test]
+async fn hello_before_the_news_of_a_relaunch_below_two_refused_ones() {
+    let p = Pair::new().await;
+    p.launch(Opens::Yes, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    p.link.lose_stops.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        p.launch(Opens::Never, Answer::Now).await;
+        p.fx.state(p.run.id, RunState::Running).await;
+    }
+    assert!(p.host_relaunches().await);
+    assert_eq!(p.tabs(), ["b2"]);
+    assert!(p.below_a_refused_one().await);
+    p.hello().await;
+    assert!(!p.called_lost().await);
+    assert_eq!(p.fx.run(p.run.id).await.state, RunState::Running);
+    assert_eq!(p.tabs(), ["b2"]);
+    p.link.lose_stops.store(false, Ordering::SeqCst);
+    p.fx.close(&p.run).await;
+    p.fx.send_owed().await;
+    assert!(p.tabs().is_empty(), "the worker outlived its run");
+}
+
+/// The host took the hub's relaunch but did not open it, the hub had no answer, and then the
+/// host replaced its dead worker under the same number.
+#[tokio::test]
+async fn hello_after_a_host_relaunch_next_to_an_unopened_one() {
+    let p = Pair::new().await;
+    p.launch(Opens::Yes, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    p.launch(Opens::Never, Answer::Lost).await;
+    assert!(p.host_relaunches().await);
+    p.hello().await;
+    assert_eq!(p.fx.run(p.run.id).await.state, RunState::Running);
+    let held = p.link.exec.held().await.unwrap();
+    let hub = p.fx.launches(p.run.id).await;
+    let live = hub.iter().find(|l| l.ended_at.is_none()).unwrap();
+    assert!(
+        held.iter().any(|h| h.alive && h.at.launch_id == live.id),
+        "the host stopped its live worker: {held:?}"
+    );
+    p.fx.close(&p.run).await;
+    p.fx.send_owed().await;
+    assert!(p.tabs().is_empty(), "the worker outlived its run");
+}
+
+/// Random launches, host relaunches, hellos, lost replies, lost stops, resends and restarts of one run on one host, then
 /// a close. A tab that outlives the close is told to the owner, and once the owed stops get
 /// through no tab is left.
-async fn random_run(seed: u64) -> Result<(), String> {
+/// `Ok(true)`: a hello named a host relaunch the hub had not heard of, below a refused launch.
+async fn random_run(seed: u64) -> Result<bool, String> {
+    let mut below = false;
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut p = Pair::new().await;
     *p.link.lossy.lock().unwrap() = Some(Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1));
     let mut steps = Vec::new();
     p.launch(Opens::Yes, Answer::Now).await;
     for _ in 0..8 {
-        match rng.below(7) {
+        match rng.below(9) {
             0..=3 => {
                 let opens = [
                     Opens::Yes,
@@ -2895,6 +2997,23 @@ async fn random_run(seed: u64) -> Result<(), String> {
             5 => {
                 p.fx.send_owed().await;
                 steps.push("resend".into());
+            }
+            6 | 7 if !p.link.holds() => {
+                if rng.below(2) == 0 {
+                    for _ in 0..2 {
+                        if p.launch(Opens::Never, Answer::Now).await {
+                            steps.push("launch Never Now".into());
+                        }
+                    }
+                }
+                let again = p.host_relaunches().await;
+                let (there, lost) = (!p.tabs().is_empty(), p.called_lost().await);
+                below |= again && p.below_a_refused_one().await;
+                steps.push(format!("host relaunch {again}, hello"));
+                p.hello().await;
+                if there && !lost && p.called_lost().await {
+                    return Err(format!("seed {seed}: a live launch called lost: {steps:?}"));
+                }
             }
             _ => {
                 p.restart().await;
@@ -2957,7 +3076,7 @@ async fn random_run(seed: u64) -> Result<(), String> {
             "seed {seed}: left {tabs:?}, owed {owed:?}: {steps:?}"
         ));
     }
-    Ok(())
+    Ok(below)
 }
 
 #[tokio::test]
@@ -2967,11 +3086,16 @@ async fn no_worker_outlives_its_run_unnoticed() {
         runs.spawn(random_run(seed));
     }
     let mut bad = Vec::new();
+    let mut below = 0;
     while let Some(r) = runs.join_next().await {
-        bad.extend(r.unwrap().err());
+        match r.unwrap() {
+            Ok(b) => below += usize::from(b),
+            Err(e) => bad.push(e),
+        }
     }
     bad.sort();
     assert!(bad.is_empty(), "{} runs:\n{}", bad.len(), bad.join("\n"));
+    assert!(below > 0, "no run had a relaunch below a refused launch");
 }
 
 // --- a crash of either side, then a hello ---

@@ -1243,7 +1243,7 @@ async fn hold_open(
     if stuck && attempt >= (ctx.cfg_for)(&run.project).liveness.relaunch_max {
         let once = worker::episode_key(&*ctx.store, run.id, "tab_stuck").await?;
         let text = "an old tab of the run cannot be closed on this host; the run waits for it";
-        worker::hub_notice(&*ctx.store, run.id, &once, "spawn_failed", text).await?;
+        worker::hub_notice(&*ctx.store, run.id, &once, worker::WAITS_REASON, text).await?;
     }
     hold_launch(ctx, run, reason).await?;
     let next_at = ctx.clock.now().as_second() + crate::ops::relaunch_backoff_secs(attempt);
@@ -2132,6 +2132,8 @@ struct Sent {
     host: String,
     at: LaunchRef,
     repo: String,
+    /// The first call never got its answer: the host may have the launch whatever this one says.
+    resend: bool,
 }
 
 /// Why a run waits while a host has not said whether its last launch opened.
@@ -2244,6 +2246,7 @@ pub(crate) async fn launch_placed(
         host,
         at,
         repo,
+        resend: false,
     };
     tokio::spawn(async move {
         let reply = sent.link.call(&sent.host, call).await;
@@ -2629,7 +2632,7 @@ impl Sent {
             Err(e) => {
                 // surely not the run's any more: its stop does not wait for the store
                 let left = run.state != RunState::Spawning || self.moved(run);
-                if left && !matches!(reply, Err(Error::HostAway(_))) {
+                if left && (self.resend || !matches!(reply, Err(Error::HostAway(_)))) {
                     *then = self.stop_left(run, Verdict::Stopped, true).await;
                 }
                 return Err(e);
@@ -2658,17 +2661,7 @@ impl Sent {
                 }
                 Ok(())
             }
-            Err(Error::HostRefused(why)) => {
-                // the host may hold part of it, and could open it later
-                if !current {
-                    *then = self.stop_left(run, Verdict::Abandoned, true).await;
-                    return Ok(());
-                }
-                let done = self.failed(run, why).await;
-                *then = self.stop_left(run, Verdict::Abandoned, false).await;
-                done
-            }
-            Err(e @ Error::HostAway(_)) if current => {
+            Err(e @ Error::HostAway(_)) if current && !self.resend => {
                 ctx.store
                     .end_launch(&self.at.launch_id, Verdict::Abandoned, None)
                     .await?;
@@ -2676,7 +2669,9 @@ impl Sent {
                 let why = format!("waiting: {}", away_text(&self.host, &e));
                 hold_launch(ctx, run, why).await
             }
-            Err(e @ Error::HostUnclear(_)) => {
+            Err(e @ (Error::HostUnclear(_) | Error::HostAway(_)))
+                if self.resend || matches!(e, Error::HostUnclear(_)) =>
+            {
                 tracing::warn!(ticket = %run.ticket, error = %e, "launch outcome unknown");
                 // a run that only settled keeps its worker: stop only a launch it left
                 let left = run.state == RunState::Closed
@@ -2687,6 +2682,20 @@ impl Sent {
                     *then = self.stop_left(run, Verdict::Stopped, true).await;
                 }
                 Ok(())
+            }
+            Err(e) if self.resend || matches!(e, Error::HostRefused(_)) => {
+                let why = match e {
+                    Error::HostRefused(why) => why,
+                    e => e.to_string(),
+                };
+                // the host may hold part of it, and could open it later
+                if !current {
+                    *then = self.stop_left(run, Verdict::Abandoned, true).await;
+                    return Ok(());
+                }
+                let done = self.failed(run, why).await;
+                *then = self.stop_left(run, Verdict::Abandoned, false).await;
+                done
             }
             // nothing was sent and a retry cannot help
             Err(e) if current && !matches!(e, Error::HostAway(_)) => {
@@ -2972,6 +2981,7 @@ fn sent(ctx: &SpawnCtx, host: &str, at: &LaunchRef, repo: String) -> Option<Sent
         host: host.to_owned(),
         at: at.clone(),
         repo,
+        resend: false,
     })
 }
 
@@ -2994,10 +3004,11 @@ pub(crate) async fn adopt_held(ctx: &SpawnCtx, host: &str, held: HeldLaunch) -> 
 /// host is away: its hello comes here again.
 pub(crate) async fn resend_placed(ctx: &SpawnCtx, host: &str, at: &LaunchRef) -> Result<()> {
     let lock = ctx.run_locks.lock_for(at.run);
-    let _guard = lock.lock().await;
+    let guard = lock.lock().await;
     let Some(mut sent) = sent(ctx, host, at, String::new()) else {
         return Ok(());
     };
+    sent.resend = true;
     if ctx.run_locks.call_open(&at.launch_id) || sent.link.ready(host).await.is_err() {
         return Ok(());
     }
@@ -3007,7 +3018,11 @@ pub(crate) async fn resend_placed(ctx: &SpawnCtx, host: &str, at: &LaunchRef) ->
     let cfg = (ctx.cfg_for)(&run.project);
     let mut spec = match placed_spec(ctx, &cfg, &run, &Default::default()).await {
         Ok(s) => s,
-        Err(e) => return sent.failed(&run, e.to_string()).await,
+        Err(e) => {
+            // as an answer: the launch fails, and the host is told to stop what it has of it
+            drop(guard);
+            return Box::pin(sent.on_reply(Err(err(e.to_string())), false)).await;
+        }
     };
     spec.at = at.clone();
     let launches = ctx.store.list_launches(run.id).await?;
@@ -3073,7 +3088,8 @@ pub(crate) async fn lose_placed(ctx: &SpawnCtx, host: &str, at: &LaunchRef) -> R
             .await?;
     }
     let text = format!(
-        "{} (run {}): host {host} no longer knows launch {}; its work may still be there,          start it again with `fleet relaunch`",
+        "{} (run {}): host {host} no longer knows launch {}; its work may still be there, \
+         start it again with `fleet relaunch`",
         run.ticket, run.id, at.launch_n
     );
     let _ = write(

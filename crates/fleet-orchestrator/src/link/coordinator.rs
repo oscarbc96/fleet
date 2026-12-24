@@ -645,6 +645,16 @@ impl Coordinator {
                 .ok_or_else(bad_params)?
                 .into()
         };
+        // Compared before the host counts as greeted: a launch sent to it from then on is not in
+        // `held`, and would look lost.
+        let mut plan = None;
+        if !skewed && let Some((ctx, _)) = &self.deps.apply {
+            // an error ends the session: the host connects and says hello again
+            let p = resync::plan(ctx, host, &held)
+                .await
+                .map_err(|e| internal(host, e))?;
+            plan = Some((ctx.clone(), p));
+        }
         self.record(host, generation, |row, now, host| {
             (row.link_major, row.link_minor) = (Some(link.0), Some(link.1));
             row.version = version.or_else(|| row.version.take());
@@ -667,13 +677,9 @@ impl Coordinator {
         })
         .await?;
         let mut stop = Vec::new();
-        if !skewed && let Some((ctx, _)) = &self.deps.apply {
-            // an error ends the session: the host connects and says hello again
-            let mut plan = resync::plan(ctx, host, &held)
-                .await
-                .map_err(|e| internal(host, e))?;
+        if let Some((ctx, mut plan)) = plan {
             stop = std::mem::take(&mut plan.stop);
-            resync::start(ctx.clone(), host.to_owned(), plan);
+            resync::start(ctx, host.to_owned(), plan);
         }
         let reply = HelloReply { skewed, stop };
         serde_json::to_value(reply).map_err(|e| internal(host, e))

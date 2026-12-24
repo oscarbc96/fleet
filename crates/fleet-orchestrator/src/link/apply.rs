@@ -562,7 +562,9 @@ async fn apply_one(
                     )
                     .await?;
                     crate::reviewq::file_notice(&ctx.hub, &run, &reason, &text).await?;
-                    // the worker is gone and its host starts no other: the run must not look alive
+                    // the worker is gone and its host starts no other: the run must not look
+                    // alive. Any other reason, as of a launch that only waits there, tells the
+                    // owner and leaves the run as it is.
                     let gone = matches!(reason.as_str(), "relaunch_cap" | "spawn_failed");
                     // no later refusal may send the run back to this worker, also not one of
                     // a launch whose answer is still on its way
