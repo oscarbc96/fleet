@@ -301,7 +301,7 @@ async fn persona_model_and_effort_of_the_hub_reach_opencode() {
     for want in [
         "\"model\":\"fake/model-b#high\"",
         "\"default_agent\":\"reviewer\"",
-        "\"reviewer\":{\"model\":\"fake/model-b#high\"}",
+        "\"reviewer\":{\"mode\":\"primary\",\"model\":\"fake/model-b#high\"}",
     ] {
         assert!(win.contains(want), "{want} not in {win}");
     }
