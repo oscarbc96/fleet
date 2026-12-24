@@ -4,6 +4,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -661,7 +662,7 @@ async fn cancel_review(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
 }
 
 pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
-    say_inner(ctx, r, text, true, &|| Ok(())).await
+    say_again(ctx, r, text, true, &|| Ok(())).await
 }
 
 /// [`say`] that asks `may_relaunch` before a worker that is not there gets the message or a
@@ -672,13 +673,26 @@ pub(crate) async fn say_guarded(
     text: &str,
     may_relaunch: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<SayResult> {
-    say_inner(ctx, r, text, true, may_relaunch).await
+    say_again(ctx, r, text, true, may_relaunch).await
 }
 
 /// [`say`] for a message already in the inbox: a busy worker is left alone, so a retry every
 /// poll does not pile up copies.
 pub(crate) async fn say_retry(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
-    say_inner(ctx, r, text, false, &|| Ok(())).await
+    say_again(ctx, r, text, false, &|| Ok(())).await
+}
+
+/// [`say_inner`] on the heap; also how a say starts again when the run moved or was relaunched
+/// while it waited. Not an `async fn`: the large future is built here, not in the frame of the
+/// caller, which is close to the stack limit.
+fn say_again<'a>(
+    ctx: &'a SpawnCtx,
+    r: &'a RunRef,
+    text: &'a str,
+    keep: bool,
+    may_relaunch: &'a (dyn Fn() -> Result<()> + Sync),
+) -> Pin<Box<dyn Future<Output = Result<SayResult>> + Send + 'a>> {
+    Box::pin(say_inner(ctx, r, text, keep, may_relaunch))
 }
 
 async fn say_inner(
@@ -711,7 +725,7 @@ async fn say_inner(
         return Err(closed(&run.ticket));
     }
     if on_host || routed(&run).is_some() {
-        return say_placed(ctx, run, text).await;
+        return Box::pin(say_placed(ctx, run, text)).await;
     }
     let tgt = target(ctx, &run).await?;
     let live = match &tgt {
@@ -728,13 +742,18 @@ async fn say_inner(
         if run.state == RunState::Closed {
             return Err(closed(&run.ticket));
         }
+        if routed(&run).is_some() {
+            // moved to a worker host meanwhile: its worker gets the message
+            drop(guard);
+            return say_again(ctx, r, text, keep, may_relaunch).await;
+        }
         if let Some((session, l)) = target(ctx, &run).await?
             && alive(ctx, &session, l.block_id.as_deref().unwrap_or("")).await?
         {
             if keep {
                 // the relaunch did not have this message: say it to the new worker
                 drop(guard);
-                return Box::pin(say_inner(ctx, r, text, keep, may_relaunch)).await;
+                return say_again(ctx, r, text, keep, may_relaunch).await;
             }
             return Ok(res(
                 SayOutcome::Inboxed,
@@ -757,7 +776,8 @@ async fn say_inner(
                 // again at the moment of the launch
                 may_relaunch()?;
                 // the trust watcher runs detached
-                spawn::launch_locked(ctx, run.id, c, false, &SpawnOverrides::default()).await?;
+                let o = SpawnOverrides::default();
+                Box::pin(spawn::launch_locked(ctx, run.id, c, false, &o)).await?;
                 Ok(res(
                     SayOutcome::InboxedRelaunched,
                     format!(
@@ -796,13 +816,17 @@ async fn say_inner(
             let lock = ctx.run_locks.lock_for(run.id);
             let guard = lock.lock().await;
             let run = ctx.store.get_run(run.id).await?;
+            if routed(&run).is_some() {
+                drop(guard);
+                return say_again(ctx, r, text, keep, may_relaunch).await;
+            }
             if let Some((session, l)) = target(ctx, &run).await?
                 && l.id != launch.id
                 && alive(ctx, &session, l.block_id.as_deref().unwrap_or("")).await?
             {
                 // relaunched while this waited, without this message: say it to the new worker
                 drop(guard);
-                return Box::pin(say_inner(ctx, r, text, keep, may_relaunch)).await;
+                return say_again(ctx, r, text, keep, may_relaunch).await;
             }
             append(&dir.join("inbox.md"), &entry(ctx, text))?;
         }
@@ -842,19 +866,25 @@ async fn say_inner(
         // continue (same lock) never types into the tab between them. Released before the
         // resume below, which takes the lock again.
         let lock = ctx.run_locks.lock_for(run.id);
-        let _guard = lock.lock().await;
-        if is_oc {
-            // a continue may have started the next turn while this waited for the lock
+        let guard = lock.lock().await;
+        let (moved, now_idle) = {
             let now = ctx.store.get_run(run.id).await?;
-            if now.prog_state.as_deref() != Some("idle") {
-                if keep {
-                    append(&dir.join("inbox.md"), &entry(ctx, text))?;
-                }
-                return Ok(res(
-                    SayOutcome::Inboxed,
-                    "busy: message saved to inbox".into(),
-                ));
+            let idle = now.prog_state.as_deref() == Some("idle");
+            (routed(&now).is_some(), idle)
+        };
+        if moved {
+            drop(guard);
+            return say_again(ctx, r, text, keep, may_relaunch).await;
+        }
+        // a continue may have started the next turn while this waited for the lock
+        if is_oc && !now_idle {
+            if keep {
+                append(&dir.join("inbox.md"), &entry(ctx, text))?;
             }
+            return Ok(res(
+                SayOutcome::Inboxed,
+                "busy: message saved to inbox".into(),
+            ));
         }
         ctx.term.paste(&session, &block, text).await.map_err(rex)?;
         end_idle(ctx, run.id).await?;
@@ -909,7 +939,14 @@ async fn say_placed(ctx: &SpawnCtx, run: RunRow, text: &str) -> Result<SayResult
                 let before = std::fs::read_to_string(&inbox).ok();
                 append(&inbox, &entry(ctx, text))?;
                 let o = SpawnOverrides::default();
-                if let Err(e) = spawn::launch_locked(ctx, run.id, Cause::Relaunch, false, &o).await
+                if let Err(e) = Box::pin(spawn::launch_locked(
+                    ctx,
+                    run.id,
+                    Cause::Relaunch,
+                    false,
+                    &o,
+                ))
+                .await
                 {
                     // the link dropped since `ready`: then nothing is written
                     if matches!(e, Error::HostAway(_)) {
@@ -1572,7 +1609,11 @@ async fn relaunch_inner(
         )));
     }
     let (moving, notes) = match to {
-        Some((host, notes)) => (relocate::plan(ctx, &cfg, &run, host, o).await?, Some(notes)),
+        // boxed, as below: every relaunch would carry these futures on its stack
+        Some((host, notes)) => {
+            let plan = Box::pin(relocate::plan(ctx, &cfg, &run, host, o));
+            (plan.await?, Some(notes))
+        }
         None => (None, None),
     };
     // the operator named the machine: that replaces the live worker
@@ -1753,14 +1794,14 @@ async fn relaunch_inner(
     if let (Some(m), Some(notes)) = (&moving, notes) {
         // no worker is left on the new machine for a failed launch to go back to
         ctx.store.meta_delete(&origin).await?;
-        if let Err(e) = relocate::apply(ctx, &cfg, &run, m, notes).await {
+        if let Err(e) = Box::pin(relocate::apply(ctx, &cfg, &run, m, notes)).await {
             notes.insert(0, e.to_string());
             return Err(err(notes.join("\n")));
         }
-        let launched = spawn::launch_locked(ctx, run.id, cause, defer, o).await;
+        let launched = Box::pin(spawn::launch_locked(ctx, run.id, cause, defer, o)).await;
         return match launched {
             Ok(trust) => Ok(trust),
-            Err(e) => Err(relocate::stranded(ctx, run.id, m, notes, e).await),
+            Err(e) => Err(Box::pin(relocate::stranded(ctx, run.id, m, notes, e)).await),
         };
     }
     if placed && run.state == RunState::Review {

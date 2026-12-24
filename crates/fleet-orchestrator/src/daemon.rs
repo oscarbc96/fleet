@@ -675,7 +675,7 @@ impl Handler for DaemonHandler {
                     .ok()
                     .and_then(|r| ops::relaunch_secrets_warning(&r.run_dir));
                 if let Some(host) = &p.host {
-                    let notes = ops::relaunch_to(
+                    let moved = Box::pin(ops::relaunch_to(
                         &self.spawn,
                         &p.run,
                         host,
@@ -683,10 +683,8 @@ impl Handler for DaemonHandler {
                         p.if_open,
                         &p.overrides,
                         p.force,
-                    )
-                    .await
-                    .map_err(op_err)?
-                    .notes;
+                    ));
+                    let notes = moved.await.map_err(op_err)?.notes;
                     let mut out = json!({ "notes": notes });
                     if let Some(w) = warning {
                         out["warning"] = w.into();

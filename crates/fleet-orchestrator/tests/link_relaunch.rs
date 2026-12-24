@@ -747,8 +747,8 @@ async fn held_second() -> Fx {
     fx.spawn(spec(7, 1)).await.unwrap();
     kill(&fx).await;
     fx.store.set_account_paused("a", true, 0).await.unwrap();
-    relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap_err();
-    assert_eq!(fx.runs().await[0].state, RunState::Queued);
+    let e = relaunch(&fx, at(7, 1), spec(7, 2)).await.unwrap_err();
+    assert!(e.to_string().contains("did not start"), "{e}");
     fx.store.set_account_paused("a", false, 0).await.unwrap();
     fx
 }
@@ -780,6 +780,16 @@ async fn a_held_relaunch_the_hub_gave_up_never_starts_by_itself() {
 }
 
 #[tokio::test]
+async fn a_held_relaunch_never_starts_before_the_hub_stops_it() {
+    let fx = held_second().await;
+    pass(&fx).await;
+    later(&fx);
+    pass(&fx).await;
+    assert_eq!((fx.tabs(), workers(&fx)), (1, 0));
+    assert!(signals(&fx).await.is_empty());
+}
+
+#[tokio::test]
 async fn the_hub_relaunches_after_a_held_launch_it_gave_up() {
     let fx = held_second().await;
     abandon(&fx, at(7, 2)).await;
@@ -800,7 +810,8 @@ async fn a_late_stop_of_a_held_launch_leaves_the_newer_held_one() {
     relaunch(&fx, at(7, 1), spec(7, 3)).await.unwrap_err();
     fx.store.set_account_paused("a", false, 0).await.unwrap();
     abandon(&fx, at(7, 2)).await;
-    pass(&fx).await;
+    // the hub sends launch 3 again
+    relaunch(&fx, at(7, 1), spec(7, 3)).await.unwrap();
     assert_eq!(fx.runs().await[0].state, RunState::Running);
     assert_eq!(fx.exec.held().await.unwrap()[0].at, at(7, 3));
 }
@@ -1602,6 +1613,108 @@ async fn old_stop_refused_still_moves_and_tells_owner() {
         assert!(!told[0].contains('\u{1b}'));
         assert!(out.notes.iter().all(|n| !n.contains('\u{1b}')));
         // and the stop goes out again when the host is back
+        assert_eq!(ops::owed_stops(&fx.ctx, "vm").await.unwrap().len(), 1);
+    }
+}
+
+/// A `say` waits for the run lock while `relaunch --host` moves the run from the hub to `vm`.
+#[tokio::test]
+async fn say_behind_a_move_reaches_the_new_host_once() {
+    for state in ["idle", "busy", "dead"] {
+        let fx = Moves::new().await;
+        let run = fx.queued().await;
+        spawn::start(&fx.ctx, run.id).await.unwrap();
+        let run = fx.state(run.id, RunState::Running).await;
+        match state {
+            "busy" => {
+                fs::write(fx.t().join("rex/screen.b1"), "\u{273b} Working\u{2026}\n").unwrap()
+            }
+            "dead" => fs::remove_file(fx.t().join("rex/alive/b1")).unwrap(),
+            _ => {}
+        }
+        fx.link.answer("spawn", opened("/home/w/side-app"));
+        let typed = ops::SayResult {
+            outcome: SayOutcome::Typed,
+            message: "sent".into(),
+        };
+        fx.link.answer("say", Ok(HostReply::Said(typed)));
+        let lock = fx.ctx.run_locks.lock_for(run.id);
+        let held = lock.lock().await;
+        let r = run_ref(&run);
+        // both wait for the lock, the move first
+        let (moved, said, ()) = tokio::join!(
+            fx.relaunch_to(&run, "vm"),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let say = ops::say(&fx.ctx, &r, "later please");
+                tokio::time::timeout(std::time::Duration::from_secs(60), say).await
+            },
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                drop(held);
+            }
+        );
+        moved.unwrap();
+        said.expect("no deadlock").unwrap();
+        fx.state(run.id, RunState::Running).await;
+        // sent at once, or by the launch reply when the launch was still on its way
+        let says = || {
+            let calls = fx.link.calls().into_iter();
+            calls
+                .filter(|(h, c)| {
+                    h == "vm"
+                        && matches!(c, HostCall::Say { text, .. } if text.contains("later please"))
+                })
+                .count()
+        };
+        for _ in 0..500 {
+            if says() > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(says(), 1, "{state}: {:?}", fx.link.calls());
+        // the reply that sent it empties the inbox under this lock
+        drop(lock.lock().await);
+        let after = fx.run(run.id).await;
+        assert_eq!(after.host.as_deref(), Some("vm"), "{state}");
+        let l = fx.launches(run.id).await;
+        assert_eq!((l.len(), l[1].host.as_deref()), (2, Some("vm")), "{state}");
+        assert!(
+            !fx.file(&run, "inbox.md").contains("later please"),
+            "{state}"
+        );
+        assert!(!fx.rex_calls().contains("later please"), "{state}");
+    }
+}
+
+#[tokio::test]
+async fn a_lost_old_host_does_not_block_a_move_to_another_host() {
+    use fleet_orchestrator::Error;
+    for reply in [
+        None,
+        Some(Error::HostRefused("host vm: no".into())),
+        Some(Error::HostUnclear("stop: timed out".into())),
+    ] {
+        let fx = Moves::new().await;
+        let run = fx.on_vm().await;
+        fx.push("feature-x", "pushed.txt");
+        // a host that is down was told about already
+        let told = usize::from(reply.is_some());
+        match reply {
+            Some(e) => fx.link.answer("stop", Err(e)),
+            None => fx.link.away("vm", "host vm down"),
+        }
+        fx.link.answer("spawn", opened("/srv/side-app"));
+
+        let out = fx.relaunch_to(&run, "vm2").await.unwrap();
+
+        let moved = fx.state(run.id, RunState::Running).await;
+        assert_eq!(moved.host.as_deref(), Some("vm2"));
+        assert_eq!(fx.launches(run.id).await.len(), 2);
+        assert!(out.notes.contains(&LEFT.to_owned()), "{:?}", out.notes);
+        assert!(out.notes.iter().any(|n| n.contains("may still run")));
+        assert_eq!(fx.needs_owner().await.len(), told);
         assert_eq!(ops::owed_stops(&fx.ctx, "vm").await.unwrap().len(), 1);
     }
 }

@@ -247,13 +247,11 @@ impl Executor {
         }))
     }
 
-    /// The run waits only for `link`, which the hub gives up: no pass may start it now under a
-    /// launch the hub never asked for. Failed and not closed, it can still get the hub's next
-    /// launch, or a stop of the one before.
+    /// The run waits only for `link`, which the hub gives up or sees refused: no pass may start
+    /// it now under a launch the hub never asked for. Failed and not closed, it can still get
+    /// the hub's next launch, or a stop of the one before. The caller holds the run's lock.
     async fn unqueue(&self, link: &LinkLaunch) -> Result<()> {
         let store = &self.ctx.store;
-        let lock = self.ctx.run_locks.lock_for(link.local_run);
-        let _g = lock.lock().await;
         let links = links_of(&**store, link.local_run).await?;
         let newest = newest(&**store, &links).await?;
         if newest.is_none_or(|l| l.launch_id != link.launch_id)
@@ -322,6 +320,8 @@ impl Executor {
                 || self.holds_another(&link).await?
         };
         if spare && link.stopped_at.is_none() {
+            let lock = self.ctx.run_locks.lock_for(link.local_run);
+            let _r = lock.lock().await;
             self.unqueue(&link).await?;
         }
         // superseded by a later attempt on this ticket: nothing left to stop
@@ -584,7 +584,16 @@ impl Executor {
         if !spec.inbox.is_empty() {
             append_inbox(Path::new(&run.run_dir), &spec.inbox)?;
         }
-        let run = self.launch_held(&spec, run.id).await?;
+        let run = match self.launch_held(&spec, run.id).await {
+            Ok(run) => run,
+            Err(e) => {
+                // a held one is refused for good; a run that never opened still waits here
+                if self.holds_another(&link).await? {
+                    Box::pin(self.unqueue(&link)).await?;
+                }
+                return Err(e);
+            }
+        };
         self.record(link, &spec, &run).await
     }
 
