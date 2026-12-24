@@ -309,6 +309,65 @@ async fn a_confirmed_reviewer_stop_leaves_nothing_owed() {
     assert_eq!(owner_events(&fx).await, Vec::<String>::new());
 }
 
+/// The host counts the tokens with its stop reply: the launch and its outcome both get the
+/// larger number of each kind, and no number the database cannot sum.
+#[tokio::test]
+async fn tokens_of_a_stop_reply_reach_the_launch_and_its_outcome() {
+    let fx = Fx::new().await;
+    let (_, rv) = placed_reviewer(&fx).await;
+    let launch = format!("l-{rv}");
+    let seen = Tokens {
+        input: 7,
+        output: 3,
+        cache_read: 0,
+        cache_write: 9,
+    };
+    fx.store.add_launch_tokens(&launch, seen).await.unwrap();
+    let counted = Tokens {
+        input: u64::MAX,
+        output: 1,
+        cache_read: 5,
+        cache_write: 11,
+    };
+    fx.link.answer(
+        "stop",
+        Ok(HostReply::Stopped {
+            tokens: Some(counted),
+        }),
+    );
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, Some("ok"))
+        .await
+        .unwrap();
+    eventually!("the stop is confirmed", owed(&fx).await.is_empty());
+    eventually!("the reply", !fx.link.calls().is_empty());
+    let want = Some(Tokens {
+        input: 1_000_000_000_000_000,
+        output: 3,
+        cache_read: 5,
+        cache_write: 11,
+    });
+    let l = fx.store.latest_launch(rv).await.unwrap().unwrap();
+    assert_eq!(l.tokens, want);
+    let out = fx.store.list_outcomes(rv).await.unwrap();
+    assert_eq!(out[0].tokens, want);
+}
+
+/// A launch that has no outcome yet takes its tokens all the same.
+#[tokio::test]
+async fn tokens_of_a_launch_without_an_outcome_are_kept() {
+    let fx = Fx::new().await;
+    let (_, rv) = placed_reviewer(&fx).await;
+    let tokens = Tokens {
+        input: u64::MAX,
+        ..Tokens::default()
+    };
+    let launch = format!("l-{rv}");
+    fx.store.raise_launch_tokens(&launch, tokens).await.unwrap();
+    let l = fx.store.latest_launch(rv).await.unwrap().unwrap();
+    assert_eq!(l.tokens.map(|t| t.input), Some(1_000_000_000_000_000));
+    assert!(fx.store.list_outcomes(rv).await.unwrap().is_empty());
+}
+
 fn pr(sha: &str) -> PrInfo {
     PrInfo {
         number: 7,
