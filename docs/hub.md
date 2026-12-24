@@ -224,6 +224,10 @@ The run stays on the machine you named, as with `fleet spawn --host`, also when 
 already; an earlier `--host` choice is replaced. Messages still waiting on the hub go to the new launch. Messages the old host already
 had are not sent again: the command names the file that lists them (`inbox.carried.md`).
 
+If `fleetd` on the hub stops in the middle of a move, the run can be left with no worker. At its
+next start it marks the run `failed` and raises a `NEEDS_OWNER` notice that the move was cut
+short. Run the command in the notice, for example `fleet relaunch T-3 --host local`.
+
 ## Jump to a tab
 
 ```sh
@@ -257,8 +261,9 @@ fleet hosts upgrade vm --to <version>
 Without names it upgrades every worker host, one at a time, and stops at the first failure. It
 waits for each host to send a beat on the new version. Without `--to` it uses the version of the
 hub's CLI, so pass `--to` when the hub is still on the old version. A version older than the
-host's is refused unless you pass `--allow-downgrade`. Restarting fleetd does not close tabs.
-`fleet doctor` flags a host whose version differs from the hub's.
+one the host last reported, or the one its mise config pins, is refused unless you pass
+`--allow-downgrade`. Restarting fleetd does not close tabs. `fleet doctor` flags a host whose
+version differs from the hub's.
 
 ## A rebuilt hub database
 
@@ -270,8 +275,8 @@ then refuse a new run with `stale launch`, `the hub run changed its project, tic
 A hub that does not know a run interrupts its worker when the host connects: one ctrl+c, the run
 is closed on the host and the tab stays open. So a worker may already be stopped when you read
 this. A worker whose run number the hub has given out again can keep running with nothing
-managing it. A restored copy can also list a run that the host has no record of: the hub marks it
-`failed` and raises a `NEEDS_OWNER` notice.
+managing it. A restored copy can also list as running a run that the host has no record of: the
+hub marks it `failed` and raises a `NEEDS_OWNER` notice.
 
 If it happens, clear the records of every worker host while the hub is stopped. Keep this order,
 and do not log out or restart these Macs until you are done, because that can start `fleetd`

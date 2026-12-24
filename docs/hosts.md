@@ -50,8 +50,13 @@ In hub mode, a worker host's `name` must be lower case letters, digits and `-`, 
   `op`, `gh`, `git`, signing, Tailscale and disk as its fleetd sees them.
 - `fleet hosts drain <name>` and `undrain <name>` stop and allow new runs on a worker host. Run
   them on the hub.
-- `fleet hosts bootstrap <name> [--yes]` sets up a worker host.
-- `fleet hosts upgrade [<name>..] [--to <version>]` upgrades worker hosts, one at a time.
+- `fleet hosts bootstrap <name> [--yes] [--allow-downgrade]` sets up a worker host.
+- `fleet hosts upgrade [<name>..] [--to <version>] [--allow-downgrade]` upgrades worker hosts, one
+  at a time.
+
+Both refuse to install a version older than the host has: the newer of the version the host last
+reported to the hub and the version its mise config pins. `--allow-downgrade` permits it,
+`--yes` does not.
 
 ## Run a project on a host
 

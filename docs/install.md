@@ -52,6 +52,10 @@ It writes the mise tool and service shown above into the host's `~/.config/mise/
 `mise bootstrap services apply`. Make the host's 1Password item readable there yourself: fleet
 does not copy keys.
 
+Bootstrap refuses to install a version older than the host has, reported or pinned in its mise
+config: an older build refuses a newer database. Pass `--allow-downgrade` only after you have
+restored the database, see [Downgrading](#downgrading).
+
 ## Claude plugin
 
 In each Claude Code home, install the plugin that carries the fleet skills:
