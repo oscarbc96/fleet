@@ -966,6 +966,8 @@ pub trait Store: Send + Sync {
     /// Launches of the account that have not ended, oldest first.
     async fn live_launches_for_account(&self, account: &str) -> Result<Vec<LaunchRow>>;
     async fn set_run_account(&self, run: RunId, account: Option<&str>) -> Result<()>;
+    /// Replace the run's own `requires` gates.
+    async fn set_run_gates(&self, run: RunId, gates: &[RunGate]) -> Result<()>;
     async fn set_switch_to(&self, run: RunId, account: Option<&str>) -> Result<()>;
     /// Runs with a pending switch, by id.
     async fn runs_with_switch(&self) -> Result<Vec<RunRow>>;

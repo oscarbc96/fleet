@@ -1,6 +1,8 @@
 //! A `HostLink` with scripted replies, for tests of the code that drives worker hosts.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -9,6 +11,9 @@ use fleet_orchestrator::link::wire::{HostCall, HostReply};
 use fleet_orchestrator::placement::WorkerHost;
 use fleet_orchestrator::{Error, Result};
 use tokio::sync::oneshot;
+
+type Reply = Pin<Box<dyn Future<Output = Result<HostReply>> + Send>>;
+type Handler = Arc<dyn Fn(HostCall) -> Reply + Send + Sync>;
 
 enum Queued {
     Now(Result<HostReply>),
@@ -21,6 +26,7 @@ struct State {
     away: HashMap<String, String>,
     away_next: HashMap<String, String>,
     calls: Vec<(String, HostCall)>,
+    real: HashMap<String, Handler>,
 }
 
 pub struct FakeLink {
@@ -65,6 +71,12 @@ impl FakeLink {
         tx
     }
 
+    /// `host` answers its calls with `handler` instead of the queue.
+    pub fn drive(&self, host: &str, handler: Handler) {
+        let mut s = self.state.lock().unwrap();
+        s.real.insert(host.to_owned(), handler);
+    }
+
     /// Nothing reaches `host` from now on.
     pub fn away(&self, host: &str, text: &str) {
         let mut s = self.state.lock().unwrap();
@@ -93,9 +105,16 @@ impl HostLink for FakeLink {
     async fn call(&self, host: &str, call: HostCall) -> Result<HostReply> {
         self.ready(host).await?;
         let name = method(&call);
+        let real = {
+            let mut s = self.state.lock().unwrap();
+            s.calls.push((host.to_owned(), call.clone()));
+            s.real.get(host).cloned()
+        };
+        if let Some(handler) = real {
+            return handler(call).await;
+        }
         let next = {
             let mut s = self.state.lock().unwrap();
-            s.calls.push((host.to_owned(), call));
             s.replies.get_mut(name).and_then(VecDeque::pop_front)
         };
         match next {

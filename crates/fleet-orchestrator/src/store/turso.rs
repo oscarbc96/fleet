@@ -3313,6 +3313,17 @@ impl Store for TursoStore {
         self.set_run_col(run, "account", v).await
     }
 
+    async fn set_run_gates(&self, run: RunId, gates: &[RunGate]) -> Result<()> {
+        let v = match gates {
+            [] => Value::Null,
+            _ => Value::Text(
+                serde_json::to_string(gates)
+                    .map_err(|e| Error::Db(format!("runs.requires: {e}")))?,
+            ),
+        };
+        self.set_run_col(run, "requires", v).await
+    }
+
     async fn set_switch_to(&self, run: RunId, account: Option<&str>) -> Result<()> {
         let v = account.map_or(Value::Null, |a| Value::Text(a.into()));
         self.set_run_col(run, "switch_to", v).await
