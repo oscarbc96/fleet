@@ -1829,7 +1829,8 @@ pub async fn close(
 }
 
 /// The tab of this machine that a close takes down: of the latest launch or, for a run that
-/// also ran on a worker host, of the last open launch here.
+/// also ran on a worker host, of the last launch here that is open or whose tab a relaunch
+/// could not close (ended as relaunched, not booked).
 async fn hub_tab(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(String, LaunchRow)>> {
     let launches = ctx.store.list_launches(run.id).await?;
     if launches.iter().all(LaunchRow::on_hub) {
@@ -1839,10 +1840,14 @@ async fn hub_tab(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(String, LaunchR
     let Some(session) = run.rex_session.clone().or(cfg.rex_session) else {
         return Ok(None);
     };
+    let booked = ctx.store.list_outcomes(run.id).await?;
+    let left = |l: &LaunchRow| {
+        l.verdict == Some(Verdict::Relaunched) && booked.iter().all(|o| o.launch_id != l.id)
+    };
     Ok(launches
         .into_iter()
         .rev()
-        .find(|l| l.on_hub() && l.ended_at.is_none() && l.block_id.is_some())
+        .find(|l| l.on_hub() && l.block_id.is_some() && (l.ended_at.is_none() || left(l)))
         .map(|l| (session, l)))
 }
 

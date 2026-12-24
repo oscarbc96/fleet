@@ -1338,6 +1338,60 @@ async fn close_stops_each_launch_on_its_own_machine() {
     assert_eq!(fx.store.list_outcomes(run.id).await.unwrap().len(), 2);
 }
 
+/// The run was on a host before; a relaunch here ended the launch but could not close its tab.
+#[tokio::test]
+async fn close_takes_down_the_hub_tab_a_relaunch_left() {
+    let fx = Fx::new().await;
+    let run = fx.queued("SIDE-1").await;
+    fx.open_launch(&run, "l-vm", "vm").await;
+    let ended = fx.store.end_launch("l-vm", Verdict::Relaunched, None);
+    ended.await.unwrap();
+    fx.store
+        .insert_launch(NewLaunch {
+            id: "l-hub".into(),
+            run_id: run.id,
+            account: None,
+            claude_home: None,
+            runtime: Some("claude".into()),
+            model: None,
+            host: None,
+        })
+        .await
+        .unwrap();
+    let opened = fx.store.set_launch_rex("l-hub", Some("w1"), "b1");
+    opened.await.unwrap();
+    let rex = fx.dir.path().join("rex");
+    fs::create_dir_all(rex.join("alive")).unwrap();
+    fs::write(rex.join("alive/b1"), "").unwrap();
+    for (state, cause) in [
+        (RunState::Spawning, Cause::Scheduler),
+        (RunState::Running, Cause::SpawnOk),
+    ] {
+        fx.store
+            .transition(run.id, state, cause, None)
+            .await
+            .unwrap();
+    }
+    fs::write(rex.join("fail_close"), "").unwrap();
+    ops::relaunch(&fx.ctx, &run_ref(&run), true, false, &Default::default())
+        .await
+        .map(drop)
+        .unwrap_err();
+    let l = fx.launches(run.id).await.pop().unwrap();
+    assert_eq!(
+        (l.id.as_str(), l.verdict),
+        ("l-hub", Some(Verdict::Relaunched))
+    );
+    assert!(rex.join("alive/b1").exists());
+
+    fs::remove_file(rex.join("fail_close")).unwrap();
+    fx.close(&run).await;
+    assert!(
+        !rex.join("alive/b1").exists(),
+        "the worker outlived its run"
+    );
+}
+
 #[tokio::test]
 async fn stop_with_host_down_changes_nothing() {
     let fx = Fx::new().await;
