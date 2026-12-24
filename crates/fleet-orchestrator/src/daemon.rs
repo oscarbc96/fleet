@@ -271,6 +271,10 @@ mod hook_link_tests {
     }
 
     async fn fx() -> (tempfile::TempDir, ReviewHook) {
+        fx_on(Arc::new(Held)).await
+    }
+
+    async fn fx_on(link: Arc<dyn HostLink>) -> (tempfile::TempDir, ReviewHook) {
         let dir = tempfile::tempdir().unwrap();
         let t = dir.path().to_path_buf();
         let paths = Paths::from_lookup(|k| match k {
@@ -299,7 +303,7 @@ mod hook_link_tests {
             cswap: Default::default(),
             link: Default::default(),
         };
-        assert!(ctx.link.set(Arc::new(Held)).is_ok());
+        assert!(ctx.link.set(link).is_ok());
         let hook = ReviewHook {
             ctx: Arc::new(ctx),
             worker: false,
@@ -318,6 +322,116 @@ mod hook_link_tests {
             .unwrap();
         let rv = placed(ctx, dir, RunKind::Review, Some(work.id)).await;
         (work, rv)
+    }
+
+    /// A host that is away until `up`, and then stops what it is asked to.
+    #[derive(Default)]
+    struct Late {
+        up: std::sync::atomic::AtomicBool,
+        stops: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HostLink for Late {
+        async fn call(&self, host: &str, call: HostCall) -> Result<HostReply> {
+            self.ready(host).await?;
+            let HostCall::Stop { at, .. } = call else {
+                panic!("{call:?}");
+            };
+            self.stops.lock().unwrap().push(at.launch_id);
+            Ok(HostReply::Stopped { tokens: None })
+        }
+        async fn ready(&self, _: &str) -> Result<()> {
+            match self.up.load(std::sync::atomic::Ordering::SeqCst) {
+                true => Ok(()),
+                false => Err(crate::Error::HostAway("host vm not connected".into())),
+            }
+        }
+        fn hosts(&self) -> Vec<crate::placement::WorkerHost> {
+            Vec::new()
+        }
+    }
+
+    /// fleetd died after a placed reviewer's `done` was stored and before its hook ran.
+    async fn done_without_hook(link: Arc<Late>) -> (tempfile::TempDir, Arc<SpawnCtx>, RunRow) {
+        let (dir, hook) = fx_on(link).await;
+        let (_, rv) = pair(dir.path(), &hook).await;
+        let store = &hook.ctx.store;
+        store
+            .set_run_verdict(rv.id, Some(crate::store::Verdict::Pass))
+            .await
+            .unwrap();
+        store
+            .transition(rv.id, RunState::Closing, Cause::Worker, None)
+            .await
+            .unwrap();
+        (dir, hook.ctx, rv)
+    }
+
+    async fn events(ctx: &SpawnCtx, kind: EventKind) -> usize {
+        let all = ctx
+            .store
+            .events_after(0, Default::default(), 1000)
+            .await
+            .unwrap();
+        all.iter().filter(|e| e.kind == kind.wire()).count()
+    }
+
+    async fn owed(ctx: &SpawnCtx) -> usize {
+        ops::owed_stops(ctx, "vm").await.unwrap().len()
+    }
+
+    /// The start itself never waits for the host.
+    async fn start(ctx: &Arc<SpawnCtx>, wait: Duration) {
+        tokio::time::timeout(Duration::from_secs(5), settle_left_over(ctx, wait))
+            .await
+            .expect("the start waited for the host");
+    }
+
+    #[tokio::test]
+    async fn a_verdict_left_by_a_restart_waits_for_the_host_with_its_stop() {
+        let link = Arc::new(Late::default());
+        let (_dir, ctx, rv) = done_without_hook(link.clone()).await;
+        start(&ctx, Duration::from_secs(60)).await;
+        // the verdict does not wait
+        let run = ctx.store.get_run(rv.id).await.unwrap();
+        assert_eq!(run.state, RunState::Closed);
+        assert_eq!(events(&ctx, EventKind::ReviewDone).await, 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(events(&ctx, EventKind::NeedsOwner).await, 0);
+        assert_eq!(owed(&ctx).await, 1);
+        link.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..1000 {
+            if owed(&ctx).await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(owed(&ctx).await, 0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*link.stops.lock().unwrap(), [format!("l-{}", rv.id)]);
+        assert_eq!(events(&ctx, EventKind::NeedsOwner).await, 0);
+        let out = ctx.store.list_outcomes(rv.id).await.unwrap();
+        assert_eq!(out[0].note, None);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_stays_away_after_a_restart_is_told_once() {
+        let link = Arc::new(Late::default());
+        let (_dir, ctx, rv) = done_without_hook(link).await;
+        start(&ctx, Duration::from_millis(600)).await;
+        for _ in 0..1000 {
+            if events(&ctx, EventKind::NeedsOwner).await > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(events(&ctx, EventKind::NeedsOwner).await, 1);
+        assert_eq!(owed(&ctx).await, 1);
+        let out = ctx.store.list_outcomes(rv.id).await.unwrap();
+        let note = out[0].note.as_deref().unwrap_or_default();
+        assert_eq!(note.matches("not confirmed stopped").count(), 1, "{note}");
     }
 
     #[tokio::test]
@@ -383,6 +497,19 @@ fn is_worker(cfg: &Config) -> bool {
     cfg.link_role() == Some(config::HubRole::Worker)
 }
 
+/// On start: what a fleetd before this one left half done. It does not wait for a host: the
+/// stops still owed are sent by a task of their own, and a host gets `wait` to connect.
+async fn settle_left_over(ctx: &Arc<SpawnCtx>, wait: Duration) {
+    // first: the stop of a reviewer closed here is one of those owed
+    finish_closing_reviews(ctx).await;
+    let owing = ctx.clone();
+    tokio::spawn(async move {
+        if let Err(e) = crate::ops::send_owed_stops(&owing, wait).await {
+            tracing::warn!(error = %e, "owed stops not sent");
+        }
+    });
+}
+
 /// On start: review runs left in `closing` (a crash mid-close) are finished. One with a
 /// verdict gets its REVIEW_DONE and is closed; one without (a failed reviewer whose two-step
 /// close was cut) goes through the ordinary close, which books its launch.
@@ -415,7 +542,7 @@ async fn finish_closing_reviews(ctx: &SpawnCtx) {
             }
             continue;
         };
-        if let Err(e) = crate::review::on_reviewer_done(ctx, run.id, v, None).await {
+        if let Err(e) = crate::review::finish_reviewer(ctx, run.id, v).await {
             tracing::warn!(error = %e, run = run.id, "could not finish a closing review");
         }
     }
@@ -1818,16 +1945,6 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     if let Err(e) = crate::link::start(&spawn_ctx, review_hook, stop_rx.clone()).await {
         tracing::warn!(error = %e, "link start failed");
     }
-    if !worker {
-        let ctx = spawn_ctx.clone();
-        tokio::spawn(async move {
-            // a host takes some seconds to connect to a new fleetd
-            let wait = Duration::from_secs(60);
-            if let Err(e) = crate::ops::send_owed_stops(&ctx, wait).await {
-                tracing::warn!(error = %e, "owed stops not sent");
-            }
-        });
-    }
     let mut server_task = {
         let paths = paths.clone();
         tokio::spawn(async move { server::serve_bound(&paths, bound, handler).await })
@@ -1854,7 +1971,8 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         let (ctx, replayer, mut stop) = (spawn_ctx.clone(), replayer.clone(), stop_rx.clone());
         tokio::spawn(async move {
             if !worker {
-                finish_closing_reviews(&ctx).await;
+                // a host takes some seconds to connect to a new fleetd
+                settle_left_over(&ctx, Duration::from_secs(60)).await;
             }
             replayer.run().await;
             let mut tick = tokio::time::interval(replay_every);
