@@ -51,7 +51,7 @@ pub struct TestPair {
 impl TestPair {
     /// Both sides configured, neither started. The vm holds [`KEY_A`], as does the hub.
     pub fn new() -> TestPair {
-        // free now; the hub takes it when it starts
+        // picked while free and released at once: nothing holds it until the hub binds it
         let port = TcpListener::bind("127.0.0.1:0")
             .expect("free port")
             .local_addr()
@@ -90,6 +90,8 @@ impl TestPair {
         pair.hub_item(HUB_KEY_NEXT, KEY_B);
         pair.vm_config();
         pair.vm_key(KEY_A);
+        // the vm's `op vault list` answers: placement wants a host whose `op` is unlocked
+        std::fs::write(vm.join("op/items/list"), "vault").expect("unlocked");
         pair
     }
 
@@ -127,7 +129,7 @@ impl TestPair {
                 "[machine]\nname = \"mac\"\nmode = \"hub\"\n\n[hub]\nrole = \"coordinator\"\n\
                  bind = \"127.0.0.1\"\nport = {}\n\n[[hosts]]\nname = \"vm\"\nrex = \"vmrex\"\n\
                  role = \"worker\"\ntailnet = \"vm.example.ts.net\"\nkey_ref = \"{key_ref}\"\n\
-                 {next}",
+                 accept = [\"*\"]\n{next}",
                 self.port
             ),
         );
@@ -138,13 +140,17 @@ impl TestPair {
         self.hub_config(HUB_KEY_NEXT, None);
     }
 
+    /// The vm accepts `side-*` only, and clones what it accepts under its own `work` dir.
     fn vm_config(&self) {
+        let root = self.vm.temp.path().join("work");
         Self::write_config(
             &self.vm,
             &format!(
                 "[machine]\nname = \"vm\"\nmode = \"hub\"\n\n[hub]\nrole = \"worker\"\n\
-                 addr = \"127.0.0.1:{}\"\nkey_ref = \"{VM_KEY}\"\n",
-                self.port
+                 addr = \"127.0.0.1:{}\"\nkey_ref = \"{VM_KEY}\"\n\
+                 accept = [\"side-*\"]\nroot = \"{}\"\n",
+                self.port,
+                root.display()
             ),
         );
     }
@@ -173,7 +179,7 @@ impl TestPair {
     }
 
     /// What one side's daemon and CLI get on top of [`TestEnv::env_vars`].
-    fn extra(env: &TestEnv) -> Vec<(String, String)> {
+    pub fn extra(env: &TestEnv) -> Vec<(String, String)> {
         let t = env.temp.path();
         let at = |p: &str| t.join(p).display().to_string();
         let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
@@ -189,6 +195,8 @@ impl TestPair {
             ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
             ("FLEET_TEST_LINK_LOOPBACK".into(), "1".into()),
             ("FLEET_TEST_LINK_TIMERS".into(), TIMERS.into()),
+            // one host sample when the daemon starts, then none while a test runs
+            ("FLEET_TEST_HOST_SAMPLE_MS".into(), "3600000".into()),
         ]
     }
 
@@ -229,14 +237,23 @@ impl TestPair {
         self.hub_daemon.take().expect("the hub runs").stop();
     }
 
+    pub fn kill_hub(&mut self) {
+        self.hub_daemon.take().expect("the hub runs").kill9();
+    }
+
     pub fn kill_vm(&mut self) {
         self.vm_daemon.take().expect("the vm runs").kill9();
     }
 
     /// `fleet args` on the hub.
     pub fn hub_cli(&self, args: &[&str]) -> std::process::Output {
+        self.hub_cli_in(self.hub.temp.path(), args)
+    }
+
+    /// `fleet args` on the hub, run from `cwd`.
+    pub fn hub_cli_in(&self, cwd: &Path, args: &[&str]) -> std::process::Output {
         let mut c = self.hub.fleet(args);
-        c.current_dir(self.hub.temp.path());
+        c.current_dir(cwd);
         for (k, v) in Self::extra(&self.hub) {
             c.env(k, v);
         }
