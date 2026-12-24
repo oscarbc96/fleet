@@ -1,6 +1,7 @@
 //! Startup reconciliation and Rex event handling. Never spawns, never types.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use serde_json::json;
 
@@ -182,7 +183,11 @@ async fn plan(hub: &Hub, term: &dyn Terminal, reconnect: bool) -> Result<Option<
         let Some(launch) = hub.store().latest_launch(run.id).await? else {
             continue;
         };
-        if reconnect && run.state == RunState::Spawning && launch.block_id.is_none() {
+        // Rex came back during a launch: that launch still waits for its tab or for opencode
+        if reconnect
+            && run.state == RunState::Spawning
+            && (launch.block_id.is_none() || crate::opencode::launch::unstarted(&launch))
+        {
             continue;
         }
         live.push((run.clone(), launch));
@@ -319,6 +324,20 @@ async fn apply(
     report: &mut ReconcileReport,
 ) -> Result<()> {
     for (run, launch, d) in &plan.decisions {
+        if matches!(d, Decision::Reattach | Decision::Adopt(_))
+            && run.state == RunState::Spawning
+            && crate::opencode::launch::unstarted(launch)
+        {
+            // the tab is left for a relaunch to close
+            let text = format!("spawn failed: {}", crate::opencode::launch::UNSTARTED);
+            if try_transition(hub, run, RunState::Failed, Cause::SpawnFailed, &text).await {
+                if let Err(e) = crate::spawn::redeliver_inbox(Path::new(&run.run_dir)) {
+                    tracing::warn!(ticket = %run.ticket, error = %e, "messages not put back in the inbox");
+                }
+                raise_needs_owner(hub, notifier, run, "spawn_failed", &text).await?;
+            }
+            continue;
+        }
         match d {
             Decision::Reattach => {
                 report.reattached.push(run.id);

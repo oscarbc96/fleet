@@ -4,6 +4,8 @@
 // docs/opencode.md). No runtime dependencies: opencode installs none, so only `node:*` builtins
 // and type-only imports are allowed here.
 import { execFile } from "node:child_process"
+import { renameSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 
 const TIMEOUT_MS = 5000
 
@@ -113,6 +115,40 @@ export function guard(command: string): Promise<string | undefined> {
   })
 }
 
+/** opencode loads its models after the plugins, and reloads them when an account changes. */
+export const MODEL_EVENTS = ["model.updated", "agent.updated"]
+
+/**
+ * Tell fleet how opencode names the launch's model (`<run>/oc-ready.json`), so that fleet can
+ * recognise it in the composer before it types the first message. `name` is null while opencode
+ * does not offer the model.
+ */
+async function reportModel(ctx: any): Promise<void> {
+  try {
+    const run = process.env.FLEET_RUN
+    const launch = process.env.FLEET_LAUNCH
+    const asked = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? "{}")?.model
+    if (!run || !launch || typeof asked !== "string") return
+    const id = asked.split("#")[0]
+    const listed = await ctx.model.list()
+    const models: any[] = Array.isArray(listed) ? listed : (listed?.data ?? [])
+    const found = models.find((m) => `${m?.providerID}/${m?.id}` === id)
+    const file = join(run, "oc-ready.json")
+    // a rename, so fleet never reads half a file
+    writeFileSync(`${file}.tmp`, JSON.stringify({ launch, model: asked, name: found?.name ?? null }))
+    renameSync(`${file}.tmp`, file)
+  } catch {
+    // never break opencode: without the file the launch fails with a reason
+  }
+}
+
+let modelLoop: Promise<void> = Promise.resolve()
+
+/** Resolves when the model event stream ended (tests). */
+export async function modelsFlushed(): Promise<void> {
+  await modelLoop
+}
+
 const plugin = {
   id: "fleet-opencode",
   // `ctx` is typed locally: the published plugin types lag the runtime.
@@ -125,6 +161,17 @@ const plugin = {
           for await (const ev of events) forward(ev)
         } catch {
           // a closed stream ends the forwarding, nothing more
+        }
+      })()
+      // subscribed before the first look, so no change is missed; not awaited: the models may
+      // load only after setup
+      const changes = ctx.event.subscribe({ types: MODEL_EVENTS })
+      modelLoop = (async () => {
+        try {
+          await reportModel(ctx)
+          for await (const _ of changes) await reportModel(ctx)
+        } catch {
+          // as above
         }
       })()
     }

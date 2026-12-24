@@ -27,7 +27,7 @@ The `[opencode]` table:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `rounds` | `8` | Prompt rounds a run may use (see below). |
-| `plugin_wait` | `60s` | How long fleetd waits for the first plugin event of a launch. |
+| `plugin_wait` | `60s` | How long fleetd waits for the first plugin event of a launch, and at most 45 s of it for the composer to be ready (see [First message](#first-message)). |
 | `default_model` | empty | Model used when `--model` is not given. |
 | `kit_dir` | empty | Kit directory; empty means `<state dir>/opencode-kit`. |
 | `tools` | a list of common tools (`rg`, `gh`, `op`, `node`, ...) | Tools whose real binary directory goes on the worker's `PATH`; mise shims are skipped. |
@@ -44,21 +44,72 @@ The worker starts through `env -i`, so nothing of the owner's shell leaks in. It
 `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` under the run dir
 (`data/`, `config/`, `state/`, `cache/`), an empty `ZDOTDIR`, `MISE_DISABLED=1`, `HK=0`,
 `OPENCODE_DISABLE_AUTOUPDATE=1`, `OPENCODE_DISABLE_MODELS_FETCH=1` and
-`OPENCODE_CONFIG_CONTENT={"lsp":false,"formatter":false}`. It also gets `FLEET_RUN`,
-`FLEET_TICKET`, `FLEET_EXEC`, `FLEET_BIN` and `FLEET_LAUNCH`. opencode always runs with
-`--standalone`, `--auto`, the persona as `--agent`, and a session id that the run keeps across
-launches (`ses_fleet<ticket><epoch>`).
+`OPENCODE_CONFIG_CONTENT={"lsp":false,"formatter":false}` (the launch adds more, see below). It
+also gets `FLEET_RUN`, `FLEET_TICKET`, `FLEET_EXEC`, `FLEET_BIN` and `FLEET_LAUNCH`. opencode
+always runs with `--standalone`, `--auto`, and a session id that the run keeps across launches
+(`ses_fleet<ticket><epoch>`).
+
+The opencode 2.3+ TUI has no `--agent` or `--model` flag, so the launch adds the persona and the
+model to `OPENCODE_CONFIG_CONTENT`: `default_agent`, `model`, and `agents.<persona>.model`. The
+last one makes the run's model win over a `model` line in the persona's agent file. The launch
+does not pass `--prompt` either: fleet types the first message (see [First message](#first-message)).
+
+A resumed session keeps the model, effort and persona it started with, whatever the config says.
+So a relaunch that changes any of them (`fleet relaunch --model`, `--effort`, `--persona`, or a
+failover to another model) starts a new session. A relaunch that changes none of them resumes the
+same session. fleet compares with `<run dir>/oc_launch.json`, written once a launch is confirmed.
+When that file is missing or is not UTF-8 text, it compares with the session row in the run's db,
+and starts a new session when a value differs or cannot be read. A file with any other content than
+this launch would write (empty, corrupt or out of date) also starts a new session.
+
+Whenever the session of a relaunch holds no message yet, its first message says that the
+conversation is new and points the worker at the brief and `report.md` in the run dir. That is the
+case after a changed value, after a switch from another runtime (`--runtime opencode` or a
+failover), and after a launch that failed before its first message.
+
+### First message
+
+opencode runs a `--prompt` before it has loaded its agents and models, so the first turn could go
+to the `build` agent on another model. fleet types the message instead, for new and relaunched
+runs:
+
+1. It waits until the composer's last line shows the persona, model and effort of the launch, for
+   example `Coder auto · Model A Fake · high`. The plugin writes the model's display name to
+   `<run dir>/oc-ready.json` when opencode offers the model. The wait is `plugin_wait`, at most
+   45 s.
+2. It pastes the whole message once and presses enter. The run is still `spawning` and its lock is
+   held, so a `fleet say` or a continue text always comes after it.
+3. It reads the session row in the run's db for up to 10 s. opencode stores persona, model and
+   effort only together with the first message, so this check cannot run before sending. The run
+   counts as started when the new message is there and the three values are the requested ones.
+   An effort is compared only when the launch asked for one.
+
+Anything else fails the launch with `spawn failed: <reason>` and closes the tab, if one is open:
+
+| Reason | Usual cause |
+| --- | --- |
+| `opencode was not ready after Ns: asked for ...` | The text goes on with what the composer shows. A model the account does not cover, an effort the model does not have, or a plugin that did not load. Nothing was sent. |
+| `persona ... has no opencode agent file` | The persona is not defined in the fleet config, or is disabled for opencode. No tab was opened. |
+| `opencode started with ...; asked for ...` | The session has other values. The message was sent, and closing the tab ends that turn. |
+| `opencode did not record the first message within Ns` | The message did not arrive. |
+| `opencode exited while starting` | The process ended before the composer was ready. |
+
+When fleetd stops before the message is confirmed, the next start fails that launch with `fleet
+stopped before opencode got its first message`: relaunch the run.
+
+Manager messages that were waiting for a failed launch go back to `inbox.md`, so the next launch
+carries them.
 
 ### Persona and accounts
 
-The isolated config dir never sees the owner's own agents, so fleet renders the run's persona into `<run dir>/config/opencode/agent` before the launch (see [personas.md](personas.md)).
+The isolated config dir never sees the owner's own agents, so fleet renders the run's persona into `<run dir>/config/opencode/agent` before the launch (see [personas.md](personas.md)). opencode does not reject an agent name it does not know: it runs a plain agent under that name. So fleet refuses to launch a persona that has no file there, also one that exists only in the repo's own `.opencode` dir.
 
 With an opencode [account](accounts.md) that has `integration` and `credential`, fleet runs `opencode auth switch --standalone <integration> <credential>` in the run's data dir before the launch; a failure fails the launch.
 
 ### Rounds
 
-The first prompt holds the worker protocol, the brief and anything the manager said before the
-start. Each time the plugin reports the turn as idle and the worker has not set `review`, `done`,
+The first message holds the worker protocol and points at the brief and at anything the manager
+said before the start. Each time the plugin reports the turn as idle and the worker has not set `review`, `done`,
 `failed` or `blocked`, fleetd types the continue text into the tab and counts one round. Past
 `rounds` the run goes to `failed` with `ran N rounds without finishing` and a `NEEDS_OWNER`
 event. `--rounds` on `fleet spawn` overrides the config for one run. An idle caused by the owner
@@ -71,10 +122,11 @@ texts can be replaced with the templates `oc-protocol` and `oc-continue`.
 fleet embeds the plugin and writes it to `<run dir>/config/opencode/plugins/fleet-opencode.ts` on
 every launch, so opencode auto-loads it from the run's own config dir. It forwards the events in
 the table below to `$FLEET_BIN hook opencode --run <run dir>`, which turns them into statuses
-(working, idle, blocked on a provider error), beats and token usage. A quota failure
+(working, idle, blocked on a provider error), beats and token usage. It also follows
+`model.updated` and `agent.updated`, which are not forwarded, to write `oc-ready.json`. A quota failure
 (`provider.quota`) is reported as `billing_error`, so failover moves the run to the next
 `failover_chain` step under the configured `failover` order (account, then model, then runtime
-by default), which may be another model of the same runtime before it is claude. If no plugin event arrives within `plugin_wait`, fleet
+by default), which may be another model of the same runtime before it is claude. A new model means a new opencode session (see above). If no plugin event arrives within `plugin_wait`, fleet
 files one review item `opencode_plugin`.
 
 The plugin source is `plugins/fleet-opencode/` (`bun test` runs its tests). It has no runtime
@@ -202,6 +254,7 @@ Observed in `opencode run` and in the TUI unless noted. Every session event carr
 | Usage | `session.usage.updated` | `sessionID`, `cost`, `tokens { input, output, reasoning, cache { read, write } }`, cumulative per session |
 | Compaction | `session.compaction.started` / `session.compaction.failed` (`ended` exists in the binary) | `sessionID`, `reason`, `inputID`, `error` on failure |
 | Inbox | `session.inbox.enqueued` / `session.inbox.delivered` | `sessionID`, `inboxID`, `item { type, payload { text }, delivery }` on enqueue |
+| Models or agents loaded (2.6.6) | `model.updated` / `agent.updated` | none used; `ctx.model.list()` has the names afterwards |
 | Shell process | `shell.created` / `shell.exited` | `info { id, command, cwd, status }` / `id`, `exit`, `status` |
 
 Differences from the parent spec list:

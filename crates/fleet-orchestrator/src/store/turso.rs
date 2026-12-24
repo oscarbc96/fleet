@@ -68,6 +68,9 @@ pub struct TursoStore {
     /// Test hook: fail the next clearing of a waiting reason.
     #[cfg(feature = "test-hooks")]
     fail_clear_waiting: std::sync::atomic::AtomicBool,
+    /// Test hook: another writer fails the run just before the next transition to `failed`.
+    #[cfg(feature = "test-hooks")]
+    lose_failure_race: std::sync::atomic::AtomicBool,
 }
 
 /// The store's connection, noting whether the open transaction inserted an event, so the
@@ -816,6 +819,8 @@ impl TursoStore {
             fail_latest_launch: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            lose_failure_race: Default::default(),
         })
     }
 
@@ -845,6 +850,8 @@ impl TursoStore {
             fail_latest_launch: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            lose_failure_race: Default::default(),
         })
     }
 
@@ -895,6 +902,14 @@ impl TursoStore {
     #[cfg(feature = "test-hooks")]
     pub fn fail_next_clear_waiting_reason(&self) {
         self.fail_clear_waiting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The next `transition` to `failed` finds the run failed by another writer meanwhile.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn lose_next_failure_race(&self) {
+        self.lose_failure_race
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -1341,6 +1356,15 @@ impl Store for TursoStore {
         cause: Cause,
         note: Option<String>,
     ) -> Result<RunRow> {
+        #[cfg(feature = "test-hooks")]
+        if to == RunState::Failed
+            && self
+                .lose_failure_race
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            let other = Some("window closed".to_owned());
+            self.transition_chain(id, &[(to, cause)], other).await?;
+        }
         let c = self.begin().await?;
         let now = self.now();
         let r = transition_on(&c, (now, self.now_ms()), id, to, cause, note, None).await;

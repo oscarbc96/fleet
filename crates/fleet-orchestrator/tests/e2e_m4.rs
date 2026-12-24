@@ -588,7 +588,7 @@ fn m4_end_to_end() {
             .starts_with(&format!("{run3}/guardbin")),
         "{win3}"
     );
-    assert!(win3.contains("--model fake/model-a"), "{win3}");
+    assert!(win3.contains(r#""model":"fake/model-a""#), "{win3}");
     let run3 = PathBuf::from(run3);
     // the seed was copied (its account is there) and the plugin and the guard shim are in place
     let seeded = run3.join("data/opencode/opencode.db");
