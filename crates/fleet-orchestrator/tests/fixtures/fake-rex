@@ -30,6 +30,18 @@ if [ "${1:-}" = "-S" ]; then
           exit 1
         fi
       fi
+      if [ "${1:-}" = --json ]; then
+        # `ls.json` is printed as it is, in place of the listing made from sessions/
+        [ -e "$h/ls.json" ] && { cat "$h/ls.json"; exit 0; }
+        out=""
+        for f in "$h"/sessions/*; do
+          [ -e "$f" ] || continue
+          l=$(basename "$f")
+          out="$out${out:+,}{\"label\":\"$l\",\"session_id\":\"session:$l\"}"
+        done
+        echo "{\"sessions\":[$out]}"
+        exit 0
+      fi
       echo "NAME WINDOWS"
       for f in "$h"/sessions/*; do [ -e "$f" ] && echo "$(basename "$f") 1"; done
       exit 0
@@ -49,7 +61,8 @@ if [ "${1:-}" = "-S" ]; then
           *) shift ;;
         esac
       done
-      [ -e "$h/sessions/$sess" ] || { echo "Error: no such session $sess" >&2; exit 3; }
+      # a session is named by its label or its id
+      [ -e "$h/sessions/$sess" ] || [ -e "$h/sessions/${sess#session:}" ] || { echo "Error: no such session $sess" >&2; exit 3; }
       [ -e "$h/norun" ] && exit 0
       # `bash -lc` sources /etc/profile, which on Linux resets PATH and would hide the test's fake
       # tools (gh, mise) behind the real ones; the host profile puts the caller's PATH back in front.

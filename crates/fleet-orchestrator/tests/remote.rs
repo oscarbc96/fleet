@@ -197,6 +197,110 @@ fn a_listing_is_not_retried_past_the_deadline() {
     assert_eq!(host_calls(&fx, "new"), 0, "{}", fx.calls());
 }
 
+/// A host whose `ls --json` prints `sessions` (label, id); `run` accepts each of the ids.
+fn listing(fx: &Fx, sessions: &[(Option<&str>, &str)]) {
+    let dir = fx.hostdir().join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let all: Vec<_> = sessions
+        .iter()
+        .map(|(label, id)| {
+            fs::write(dir.join(id), "").unwrap();
+            serde_json::json!({"label": label, "session_id": id})
+        })
+        .collect();
+    let json = serde_json::json!({ "sessions": all }).to_string();
+    fs::write(fx.hostdir().join("ls.json"), json).unwrap();
+}
+
+/// Runs a command in the configured `session` and returns how many `run` calls named `id`.
+fn runs_in(fx: &Fx, session: &str, id: &str) -> usize {
+    let mut h = fx.host();
+    h.session = session.into();
+    let mut out = Vec::new();
+    let code = h.run("/tmp", &argv(&["true"]), &mut out).unwrap();
+    assert_eq!(code, 0);
+    host_calls(fx, &format!("run -s {id} --focus=false"))
+}
+
+#[test]
+fn a_full_id_that_is_listed_is_used() {
+    let fx = Fx::new();
+    // a session labelled with the id, as an earlier version opened them, never wins over the id
+    listing(
+        &fx,
+        &[
+            (Some("session:02ff"), "session:01aa"),
+            (Some("fleet"), "session:02ff"),
+        ],
+    );
+    assert_eq!(runs_in(&fx, "session:02ff", "session:02ff"), 2);
+    assert_eq!(host_calls(&fx, "new"), 0, "{}", fx.calls());
+}
+
+#[test]
+fn a_full_id_that_is_missing_is_an_error() {
+    let fx = Fx::new();
+    listing(
+        &fx,
+        &[
+            (Some("session:02ff"), "session:01aa"),
+            (None, "session:03bb"),
+        ],
+    );
+    let mut h = fx.host();
+    h.session = "session:02ff".into();
+    let e = h.ensure_session().unwrap_err();
+    assert_eq!(e.to_string(), format!("no session session:02ff on {REX}"));
+    assert_eq!(host_calls(&fx, "new"), 0, "{}", fx.calls());
+}
+
+#[test]
+fn a_label_with_a_space_is_found() {
+    let fx = Fx::new();
+    listing(
+        &fx,
+        &[
+            (Some("two"), "session:01aa"),
+            (Some("two words"), "session:02ff"),
+        ],
+    );
+    assert_eq!(runs_in(&fx, "two words", "session:02ff"), 2);
+    assert_eq!(host_calls(&fx, "new"), 0, "{}", fx.calls());
+}
+
+#[test]
+fn of_two_sessions_with_one_label_the_smallest_id_is_used() {
+    let fx = Fx::new();
+    listing(
+        &fx,
+        &[
+            (Some("fleet"), "session:02ff"),
+            (Some("fleet"), "session:01aa"),
+        ],
+    );
+    assert_eq!(runs_in(&fx, "fleet", "session:01aa"), 2);
+    assert_eq!(host_calls(&fx, "new"), 0, "{}", fx.calls());
+}
+
+#[test]
+fn a_listing_that_cannot_be_read_opens_nothing() {
+    let fx = Fx::new();
+    let h = fx.host();
+    let bad = [
+        "",
+        "NAME WINDOWS\nfleet 1\n",
+        "{}",
+        r#"{"sessions":[{"label":"fleet"}]}"#,
+    ];
+    for (i, out) in bad.iter().enumerate() {
+        fs::write(fx.hostdir().join("ls.json"), out).unwrap();
+        let e = h.ensure_session().unwrap_err();
+        assert_eq!(e.to_string(), cannot_list(), "{out:?}");
+        assert_eq!(host_calls(&fx, "ls"), 3 * (i + 1), "{out:?}");
+        assert_eq!(host_calls(&fx, "new"), 0, "{out:?}");
+    }
+}
+
 #[test]
 fn unreachable_host_exits_125() {
     let fx = Fx::new();

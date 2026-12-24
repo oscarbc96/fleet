@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::HostCfg;
 use crate::probe::SystemSample;
+use crate::rex::{SessionInfo, session_entries};
 
 pub mod hostcache;
 
@@ -175,17 +176,24 @@ impl RemoteHost {
         }
     }
 
-    /// Whether the host's `rex ls` shows the session. Only a listing that succeeded can say that
-    /// it is missing: a failed one (no run to the end, a non-zero exit, the deadline) is tried
-    /// again, and after the last attempt the host is unreachable.
-    fn has_session(&self) -> Result<bool, RemoteError> {
+    /// The sessions of `rex ls --json` on the host. A failed listing (no run to the end, a
+    /// non-zero exit, the deadline, output that is not the listing) is tried again, and after the
+    /// last attempt the host is unreachable.
+    fn sessions(&self) -> Result<Vec<SessionInfo>, RemoteError> {
         for attempt in 1..=LIST_ATTEMPTS {
-            let ls = self.rex().arg("ls").stderr(Stdio::null()).output();
-            if let Some(ls) = ls.ok().filter(|ls| ls.status.success()) {
-                return Ok(String::from_utf8_lossy(&ls.stdout)
-                    .lines()
-                    .skip(1)
-                    .any(|l| l.split_whitespace().next() == Some(self.session.as_str())));
+            let ls = self
+                .rex()
+                .args(["ls", "--json"])
+                .stderr(Stdio::null())
+                .output();
+            let listed = ls
+                .ok()
+                .filter(|ls| ls.status.success())
+                .and_then(|ls| serde_json::from_slice(&ls.stdout).ok())
+                .and_then(|v| session_entries(&v))
+                .and_then(|all| all.into_iter().collect::<Option<Vec<_>>>());
+            if let Some(all) = listed {
+                return Ok(all);
             }
             // no attempt starts past the deadline
             let late = self
@@ -202,16 +210,37 @@ impl RemoteHost {
         )))
     }
 
-    /// The remote session dies with its last window; keep one alive with a sleep window.
-    pub fn ensure_session(&self) -> Result<(), RemoteError> {
-        if self.has_session()? {
-            return Ok(());
+    /// The id of the configured session, `None` when the host has none. A full id matches ids
+    /// only; anything else is an id or a label, and of several sessions with the label the
+    /// smallest id is taken, so that every process picks the same one.
+    fn session_id(&self) -> Result<Option<String>, RemoteError> {
+        let all = self.sessions()?;
+        if let Some(s) = all.iter().find(|s| s.id == self.session) {
+            return Ok(Some(s.id.clone()));
         }
+        if self.session.starts_with("session:") {
+            return Ok(None);
+        }
+        Ok(all
+            .into_iter()
+            .filter(|s| s.label == self.session)
+            .map(|s| s.id)
+            .min())
+    }
+
+    /// The id of the session, which is opened when its label is missing. The remote session dies
+    /// with its last window; keep one alive with a sleep window.
+    pub fn ensure_session(&self) -> Result<String, RemoteError> {
+        if let Some(id) = self.session_id()? {
+            return Ok(id);
+        }
+        let missing = format!("no session {} on {}", self.session, self.rex);
         if let Some(fix) = &self.session_fix {
-            return Err(RemoteError::Unreachable(format!(
-                "no session {} on {}; {fix}",
-                self.session, self.rex
-            )));
+            return Err(RemoteError::Unreachable(format!("{missing}; {fix}")));
+        }
+        // an id is Rex's to give: opening it would only make a session labelled with it
+        if self.session.starts_with("session:") {
+            return Err(RemoteError::Unreachable(missing));
         }
         let _ = self
             .rex()
@@ -219,14 +248,12 @@ impl RemoteHost {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        if self.has_session()? {
-            Ok(())
-        } else {
-            Err(RemoteError::Unreachable(format!(
+        self.session_id()?.ok_or_else(|| {
+            RemoteError::Unreachable(format!(
                 "cannot open session {} on {}",
                 self.session, self.rex
-            )))
-        }
+            ))
+        })
     }
 
     /// Runs `argv` in `dir` on the host; output goes to `out`, the remote exit code is returned.
@@ -274,7 +301,7 @@ impl RemoteHost {
         env: &str,
         out: &mut dyn Write,
     ) -> Result<i32, RemoteError> {
-        self.ensure_session()?;
+        let session = self.ensure_session()?;
         let q = argv.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
         let remote_out = format!("{}/fleet-vm-{}.out", self.tmp, uuid::Uuid::new_v4());
         let nodir = quote(&format!(
@@ -294,7 +321,7 @@ impl RemoteHost {
             .args([
                 "run",
                 "-s",
-                &self.session,
+                &session,
                 "--focus=false",
                 "--wait",
                 "--",
@@ -328,7 +355,7 @@ impl RemoteHost {
             .args([
                 "run",
                 "-s",
-                &self.session,
+                &session,
                 "--focus=false",
                 "--wait",
                 "--",
