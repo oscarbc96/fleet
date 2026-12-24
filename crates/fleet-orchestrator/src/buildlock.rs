@@ -17,6 +17,11 @@ pub const SLOTS: [&str; 2] = ["buildlock.d", "buildlock.d.2"];
 /// Waiters for `SLOTS`, one file each. Only `fleet lock` uses it: the bash `buildlock` takes a
 /// free slot without queueing.
 const QUEUE: &str = "buildlock.queue";
+/// How often a waiter renews its file, also when it polls less often.
+const RENEW: Duration = Duration::from_secs(5);
+/// A waiter file not renewed for this long is left over: its pid may be alive again as another
+/// process.
+const EXPIRED_SECS: u64 = 30;
 
 /// Build slot directories of a remote host: `<buildlock_dir>/hosts/<host>/slot.<i>`.
 pub fn host_slot_dirs(paths: &Paths, host: &str, slots: u32) -> Vec<PathBuf> {
@@ -86,7 +91,7 @@ fn is_free(dir: &Path, clock: &dyn Clock) -> bool {
 }
 
 /// This process's place in the queue: a file `<enqueue ns>-<pid>` holding the pid and command,
-/// removed on drop.
+/// renewed while waiting and removed on drop.
 struct Waiter {
     file: PathBuf,
     key: (u128, u32),
@@ -103,11 +108,13 @@ impl Waiter {
             key: (at, pid),
             text: format!("{pid}\n{short}\n"),
         };
-        me.write();
+        me.renew();
         me
     }
 
-    fn write(&self) {
+    /// Write the file again: a fresh mtime shows that this process still waits. If another waiter
+    /// dropped the file (this one slept too long), the same key keeps the place.
+    fn renew(&self) {
         if let Some(queue) = self.file.parent() {
             let _ = std::fs::create_dir_all(queue);
         }
@@ -119,10 +126,7 @@ impl Waiter {
     /// How many live waiters are ahead, and how many there are in all. `None` when the queue
     /// cannot be used: the caller then competes for a slot without an order.
     fn place(&self, clock: &dyn Clock) -> Option<(usize, usize)> {
-        if !self.file.exists() {
-            // the queue dir was cleared: same key, so the place is kept
-            self.write();
-        }
+        self.renew();
         let keys = live_waiters(self.file.parent()?, clock).ok()?;
         keys.contains(&self.key).then(|| {
             let ahead = keys.iter().filter(|k| **k < self.key).count();
@@ -137,9 +141,11 @@ impl Drop for Waiter {
     }
 }
 
-/// Keys of the live waiters. Files of dead processes or from before the boot are removed.
+/// Keys of the live waiters. Files of dead processes, from before the boot or no longer
+/// renewed are removed.
 fn live_waiters(queue: &Path, clock: &dyn Clock) -> std::io::Result<Vec<(u128, u32)>> {
     let boot = clock.boot_time().as_second();
+    let now = clock.now().as_second();
     let mut keys = Vec::new();
     for entry in std::fs::read_dir(queue)? {
         let entry = entry?;
@@ -153,7 +159,10 @@ fn live_waiters(queue: &Path, clock: &dyn Clock) -> std::io::Result<Vec<(u128, u
         let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
             continue; // left the queue since the listing
         };
-        if !pid_alive(key.1) || secs(mtime) < boot {
+        let mtime = secs(mtime);
+        // the distance, so a clock set back does not keep a leftover file fresh
+        let expired = now.abs_diff(mtime) > EXPIRED_SECS;
+        if !pid_alive(key.1) || mtime < boot || expired {
             let _ = std::fs::remove_file(entry.path());
             continue;
         }
@@ -341,6 +350,7 @@ fn wait_for_slot(
     let mut told = None;
     loop {
         let place = waiter.place(clock);
+        let mut renewed = SystemTime::now();
         // Each waiter ahead has a claim on one free slot, so only the first `SLOTS.len()` can
         // ever try, and the second never takes the only free slot from the first.
         let my_turn = place.is_none_or(|(ahead, _)| {
@@ -380,6 +390,11 @@ fn wait_for_slot(
             let sig = SIGNAL.load(Ordering::SeqCst);
             if sig != 0 {
                 return Ok(Err(sig));
+            }
+            // wall clock, so it is due right after the machine slept
+            if renewed.elapsed().map_or(true, |age| age >= RENEW) {
+                waiter.renew();
+                renewed = SystemTime::now();
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {

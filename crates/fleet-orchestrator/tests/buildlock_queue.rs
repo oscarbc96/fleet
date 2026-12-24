@@ -3,7 +3,7 @@
 mod support;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Std, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime};
@@ -29,6 +29,13 @@ impl Drop for Guard {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+fn set_age(file: &Path, secs: u64) {
+    fs::File::open(file)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(secs))
+        .unwrap();
 }
 
 /// Both slots held by `sleep` processes; killing one frees its slot.
@@ -64,6 +71,26 @@ impl Fixture {
 
     fn queued(&self) -> usize {
         fs::read_dir(self.queue()).map_or(0, |d| d.count())
+    }
+
+    /// The file of the one waiter in the queue.
+    fn only_file(&self) -> PathBuf {
+        let mut files = fs::read_dir(self.queue()).unwrap();
+        let file = files.next().unwrap().unwrap().path();
+        assert!(files.next().is_none());
+        file
+    }
+
+    /// The file of a killed waiter, first in the queue, last renewed `secs` ago. Its pid now
+    /// belongs to a live process: this test.
+    fn leftover(&self, secs: u64) -> PathBuf {
+        fs::create_dir_all(self.queue()).unwrap();
+        let file = self
+            .queue()
+            .join(format!("{:020}-{}", 1, std::process::id()));
+        fs::write(&file, "").unwrap();
+        set_age(&file, secs);
+        file
     }
 
     /// Names in the order the waiters ran.
@@ -172,19 +199,53 @@ fn a_killed_waiter_does_not_block_the_next() {
 #[test]
 fn a_waiter_from_before_the_boot_is_dropped() {
     let mut fx = Fixture::new();
-    // this test's own live pid, as if the pid was reused after a reboot
-    fs::create_dir_all(fx.queue()).unwrap();
-    let old = fx.queue().join(format!("{:020}-{}", 1, std::process::id()));
-    fs::write(&old, "").unwrap();
-    fs::File::open(&old)
-        .unwrap()
-        .set_modified(SystemTime::now() - Duration::from_secs(1000))
-        .unwrap();
-    let boot = jiff::Timestamp::now().as_second() - 500;
+    // recent enough that only the boot time tells it is old
+    let old = fx.leftover(10);
+    let boot = jiff::Timestamp::now().as_second() - 5;
     fx.holders[0].kill();
     let mut a = fx.start("a", 20, &[("FLEET_BOOT_TIME", &boot.to_string())]);
     assert_eq!(a.code(), Some(0));
     assert!(!old.exists());
+}
+
+#[test]
+fn a_leftover_file_with_a_reused_pid_does_not_block() {
+    let mut fx = Fixture::new();
+    let old = fx.leftover(60);
+    fx.holders[0].kill();
+    let mut a = fx.start("a", 20, &[]);
+    assert_eq!(a.code(), Some(0));
+    assert!(!old.exists());
+}
+
+#[test]
+fn a_waiter_renews_its_file_between_long_polls() {
+    let fx = Fixture::new();
+    let _a = fx.waiting("a", 60_000);
+    let file = fx.only_file();
+    fs::remove_file(&file).unwrap();
+    let end = Instant::now() + LIMIT;
+    while !file.exists() {
+        assert!(Instant::now() < end, "the file never came back");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fx.queued(), 1);
+}
+
+#[test]
+fn a_suspended_waiter_does_not_block_and_resumes() {
+    let mut fx = Fixture::new();
+    let mut a = fx.waiting("a", 200);
+    let file = fx.only_file();
+    a.signal(libc::SIGSTOP);
+    std::thread::sleep(Duration::from_millis(100));
+    set_age(&file, 60);
+    fx.holders[0].kill();
+    let mut b = fx.start("b", 20, &[]);
+    assert_eq!(b.code(), Some(0));
+    a.signal(libc::SIGCONT);
+    assert_eq!(a.code(), Some(0));
+    assert_eq!(fx.ran(), ["b", "a"]);
 }
 
 #[test]
