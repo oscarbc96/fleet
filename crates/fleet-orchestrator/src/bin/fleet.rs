@@ -310,7 +310,8 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Run a command holding one of the two machine-wide build slots.
+    /// Run a command holding one of the two machine-wide build slots. Waiters get them
+    /// oldest first.
     Lock {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         argv: Vec<String>,
