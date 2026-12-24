@@ -401,6 +401,11 @@ impl Executor {
         validate(&spec).await?;
         let lock = HUB_RUNS.lock_for(spec.at.run);
         let _g = lock.lock().await;
+        self.spawn_locked(spec).await
+    }
+
+    /// `spawn` of a checked spec, with the hub run's lock held by the caller.
+    async fn spawn_locked(&self, spec: SpawnSpec) -> Result<Spawned> {
         let at = &spec.at;
         let known = self.ctx.store.link_launch(&at.launch_id).await?;
         if let Some(link) = &known
@@ -544,13 +549,15 @@ impl Executor {
         };
         // nothing of the run changes under another launch of it
         let run_lock = self.ctx.run_locks.lock_for(link.local_run);
-        let _r = run_lock.lock().await;
+        let run_guard = run_lock.lock().await;
         let run = self.ctx.store.get_run(link.local_run).await?;
         if run.project != spec.project || run.ticket != spec.ticket || run.kind != spec.kind {
             return Err(err("the hub run changed its project, ticket or kind"));
         }
+        // the hub took its run away from this host and brings it back: a new attempt
         if run.state == RunState::Closed {
-            return Err(err(format!("{} is closed", run.ticket)));
+            drop(run_guard);
+            return Box::pin(self.spawn_locked(spec)).await;
         }
         self.latest_attempt(&run).await?;
         let cfg = (self.ctx.cfg_for)(&spec.project);

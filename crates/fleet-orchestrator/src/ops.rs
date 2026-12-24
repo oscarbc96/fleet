@@ -725,7 +725,7 @@ async fn say_inner(
         return Err(closed(&run.ticket));
     }
     if on_host || routed(&run).is_some() {
-        return Box::pin(say_placed(ctx, run, text)).await;
+        return Box::pin(say_placed(ctx, r, run, text, may_relaunch)).await;
     }
     let tgt = target(ctx, &run).await?;
     let live = match &tgt {
@@ -917,7 +917,13 @@ async fn say_inner(
 
 /// [`say`] for a placed run: the worker host types or keeps the text, and the hub inbox only
 /// holds what no worker can take yet. A retried message goes the same way.
-async fn say_placed(ctx: &SpawnCtx, run: RunRow, text: &str) -> Result<SayResult> {
+async fn say_placed(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    run: RunRow,
+    text: &str,
+    may_relaunch: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<SayResult> {
     let res = |outcome, message: String| SayResult { outcome, message };
     let live = |s| matches!(s, RunState::Running | RunState::Blocked | RunState::Review);
     let mut run = run;
@@ -984,13 +990,20 @@ async fn say_placed(ctx: &SpawnCtx, run: RunRow, text: &str) -> Result<SayResult
         at: launch_ref(&run, &launch),
         text: text.to_owned(),
     };
-    let HostReply::Said(said) = host_call(ctx, &run, &host, call).await? else {
+    let reply = host_call(ctx, &run, &host, call).await;
+    // the check and the record are one step: the run cannot leave between them
+    let lock = ctx.run_locks.lock_for(run.id);
+    let guard = lock.lock().await;
+    if left_host(ctx, &run, &host, &launch).await? {
+        // whatever the old host did with the text, its worker is gone: twice is better than lost
+        drop(guard);
+        return say_again(ctx, r, text, true, may_relaunch).await;
+    }
+    let HostReply::Said(said) = reply? else {
         return Err(unreadable(&host));
     };
     // in the host's own inbox: nobody here can tell when it is read
     if said.outcome == SayOutcome::Inboxed {
-        let lock = ctx.run_locks.lock_for(run.id);
-        let _guard = lock.lock().await;
         let carried = Path::new(&run.run_dir).join("inbox.carried.md");
         if let Err(e) = append(&carried, &entry(ctx, text)) {
             tracing::warn!(ticket = %run.ticket, error = %e, "the message was sent but not recorded");
@@ -1007,15 +1020,32 @@ async fn say_placed(ctx: &SpawnCtx, run: RunRow, text: &str) -> Result<SayResult
     Ok(said)
 }
 
-/// The hub's own record of a message a worker host took.
+/// Whether the run moved away from `launch` on `host` after `seen` was read, also when it came
+/// back since. The caller holds the run's lock.
+async fn left_host(ctx: &SpawnCtx, seen: &RunRow, host: &str, launch: &LaunchRow) -> Result<bool> {
+    let now = ctx.store.get_run(seen.id).await?;
+    let launches = ctx.store.list_launches(seen.id).await?;
+    let elsewhere = |l: &LaunchRow| l.n > launch.n && l.host.as_deref() != Some(host);
+    if launches.iter().any(elsewhere) {
+        return Ok(true);
+    }
+    // a queued run may have no host while its worker is still open on one
+    let ended = || {
+        launches
+            .iter()
+            .any(|l| l.id == launch.id && l.ended_at.is_some())
+    };
+    Ok(routed(&now) != Some(host)
+        && (now.host != seen.host || now.state != RunState::Closed && ended()))
+}
+
+/// The hub's own record of a message a worker host took. The caller holds the run's lock.
 async fn book_said(ctx: &SpawnCtx, run: &RunRow, launch: &LaunchRow, text: &str) -> Result<()> {
     let resume = match run.state {
         RunState::Blocked => Some("blocked"),
         RunState::Review => Some("review"),
         _ => None,
     };
-    let lock = ctx.run_locks.lock_for(run.id);
-    let _guard = lock.lock().await;
     let live = matches!(
         run.state,
         RunState::Running | RunState::Blocked | RunState::Review
@@ -1608,13 +1638,13 @@ async fn relaunch_inner(
             run.state.as_str()
         )));
     }
-    let (moving, notes) = match to {
+    let (moving, stay, notes) = match to {
         // boxed, as below: every relaunch would carry these futures on its stack
         Some((host, notes)) => {
-            let plan = Box::pin(relocate::plan(ctx, &cfg, &run, host, o));
-            (plan.await?, Some(notes))
+            let plan = Box::pin(relocate::plan(ctx, &cfg, &run, host, o)).await?;
+            (plan.go, Some(plan.stay), Some(notes))
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     // the operator named the machine: that replaces the live worker
     let replace = replace || moving.is_some();
@@ -1770,6 +1800,10 @@ async fn relaunch_inner(
     // A manual relaunch retires a stale failure kind (`relaunch_cap`, `process_exited`).
     ctx.store.set_fail_kind(run.id, None).await?;
     ctx.store.set_limited_until(run.id, None).await?;
+    // a move writes it down when the run is there
+    if let Some(stay) = stay.as_ref().filter(|_| moving.is_none()) {
+        Box::pin(stay.save(ctx, &run)).await?;
+    }
     if stays_queued {
         if let Some(account) = &o.account
             && !o.unpinned
@@ -1791,12 +1825,11 @@ async fn relaunch_inner(
     // A queued run keeps what the command that queued it said.
     let origin = spawn::from_review_key(run.id);
     let placed = run.host.is_some() && run.state != RunState::Queued;
-    if let (Some(m), Some(notes)) = (&moving, notes) {
+    if let (Some(m), Some(stay), Some(notes)) = (&moving, &stay, notes) {
         // no worker is left on the new machine for a failed launch to go back to
         ctx.store.meta_delete(&origin).await?;
-        if let Err(e) = Box::pin(relocate::apply(ctx, &cfg, &run, m, notes)).await {
-            notes.insert(0, e.to_string());
-            return Err(err(notes.join("\n")));
+        if let Err(e) = Box::pin(relocate::apply(ctx, &cfg, &run, m, stay, notes)).await {
+            return Err(Box::pin(relocate::broken(ctx, run.id, notes, e)).await);
         }
         let launched = Box::pin(spawn::launch_locked(ctx, run.id, cause, defer, o)).await;
         return match launched {

@@ -610,3 +610,61 @@ fn account_add_outside_a_rex_pane_gives_advice_it_accepts() {
         ))
         .stderr(predicate::str::contains("--session").not());
 }
+
+/// `spawn --host vm` stored no session: `relaunch --host local` sends the caller's, as spawn
+/// does, and without one the run stays as it is.
+#[test]
+fn relaunch_to_the_hub_takes_the_callers_session() {
+    let env = TestEnv::new();
+    let repo = git_repo(&env, "demo");
+    std::fs::write(repo.join("brief.md"), "# b\n").unwrap();
+    std::fs::create_dir_all(env.temp.path().join("config")).unwrap();
+    std::fs::write(
+        env.temp.path().join("config/config.toml"),
+        "[machine]\nname = \"mac\"\nmode = \"hub\"\n[hub]\nrole = \"coordinator\"\n\
+         [[hosts]]\nname = \"vm\"\nrex = \"vm\"\nrole = \"worker\"\n\
+         key_ref = \"op://vault/vm/key\"\ntailnet = \"vm.example.ts.net\"\naccept = [\"demo\"]\n\
+         [requires]\nhosts = [\"vm\", \"local\"]\n",
+    )
+    .unwrap();
+    let rex = env.temp.path().join("fakerex");
+    std::fs::create_dir_all(&rex).unwrap();
+    std::fs::write(rex.join("no_pane"), "").unwrap();
+    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-rex");
+    let mut daemon = env.fleetd_command();
+    daemon.env("FLEET_REX_BIN", fake).env("FAKE_REX_DIR", &rex);
+    let _d = support::start_daemon(
+        daemon,
+        env.socket_path(),
+        std::time::Duration::from_secs(10),
+    );
+    let fleet = |args: &[&str]| {
+        let mut c = env.fleet(args);
+        c.current_dir(&repo)
+            .env("FLEET_REX_BIN", fake)
+            .env("FAKE_REX_DIR", &rex);
+        c
+    };
+    fleet(&["spawn", "T-1", "--host", "vm", "--brief", "brief.md"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"rex_session\":null"));
+
+    fleet(&["relaunch", "T-1", "--host", "local", "--force"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("not moved").and(predicate::str::contains("Rex session")));
+    fleet(&["get", "T-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("queued"));
+
+    fleet(&["relaunch", "T-1", "--host", "local", "--force"])
+        .env("REX_SESSION", "session:S-cli")
+        .assert()
+        .success();
+    fleet(&["get", "T-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("session:S-cli"));
+}

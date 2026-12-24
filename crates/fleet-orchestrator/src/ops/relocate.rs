@@ -13,7 +13,14 @@ use crate::store::RunGate;
 /// How long the remote may take to say whether it has a branch.
 const REMOTE_WAIT: Duration = Duration::from_secs(30);
 
-/// Where a run goes, with every check passed.
+/// What `--host` asks of a run, with every check passed.
+pub(super) struct Plan {
+    /// `None` when the run is on the machine already.
+    pub(super) go: Option<Move>,
+    pub(super) stay: Stay,
+}
+
+/// Where a run goes.
 pub(super) struct Move {
     /// `None` is the hub.
     to: Option<String>,
@@ -21,6 +28,23 @@ pub(super) struct Move {
     name: String,
     /// The branch the run goes on with.
     worktree: Option<WorktreeReq>,
+}
+
+/// What keeps the run on the named machine, as `spawn --host` does: the queue never takes it
+/// elsewhere.
+pub(super) struct Stay {
+    gates: Vec<RunGate>,
+    /// The caller's Rex session, for a run that comes to the hub without one.
+    session: Option<String>,
+}
+
+impl Stay {
+    pub(super) async fn save(&self, ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+        if let Some(s) = &self.session {
+            ctx.store.set_run_rex_session(run.id, s).await?;
+        }
+        ctx.store.set_run_gates(run.id, &self.gates).await
+    }
 }
 
 /// Host text on one line for a terminal and the owner: no control characters, and none of the
@@ -57,15 +81,15 @@ fn last_opened(launches: &[LaunchRow]) -> Option<&LaunchRow> {
         .find(|l| l.block_id.is_some() || l.window_id.is_some())
 }
 
-/// `None` when the run is on `to` already: then this is a plain relaunch. An error changed
-/// nothing.
+/// Without a [`Move`] the run is on `to` already: then this is a plain relaunch that pins it
+/// there. An error changed nothing.
 pub(super) async fn plan(
     ctx: &SpawnCtx,
     cfg: &Config,
     run: &RunRow,
     to: &str,
     o: &SpawnOverrides,
-) -> Result<Option<Move>> {
+) -> Result<Plan> {
     let refuse = |why: String| err(format!("{} not moved: {why}", run.ticket));
     let machine = cfg.machine.name.as_deref();
     let hub = to == "local" || Some(to) == machine;
@@ -73,7 +97,7 @@ pub(super) async fn plan(
     if !hub && worker.is_none() {
         return Err(refuse(format!("{} is not a worker host", tidy(to))));
     }
-    placement::narrow_to(cfg, to).map_err(refuse)?;
+    let pin = placement::narrow_to(cfg, to).map_err(refuse)?;
     let gates: Vec<RunGate> = run
         .requires
         .iter()
@@ -97,8 +121,27 @@ pub(super) async fn plan(
         }
     }
     let target = (!hub).then(|| to.to_owned());
+    // a run spawned for a worker host has no session of this machine
+    let session = match &o.rex_session {
+        _ if !hub || run.rex_session.is_some() || cfg.rex_session.is_some() => None,
+        Some(s) => Some(crate::rex::resolve_session(&*ctx.term, s).await?),
+        None => {
+            return Err(refuse(
+                "no Rex session to open its tab in: run this in a Rex tab, or set rex_session"
+                    .into(),
+            ));
+        }
+    };
+    let mut stay = Stay {
+        gates: gates.clone(),
+        session,
+    };
+    stay.gates.push(RunGate {
+        source: "cli".into(),
+        requires: pin,
+    });
     if run.host == target && !(hub && queued_for_elsewhere(ctx, run)) {
-        return Ok(None);
+        return Ok(Plan { go: None, stay });
     }
 
     let runtime = o.runtime.as_deref().or(run.runtime.as_deref());
@@ -139,7 +182,7 @@ pub(super) async fn plan(
         }
     } else if let Some(last) = last_opened(&ctx.store.list_launches(run.id).await?) {
         let place = place_of(ctx, cfg, run, last, &file.project_root).await?;
-        let branch = branch_of(ctx, run, &file).await?;
+        let branch = branch_of(ctx, run, last, &file).await?;
         let Some(branch) = branch.filter(|b| !matches!(b.as_str(), "" | "HEAD")) else {
             return Err(refuse(format!(
                 "the branch of its work is not known, the work is only {}",
@@ -162,11 +205,12 @@ pub(super) async fn plan(
             }
         }
     }
-    Ok(Some(Move {
+    let go = Some(Move {
         to: target,
         name: to.to_owned(),
         worktree,
-    }))
+    });
+    Ok(Plan { go, stay })
 }
 
 /// Whether worker host `to` takes the run now: the checks of a queue pass.
@@ -241,19 +285,29 @@ async fn pushed(root: &Path, branch: &str, place: &str) -> std::result::Result<(
     }
 }
 
+/// The branch `last` worked on. The run itself may be bound to a machine where nothing opened.
 async fn branch_of(
     ctx: &SpawnCtx,
     run: &RunRow,
+    last: &LaunchRow,
     file: &spawn::SpawnFile,
 ) -> Result<Option<String>> {
-    let seen = match (&run.host, &run.cwd) {
-        (Some(_), _) => crate::placed::row(&*ctx.store, run)
-            .await?
-            .and_then(|p| p.branch),
+    let asked = file.worktree.as_ref().map(|w| w.branch.clone());
+    let seen = match (&last.host, &run.cwd) {
+        (Some(host), _) => {
+            let row = ctx.store.placed(run.id).await?;
+            row.filter(|p| p.host == *host).and_then(|p| p.branch)
+        }
         (None, Some(cwd)) => spawn::git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await,
+        // it left the hub, and a move records every branch but the default one
+        (None, None) if asked.is_none() => {
+            let root = PathBuf::from(&file.project_root);
+            let base = tokio::task::spawn_blocking(move || crate::worktree::default_base(&root));
+            Some(base.await.map_err(|e| err(e.to_string()))?)
+        }
         (None, None) => None,
     };
-    Ok(seen.or_else(|| file.worktree.as_ref().map(|w| w.branch.clone())))
+    Ok(seen.or(asked))
 }
 
 /// Where a launch worked, safe to show.
@@ -300,6 +354,7 @@ pub(super) async fn apply(
     cfg: &Config,
     run: &RunRow,
     m: &Move,
+    stay: &Stay,
     notes: &mut Vec<String>,
 ) -> Result<()> {
     let run_dir = Path::new(&run.run_dir);
@@ -341,14 +396,7 @@ pub(super) async fn apply(
             run.ticket
         )));
     }
-    // as `spawn --host` does: the queue never takes it elsewhere
-    let mut gates = run.requires.clone();
-    gates.retain(|g| !earlier_choice(g));
-    gates.push(RunGate {
-        source: "cli".into(),
-        requires: placement::narrow_to(cfg, &m.name).map_err(err)?,
-    });
-    ctx.store.set_run_gates(run.id, &gates).await
+    stay.save(ctx, run).await
 }
 
 /// Ask the host to stop the launch and end it here whatever the answer: a stop that is not
@@ -362,7 +410,6 @@ async fn stop_old(
 ) -> Result<()> {
     let owed = OwedStop::new(host, &launch_ref(run, l), Verdict::Relaunched);
     owe_stop(ctx, &owed).await?;
-    let away = ready(ctx, run, host).await.is_err();
     // one still in its call is stopped when its reply comes
     let lost = match ctx.run_locks.call_open(&l.id) {
         true => None,
@@ -379,16 +426,22 @@ async fn stop_old(
     if let Err(e) = ctx.store.append_outcome_note(&l.id, &why).await {
         tracing::warn!(ticket = %run.ticket, error = %e, "outcome note not written");
     }
-    // a host that is away was already told about, and gets the stop when it is back
-    if !away {
-        tell_owner(ctx, run, &why, &[&l.id]).await;
-    }
+    // also for a host that is away: a notice about the host does not name a run that left it
+    tell_owner(ctx, run, &why, &[&l.id]).await;
     notes.push(why);
     Ok(())
 }
 
+/// [`apply`] failed. When it had ended the old launch already, nothing runs the run now.
+pub(super) async fn broken(ctx: &SpawnCtx, id: i64, notes: &[String], e: Error) -> Error {
+    let text = e.to_string();
+    match ctx.store.list_launches(id).await {
+        Ok(l) if l.iter().all(|l| l.ended_at.is_some()) => fail(ctx, id, notes, text).await,
+        _ => told(notes, text),
+    }
+}
+
 /// The run has left its old machine and its launch on the new one failed before it began.
-/// Nothing runs it now, so it must not look live.
 pub(super) async fn stranded(
     ctx: &SpawnCtx,
     id: i64,
@@ -397,6 +450,11 @@ pub(super) async fn stranded(
     e: Error,
 ) -> Error {
     let text = format!("moved to {}, but the launch failed: {e}", m.name);
+    fail(ctx, id, notes, text).await
+}
+
+/// Nothing runs the run, so it must not look live.
+async fn fail(ctx: &SpawnCtx, id: i64, notes: &[String], text: String) -> Error {
     if let Ok(run) = ctx.store.get_run(id).await
         && matches!(
             run.state,
@@ -409,6 +467,10 @@ pub(super) async fn stranded(
     {
         tracing::warn!(ticket = %run.ticket, error = %e, "the failed move was not recorded");
     }
+    told(notes, text)
+}
+
+fn told(notes: &[String], text: String) -> Error {
     let mut all = vec![text];
     all.extend_from_slice(notes);
     err(all.join("\n"))

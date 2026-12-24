@@ -176,7 +176,11 @@ impl Moves {
     }
 
     pub async fn queued(&self) -> RunRow {
-        let p = SpawnParams {
+        self.queued_with(|_| {}).await
+    }
+
+    pub async fn queued_with(&self, edit: impl FnOnce(&mut SpawnParams)) -> RunRow {
+        let mut p = SpawnParams {
             host: None,
             account: None,
             requires: None,
@@ -195,6 +199,7 @@ impl Moves {
             force: false,
             rounds: None,
         };
+        edit(&mut p);
         let cfg = self.cfg.lock().unwrap().clone();
         spawn::prepare_run(&self.ctx, &self.project, &cfg, &p)
             .await
@@ -203,9 +208,13 @@ impl Moves {
 
     /// Launch 1 runs on `vm`, on branch `feature-x`.
     pub async fn on_vm(&self) -> RunRow {
-        let run = self.queued().await;
-        assert!(self.store.place_run(run.id, Some("vm")).await.unwrap());
         self.link.answer("spawn", opened("/home/w/side-app"));
+        let run = self.queued().await;
+        self.start_on_vm(run).await
+    }
+
+    pub async fn start_on_vm(&self, run: RunRow) -> RunRow {
+        assert!(self.store.place_run(run.id, Some("vm")).await.unwrap());
         spawn::start(&self.ctx, run.id).await.unwrap();
         self.state(run.id, RunState::Running).await
     }
@@ -308,9 +317,13 @@ impl Moves {
 }
 
 pub fn opened(cwd: &str) -> fleet_orchestrator::Result<HostReply> {
+    opened_on(cwd, "feature-x")
+}
+
+pub fn opened_on(cwd: &str, branch: &str) -> fleet_orchestrator::Result<HostReply> {
     Ok(HostReply::Spawned(Spawned {
         cwd: cwd.into(),
-        branch: Some("feature-x".into()),
+        branch: Some(branch.into()),
         session: "fleet".into(),
         window_id: "w7".into(),
         block_id: Some("b7".into()),

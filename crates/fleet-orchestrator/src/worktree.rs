@@ -130,7 +130,7 @@ fn fetch(dir: &Path, name: &str) -> bool {
     fetch(&spec) || fetch(name)
 }
 
-fn default_base(main: &Path) -> String {
+pub(crate) fn default_base(main: &Path) -> String {
     git_text(
         main,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],

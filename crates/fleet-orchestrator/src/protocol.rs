@@ -222,6 +222,9 @@ pub struct SpawnOverrides {
     /// Claude session to resume.
     #[serde(default)]
     pub resume_session: Option<String>,
+    /// Rex session of the caller, for a run that comes to the hub without one of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex_session: Option<String>,
     /// Launch id to use instead of a new one: a hub launch on a worker host.
     #[serde(skip)]
     pub launch_id: Option<crate::store::LaunchId>,

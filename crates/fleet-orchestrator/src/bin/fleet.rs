@@ -978,6 +978,7 @@ fn main() -> anyhow::Result<()> {
             host,
         }) => {
             let mut c = connect_long(&paths);
+            let rex_session = host.as_deref().and_then(|h| hub_session(&paths, h));
             let out: serde_json::Value = call_or_exit(
                 &mut c,
                 "relaunch",
@@ -989,6 +990,7 @@ fn main() -> anyhow::Result<()> {
                         account: None,
                         unpinned: false,
                         resume_session: None,
+                        rex_session,
                         launch_id: None,
                         runtime,
                         persona,
@@ -1395,6 +1397,21 @@ fn tab_still_open(reply: &serde_json::Value, ticket: &str) {
             "closed {ticket}, but its tab could not be closed: {tab}"
         ));
     }
+}
+
+/// The caller's Rex session for a run that `relaunch --host` brings to the hub, when the
+/// project has none. `None` when there is none here either: fleetd refuses the move if the run
+/// needs one.
+fn hub_session(paths: &Paths, host: &str) -> Option<String> {
+    let here = std::env::current_dir().ok()?;
+    let project = fleet_orchestrator::project::resolve(&here, &[]).ok()?;
+    let none = toml::Table::new();
+    let (cfg, _) = fleet_orchestrator::config::load(paths, Some(&project), &none).ok()?;
+    let hub = host == "local" || Some(host) == cfg.machine.name.as_deref();
+    if !hub || cfg.rex_session.is_some() {
+        return None;
+    }
+    rex_session(paths, None, "").ok()
 }
 
 /// The Rex session to open a tab in: the config's, else this one. `advice` says what the
