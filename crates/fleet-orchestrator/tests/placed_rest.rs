@@ -18,6 +18,7 @@ use fleet_orchestrator::link::wire::{HostCall, HostReply};
 use fleet_orchestrator::ops::{self, SayOutcome};
 use fleet_orchestrator::park;
 use fleet_orchestrator::paths::RunKind;
+use fleet_orchestrator::protocol::HookStatusParams;
 use fleet_orchestrator::spawn;
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::{LinkLaunch, NewRun, RunRow, Store, Verdict};
@@ -288,29 +289,36 @@ async fn focus_asks_for_the_launch_that_is_open() {
     assert!(focus_target(&here, &launches).is_none());
 }
 
+/// A run parked in review on the hub.
+async fn parked() -> (Moves, RunRow) {
+    let m = Moves::new().await;
+    let run = m.queued().await;
+    spawn::start(&m.ctx, run.id).await.unwrap();
+    let run = m.state(run.id, RunState::Running).await;
+    let l = m.launches(run.id).await.pop().unwrap();
+    let dir = m.t().join("claude/projects/-p");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{}.jsonl", l.id)), "{}\n").unwrap();
+    let to = async |s, c| m.store.transition(run.id, s, c, None).await.unwrap();
+    to(RunState::Review, Cause::Worker).await;
+    let idle = m
+        .store
+        .set_program_status(run.id, Some("idle"), Some("review"), None);
+    idle.await.unwrap();
+    let ps = m.t().join("fake-ps");
+    fs::write(&ps, "#!/bin/sh\necho '1 0 0.0 01:00 claude'\n").unwrap();
+    fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
+    let parked = park::park_one(&m.ctx, &[m.run(run.id).await], &ps).await;
+    assert_eq!(parked.unwrap(), Some(run.id));
+    (m, run)
+}
+
 /// Also when its wake waits in the queue, where a parked run stays on the hub by itself.
 #[tokio::test]
 async fn relaunch_to_a_host_moves_a_parked_run() {
     for held in [false, true] {
-        let m = Moves::new().await;
-        let run = m.queued().await;
-        spawn::start(&m.ctx, run.id).await.unwrap();
-        let run = m.state(run.id, RunState::Running).await;
-        let l = m.launches(run.id).await.pop().unwrap();
-        let dir = m.t().join("claude/projects/-p");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(format!("{}.jsonl", l.id)), "{}\n").unwrap();
+        let (m, run) = parked().await;
         let to = async |s, c| m.store.transition(run.id, s, c, None).await.unwrap();
-        to(RunState::Review, Cause::Worker).await;
-        let idle = m
-            .store
-            .set_program_status(run.id, Some("idle"), Some("review"), None);
-        idle.await.unwrap();
-        let ps = m.t().join("fake-ps");
-        fs::write(&ps, "#!/bin/sh\necho '1 0 0.0 01:00 claude'\n").unwrap();
-        fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
-        let parked = park::park_one(&m.ctx, &[m.run(run.id).await], &ps).await;
-        assert_eq!(parked.unwrap(), Some(run.id));
         if held {
             to(RunState::Failed, Cause::Daemon).await;
             assert!(m.store.requeue_with_params(run.id, "{}", 0).await.unwrap());
@@ -325,5 +333,43 @@ async fn relaunch_to_a_host_moves_a_parked_run() {
         let (host, call) = calls.last().unwrap();
         assert_eq!(host, "vm");
         assert_eq!(sent(call).inbox, "rename the flag\n");
+    }
+}
+
+/// The wake's text is in `inbox.now.md` and only a report of its worker says it was read.
+#[tokio::test]
+async fn a_failed_wake_that_moves_to_a_host_takes_its_message() {
+    for read in [false, true] {
+        let (m, run) = parked().await;
+        ops::say(&m.ctx, &run_ref(&run), "rename the flag")
+            .await
+            .unwrap();
+        let run = m.state(run.id, RunState::Running).await;
+        let woke = m.launches(run.id).await.pop().unwrap();
+        assert!(m.file(&run, "inbox.now.md").contains("rename the flag"));
+        let kind = if read {
+            "user_prompt_submit"
+        } else {
+            "session_end"
+        };
+        let status = HookStatusParams {
+            run_dir: run.run_dir.clone(),
+            launch_id: woke.id,
+            state: "idle".into(),
+            kind: Some(kind.into()),
+            msg: None,
+            entry: link_fx::uuid(9).parse().unwrap(),
+        };
+        park::after_status(&m.ctx, &status).await;
+        fs::remove_dir_all(m.t().join("rex/alive")).unwrap();
+        fs::create_dir(m.t().join("rex/alive")).unwrap();
+        m.link.answer("spawn", opened("/home/w/side-app"));
+
+        m.relaunch_to(&run, "vm").await.unwrap();
+        m.state(run.id, RunState::Running).await;
+        let calls = m.link.calls();
+        let inbox = &sent(&calls.last().unwrap().1).inbox;
+        let times = inbox.matches("rename the flag").count();
+        assert_eq!(times, usize::from(!read), "read: {read}, {inbox:?}");
     }
 }

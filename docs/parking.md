@@ -41,4 +41,6 @@ Work that an idle agent runs inside its own process, or a job it detached comple
 
 Workers that hub mode placed on another Mac are not parked.
 
+If a project's host requirements change to exclude this Mac while a worker is parked, its next wake still starts here, where its worktree is.
+
 When fleetd stops, or Rex gives no answer, while a tab is being closed and the worker lives on, `fleet ls` and `fleet peek` show `parked` until the next launch or park. `fleet say` still reaches it.

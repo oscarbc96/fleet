@@ -2400,9 +2400,14 @@ async fn prepare_placed(
     let run_dir = PathBuf::from(&run.run_dir);
     let launches = ctx.store.list_launches(id).await?;
     // text moved aside that no opened launch took: an opened host launch removes the file
-    if launches
-        .last()
-        .is_some_and(|l| l.on_hub() && l.block_id.is_some())
+    // the new launch is not recorded yet, so it has no id to leave out
+    let unread = crate::park::failed_wake(&*ctx.store, id, "")
+        .await?
+        .is_some();
+    if !unread
+        && launches
+            .last()
+            .is_some_and(|l| l.on_hub() && l.block_id.is_some())
     {
         // the worker here had it: gone now, so that no failure below puts it back
         let _ = std::fs::remove_file(run_dir.join(NOW));
