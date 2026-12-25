@@ -22,6 +22,12 @@ pub struct Capacity {
     /// Remote runs whose agent is on this machine: they use its memory, not a slot.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub remote_live: u32,
+    /// The local and light starts taken off the memory figures, for [`explain`].
+    #[serde(skip)]
+    pub recent: (u32, u32),
+    /// GB taken per recent local start.
+    #[serde(skip)]
+    pub recent_gb: f64,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -176,6 +182,8 @@ fn slots_for(
         battery_warn: None,
         idle_review: 0,
         remote_live,
+        recent: (recent, light_recent),
+        recent_gb: if recent > 0 { recent_gb } else { 0.0 },
     }
 }
 
@@ -200,16 +208,7 @@ pub fn explain(
             s.ncpu,
             cfg.max_load_ratio
         ),
-        "memory" if light => format!(
-            "waiting: memory {:.1} GB free after reserve < {:.1} GB",
-            s.free_gb - cfg.reserve_gb,
-            cfg.light_min_free_gb
-        ),
-        "memory" => format!(
-            "waiting: memory {:.1} GB free after reserve, {:.1} GB per worker",
-            s.free_gb - cfg.reserve_gb,
-            cfg.per_worker_gb
-        ),
+        "memory" => explain_memory(light, s, cfg, cap),
         "light_max" => format!(
             "waiting: light slot ({} of {} light workers live)",
             cap.light_live, cfg.light_max
@@ -219,6 +218,44 @@ pub fn explain(
             cap.live, cfg.hard_max
         ),
     }
+}
+
+/// The memory reason, naming what was taken off the free memory to get the compared figure.
+fn explain_memory(light: bool, s: &SystemSample, cfg: &CapacityCfg, cap: &Capacity) -> String {
+    let free = s.free_gb - cfg.reserve_gb;
+    let mut taken = Vec::new();
+    let mut take = |n: u32, each: f64, one: &str, many: &str| {
+        let gb = f64::from(n) * each;
+        if gb > 0.0 {
+            let what = if n == 1 { one } else { many };
+            taken.push((gb, format!(" - {gb:.1} GB for {n} {what}")));
+        }
+    };
+    // the light check looks only at the starts, the local estimate also at the agents
+    let (recent, each) = if light {
+        (cap.recent.1, cfg.light_worker_gb)
+    } else {
+        take(
+            cap.light_live + cap.remote_live,
+            cfg.light_worker_gb,
+            "light and remote agent",
+            "light and remote agents",
+        );
+        (cap.recent.0, cap.recent_gb)
+    };
+    take(recent, each, "recent start", "recent starts");
+    let mut why = format!("waiting: memory {free:.1} GB free after reserve");
+    if !taken.is_empty() {
+        let left = free - taken.iter().map(|(gb, _)| gb).sum::<f64>();
+        why.extend(taken.iter().map(|(_, text)| text.as_str()));
+        why.push_str(&format!(" = {left:.1} GB"));
+    }
+    if light {
+        why.push_str(&format!(" < {:.1} GB", cfg.light_min_free_gb));
+    } else {
+        why.push_str(&format!(", {:.1} GB per worker", cfg.per_worker_gb));
+    }
+    why
 }
 
 /// `battery 15% (warn < 20%)` when on battery below the threshold.
@@ -285,6 +322,9 @@ pub fn render(c: &Capacity, s: &SystemSample) -> String {
         c.light_live,
         c.light_slots
     );
+    if c.remote_live > 0 {
+        line.push_str(&format!("  remote workers {}", c.remote_live));
+    }
     if let Some(w) = &c.battery_warn {
         line.push_str("  ");
         line.push_str(w);
@@ -349,15 +389,31 @@ pub struct HostCapacity {
     pub max_runs: u32,
     pub free_gb: Option<f64>,
     pub disk_free_gb: Option<f64>,
+    #[serde(default)]
+    pub load: Option<f64>,
+    #[serde(default)]
+    pub ncpu: Option<u32>,
+    /// Why the host takes no further run now (see `queue::host_limit`).
+    #[serde(default)]
+    pub limit: Option<String>,
 }
 
 /// `host vm: runs 1/2  free 30.0 GB  disk 150 GB`, or `host vm: unreachable`.
 pub fn render_host(h: &HostCapacity) -> String {
     match (h.state.as_str(), h.free_gb, h.disk_free_gb) {
-        ("up", Some(free), Some(disk)) => format!(
-            "host {}: runs {}/{}  free {free:.1} GB  disk {disk:.0} GB",
-            h.name, h.runs, h.max_runs
-        ),
+        ("up", Some(free), Some(disk)) => {
+            let mut line = format!(
+                "host {}: runs {}/{}  free {free:.1} GB  disk {disk:.0} GB",
+                h.name, h.runs, h.max_runs
+            );
+            if let (Some(load), Some(ncpu)) = (h.load, h.ncpu) {
+                line.push_str(&format!("  load {load:.1}/{ncpu} cpu"));
+            }
+            if let Some(why) = &h.limit {
+                line.push_str(&format!("  limit: {why}"));
+            }
+            line
+        }
         (state, _, _) => format!("host {}: {state}", h.name),
     }
 }

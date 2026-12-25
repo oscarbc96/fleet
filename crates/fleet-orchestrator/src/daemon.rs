@@ -1218,10 +1218,9 @@ impl Handler for DaemonHandler {
                     )
                     .await;
                 }
-                reply.hosts =
-                    host_capacities(&self.store, &self.sched.global.hosts, &self.sched.hosts)
-                        .await
-                        .map_err(internal)?;
+                reply.hosts = host_capacities(&self.store, &self.sched)
+                    .await
+                    .map_err(internal)?;
                 serde_json::to_value(reply).map_err(internal)
             }
             "auto_start.run" => {
@@ -1476,10 +1475,10 @@ fn open_runs() -> RunFilter {
 /// has not reached yet reads `unknown`. Never blocks on a host.
 async fn host_capacities(
     store: &TursoStore,
-    hosts: &[config::HostCfg],
-    cache: &Arc<crate::remote::hostcache::HostCache>,
+    sched: &Sched,
 ) -> crate::Result<Vec<crate::capacity::HostCapacity>> {
     use crate::remote::hostcache::{HostProbe, HostState};
+    let hosts = &sched.global.hosts;
     if hosts.is_empty() {
         return Ok(Vec::new());
     }
@@ -1507,8 +1506,14 @@ async fn host_capacities(
                 max_runs: h.max_runs.unwrap_or(h.slots),
                 ..Default::default()
             };
-            match cache.get(&h.name) {
-                HostState::Up(s, _) => {
+            match sched.hosts.get(&h.name) {
+                HostState::Up(s, sampled_at) => {
+                    let since = sched
+                        .recent
+                        .host_since(&h.name, sampled_at, sched.clock.now());
+                    hc.load = Some(s.load1);
+                    hc.ncpu = Some(s.ncpu);
+                    hc.limit = queue::host_limit(&s, h, &sched.global.capacity, runs, since);
                     hc.state = "up".into();
                     hc.free_gb = Some(s.free_gb);
                     hc.disk_free_gb = Some(s.disk_free_gb);

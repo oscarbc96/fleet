@@ -774,7 +774,11 @@ async fn host_memory_gate_counts_runs_started_since_the_sample() {
     let waiting = if sp.started() == vec![a] { b } else { a };
     let why = store.get(waiting).await.waiting_reason.unwrap();
     assert!(why.contains("host vm") && why.contains("memory"), "{why}");
-    assert!(why.contains("1 placed since the sample"), "{why}");
+    assert_eq!(
+        why,
+        "waiting: host vm memory 5.0 GB free after reserve - 4.0 GB for 1 recent start \
+         = 1.0 GB, 1.5 GB per worker"
+    );
 }
 
 #[tokio::test]
@@ -1330,4 +1334,61 @@ async fn nothing_is_parked_when_memory_is_not_what_holds_the_queue() {
     let key = fleet_orchestrator::queue::NO_SPAWN_KEY;
     fx.store.s.meta_set(key, "battery 10%").await.unwrap();
     assert_eq!(fx.pass(low()).await, 0, "the battery holds it too");
+}
+
+#[tokio::test]
+async fn the_host_reason_beats_a_local_requirement_for_a_remote_run() {
+    let store = MemStore::new().await;
+    store.add_remote("p", "T-1", RunState::Running, "vm").await;
+    let r = store.add_remote("p", "T-2", RunState::Queued, "vm").await;
+    let sp = FakeSpawner::default();
+    let f = cfg_with(|c| c.requires.min_free_gb = Some(999.0));
+    pass_with(
+        &store.s,
+        &FakeSampler(roomy()),
+        &f,
+        &clock(),
+        &sp,
+        &cfg().capacity,
+        &RecentSpawns::default(),
+        &FakeHostProbe(host_up(16.0, 150.0)),
+        &|_| Some(vm_cfg(Some(1))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store.get(r).await.waiting_reason.as_deref(),
+        Some("waiting: host vm full (1 of 1 runs)")
+    );
+}
+
+#[tokio::test]
+async fn hard_max_reached_does_not_hold_a_remote_run() {
+    let store = MemStore::new().await;
+    for i in 0..cfg().capacity.hard_max {
+        let ticket = format!("T-{i}");
+        store
+            .add("p", &ticket, RunState::Running, ExecLevel::Local, 0, 0)
+            .await;
+    }
+    let r = store.add_remote("p", "R-1", RunState::Queued, "vm").await;
+    let sp = FakeSpawner::default();
+    host_pass(&store, sample(64.0, 0.0), host_up(16.0, 150.0), None, &sp).await;
+    assert_eq!(sp.started(), vec![r]);
+}
+
+#[tokio::test]
+async fn a_local_disk_refusal_is_reported_when_the_host_reason_is_shown() {
+    let store = MemStore::new().await;
+    store.add_remote("p", "T-1", RunState::Running, "vm").await;
+    let r = store.add_remote("p", "T-2", RunState::Queued, "vm").await;
+    let sp = FakeSpawner::default();
+    let mut mac = roomy();
+    mac.disk_free_gb = 5.0;
+    let host = host_up(16.0, 150.0);
+    let rep = host_pass(&store, mac, host.clone(), Some(1), &sp).await;
+    assert!(store.get(r).await.waiting_reason.unwrap().contains("full"));
+    assert!(rep.disk_held);
+    let rep = host_pass(&store, roomy(), host, Some(1), &sp).await;
+    assert!(!rep.disk_held);
 }

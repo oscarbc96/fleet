@@ -42,7 +42,7 @@ pub struct AutoReport {
     /// `AUTO-STARTED <id> :: <title>`: queued with a free slot, the queue starts it next.
     #[serde(default)]
     pub started: Vec<String>,
-    /// `AUTO-QUEUED <id> :: <title>`: queued behind the free slots.
+    /// `AUTO-QUEUED <id> :: <title>`: queued behind the free slots, or waiting for a remote host.
     #[serde(default)]
     pub queued: Vec<String>,
     /// `(id, error)`.
@@ -279,6 +279,9 @@ pub async fn pass(
             return Ok(AutoReport::skipped(why));
         }
         (free, max) = (1, max.min(1));
+    } else if class == queue::SlotClass::Remote {
+        // no local slot to take: reported as queued, the host decides when it starts
+        free = 0;
     }
 
     let busy: BTreeSet<&str> = open

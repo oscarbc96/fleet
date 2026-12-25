@@ -800,6 +800,7 @@ fn dash_header_shows_hosts_and_battery_warning() {
         max_runs: 2,
         free_gb: Some(30.0),
         disk_free_gb: Some(150.0),
+        ..Default::default()
     }];
     m.capacity.battery_warn = Some("on battery, 18% left".into());
     let s = draw(&m, 0);
@@ -3080,4 +3081,12 @@ fn handover_asks_for_a_resync() {
     all.running.push(row("T-1", "running", 1, ""));
     all.running[0].run_id = 1;
     assert!(all.apply(&handed));
+}
+
+#[test]
+fn header_names_remote_workers_when_there_are_some() {
+    let mut m = sample();
+    m.capacity.remote_live = 3;
+    let s = draw(&m, 0);
+    assert!(s.contains("light 0/1  remote 3  mem"), "{s}");
 }

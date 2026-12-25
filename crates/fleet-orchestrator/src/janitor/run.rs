@@ -354,10 +354,7 @@ pub async fn tick(
 
 /// True when the pass held a start back for disk space.
 pub fn disk_refused(report: &PassReport) -> bool {
-    report
-        .waiting
-        .iter()
-        .any(|(_, why)| why.starts_with("waiting: disk"))
+    report.disk_held
 }
 
 async fn queue_run(

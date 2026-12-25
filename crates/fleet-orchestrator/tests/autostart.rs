@@ -686,3 +686,18 @@ async fn autostart_uses_a_worker_when_the_hub_is_full() {
     assert_eq!(rep.started, ["AUTO-STARTED A-1 :: title A-1"], "{rep:?}");
     assert_eq!(fx.runs().await, ["A-1"]);
 }
+
+/// A remote run takes no local slot, so it is reported as queued: its host decides when it starts.
+#[tokio::test]
+async fn a_remote_project_is_queued_not_started() {
+    let fx = Fx::with(TrackerBackend::Github, |c| {
+        c.exec = "remote:vm".parse().unwrap();
+        c.hosts = vec![queue_fx::vm_cfg(None)];
+        c.capacity.light_max = 0;
+    })
+    .await;
+    fx.mirror("A-1", "ready", 300).await;
+    let rep = fx.go().await;
+    assert_eq!(rep.queued, ["AUTO-QUEUED A-1 :: title A-1"], "{rep:?}");
+    assert!(rep.started.is_empty());
+}

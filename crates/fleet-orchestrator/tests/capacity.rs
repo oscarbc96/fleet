@@ -334,10 +334,21 @@ fn render_host_lines() {
         max_runs: 2,
         free_gb: Some(30.0),
         disk_free_gb: Some(150.0),
+        ..Default::default()
     };
     assert_eq!(
         render_host(&up),
         "host vm: runs 1/2  free 30.0 GB  disk 150 GB"
+    );
+    let full = HostCapacity {
+        load: Some(1.25),
+        ncpu: Some(8),
+        limit: Some("full (2 of 2 runs)".into()),
+        ..up.clone()
+    };
+    assert_eq!(
+        render_host(&full),
+        "host vm: runs 1/2  free 30.0 GB  disk 150 GB  load 1.2/8 cpu  limit: full (2 of 2 runs)"
     );
     let down = HostCapacity {
         state: "unreachable".into(),
@@ -402,4 +413,80 @@ fn capacity_reply_is_compatible_both_ways() {
     new.capacity.idle_review = 2;
     let o: Old = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
     assert_eq!((o.slots, o.live, o.free_gb), (1, 0, 0.0));
+}
+
+#[test]
+fn local_memory_reason_names_what_was_subtracted() {
+    use fleet_orchestrator::capacity::{compute_remote, explain};
+    let s = SystemSample {
+        free_gb: 8.0,
+        ..sample()
+    };
+    // nothing subtracted
+    let low = SystemSample {
+        free_gb: 4.0,
+        ..s.clone()
+    };
+    let c = compute_remote(&low, &cfg(), 0, 0, 0, 0, 0);
+    assert_eq!(
+        explain("memory", false, &low, &cfg(), &c),
+        "waiting: memory 1.0 GB free after reserve, 1.5 GB per worker"
+    );
+    let c = compute_remote(&s, &cfg(), 0, 3, 5, 0, 0);
+    assert_eq!(c.slots, 0);
+    assert_eq!(
+        explain("memory", false, &s, &cfg(), &c),
+        "waiting: memory 5.0 GB free after reserve - 4.0 GB for 8 light and remote agents \
+         = 1.0 GB, 1.5 GB per worker"
+    );
+    let c = compute_remote(&s, &cfg(), 0, 1, 0, 3, 0);
+    assert_eq!(
+        explain("memory", false, &s, &cfg(), &c),
+        "waiting: memory 5.0 GB free after reserve - 0.5 GB for 1 light and remote agent \
+         - 4.5 GB for 3 recent starts = 0.0 GB, 1.5 GB per worker"
+    );
+}
+
+#[test]
+fn light_memory_reason_names_the_recent_starts() {
+    use fleet_orchestrator::capacity::{compute_remote, explain};
+    let s = SystemSample {
+        free_gb: 5.5,
+        ..sample()
+    };
+    let c = compute_remote(&s, &cfg(), 0, 4, 4, 0, 2);
+    assert_eq!(c.light_limit.as_deref(), Some("memory"));
+    assert_eq!(
+        explain("memory", true, &s, &cfg(), &c),
+        "waiting: memory 2.5 GB free after reserve - 1.0 GB for 2 recent starts = 1.5 GB < 2.0 GB"
+    );
+    let low = SystemSample {
+        free_gb: 4.0,
+        ..sample()
+    };
+    let c = compute_remote(&low, &cfg(), 0, 0, 0, 0, 0);
+    assert_eq!(
+        explain("memory", true, &low, &cfg(), &c),
+        "waiting: memory 1.0 GB free after reserve < 2.0 GB"
+    );
+}
+
+#[test]
+fn remote_workers_show_only_when_there_are_some() {
+    use fleet_orchestrator::capacity::{cli_output_power, render};
+    let c = compute(&sample(), &cfg(), 0, 0, 0, 0);
+    assert!(!render(&c, &sample()).contains("remote"));
+    let p = std::path::Path::new("/");
+    let out =
+        |json| cli_output_power(&Fake(sample()), &cfg(), None, p, (1, 2), 3, 0, json).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out(true)).unwrap();
+    assert_eq!(
+        (&v["remote_live"], &v["light_live"]),
+        (&3.into(), &2.into())
+    );
+    assert!(
+        out(false).contains("light workers 2  light slots 4  remote workers 3"),
+        "{}",
+        out(false)
+    );
 }
