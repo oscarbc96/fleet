@@ -114,7 +114,8 @@ pub(crate) async fn prepare(
     launch: &LaunchRow,
 ) -> Result<(Vec<String>, First)> {
     let run_dir = PathBuf::from(&run.run_dir);
-    let kit = ctx.paths.clone().with_oc_kit(&cfg.opencode.kit_dir);
+    let mut kit = ctx.paths.clone().with_oc_kit(&cfg.opencode.kit_dir);
+    kit.fleet_bin = super::env::worker_fleet_bin(&kit.fleet_bin, &kit.home);
     let oc_bin = resolve_bin(&kit.opencode_bin);
 
     // the run's own data dir: the seed copy keeps accounts, never sessions (a relaunch keeps
@@ -130,9 +131,7 @@ pub(crate) async fn prepare(
     let plugin = plugin_dir.join("fleet-opencode.ts");
     std::fs::write(&plugin, PLUGIN).map_err(|e| io(&plugin, e))?;
 
-    let fleet_bin =
-        std::path::absolute(&ctx.paths.fleet_bin).unwrap_or_else(|_| ctx.paths.fleet_bin.clone());
-    let guardbin = crate::guard::shim::install(&run_dir, &fleet_bin)?;
+    let guardbin = crate::guard::shim::install(&run_dir, &kit.fleet_bin)?;
 
     let env = super::build_env(&kit, &cfg.opencode, run, Some(&guardbin), &|t, c| {
         super::system_which(t, c)
@@ -256,7 +255,7 @@ pub(crate) async fn prepare(
     // round 1: the protocol, the brief and what the manager said before the start; a relaunch
     // gets the protocol again with the continue text
     let inbox = std::fs::read_to_string(run_dir.join("inbox.now.md")).unwrap_or_default();
-    let proto = protocol_text(&cfg.templates, &run.ticket, &run_dir, &fleet_bin);
+    let proto = protocol_text(&cfg.templates, &run.ticket, &run_dir, &kit.fleet_bin);
     let prompt = if launch.n <= 1 {
         let text = format!(
             "{proto}\n\nDo the task in the brief at {}.",
