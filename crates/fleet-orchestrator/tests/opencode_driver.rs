@@ -11,6 +11,7 @@ use fleet_orchestrator::rex::{
     RexEvent, SessionInfo, Terminal, WindowRef,
 };
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,6 +65,105 @@ async fn launch_carries_persona_and_model_with_effort_in_config_content() {
             "agents": {"reviewer": {"model": "fake/model-a#high", "mode": "primary"}},
         })
     );
+}
+
+/// A mise install of fleet under `home`: `installs/fleet/<v>/fleet`, the `global` link and a shim
+/// that is mise itself. Like the real one it looks for its data under `XDG_DATA_HOME` and refuses
+/// a folder with an untrusted `mise.toml`. Returns the shim and the tool's install dir.
+fn fake_mise(home: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let data = home.join(".local/share/mise");
+    let tool = data.join("installs/fleet");
+    fs::create_dir_all(tool.join("1.0.0")).unwrap();
+    symlink(env!("CARGO_BIN_EXE_fleet"), tool.join("1.0.0/fleet")).unwrap();
+    symlink("./1.0.0", tool.join("global")).unwrap();
+    let mise = home.join(".local/bin/mise");
+    fs::create_dir_all(mise.parent().unwrap()).unwrap();
+    fs::write(
+        &mise,
+        format!(
+            r#"#!/bin/sh
+if [ -f mise.toml ]; then echo "mise ERROR mise.toml is not trusted" >&2; exit 1; fi
+if [ "$1 $2" = "which fleet" ]; then echo "{0}/$(readlink "{0}/global" | cut -c3-)/fleet"; exit; fi
+bin="${{XDG_DATA_HOME:-$HOME/.local/share}}/mise/installs/fleet/global/fleet"
+if [ ! -x "$bin" ]; then echo "mise ERROR fleet is not a valid shim." >&2; exit 1; fi
+exec "$bin" "$@"
+"#,
+            tool.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mise, fs::Permissions::from_mode(0o755)).unwrap();
+    let shim = data.join("shims/fleet");
+    fs::create_dir_all(shim.parent().unwrap()).unwrap();
+    symlink(&mise, &shim).unwrap();
+    (shim, tool)
+}
+
+/// `$FLEET_BIN hook guard` as the plugin runs it, with exactly the env of a launch.
+fn guard_call(env: &[(String, String)], cwd: &Path) -> std::process::Output {
+    use std::io::Write;
+    let get = |k: &str| &env.iter().find(|(n, _)| n == k).unwrap().1;
+    let mut child = std::process::Command::new(get("FLEET_BIN"))
+        .args(["hook", "guard", "--run", get("FLEET_RUN")])
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // a shim that fails does not read its input
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"tool_name":"Bash","tool_input":{"command":"pwd"}}"#);
+    child.wait_with_output().unwrap()
+}
+
+/// The run's `XDG_*` and a project's `mise.toml` both break a mise shim, so a worker gets the
+/// binary behind it, by a path that a later upgrade keeps.
+#[tokio::test]
+async fn guard_runs_in_the_launch_env_when_fleet_is_a_mise_shim() {
+    let mut fx = Fx::new().await;
+    let (shim, tool) = fake_mise(&fx.ctx.paths.home);
+    fx.ctx.paths.fleet_bin = shim;
+    fx.spawn(None).await;
+    let win = fs::read_to_string(fx.rex().join("win.w1")).unwrap();
+    let (env, _) = split_window(&win);
+
+    let plain = fx.dir.path().join("plain");
+    let with_config = fx.dir.path().join("with-config");
+    fs::create_dir_all(&plain).unwrap();
+    fs::create_dir_all(&with_config).unwrap();
+    fs::write(with_config.join("mise.toml"), "[tools]\n").unwrap();
+    let check = |when: &str| {
+        for cwd in [&plain, &with_config] {
+            let out = guard_call(&env, cwd);
+            assert!(
+                out.status.success(),
+                "{when}, {}: {:?} {}",
+                cwd.display(),
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    };
+    check("at launch");
+
+    // the `op` shim and the protocol name the same binary
+    let bin = tool.join("global/fleet").display().to_string();
+    let op = fs::read_to_string(fx.run_dir().join("guardbin/op")).unwrap();
+    assert!(op.contains(&bin), "{op}");
+    assert!(fx.pastes()[0].contains(&bin), "{}", fx.pastes()[0]);
+
+    // an upgrade during the run: the link moves and the old version is pruned
+    fs::rename(tool.join("1.0.0"), tool.join("2.0.0")).unwrap();
+    fs::remove_file(tool.join("global")).unwrap();
+    std::os::unix::fs::symlink("./2.0.0", tool.join("global")).unwrap();
+    check("after an upgrade");
 }
 
 /// opencode merges a project's agent over fleet's file, and a subagent cannot be the default.

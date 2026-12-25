@@ -575,7 +575,8 @@ fn m4_end_to_end() {
         word(&win3, "OPENCODE_DISABLE_MODELS_FETCH").as_deref(),
         Some("1")
     );
-    assert!(word(&win3, "HOME").is_none(), "HOME leaked into {win3}");
+    let home = rig.env.paths().home.display().to_string();
+    assert_eq!(word(&win3, "HOME"), Some(home), "{win3}");
     assert!(
         word(&win3, "PATH")
             .unwrap()
