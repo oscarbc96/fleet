@@ -4,6 +4,10 @@ In hub mode one Mac, the hub, places runs on other Macs, the worker hosts, over 
 placed run has its tab, worktree, git, commit signing and model on the worker host. The hub keeps
 the queue, the run state, pull request checks and merges.
 
+> **Experimental in 0.6.0.** Automated tests cover hub mode, but it has not yet been tried between two
+> real Macs. Commands, config and the protocol between machines may change. Try it first with a
+> project you can afford to redo.
+
 Hub mode is off unless you set `machine.mode = "hub"`. This is not the same as
 `exec = "remote:<host>"`, which runs only builds and tests elsewhere ([hosts.md](hosts.md)).
 

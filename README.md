@@ -34,7 +34,7 @@ When queued work waits only for memory, fleet parks an idle worker in review: it
 ### Upgrading to 0.6.0
 
 - Standalone users change nothing. Without `[machine] mode = "hub"`, fleet opens no port and works as before, except for parking and the `report.md` rule below.
-- New: hub mode places runs on other Macs over the tailnet ([docs/hub.md](docs/hub.md)).
+- New, experimental: hub mode places runs on other Macs over the tailnet ([docs/hub.md](docs/hub.md)). It is off by default. Automated tests cover it, but it has not yet been tried between two real Macs.
 - New: when queued work waits only for memory, fleet ends the process of an idle worker in review and resumes its session later ([docs/parking.md](docs/parking.md)). This is on by default, also standalone. To turn it off, set `park_idle_review = false` under `[capacity]` and restart `fleetd`.
 - The state database moves to schema v9. Before migrating, fleet copies it to `<state dir>/fleet.db.v<old>.bak`, named after the schema it found: `fleet.db.v7.bak` from 0.5.0 (schema v7), `fleet.db.v8.bak` from 0.5.1 to 0.5.5 (schema v8). To go back to the version you upgraded from, follow this order. First close every run opened since the upgrade (`fleet close <ticket>`), or close its tab in Rex: the restored database does not know it, so its worker would go on with nothing managing it. In hub mode, also empty the worker hosts, because the restored database does not know their workers and gives their run numbers out again: on the hub, run `fleet hosts drain <host>` for every worker host and `fleet close <ticket>`, in the repository of each run's project, for every run that `fleet ls` shows with `@<host>`, then stop `fleetd` on the hub (command below). Then, on every worker host, stop `fleetd` and close any worker tab left in Rex; on a host that does not restore its own `.bak`, also move `~/Library/Application Support/fleet` to a name that does not exist yet. Do not log out or restart these Macs until you are done, because that can start `fleetd` again. After that, on each machine that goes back: first remove the `[machine]` and `[hub]` tables from the fleet config, and the `role`, `tailnet`, `key_ref`, `key_ref_next` and `accept` keys from `[[hosts]]` entries: older builds refuse all of them. Then stop `fleetd` (`launchctl bootout gui/$(id -u)/dev.mise.fleetd`), check that the `.bak` file named above exists (if it does not, stop and keep the database files), move `<state dir>/fleet.db`, `fleet.db-wal` and `fleet.db-shm` (those that exist) into a new directory, copy that `.bak` file to `<state dir>/fleet.db`, pin the old version, run `mise install`, then `mise bootstrap services apply`. Changes made since the upgrade are lost. `<state dir>` is `~/Library/Application Support/fleet`.
 - A `report.md` that is a symlink is now refused, also standalone: the worker must write a regular file.
@@ -82,7 +82,7 @@ When free disk drops below a threshold, fleetd removes what is safe to delete: w
 
 A project can set `exec = "remote:<host>"` to run its builds and tests on another machine reached through Rex, while the tab, git, signing and secrets stay on your Mac. An unreachable host keeps runs queued; nothing falls back to local. See [docs/hosts.md](docs/hosts.md).
 
-In hub mode, whole workers run on other Macs over the tailnet. See [docs/hub.md](docs/hub.md).
+In hub mode (experimental), whole workers run on other Macs over the tailnet. See [docs/hub.md](docs/hub.md).
 
 ## Trackers and auto start
 
