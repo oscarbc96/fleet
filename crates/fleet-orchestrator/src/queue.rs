@@ -24,14 +24,16 @@ use crate::store::{RunFilter, RunId, RunRow, Store};
 pub enum SlotClass {
     Local,
     Light,
+    /// The work runs on a host; this machine holds only its tab and watcher.
+    Remote,
 }
 
 pub fn slot_class(exec: ExecLevel) -> SlotClass {
     match exec {
         ExecLevel::Local => SlotClass::Local,
-        // A remote run holds only a light slot on the Mac (its tab and watcher); the host
-        // gate in `pass_with` bounds the work itself.
-        ExecLevel::Light | ExecLevel::Ci | ExecLevel::Remote => SlotClass::Light,
+        ExecLevel::Light | ExecLevel::Ci => SlotClass::Light,
+        // no local slot: the host gate in `pass_with` bounds it (see `capacity::remote_limit`)
+        ExecLevel::Remote => SlotClass::Remote,
     }
 }
 
@@ -214,7 +216,11 @@ impl RecentSpawns {
         let mut g = self.spawns.lock().unwrap();
         g.retain(|(t, _)| now.duration_since(*t).unsigned_abs() < window);
         let n = |c| g.iter().filter(|(_, k)| *k == c).count() as u32;
-        (n(SlotClass::Local), n(SlotClass::Light))
+        // a remote start counts with the light ones: the memory allowance is the same
+        (
+            n(SlotClass::Local),
+            n(SlotClass::Light) + n(SlotClass::Remote),
+        )
     }
 
     fn record(&self, at: Timestamp, class: SlotClass) {
@@ -253,10 +259,19 @@ pub fn class_slots_free(
     class: SlotClass,
 ) -> u32 {
     let (live, light_live) = live_counts(open);
-    let cap = capacity::compute(sample, machine, live, light_live, recent.0, recent.1);
+    let cap = capacity::compute_remote(
+        sample,
+        machine,
+        live,
+        light_live,
+        remote_live(open),
+        recent.0,
+        recent.1,
+    );
     match class {
         SlotClass::Local => cap.slots,
         SlotClass::Light => cap.light_slots,
+        SlotClass::Remote => remote_room(capacity::remote_limit(sample, machine, recent.1)),
     }
 }
 
@@ -269,6 +284,11 @@ pub fn class_slot_free(
     class: SlotClass,
 ) -> bool {
     class_slots_free(sample, machine, open, (0, 0), class) > 0
+}
+
+/// A remote run has no local cap to count down: room or none.
+fn remote_room(limit: Option<&str>) -> u32 {
+    if limit.is_none() { u32::MAX } else { 0 }
 }
 
 /// Live runs hold a worker; used for machine and per-project counts.
@@ -314,6 +334,13 @@ pub fn live_counts(open: &[crate::store::RunRow]) -> (u32, u32) {
             .count() as u32
     };
     (count(SlotClass::Local), count(SlotClass::Light))
+}
+
+/// Remote runs holding a slot whose agent is on this machine: they use its memory, no slot.
+pub fn remote_live(open: &[crate::store::RunRow]) -> u32 {
+    open.iter()
+        .filter(|r| r.host.is_none() && holds_slot(r) && r.exec == ExecLevel::Remote)
+        .count() as u32
 }
 
 /// Runs of `host` that hold a slot.
@@ -555,6 +582,7 @@ pub async fn pass_placed(
         .iter()
         .filter(|r| r.host.is_none() && slot_class(r.exec) == SlotClass::Light)
         .count() as u32;
+    let mut remote_agents = remote_live(&open);
     let mut live_hosts: HashMap<String, u32> = HashMap::new();
     for r in &live_runs {
         if let (ExecLevel::Remote, Some(h)) = (r.exec, &r.exec_host) {
@@ -575,14 +603,14 @@ pub async fn pass_placed(
     let no_spawn_reason = no_spawn_reason_now(store).await?;
     let (mut recent_local, mut recent_light) =
         recent.counts(now, Duration::from_secs(machine.recent_spawn_secs));
-    let recompute = |live, light_live, rl, rli| -> Capacity {
-        let mut c = capacity::compute(&sample, machine, live, light_live, rl, rli);
+    let recompute = |live, light_live, remote, rl, rli| -> Capacity {
+        let mut c = capacity::compute_remote(&sample, machine, live, light_live, remote, rl, rli);
         if let Some(r) = &no_spawn_reason {
             capacity::block_slots(&mut c, r);
         }
         c
     };
-    let mut cap = recompute(live, light_live, recent_local, recent_light);
+    let mut cap = recompute(live, light_live, remote_agents, recent_local, recent_light);
     let (mut free_local, mut free_light) = (cap.slots, cap.light_slots);
     // the gate that holds a class at zero, with its measured and configured values
     let slot_reason = |class: SlotClass, cap: &Capacity| -> String {
@@ -591,7 +619,8 @@ pub async fn pass_placed(
         }
         let (limit, light) = match class {
             SlotClass::Local => (cap.limit.as_deref(), false),
-            SlotClass::Light => (cap.light_limit.as_deref(), true),
+            // a remote run asks `capacity::remote_limit` instead
+            SlotClass::Light | SlotClass::Remote => (cap.light_limit.as_deref(), true),
         };
         let fallback = if light { "light_max" } else { "hard_max" };
         capacity::explain(limit.unwrap_or(fallback), light, &sample, machine, cap)
@@ -658,12 +687,18 @@ pub async fn pass_placed(
         }
         let run = remaining.remove(best);
         let class = slot_class(run.exec);
-        let free = |c: SlotClass, l: u32, li: u32| if c == SlotClass::Local { l } else { li };
+        let remote_limit = capacity::remote_limit(&sample, machine, recent_light);
+        let free = |c: SlotClass, l: u32, li: u32| match c {
+            SlotClass::Local => l,
+            SlotClass::Light => li,
+            SlotClass::Remote if no_spawn_reason.is_some() => 0,
+            SlotClass::Remote => remote_room(remote_limit),
+        };
         let mut memory_held = false;
         let memory_limit = |class: SlotClass, cap: &Capacity| {
             let limit = match class {
                 SlotClass::Local => &cap.limit,
-                SlotClass::Light => &cap.light_limit,
+                SlotClass::Light | SlotClass::Remote => &cap.light_limit,
             };
             limit.as_deref() == Some("memory")
         };
@@ -697,6 +732,18 @@ pub async fn pass_placed(
             holds.get(&run.id).cloned()
         };
         let local_reason = 'decide: {
+            if class == SlotClass::Remote {
+                if let Some(r) = &no_spawn_reason {
+                    break 'decide Some(r.clone());
+                }
+                // the host's reason says more than this machine's
+                if let Some(r) = other_gate() {
+                    break 'decide Some(r);
+                }
+                memory_held = remote_limit == Some("memory");
+                break 'decide remote_limit
+                    .map(|l| capacity::explain(l, true, &sample, machine, &cap));
+            }
             if free_local == 0 && free_light == 0 {
                 memory_held = memory_limit(class, &cap);
                 break 'decide Some(slot_reason(class, &cap));
@@ -760,7 +807,8 @@ pub async fn pass_placed(
                 runtime,
                 account: crate::spawn::sticky_account(&cfg, runtime, run.account.as_deref()),
                 needs_op: run.kind == RunKind::Work || !cfg.guards.secrets_allow.is_empty(),
-                light: run.kind == RunKind::Review || class == SlotClass::Light,
+                // on a worker host the agent of a remote run takes a light slot there
+                light: run.kind == RunKind::Review || class != SlotClass::Local,
                 prefer: prefer.as_deref(),
             };
             let room = LocalRoom {
@@ -856,7 +904,7 @@ pub async fn pass_placed(
         match &on {
             Some((i, _)) => {
                 let w = &mut workers[*i];
-                if run.kind == RunKind::Review || class == SlotClass::Light {
+                if run.kind == RunKind::Review || class != SlotClass::Local {
                     w.light_live += 1;
                 } else {
                     w.live += 1;
@@ -873,8 +921,12 @@ pub async fn pass_placed(
                         light_live += 1;
                         recent_light += 1;
                     }
+                    SlotClass::Remote => {
+                        remote_agents += 1;
+                        recent_light += 1;
+                    }
                 }
-                cap = recompute(live, light_live, recent_local, recent_light);
+                cap = recompute(live, light_live, remote_agents, recent_local, recent_light);
                 (free_local, free_light) = (cap.slots, cap.light_slots);
                 recent.record(now, class);
             }

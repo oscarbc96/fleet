@@ -19,6 +19,13 @@ pub struct Capacity {
     /// Runs in review whose worker is still alive; only asked for under a memory limit.
     #[serde(default)]
     pub idle_review: u32,
+    /// Remote runs whose agent is on this machine: they use its memory, not a slot.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub remote_live: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 fn floor(x: f64) -> i64 {
@@ -44,6 +51,46 @@ pub fn compute(
     )
 }
 
+/// [`compute`] with `remote_live` remote runs, whose agents take memory but no worker slot.
+pub fn compute_remote(
+    s: &SystemSample,
+    cfg: &CapacityCfg,
+    live: u32,
+    light_live: u32,
+    remote_live: u32,
+    recent: u32,
+    light_recent: u32,
+) -> Capacity {
+    slots_for(
+        s,
+        cfg,
+        (live, light_live, remote_live),
+        (recent, light_recent),
+        cfg.per_worker_gb,
+    )
+}
+
+/// Why this machine cannot take one more remote run: the light free-memory check, with the
+/// recent spawns' allowance, or the disk. No worker cap: the host's `max_runs` bounds it.
+pub fn remote_limit(
+    s: &SystemSample,
+    cfg: &CapacityCfg,
+    light_recent: u32,
+) -> Option<&'static str> {
+    if !light_memory_ok(s, cfg, light_recent) {
+        Some("memory")
+    } else if s.disk_free_gb < cfg.min_disk_gb {
+        Some("disk")
+    } else {
+        None
+    }
+}
+
+fn light_memory_ok(s: &SystemSample, cfg: &CapacityCfg, light_recent: u32) -> bool {
+    s.free_gb - cfg.reserve_gb - f64::from(light_recent) * cfg.light_worker_gb
+        >= cfg.light_min_free_gb
+}
+
 /// `compute` with its own per-run estimate for the `recent` runs (placed since the sample):
 /// the slot divisor stays `per_worker_gb`.
 pub fn compute_with(
@@ -55,10 +102,28 @@ pub fn compute_with(
     light_recent: u32,
     recent_gb: f64,
 ) -> Capacity {
+    slots_for(
+        s,
+        cfg,
+        (live, light_live, 0),
+        (recent, light_recent),
+        recent_gb,
+    )
+}
+
+/// `live`: local, light and remote runs of this machine; `recent`: local and light starts.
+fn slots_for(
+    s: &SystemSample,
+    cfg: &CapacityCfg,
+    (live, light_live, remote_live): (u32, u32, u32),
+    (recent, light_recent): (u32, u32),
+    recent_gb: f64,
+) -> Capacity {
     let free = s.free_gb - cfg.reserve_gb;
+    // the agents of light and remote runs
+    let agents = f64::from(light_live + remote_live);
     let mem = floor(
-        (free - f64::from(recent) * recent_gb - f64::from(light_live) * cfg.light_worker_gb)
-            / cfg.per_worker_gb,
+        (free - f64::from(recent) * recent_gb - agents * cfg.light_worker_gb) / cfg.per_worker_gb,
     );
     let cpu_cap = f64::from(s.ncpu) * cfg.max_load_ratio;
     let cpu = if s.load1 >= cpu_cap {
@@ -86,8 +151,7 @@ pub fn compute_with(
         .to_string()
     });
 
-    let lmem: i64 = if free - f64::from(light_recent) * cfg.light_worker_gb >= cfg.light_min_free_gb
-    {
+    let lmem: i64 = if light_memory_ok(s, cfg, light_recent) {
         99
     } else {
         0
@@ -111,6 +175,7 @@ pub fn compute_with(
         light_live,
         battery_warn: None,
         idle_review: 0,
+        remote_live,
     }
 }
 
@@ -241,21 +306,24 @@ pub fn cli_output(
     live: (u32, u32),
     json: bool,
 ) -> crate::Result<String> {
-    cli_output_power(sampler, cfg, None, disk_path, live, 0, json)
+    cli_output_power(sampler, cfg, None, disk_path, live, 0, 0, json)
 }
 
-/// [`cli_output`] with the battery warning from `power` and fleetd's `idle_review` count.
+/// [`cli_output`] with the battery warning from `power`, the remote runs of this machine and
+/// fleetd's `idle_review` count.
+#[allow(clippy::too_many_arguments)]
 pub fn cli_output_power(
     sampler: &dyn crate::probe::Sampler,
     cfg: &CapacityCfg,
     power: Option<&crate::config::PowerCfg>,
     disk_path: &std::path::Path,
     live: (u32, u32),
+    remote_live: u32,
     idle_review: u32,
     json: bool,
 ) -> crate::Result<String> {
     let sample = sampler.sample(disk_path)?;
-    let mut cap = compute(&sample, cfg, live.0, live.1, 0, 0);
+    let mut cap = compute_remote(&sample, cfg, live.0, live.1, remote_live, 0, 0);
     cap.idle_review = idle_review;
     cap.battery_warn = power.and_then(|p| battery_warning(&sample, p));
     if json {

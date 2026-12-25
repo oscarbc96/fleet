@@ -64,6 +64,12 @@ Set `exec = "remote:<host>"` in the project's `.fleet.toml`, or pass `--exec rem
 `spawn`. The worker keeps its tab on your Mac. Its guard blocks local builds and points to `vm
 run`.
 
+A remote run takes no local slot: it is not counted as a light worker, and `light_max`,
+`hard_max` and the local slots do not hold it. The host's `max_runs` is its limit. Starting one
+still needs `light_min_free_gb` of free memory and `min_disk_gb` of free disk on your Mac, and
+the memory of its agent is taken into account for local slots. When the host refuses a run, its
+waiting reason names the host. A run placed on a worker host takes a light slot on that host.
+
 Keep a project off a host with `requires.not_hosts`, or allow only some hosts with
 `requires.hosts`. Entries match a host name or any of its tags. A refused spawn fails with
 `may not run on host <h>` and queues nothing; `vm run` refuses the same way.

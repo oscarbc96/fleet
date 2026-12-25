@@ -178,7 +178,7 @@ fn worker_takes(
         return false;
     }
     let runtime = cfg.defaults.runtime.as_str();
-    let light = queue::slot_class(cfg.exec.level) == queue::SlotClass::Light;
+    let light = queue::slot_class(cfg.exec.level) != queue::SlotClass::Local;
     let ask = Ask {
         project,
         layers: vec![&cfg.requires],

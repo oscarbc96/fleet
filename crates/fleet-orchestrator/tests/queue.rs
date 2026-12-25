@@ -398,6 +398,17 @@ async fn live_counts_match_the_queue_definition() {
         .await
         .unwrap();
     assert_eq!(fleet_orchestrator::queue::live_counts(&open), (1, 1));
+    store.add_remote("p", "T-4", RunState::Running, "vm").await;
+    let open = store
+        .s
+        .list_runs(fleet_orchestrator::store::RunFilter {
+            open_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(fleet_orchestrator::queue::live_counts(&open), (1, 1));
+    assert_eq!(fleet_orchestrator::queue::remote_live(&open), 1);
 }
 
 #[tokio::test]
@@ -600,11 +611,11 @@ async fn host_disk_low_waits() {
 }
 
 #[tokio::test]
-async fn remote_takes_light_slot_on_mac() {
+async fn low_local_memory_holds_a_remote_run() {
     let store = MemStore::new().await;
     let r = store.add_remote("p", "T-1", RunState::Queued, "vm").await;
     let sp = FakeSpawner::default();
-    // Mac memory below the light minimum: no light slot, though the host is fine.
+    // Mac memory below the light minimum, though the host is fine.
     host_pass(&store, sample(3.5, 0.0), host_up(16.0, 150.0), None, &sp).await;
     assert!(sp.started().is_empty());
     let why = store.get(r).await.waiting_reason.unwrap();
@@ -612,29 +623,131 @@ async fn remote_takes_light_slot_on_mac() {
 }
 
 #[tokio::test]
-async fn remote_light_slot_cap_waits() {
+async fn low_local_disk_holds_a_remote_run() {
     let store = MemStore::new().await;
-    let mut c = cfg();
-    c.capacity.light_max = 1;
-    store.add_remote("p", "T-1", RunState::Running, "vm").await;
-    let r = store.add_remote("p", "T-2", RunState::Queued, "vm").await;
+    let r = store.add_remote("p", "T-1", RunState::Queued, "vm").await;
     let sp = FakeSpawner::default();
-    pass_with(
-        &store.s,
-        &FakeSampler(roomy()),
-        &|_| cfg(),
-        &clock(),
-        &sp,
-        &c.capacity,
-        &RecentSpawns::default(),
-        &FakeHostProbe(host_up(16.0, 150.0)),
-        &|_| Some(vm_cfg(Some(5))),
-    )
-    .await
-    .unwrap();
+    let mut mac = roomy();
+    mac.disk_free_gb = 5.0;
+    host_pass(&store, mac, host_up(16.0, 150.0), None, &sp).await;
     assert!(sp.started().is_empty());
     let why = store.get(r).await.waiting_reason.unwrap();
-    assert!(why.starts_with("waiting: light slot"), "{why}");
+    assert!(why.starts_with("waiting: disk 5 GB"), "{why}");
+}
+
+/// Fill the light class with light runs.
+async fn fill_light(store: &MemStore) {
+    for i in 0..cfg().capacity.light_max {
+        let ticket = format!("L-{i}");
+        store
+            .add("p", &ticket, RunState::Running, ExecLevel::Light, 0, 0)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn remote_run_starts_with_light_slots_full() {
+    let store = MemStore::new().await;
+    fill_light(&store).await;
+    let r = store.add_remote("p", "T-1", RunState::Queued, "vm").await;
+    let sp = FakeSpawner::default();
+    host_pass(&store, sample(16.0, 0.0), host_up(16.0, 150.0), None, &sp).await;
+    assert_eq!(sp.started(), vec![r]);
+}
+
+#[tokio::test]
+async fn live_remote_runs_leave_light_slots_to_reviews() {
+    let store = MemStore::new().await;
+    for i in 0..cfg().capacity.light_max + 3 {
+        let ticket = format!("R-{i}");
+        store
+            .add_remote("p", &ticket, RunState::Running, "vm")
+            .await;
+    }
+    let review = store
+        .add("p", "T-1", RunState::Queued, ExecLevel::Light, 0, 1)
+        .await;
+    let sp = FakeSpawner::default();
+    host_pass(&store, sample(32.0, 0.0), host_up(16.0, 150.0), None, &sp).await;
+    assert_eq!(sp.started(), vec![review]);
+}
+
+#[tokio::test]
+async fn host_reason_shows_when_local_slots_are_full() {
+    let store = MemStore::new().await;
+    fill_light(&store).await;
+    let r = store.add_remote("p", "T-1", RunState::Queued, "vm").await;
+    let sp = FakeSpawner::default();
+    // load at the cap: no local slot either
+    host_pass(&store, sample(16.0, 7.5), host_up(16.0, 5.0), None, &sp).await;
+    assert!(sp.started().is_empty());
+    let why = store.get(r).await.waiting_reason.unwrap();
+    assert!(why.starts_with("waiting: host vm disk"), "{why}");
+}
+
+#[tokio::test]
+async fn full_host_holds_remote_runs_only() {
+    let store = MemStore::new().await;
+    store.add_remote("p", "T-1", RunState::Running, "vm").await;
+    let r = store.add_remote("p", "T-2", RunState::Queued, "vm").await;
+    let light = store
+        .add("p", "T-3", RunState::Queued, ExecLevel::Light, 0, 3)
+        .await;
+    let sp = FakeSpawner::default();
+    host_pass(&store, roomy(), host_up(16.0, 150.0), Some(1), &sp).await;
+    assert_eq!(sp.started(), vec![light]);
+    assert_eq!(
+        store.get(r).await.waiting_reason.as_deref(),
+        Some("waiting: host vm full (1 of 1 runs)")
+    );
+}
+
+#[tokio::test]
+async fn no_spawn_holds_a_remote_run() {
+    let store = MemStore::new().await;
+    let key = fleet_orchestrator::queue::NO_SPAWN_KEY;
+    let reason = "battery 10% (no spawn until AC or 25%)";
+    store.s.meta_set(key, reason).await.unwrap();
+    let r = store.add_remote("p", "T-1", RunState::Queued, "vm").await;
+    let sp = FakeSpawner::default();
+    host_pass(&store, roomy(), host_up(16.0, 150.0), None, &sp).await;
+    assert!(sp.started().is_empty());
+    assert_eq!(store.get(r).await.waiting_reason.as_deref(), Some(reason));
+}
+
+#[tokio::test]
+async fn remote_agents_still_use_memory_of_local_slots() {
+    let store = MemStore::new().await;
+    // 4.5 GB free after the reserve, 2 GB of it held by four remote agents: one local slot
+    for i in 0..4 {
+        let ticket = format!("R-{i}");
+        store
+            .add_remote("p", &ticket, RunState::Running, "vm")
+            .await;
+    }
+    let first = store
+        .add("p", "T-1", RunState::Queued, ExecLevel::Local, 0, 1)
+        .await;
+    store
+        .add("p", "T-2", RunState::Queued, ExecLevel::Local, 0, 2)
+        .await;
+    let sp = FakeSpawner::default();
+    host_pass(&store, roomy(), host_up(16.0, 150.0), None, &sp).await;
+    assert_eq!(sp.started(), vec![first]);
+}
+
+#[tokio::test]
+async fn remote_starts_count_in_the_recent_memory_allowance() {
+    let store = MemStore::new().await;
+    // 2.5 GB free after the reserve, 0.5 GB per recent start, 2 GB minimum: two starts
+    for i in 0..3 {
+        let ticket = format!("T-{i}");
+        store.add_remote("p", &ticket, RunState::Queued, "vm").await;
+    }
+    let sp = FakeSpawner::default();
+    let rep = host_pass(&store, sample(5.5, 0.0), host_up(64.0, 150.0), Some(9), &sp).await;
+    assert_eq!(sp.started().len(), 2);
+    assert!(rep.waiting[0].1.starts_with("waiting: memory"), "{rep:?}");
 }
 
 #[tokio::test]

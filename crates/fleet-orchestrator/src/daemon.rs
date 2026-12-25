@@ -1442,7 +1442,9 @@ async fn capacity_now(store: &TursoStore, paths: &Paths) -> crate::Result<Capaci
         .await?;
     let (live, light_live) = queue::live_counts(&open);
     let sample = MacSampler.sample(&std::env::current_dir().unwrap_or_else(|_| "/".into()))?;
-    let mut capacity = capacity::compute(&sample, &cfg.capacity, live, light_live, 0, 0);
+    let remote = queue::remote_live(&open);
+    let mut capacity =
+        capacity::compute_remote(&sample, &cfg.capacity, live, light_live, remote, 0, 0);
     capacity.battery_warn = capacity::battery_warning(&sample, &cfg.power);
     // the state the daemon tick keeps
     if let Some(reason) = queue::no_spawn_reason_now(store).await? {
