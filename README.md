@@ -31,6 +31,11 @@ Queued runs start by explicit priority, then reviews (a review run, or a run wit
 
 When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
 
+### Upgrading to 0.5.6
+
+- No database migration. fleet now parks idle workers in review when queued work waits only for memory. This is on by default; set `park_idle_review = false` under `[capacity]` and restart `fleetd` to turn it off. See [docs/parking.md](docs/parking.md).
+- opencode workers start with the requested persona also when the project defines an agent of the same name as a subagent. The project's prompt is used; model and mode come from the run.
+
 ### Upgrading to 0.5.5
 
 - Bug fixes only: no database migration and no config change. opencode workers start again with opencode 2.3 and later, with the persona, model and effort of the run. A persona without an opencode agent file is refused, and a launch that does not get ready within 45 s fails with the reason; the queue waits for it meanwhile (see [docs/opencode.md](docs/opencode.md)).
