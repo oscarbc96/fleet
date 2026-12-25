@@ -435,6 +435,8 @@ pub struct CapacityCfg {
     pub light_min_free_gb: f64,
     pub light_max: u32,
     pub recent_spawn_secs: u64,
+    /// End an idle worker in review, its session kept, while queued work waits for memory.
+    pub park_idle_review: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

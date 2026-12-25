@@ -1,0 +1,14 @@
+  ⎿  Goal set: answer ok once
+
+⏺ Goal noted. Answering once with ok.
+
+  ok
+
+✔ Goal achieved (4s · 1 turn · 603 tokens)
+
+✻ Worked for 4s · done 18:23
+
+───────────────────────────────────────────────────────────────────── demo-T-1 ─
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

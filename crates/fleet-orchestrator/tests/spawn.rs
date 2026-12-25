@@ -809,6 +809,13 @@ impl fleet_orchestrator::rex::Terminal for Echo {
     async fn capture(&self, s: &str, b: &str, n: u32) -> fleet_orchestrator::rex::Result<String> {
         self.inner.capture(s, b, n).await
     }
+    async fn cursor(
+        &self,
+        s: &str,
+        b: &str,
+    ) -> fleet_orchestrator::rex::Result<Option<(usize, usize)>> {
+        self.inner.cursor(s, b).await
+    }
     async fn paste(&self, s: &str, b: &str, t: &str) -> fleet_orchestrator::rex::Result<()> {
         self.inner.paste(s, b, t).await
     }

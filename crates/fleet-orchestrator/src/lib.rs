@@ -79,6 +79,7 @@ pub const ALIAS_NAMES: [&str; 1] = ["fleet-next"];
 pub mod daemon;
 pub mod hints;
 pub mod palette;
+pub mod park;
 pub mod persona;
 pub mod placement;
 pub mod prloop;

@@ -67,6 +67,8 @@ pub struct Row {
     pub exec: String,
     /// Liveness flagged the run as stalled: shown as `STALL` in the state column.
     pub stalled: bool,
+    /// Its process ended to free memory: `PARKED` in the state column.
+    pub parked: bool,
     /// `review.auto` of the run's project (`true` until a resync says otherwise).
     pub review_auto: bool,
     /// The state the open NEEDS_OWNER flag was raised in; the flag ends when the run leaves
@@ -136,6 +138,7 @@ impl Row {
             block_id: None,
             exec: String::new(),
             stalled: false,
+            parked: false,
             review_auto: true,
             owner_state: String::new(),
             placed_on: None,
@@ -238,6 +241,7 @@ impl Row {
                 _ => v.exec_tag(),
             },
             stalled: v.stalled,
+            parked: v.parked,
             review_auto: v.review_auto,
             owner_state: if owner {
                 state.to_string()
@@ -733,10 +737,13 @@ fn row_line(text: String, selected: bool) -> Line<'static> {
     ))
 }
 
-/// State column text: the state, with `STALL` after it for a stalled run.
+/// State column text: the state, with `STALL` after it for a stalled run and `PARKED` for a
+/// parked one.
 fn state_col(r: &Row) -> String {
     if r.stalled {
         format!("{} STALL", r.state)
+    } else if r.parked {
+        format!("{} PARKED", r.state)
     } else {
         r.state.clone()
     }
@@ -1037,6 +1044,9 @@ pub async fn peek_selected(
             Ok(v) => v["text"].as_str().unwrap_or_default().to_string(),
             Err(e) => format!("peek: {e}"),
         });
+    }
+    if row.parked {
+        return Some(crate::park::PEEK.into());
     }
     let (window, block) = (row.window_id.clone()?, row.block_id.clone()?);
     let session = session_of(term, row, &window).await.ok()?;

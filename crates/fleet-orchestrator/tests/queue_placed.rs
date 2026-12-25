@@ -17,13 +17,13 @@ use fleet_orchestrator::probe::SystemSample;
 use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::SpawnParams;
 use fleet_orchestrator::queue::{
-    NO_SPAWN_KEY, PassReport, RecentSpawns, live_counts, pass_placed, pass_with,
+    NO_SPAWN_KEY, PassReport, RecentSpawns, Spawner, live_counts, pass_placed, pass_with,
 };
 use fleet_orchestrator::remote::hostcache::{HostState, NoHosts};
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::state::{Cause, RunState};
-use fleet_orchestrator::store::{NewLaunch, RunFilter, Store};
+use fleet_orchestrator::store::{NewLaunch, RunFilter, RunId, RunRow, Store};
 use queue_fx::*;
 use support::mem_store::MemStore;
 
@@ -640,4 +640,69 @@ async fn start_refuses_a_placed_run() {
         RunState::Failed
     );
     assert_eq!(fx.store.latest_launch(run.id).await.unwrap(), None);
+}
+
+/// Counts the parks a pass asks for.
+#[derive(Default)]
+struct ParkSpawner(std::sync::Mutex<u32>);
+
+#[async_trait::async_trait]
+impl Spawner for ParkSpawner {
+    async fn start(&self, _: RunId) -> fleet_orchestrator::Result<()> {
+        Ok(())
+    }
+
+    async fn idle_reviews(&self, _: &[RunRow]) -> fleet_orchestrator::Result<u32> {
+        Ok(1)
+    }
+
+    async fn park_one(&self, _: &[RunRow]) -> fleet_orchestrator::Result<Option<RunId>> {
+        *self.0.lock().unwrap() += 1;
+        Ok(None)
+    }
+}
+
+/// Parks asked for by a pass of a hub without memory, and why its one queued run waits.
+async fn parks(cfg_for: &(dyn Fn(&str) -> Config + Sync), host_gb: f64) -> (u32, String) {
+    let store = MemStore::new().await;
+    let id = queued(&store, "side-app", "T-1").await;
+    let mut host = vm();
+    host.beat.as_mut().unwrap().sample.free_gb = host_gb;
+    let sp = ParkSpawner::default();
+    pass_placed(
+        &store.s,
+        &FakeSampler(sample(1.0, 0.0)),
+        cfg_for,
+        &clock(),
+        &sp,
+        &cfg().capacity,
+        &RecentSpawns::default(),
+        &NoHosts,
+        &|_| None,
+        &[host],
+    )
+    .await
+    .unwrap();
+    let why = store.get(id).await.waiting_reason.unwrap_or_default();
+    (sp.0.into_inner().unwrap(), why)
+}
+
+#[tokio::test]
+async fn a_hub_parks_only_for_its_own_memory() {
+    for hosts in [&["vm"][..], &["vm", "local"][..]] {
+        let (n, why) = parks(&listing(hosts), 1.0).await;
+        assert_eq!(n, 0, "it waits for the host: {why}");
+        assert!(why.contains("vm") && !why.contains("review"), "{why}");
+    }
+    let (n, why) = parks(&listing(&["vm"]), 64.0).await;
+    assert_eq!((n, why.as_str()), (0, ""), "it starts on the host");
+    // local work, and work that may go to the host but prefers this machine
+    for cfg_for in [listing(&["local"]), listing(&["local", "vm"])] {
+        let (n, why) = parks(&cfg_for, 1.0).await;
+        assert_eq!(n, 1, "{why}");
+        assert!(why.starts_with("waiting: memory "), "{why}");
+        assert!(why.contains("review"), "{why}");
+    }
+    let asked = cfg_with(|c| c.requires.max_workers = Some(MaxWorkers::Count(0)));
+    assert_eq!(parks(&asked, 64.0).await.0, 0, "the project holds it too");
 }

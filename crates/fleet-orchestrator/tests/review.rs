@@ -605,6 +605,40 @@ async fn say_to_review_run_with_dead_worker_relaunches_it() {
 }
 
 #[tokio::test]
+async fn failed_verdict_leaves_a_parked_worker_until_the_manager_says_what_to_fix() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new().await;
+    let (work, rv) = review_with_reviewer(&fx).await;
+    let old = fx.store.latest_launch(work.id).await.unwrap().unwrap();
+    let projects = fx.ctx.paths.claude_home.join("projects/-p");
+    fs::create_dir_all(&projects).unwrap();
+    fs::write(projects.join(format!("{}.jsonl", old.id)), "{}\n").unwrap();
+    fx.store
+        .set_program_status(work.id, Some("idle"), Some("review"), None)
+        .await
+        .unwrap();
+    let ps = fx.rex().join("ps");
+    fs::write(&ps, "#!/bin/sh\necho '1 0 0.0 01:00 claude'\n").unwrap();
+    fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
+    let open = [fx.store.get_run(work.id).await.unwrap()];
+    let parked = fleet_orchestrator::park::park_one(&fx.ctx, &open, &ps).await;
+    assert_eq!(parked.unwrap(), Some(work.id));
+
+    fx.set(&rv, WorkerState::Done, Some(Verdict::Fail), "2 items")
+        .await;
+    let view = ops::get(&fx.ctx, &work_ref()).await.unwrap();
+    assert!(view.parked && view.verdict == Some(Verdict::Fail));
+    ops::say(&fx.ctx, &work_ref(), "fix the 2 items")
+        .await
+        .unwrap();
+    let calls = fs::read_to_string(fx.rex().join("calls.log")).unwrap();
+    let win = calls.lines().rfind(|l| l.contains("window new")).unwrap();
+    assert!(win.contains(&format!("--resume {}", old.id)), "{win}");
+    let now = fs::read_to_string(PathBuf::from(&work.run_dir).join("inbox.now.md")).unwrap();
+    assert_eq!(now.matches("fix the 2 items").count(), 1, "{now}");
+}
+
+#[tokio::test]
 async fn relaunch_replace_of_a_review_run_is_allowed() {
     let fx = Fx::new().await;
     let (work, _rv) = review_with_reviewer(&fx).await;

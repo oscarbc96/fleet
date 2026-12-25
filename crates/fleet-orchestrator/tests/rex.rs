@@ -211,9 +211,15 @@ async fn program_status_and_capture_and_paste() {
     .unwrap();
     let st = cli.program_status("S-test", "b1").await.unwrap();
     assert_eq!(st[0].state, ProgStatus::Blocked);
-    assert_eq!(cli.capture("S-test", "b1", 5).await.unwrap().trim(), "❯");
+    let screen = cli.capture("S-test", "b1", 5).await.unwrap();
+    assert!(screen.contains("\n❯ \n"), "{screen}");
     fs::write(fx.path().join("screen.b1"), "1\n2\n3\n4\n").unwrap();
     assert_eq!(cli.capture("S-test", "b1", 2).await.unwrap(), "3\n4\n");
+    fs::write(fx.path().join("cursor.b1"), "19;6").unwrap();
+    assert_eq!(cli.cursor("S-test", "b1").await.unwrap(), Some((19, 6)));
+    fs::write(fx.path().join("cursor.b1"), "hidden 19;6").unwrap();
+    assert_eq!(cli.cursor("S-test", "b1").await.unwrap(), None);
+    fs::write(fx.path().join("alive/b1"), "").unwrap();
     cli.paste("S-test", "b1", "hello").await.unwrap();
     let sent = fx.read("sent.log");
     assert!(

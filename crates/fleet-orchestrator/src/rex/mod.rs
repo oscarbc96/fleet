@@ -235,6 +235,8 @@ pub trait Terminal: Send + Sync {
     async fn resume_records(&self, session: &str, block: &str) -> Result<Vec<ResumeRecord>>;
     async fn program_status(&self, session: &str, block: &str) -> Result<Vec<ProgramStatus>>;
     async fn capture(&self, session: &str, block: &str, lines: u32) -> Result<String>;
+    /// Row and column of the cursor on the screen, from 1; `None` while the program hides it.
+    async fn cursor(&self, session: &str, block: &str) -> Result<Option<(usize, usize)>>;
     async fn paste(&self, session: &str, block: &str, text: &str) -> Result<()>;
     async fn key(&self, session: &str, block: &str, key: &str) -> Result<()>;
     /// Event stream with automatic reconnect; ends when the receiver drops.

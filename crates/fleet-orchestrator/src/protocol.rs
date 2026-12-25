@@ -517,6 +517,9 @@ pub struct RunView {
     /// Liveness flagged the run as stalled (`stalled_at`); not a state.
     #[serde(default)]
     pub stalled: bool,
+    /// In review with its process ended to free memory; the next launch resumes the session.
+    #[serde(default)]
+    pub parked: bool,
     /// The remote host of a `remote` run.
     #[serde(default)]
     pub host: Option<String>,

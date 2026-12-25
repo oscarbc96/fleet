@@ -108,6 +108,9 @@ impl Terminal for Wrap {
     async fn capture(&self, s: &str, b: &str, n: u32) -> RexResult<String> {
         self.inner.capture(s, b, n).await
     }
+    async fn cursor(&self, s: &str, b: &str) -> RexResult<Option<(usize, usize)>> {
+        self.inner.cursor(s, b).await
+    }
     async fn paste(&self, s: &str, b: &str, t: &str) -> RexResult<()> {
         self.inner.paste(s, b, t).await
     }
@@ -698,6 +701,9 @@ async fn unreachable_mid_reconcile_changes_nothing() {
         }
         async fn capture(&self, s: &str, b: &str, n: u32) -> RexResult<String> {
             self.0.capture(s, b, n).await
+        }
+        async fn cursor(&self, s: &str, b: &str) -> RexResult<Option<(usize, usize)>> {
+            self.0.cursor(s, b).await
         }
         async fn paste(&self, s: &str, b: &str, t: &str) -> RexResult<()> {
             self.0.paste(s, b, t).await

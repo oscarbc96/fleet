@@ -122,6 +122,16 @@ impl RexCli {
     }
 }
 
+/// The cursor of a screen in the vt format, which ends with its position (`ESC [ row ; col H`).
+fn cursor_of(vt: &str) -> Option<(usize, usize)> {
+    if vt.contains("\u{1b}[?25l") {
+        return None;
+    }
+    let (_, at) = vt.trim_end().strip_suffix('H')?.rsplit_once("\u{1b}[")?;
+    let (row, col) = at.split_once(';')?;
+    Some((row.parse().ok()?, col.parse().ok()?))
+}
+
 /// Map a failed rex invocation to an error. Only a failure to reach the
 /// server (exit 4, killed, spawn failure, timeout) is `Unreachable`. Server
 /// errors end in `(status=NNN code=...)`; 404 or exit 3 is `NotFound`; anything
@@ -465,6 +475,18 @@ impl Terminal for RexCli {
             out.push('\n');
         }
         Ok(out)
+    }
+
+    async fn cursor(&self, session: &str, block: &str) -> Result<Option<(usize, usize)>> {
+        let args = json!({"format": "vt", "extra_cursor": true, "extra_modes": true});
+        let v = self
+            .api(
+                Some(session),
+                "block.method",
+                json!({"session_id": session, "block_id": block, "method": "format", "args": args}),
+            )
+            .await?;
+        Ok(cursor_of(&str_field(&v, "content").unwrap_or_default()))
     }
 
     async fn paste(&self, session: &str, block: &str, text: &str) -> Result<()> {

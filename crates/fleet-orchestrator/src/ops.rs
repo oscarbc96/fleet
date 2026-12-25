@@ -10,11 +10,11 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::Pick;
-use crate::daemon::run_view;
 use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
 use crate::link::HostLink;
 use crate::link::exec::STALE;
 use crate::link::wire::{HostCall, HostReply, LaunchRef};
+use crate::park;
 use crate::paths::RunKind;
 use crate::protocol::{ListParams, RunRef, RunView, SpawnOverrides};
 use crate::redact::redact;
@@ -76,23 +76,13 @@ pub async fn find(ctx: &SpawnCtx, r: &RunRef) -> Result<RunRow> {
         .ok_or_else(|| Error::NotFound(format!("no run {}", r.ticket)))
 }
 
-/// Wire view plus the project's `review.auto`.
-fn view_of(ctx: &SpawnCtx, run: RunRow, launch: Option<LaunchRow>) -> RunView {
-    let auto = (ctx.cfg_for)(&run.project).review.auto;
-    view_with(run, launch, auto)
-}
-
-fn view_with(run: RunRow, launch: Option<LaunchRow>, auto: bool) -> RunView {
-    RunView {
-        review_auto: auto,
-        ..run_view(run, launch)
-    }
-}
-
 pub async fn get(ctx: &SpawnCtx, r: &RunRef) -> Result<RunView> {
     let run = find(ctx, r).await?;
-    let launch = ctx.store.latest_launch(run.id).await?;
-    Ok(view_of(ctx, run, launch))
+    let review_auto = (ctx.cfg_for)(&run.project).review.auto;
+    Ok(RunView {
+        review_auto,
+        ..park::view(&*ctx.store, run).await?
+    })
 }
 
 /// Runs with their latest launch, open ones only unless `all`.
@@ -109,11 +99,13 @@ pub async fn ls(ctx: &SpawnCtx, p: &ListParams) -> Result<Vec<RunView>> {
     // one config load per project, not per run
     let mut auto: std::collections::HashMap<String, bool> = Default::default();
     for r in runs {
-        let launch = ctx.store.latest_launch(r.id).await?;
-        let a = *auto
+        let review_auto = *auto
             .entry(r.project.clone())
             .or_insert_with(|| (ctx.cfg_for)(&r.project).review.auto);
-        out.push(view_with(r, launch, a));
+        out.push(RunView {
+            review_auto,
+            ..park::view(&*ctx.store, r).await?
+        });
     }
     Ok(out)
 }
@@ -157,6 +149,8 @@ pub fn format_ls(views: &[RunView], now: i64) -> String {
                 .unwrap_or("");
             let waiting = if v.stalled {
                 format!("stalled {waiting}")
+            } else if v.parked {
+                format!("parked {waiting}")
             } else {
                 waiting.to_owned()
             };
@@ -666,6 +660,29 @@ fn prompt_is_empty(screen: &str) -> bool {
     prompt_row(screen).is_some_and(|l| l == "\u{276f}" || l == ">")
 }
 
+/// Is Claude at an empty prompt with no draft set aside (ctrl+s)? "draft stashed" comes first in
+/// the notice line on top of the input box. That line stands at the right and is cut on the left
+/// when it is too long, down to an indent of 2, or 3 when the cut meets a space: one that starts
+/// there may have lost the notice. Under 40 columns the line is cut in other ways, so there the
+/// answer is no.
+pub(crate) fn no_draft(screen: &str) -> bool {
+    const CUT_INDENT: usize = 3;
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let Some(bottom) = lines.iter().rposition(|l| l.starts_with('\u{2500}')) else {
+        return false;
+    };
+    // the box of an empty prompt: notice line, border (it may hold the session name), prompt, border
+    let Some([notices, top, _prompt]) = bottom.checked_sub(3).map(|n| &lines[n..bottom]) else {
+        return false;
+    };
+    let indent = notices.chars().take_while(|c| c.is_whitespace()).count();
+    prompt_is_empty(screen)
+        && !screen.contains("draft stashed")
+        && lines[bottom].chars().count() >= 40
+        && top.ends_with('\u{2500}')
+        && (notices.is_empty() || indent > CUT_INDENT)
+}
+
 /// The prompt row has text after its marker. A plain capture cannot tell a grey suggestion
 /// from a draft, so it is never typed over.
 fn prompt_holds_text(screen: &str) -> bool {
@@ -738,6 +755,27 @@ async fn say_inner(
     resent: bool,
     may_relaunch: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<SayResult> {
+    let e = match say_once(ctx, r, text, keep, resent, may_relaunch).await {
+        Ok(said) => return Ok(said),
+        Err(e) => e,
+    };
+    // parked between the look at the tab and the paste: nobody got the message
+    let run = find(ctx, r).await?;
+    let launch = ctx.store.latest_launch(run.id).await?;
+    if park::is_parked(&*ctx.store, &run, launch.as_ref()).await {
+        return Box::pin(say_once(ctx, r, text, keep, resent, may_relaunch)).await;
+    }
+    Err(e)
+}
+
+async fn say_once(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    text: &str,
+    keep: bool,
+    resent: bool,
+    may_relaunch: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<SayResult> {
     let mut run = find(ctx, r).await?;
     let dir = PathBuf::from(&run.run_dir);
     let res = |outcome, message: String| SayResult { outcome, message };
@@ -796,7 +834,11 @@ async fn say_inner(
                 "worker relaunched meanwhile with the inbox".into(),
             ));
         }
-        append(&dir.join("inbox.md"), &entry(ctx, text))?;
+        if keep {
+            append(&dir.join("inbox.md"), &entry(ctx, text))?;
+        }
+        let latest = ctx.store.latest_launch(run.id).await?;
+        let parked = park::is_parked(&*ctx.store, &run, latest.as_ref()).await;
         let cause = match run.state {
             RunState::Failed => Some(Cause::Relaunch),
             RunState::Running | RunState::Blocked => Some(Cause::RelaunchReplace),
@@ -814,12 +856,22 @@ async fn say_inner(
                 // the trust watcher runs detached
                 let o = SpawnOverrides::default();
                 spawn::launch_locked(ctx, run.id, c, false, &o).await?;
+                let now = ctx.store.get_run(run.id).await?;
+                if now.state == RunState::Queued {
+                    let why = now.waiting_reason.unwrap_or_default();
+                    return Ok(res(
+                        SayOutcome::QueuedInbox,
+                        format!("queued ({why}): message saved to inbox"),
+                    ));
+                }
+                let what = if parked {
+                    "worker was parked: resumed"
+                } else {
+                    "worker not running: relaunched"
+                };
                 Ok(res(
                     SayOutcome::InboxedRelaunched,
-                    format!(
-                        "worker not running: relaunched {}, message saved to inbox",
-                        run.ticket
-                    ),
+                    format!("{what} {}, message saved to inbox", run.ticket),
                 ))
             }
             None => Ok(res(
@@ -867,6 +919,15 @@ async fn say_inner(
                 && alive(ctx, &session, l.block_id.as_deref().unwrap_or("")).await?
             {
                 // relaunched while this waited, without this message: say it to the new worker
+                drop(guard);
+                return say_again(ctx, r, text, keep, resent, may_relaunch).await;
+            }
+            // parked while this waited: nobody reads the inbox, so wake it. A mark whose worker
+            // lives on (the terminal gave no answer) does not count.
+            let latest = ctx.store.latest_launch(run.id).await?;
+            if park::is_parked(&*ctx.store, &run, latest.as_ref()).await
+                && !alive(ctx, &session, &block).await?
+            {
                 drop(guard);
                 return say_again(ctx, r, text, keep, resent, may_relaunch).await;
             }
@@ -1253,6 +1314,9 @@ pub async fn peek(ctx: &SpawnCtx, r: &RunRef, lines: u32) -> Result<String> {
     let Some((session, l)) = target(ctx, &run).await? else {
         return Err(no_tab());
     };
+    if park::is_parked(&*ctx.store, &run, Some(&l)).await {
+        return Ok(park::PEEK.into());
+    }
     let screen = ctx
         .term
         // the terminal tails first: take the whole screen, drop blanks, then tail
@@ -1481,6 +1545,7 @@ async fn stop_inner(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
         .transition(run.id, RunState::Closed, cause, None)
         .await?;
     ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
+    park::clear(&*ctx.store, run.id).await?;
     ctx.store
         .set_run_verdict(run.id, Some(Verdict::Stopped))
         .await?;
@@ -2123,6 +2188,7 @@ async fn close_inner(
     book_all(ctx, &run, verdict, final_state, note.as_deref()).await?;
     ctx.store.set_run_verdict(run.id, Some(verdict)).await?;
     ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
+    park::clear(&*ctx.store, run.id).await?;
     cancel_review(ctx, &run).await?;
     redact_logs(Path::new(&run.run_dir));
     let mut tab_open = None;

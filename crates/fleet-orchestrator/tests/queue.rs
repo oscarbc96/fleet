@@ -1124,3 +1124,97 @@ async fn slow_idle_count_is_cut_off() {
     .await;
     assert!(began.elapsed() < std::time::Duration::from_secs(20));
 }
+
+/// Counts the parks a pass asks for; parks the first run in review.
+#[derive(Default)]
+struct ParkSpawner(std::sync::Mutex<u32>);
+
+#[async_trait::async_trait]
+impl Spawner for ParkSpawner {
+    async fn start(&self, _: RunId) -> fleet_orchestrator::Result<()> {
+        Ok(())
+    }
+
+    async fn park_one(&self, open: &[RunRow]) -> fleet_orchestrator::Result<Option<RunId>> {
+        *self.0.lock().unwrap() += 1;
+        let r = open.iter().find(|r| r.state == RunState::Review);
+        Ok(r.map(|r| r.id))
+    }
+}
+
+struct ParkFx {
+    store: MemStore,
+    spawner: ParkSpawner,
+    recent: RecentSpawns,
+    clock: fleet_orchestrator::clock::FakeClock,
+    cfg: fleet_orchestrator::config::Config,
+}
+
+impl ParkFx {
+    /// One idle worker in review, and a queued run unless `queued` is false.
+    async fn new(queued: bool) -> ParkFx {
+        let store = MemStore::new().await;
+        let (review, local) = (RunState::Review, ExecLevel::Local);
+        store.add("p", "R-1", review, local, 0, 1).await;
+        if queued {
+            store.add("p", "T-1", RunState::Queued, local, 0, 5).await;
+        }
+        ParkFx {
+            store,
+            spawner: Default::default(),
+            recent: Default::default(),
+            clock: clock(),
+            cfg: cfg(),
+        }
+    }
+
+    async fn pass(&self, s: fleet_orchestrator::probe::SystemSample) -> u32 {
+        let report = pass_with(
+            &self.store.s,
+            &FakeSampler(s),
+            &|_| self.cfg.clone(),
+            &self.clock,
+            &self.spawner,
+            &self.cfg.capacity,
+            &self.recent,
+            &NoHosts,
+            &|_| None,
+        )
+        .await
+        .unwrap();
+        let logged = report.decisions.iter().filter(|d| d.kind == "PARKED");
+        let logged = logged.count() as u32;
+        let n = std::mem::take(&mut *self.spawner.0.lock().unwrap());
+        assert_eq!(logged, n, "{:?}", report.decisions);
+        n
+    }
+}
+
+#[tokio::test]
+async fn memory_wait_parks_one_worker_per_ten_seconds() {
+    let fx = ParkFx::new(true).await;
+    assert_eq!(fx.pass(sample(1.0, 0.0)).await, 1);
+    assert_eq!(fx.pass(sample(1.0, 0.0)).await, 0);
+    fx.clock.advance(std::time::Duration::from_secs(10));
+    assert_eq!(fx.pass(sample(1.0, 0.0)).await, 1);
+}
+
+#[tokio::test]
+async fn nothing_is_parked_when_memory_is_not_what_holds_the_queue() {
+    let low = || sample(1.0, 0.0);
+    assert_eq!(ParkFx::new(false).await.pass(low()).await, 0, "no queue");
+    let fx = ParkFx::new(true).await;
+    assert_eq!(fx.pass(sample(7.5, 7.5)).await, 0, "cpu holds it");
+    assert_eq!(fx.pass(roomy()).await, 0, "it starts");
+
+    let mut fx = ParkFx::new(true).await;
+    fx.cfg.requires.max_workers = Some(MaxWorkers::Count(0));
+    assert_eq!(fx.pass(low()).await, 0, "the project holds it too");
+    let mut fx = ParkFx::new(true).await;
+    fx.cfg.capacity.park_idle_review = false;
+    assert_eq!(fx.pass(low()).await, 0, "switched off");
+    let fx = ParkFx::new(true).await;
+    let key = fleet_orchestrator::queue::NO_SPAWN_KEY;
+    fx.store.s.meta_set(key, "battery 10%").await.unwrap();
+    assert_eq!(fx.pass(low()).await, 0, "the battery holds it too");
+}

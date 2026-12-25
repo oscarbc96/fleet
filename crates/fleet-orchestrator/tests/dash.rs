@@ -447,6 +447,7 @@ fn view(id: i64, ticket: &str, kind: RunKind, state: RunState) -> RunView {
         pr: None,
         merged: false,
         stalled: false,
+        parked: false,
         host: None,
         placed_on: None,
         host_state: None,
