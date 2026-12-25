@@ -1211,7 +1211,8 @@ mod daemon_side {
                 .is_none()
         );
         let disk = PassReport {
-            waiting: vec![(1, "waiting: disk 12 GB free < 25 GB".into())],
+            waiting: vec![(1, "waiting: host vm full (1 of 1 runs)".into())],
+            disk_held: true,
             ..Default::default()
         };
         let r = queue_pass(&rx.ctx, &cfg, &disk, &f, idle())

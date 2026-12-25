@@ -2604,3 +2604,19 @@ async fn a_hub_that_dies_at_any_step_of_a_move_leaves_no_stuck_run() {
     }
     assert!(repaired > 0, "no crash hit the gap");
 }
+
+/// A remote run takes a light slot on a worker host: cpu load, which gates local slots only,
+/// does not refuse its move.
+#[tokio::test]
+async fn a_remote_run_moves_to_a_worker_host_without_local_slots() {
+    let m = Moves::with(|w| w.beat.as_mut().unwrap().sample.load1 = 100.0).await;
+    let remote = "remote:vm".to_string();
+    m.link.answer("spawn", opened("/home/w/side-app"));
+    let run = m.queued_with(|p| p.exec = Some(remote)).await;
+    let run = m.start_on_vm(run).await;
+    m.push("feature-x", "pushed.txt");
+    m.link.answer("stop", stopped());
+    m.link.answer("spawn", opened("/home/w/side-app"));
+    m.relaunch_to(&run, "vm2").await.unwrap();
+    assert_eq!(m.run(run.id).await.host.as_deref(), Some("vm2"));
+}

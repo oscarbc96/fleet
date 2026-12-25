@@ -95,6 +95,26 @@ pub fn lists_hub(list: &[String], name: Option<&str>) -> bool {
         .any(|e| e == "local" || Some(e.as_str()) == name)
 }
 
+/// Whether some layer keeps the run off the hub although `requires.hosts` lists it.
+fn hub_narrowed(layers: &[&Requires], name: Option<&str>) -> bool {
+    layers.iter().any(|r| {
+        lists_hub(&r.not_hosts, name) || r.hosts.as_ref().is_some_and(|l| !lists_hub(l, name))
+    })
+}
+
+/// Whether this machine is one of the candidates [`place_gated`] weighs for the run, with or
+/// without room for it now.
+pub fn hub_may_take(layers: &[&Requires], hosts: &[WorkerHost], name: Option<&str>) -> bool {
+    let Some(list) = layers.first().and_then(|r| r.hosts.as_ref()) else {
+        return true;
+    };
+    let listed = |h: &WorkerHost| {
+        list.iter()
+            .any(|e| *e == h.cfg.name || h.cfg.tags.contains(e))
+    };
+    !hosts.iter().any(listed) || (lists_hub(list, name) && !hub_narrowed(layers, name))
+}
+
 /// Whether the project globs take `project`; an empty list takes nothing.
 pub fn accepts(globs: &[String], project: &str) -> bool {
     globs
@@ -202,10 +222,7 @@ pub fn place_gated(
         .iter()
         .position(|e| lists_hub(std::slice::from_ref(e), local.name))
     {
-        let narrowed = ask.layers.iter().any(|r| {
-            lists_hub(&r.not_hosts, local.name)
-                || r.hosts.as_ref().is_some_and(|l| !lists_hub(l, local.name))
-        });
+        let narrowed = hub_narrowed(&ask.layers, local.name);
         let free = if narrowed { 0 } else { local.free };
         let name = local.name.unwrap_or("local");
         let key = (narrowed, ask.prefer != Some(name), at, Reverse(free), name);

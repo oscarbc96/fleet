@@ -19,6 +19,19 @@ pub struct Capacity {
     /// Runs in review whose worker is still alive; only asked for under a memory limit.
     #[serde(default)]
     pub idle_review: u32,
+    /// Remote runs whose agent is on this machine: they use its memory, not a slot.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub remote_live: u32,
+    /// The local and light starts taken off the memory figures, for [`explain`].
+    #[serde(skip)]
+    pub recent: (u32, u32),
+    /// GB taken per recent local start.
+    #[serde(skip)]
+    pub recent_gb: f64,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 fn floor(x: f64) -> i64 {
@@ -44,6 +57,46 @@ pub fn compute(
     )
 }
 
+/// [`compute`] with `remote_live` remote runs, whose agents take memory but no worker slot.
+pub fn compute_remote(
+    s: &SystemSample,
+    cfg: &CapacityCfg,
+    live: u32,
+    light_live: u32,
+    remote_live: u32,
+    recent: u32,
+    light_recent: u32,
+) -> Capacity {
+    slots_for(
+        s,
+        cfg,
+        (live, light_live, remote_live),
+        (recent, light_recent),
+        cfg.per_worker_gb,
+    )
+}
+
+/// Why this machine cannot take one more remote run: the light free-memory check, with the
+/// recent spawns' allowance, or the disk. No worker cap: the host's `max_runs` bounds it.
+pub fn remote_limit(
+    s: &SystemSample,
+    cfg: &CapacityCfg,
+    light_recent: u32,
+) -> Option<&'static str> {
+    if !light_memory_ok(s, cfg, light_recent) {
+        Some("memory")
+    } else if s.disk_free_gb < cfg.min_disk_gb {
+        Some("disk")
+    } else {
+        None
+    }
+}
+
+fn light_memory_ok(s: &SystemSample, cfg: &CapacityCfg, light_recent: u32) -> bool {
+    s.free_gb - cfg.reserve_gb - f64::from(light_recent) * cfg.light_worker_gb
+        >= cfg.light_min_free_gb
+}
+
 /// `compute` with its own per-run estimate for the `recent` runs (placed since the sample):
 /// the slot divisor stays `per_worker_gb`.
 pub fn compute_with(
@@ -55,10 +108,28 @@ pub fn compute_with(
     light_recent: u32,
     recent_gb: f64,
 ) -> Capacity {
+    slots_for(
+        s,
+        cfg,
+        (live, light_live, 0),
+        (recent, light_recent),
+        recent_gb,
+    )
+}
+
+/// `live`: local, light and remote runs of this machine; `recent`: local and light starts.
+fn slots_for(
+    s: &SystemSample,
+    cfg: &CapacityCfg,
+    (live, light_live, remote_live): (u32, u32, u32),
+    (recent, light_recent): (u32, u32),
+    recent_gb: f64,
+) -> Capacity {
     let free = s.free_gb - cfg.reserve_gb;
+    // the agents of light and remote runs
+    let agents = f64::from(light_live + remote_live);
     let mem = floor(
-        (free - f64::from(recent) * recent_gb - f64::from(light_live) * cfg.light_worker_gb)
-            / cfg.per_worker_gb,
+        (free - f64::from(recent) * recent_gb - agents * cfg.light_worker_gb) / cfg.per_worker_gb,
     );
     let cpu_cap = f64::from(s.ncpu) * cfg.max_load_ratio;
     let cpu = if s.load1 >= cpu_cap {
@@ -86,8 +157,7 @@ pub fn compute_with(
         .to_string()
     });
 
-    let lmem: i64 = if free - f64::from(light_recent) * cfg.light_worker_gb >= cfg.light_min_free_gb
-    {
+    let lmem: i64 = if light_memory_ok(s, cfg, light_recent) {
         99
     } else {
         0
@@ -111,6 +181,9 @@ pub fn compute_with(
         light_live,
         battery_warn: None,
         idle_review: 0,
+        remote_live,
+        recent: (recent, light_recent),
+        recent_gb: if recent > 0 { recent_gb } else { 0.0 },
     }
 }
 
@@ -135,16 +208,7 @@ pub fn explain(
             s.ncpu,
             cfg.max_load_ratio
         ),
-        "memory" if light => format!(
-            "waiting: memory {:.1} GB free after reserve < {:.1} GB",
-            s.free_gb - cfg.reserve_gb,
-            cfg.light_min_free_gb
-        ),
-        "memory" => format!(
-            "waiting: memory {:.1} GB free after reserve, {:.1} GB per worker",
-            s.free_gb - cfg.reserve_gb,
-            cfg.per_worker_gb
-        ),
+        "memory" => explain_memory(light, s, cfg, cap),
         "light_max" => format!(
             "waiting: light slot ({} of {} light workers live)",
             cap.light_live, cfg.light_max
@@ -154,6 +218,44 @@ pub fn explain(
             cap.live, cfg.hard_max
         ),
     }
+}
+
+/// The memory reason, naming what was taken off the free memory to get the compared figure.
+fn explain_memory(light: bool, s: &SystemSample, cfg: &CapacityCfg, cap: &Capacity) -> String {
+    let free = s.free_gb - cfg.reserve_gb;
+    let mut taken = Vec::new();
+    let mut take = |n: u32, each: f64, one: &str, many: &str| {
+        let gb = f64::from(n) * each;
+        if gb > 0.0 {
+            let what = if n == 1 { one } else { many };
+            taken.push((gb, format!(" - {gb:.1} GB for {n} {what}")));
+        }
+    };
+    // the light check looks only at the starts, the local estimate also at the agents
+    let (recent, each) = if light {
+        (cap.recent.1, cfg.light_worker_gb)
+    } else {
+        take(
+            cap.light_live + cap.remote_live,
+            cfg.light_worker_gb,
+            "light and remote agent",
+            "light and remote agents",
+        );
+        (cap.recent.0, cap.recent_gb)
+    };
+    take(recent, each, "recent start", "recent starts");
+    let mut why = format!("waiting: memory {free:.1} GB free after reserve");
+    if !taken.is_empty() {
+        let left = free - taken.iter().map(|(gb, _)| gb).sum::<f64>();
+        why.extend(taken.iter().map(|(_, text)| text.as_str()));
+        why.push_str(&format!(" = {left:.1} GB"));
+    }
+    if light {
+        why.push_str(&format!(" < {:.1} GB", cfg.light_min_free_gb));
+    } else {
+        why.push_str(&format!(", {:.1} GB per worker", cfg.per_worker_gb));
+    }
+    why
 }
 
 /// `battery 15% (warn < 20%)` when on battery below the threshold.
@@ -220,6 +322,9 @@ pub fn render(c: &Capacity, s: &SystemSample) -> String {
         c.light_live,
         c.light_slots
     );
+    if c.remote_live > 0 {
+        line.push_str(&format!("  remote workers {}", c.remote_live));
+    }
     if let Some(w) = &c.battery_warn {
         line.push_str("  ");
         line.push_str(w);
@@ -241,21 +346,24 @@ pub fn cli_output(
     live: (u32, u32),
     json: bool,
 ) -> crate::Result<String> {
-    cli_output_power(sampler, cfg, None, disk_path, live, 0, json)
+    cli_output_power(sampler, cfg, None, disk_path, live, 0, 0, json)
 }
 
-/// [`cli_output`] with the battery warning from `power` and fleetd's `idle_review` count.
+/// [`cli_output`] with the battery warning from `power`, the remote runs of this machine and
+/// fleetd's `idle_review` count.
+#[allow(clippy::too_many_arguments)]
 pub fn cli_output_power(
     sampler: &dyn crate::probe::Sampler,
     cfg: &CapacityCfg,
     power: Option<&crate::config::PowerCfg>,
     disk_path: &std::path::Path,
     live: (u32, u32),
+    remote_live: u32,
     idle_review: u32,
     json: bool,
 ) -> crate::Result<String> {
     let sample = sampler.sample(disk_path)?;
-    let mut cap = compute(&sample, cfg, live.0, live.1, 0, 0);
+    let mut cap = compute_remote(&sample, cfg, live.0, live.1, remote_live, 0, 0);
     cap.idle_review = idle_review;
     cap.battery_warn = power.and_then(|p| battery_warning(&sample, p));
     if json {
@@ -281,15 +389,31 @@ pub struct HostCapacity {
     pub max_runs: u32,
     pub free_gb: Option<f64>,
     pub disk_free_gb: Option<f64>,
+    #[serde(default)]
+    pub load: Option<f64>,
+    #[serde(default)]
+    pub ncpu: Option<u32>,
+    /// Why the host takes no further run now (see `queue::host_limit`).
+    #[serde(default)]
+    pub limit: Option<String>,
 }
 
 /// `host vm: runs 1/2  free 30.0 GB  disk 150 GB`, or `host vm: unreachable`.
 pub fn render_host(h: &HostCapacity) -> String {
     match (h.state.as_str(), h.free_gb, h.disk_free_gb) {
-        ("up", Some(free), Some(disk)) => format!(
-            "host {}: runs {}/{}  free {free:.1} GB  disk {disk:.0} GB",
-            h.name, h.runs, h.max_runs
-        ),
+        ("up", Some(free), Some(disk)) => {
+            let mut line = format!(
+                "host {}: runs {}/{}  free {free:.1} GB  disk {disk:.0} GB",
+                h.name, h.runs, h.max_runs
+            );
+            if let (Some(load), Some(ncpu)) = (h.load, h.ncpu) {
+                line.push_str(&format!("  load {load:.1}/{ncpu} cpu"));
+            }
+            if let Some(why) = &h.limit {
+                line.push_str(&format!("  limit: {why}"));
+            }
+            line
+        }
         (state, _, _) => format!("host {}: {state}", h.name),
     }
 }

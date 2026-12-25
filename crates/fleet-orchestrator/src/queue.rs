@@ -24,14 +24,16 @@ use crate::store::{RunFilter, RunId, RunRow, Store};
 pub enum SlotClass {
     Local,
     Light,
+    /// The work runs on a host; this machine holds only its tab and watcher.
+    Remote,
 }
 
 pub fn slot_class(exec: ExecLevel) -> SlotClass {
     match exec {
         ExecLevel::Local => SlotClass::Local,
-        // A remote run holds only a light slot on the Mac (its tab and watcher); the host
-        // gate in `pass_with` bounds the work itself.
-        ExecLevel::Light | ExecLevel::Ci | ExecLevel::Remote => SlotClass::Light,
+        ExecLevel::Light | ExecLevel::Ci => SlotClass::Light,
+        // no local slot: the host gate in `pass_with` bounds it (see `capacity::remote_limit`)
+        ExecLevel::Remote => SlotClass::Remote,
     }
 }
 
@@ -71,6 +73,8 @@ pub struct PassReport {
     pub failed: Vec<(RunId, String)>,
     /// One entry per decision, for `drain.log`.
     pub decisions: Vec<Decision>,
+    /// A run waits while this machine's disk is under a limit, whatever reason it shows.
+    pub disk_held: bool,
 }
 
 /// Meta key of the battery no-spawn state: the reason text while blocked, `0` or absent when not.
@@ -214,7 +218,11 @@ impl RecentSpawns {
         let mut g = self.spawns.lock().unwrap();
         g.retain(|(t, _)| now.duration_since(*t).unsigned_abs() < window);
         let n = |c| g.iter().filter(|(_, k)| *k == c).count() as u32;
-        (n(SlotClass::Local), n(SlotClass::Light))
+        // a remote start counts with the light ones: the memory allowance is the same
+        (
+            n(SlotClass::Local),
+            n(SlotClass::Light) + n(SlotClass::Remote),
+        )
     }
 
     fn record(&self, at: Timestamp, class: SlotClass) {
@@ -236,7 +244,7 @@ impl RecentSpawns {
     }
 
     /// Runs placed on `host` at or after `since` (the host sample's time).
-    fn host_since(&self, host: &str, since: Timestamp, now: Timestamp) -> u32 {
+    pub(crate) fn host_since(&self, host: &str, since: Timestamp, now: Timestamp) -> u32 {
         let mut g = self.host_spawns.lock().unwrap();
         g.retain(|(t, _)| now.duration_since(*t).unsigned_abs() < HOST_SPAWN_KEEP);
         g.iter().filter(|(t, h)| h == host && *t >= since).count() as u32
@@ -253,10 +261,19 @@ pub fn class_slots_free(
     class: SlotClass,
 ) -> u32 {
     let (live, light_live) = live_counts(open);
-    let cap = capacity::compute(sample, machine, live, light_live, recent.0, recent.1);
+    let cap = capacity::compute_remote(
+        sample,
+        machine,
+        live,
+        light_live,
+        remote_live(open),
+        recent.0,
+        recent.1,
+    );
     match class {
         SlotClass::Local => cap.slots,
         SlotClass::Light => cap.light_slots,
+        SlotClass::Remote => remote_room(capacity::remote_limit(sample, machine, recent.1)),
     }
 }
 
@@ -269,6 +286,11 @@ pub fn class_slot_free(
     class: SlotClass,
 ) -> bool {
     class_slots_free(sample, machine, open, (0, 0), class) > 0
+}
+
+/// A remote run has no local cap to count down: room or none.
+fn remote_room(limit: Option<&str>) -> u32 {
+    if limit.is_none() { u32::MAX } else { 0 }
 }
 
 /// Live runs hold a worker; used for machine and per-project counts.
@@ -316,6 +338,13 @@ pub fn live_counts(open: &[crate::store::RunRow]) -> (u32, u32) {
     (count(SlotClass::Local), count(SlotClass::Light))
 }
 
+/// Remote runs holding a slot whose agent is on this machine: they use its memory, no slot.
+pub fn remote_live(open: &[crate::store::RunRow]) -> u32 {
+    open.iter()
+        .filter(|r| r.host.is_none() && holds_slot(r) && r.exec == ExecLevel::Remote)
+        .count() as u32
+}
+
 /// Runs of `host` that hold a slot.
 fn live_on_host(runs: &[&crate::store::RunRow], host: &str) -> u32 {
     runs.iter()
@@ -344,36 +373,37 @@ fn host_gate(
         HostState::Unreachable(_) => Some(format!("waiting: host {h} unreachable")),
         HostState::Up(sample, sampled_at) => {
             let live = live_hosts.get(h).copied().unwrap_or(0);
-            let max = cfg.max_runs.unwrap_or(cfg.slots);
-            if live >= max {
-                return Some(format!("waiting: host {h} full ({live} of {max} runs)"));
-            }
-            let mut m = machine.clone();
-            m.hard_max = max;
-            // runs placed since the sample are not in its free memory yet: count each at the
-            // host's per-run estimate; the slot divisor stays the machine's per-worker figure
             let since = recent.host_since(h, sampled_at, now);
-            let cap = capacity::compute_with(&sample, &m, live, 0, since, 0, cfg.run_gb);
-            if cap.slots == 0 {
-                let why = capacity::explain(
-                    cap.limit.as_deref().unwrap_or("hard_max"),
-                    false,
-                    &sample,
-                    &m,
-                    &cap,
-                );
-                let why = why.strip_prefix("waiting: ").unwrap_or(&why);
-                if since > 0 && cap.limit.as_deref() == Some("memory") {
-                    return Some(format!(
-                        "waiting: host {h} {why}, {since} placed since the sample at {:.1} GB each",
-                        cfg.run_gb
-                    ));
-                }
-                return Some(format!("waiting: host {h} {why}"));
-            }
-            None
+            host_limit(&sample, &cfg, machine, live, since)
+                .map(|why| format!("waiting: host {h} {why}"))
         }
     }
+}
+
+/// Why a host takes no further remote run, `None` when it takes one: the one rule of the queue
+/// and of `capacity`. `since` counts the runs placed after the sample.
+pub(crate) fn host_limit(
+    sample: &probe::SystemSample,
+    cfg: &HostCfg,
+    machine: &CapacityCfg,
+    live: u32,
+    since: u32,
+) -> Option<String> {
+    let max = cfg.max_runs.unwrap_or(cfg.slots);
+    if live >= max {
+        return Some(format!("full ({live} of {max} runs)"));
+    }
+    let mut m = machine.clone();
+    m.hard_max = max;
+    // runs placed since the sample are not in its free memory yet: count each at the
+    // host's per-run estimate; the slot divisor stays the machine's per-worker figure
+    let cap = capacity::compute_with(sample, &m, live, 0, since, 0, cfg.run_gb);
+    if cap.slots > 0 {
+        return None;
+    }
+    let limit = cap.limit.as_deref().unwrap_or("hard_max");
+    let why = capacity::explain(limit, false, sample, &m, &cap);
+    Some(why.strip_prefix("waiting: ").unwrap_or(&why).to_owned())
 }
 
 /// The machine of the run's newest launch that opened (`hub` for one of this machine).
@@ -555,6 +585,7 @@ pub async fn pass_placed(
         .iter()
         .filter(|r| r.host.is_none() && slot_class(r.exec) == SlotClass::Light)
         .count() as u32;
+    let mut remote_agents = remote_live(&open);
     let mut live_hosts: HashMap<String, u32> = HashMap::new();
     for r in &live_runs {
         if let (ExecLevel::Remote, Some(h)) = (r.exec, &r.exec_host) {
@@ -575,23 +606,26 @@ pub async fn pass_placed(
     let no_spawn_reason = no_spawn_reason_now(store).await?;
     let (mut recent_local, mut recent_light) =
         recent.counts(now, Duration::from_secs(machine.recent_spawn_secs));
-    let recompute = |live, light_live, rl, rli| -> Capacity {
-        let mut c = capacity::compute(&sample, machine, live, light_live, rl, rli);
+    let recompute = |live, light_live, remote, rl, rli| -> Capacity {
+        let mut c = capacity::compute_remote(&sample, machine, live, light_live, remote, rl, rli);
         if let Some(r) = &no_spawn_reason {
             capacity::block_slots(&mut c, r);
         }
         c
     };
-    let mut cap = recompute(live, light_live, recent_local, recent_light);
+    let mut cap = recompute(live, light_live, remote_agents, recent_local, recent_light);
     let (mut free_local, mut free_light) = (cap.slots, cap.light_slots);
     // the gate that holds a class at zero, with its measured and configured values
     let slot_reason = |class: SlotClass, cap: &Capacity| -> String {
         if let Some(r) = &no_spawn_reason {
             return r.clone();
         }
-        let (limit, light) = match class {
-            SlotClass::Local => (cap.limit.as_deref(), false),
-            SlotClass::Light => (cap.light_limit.as_deref(), true),
+        // only for local and light runs: a remote run asks `capacity::remote_limit`
+        let light = class == SlotClass::Light;
+        let limit = if light {
+            cap.light_limit.as_deref()
+        } else {
+            cap.limit.as_deref()
         };
         let fallback = if light { "light_max" } else { "hard_max" };
         capacity::explain(limit.unwrap_or(fallback), light, &sample, machine, cap)
@@ -658,12 +692,19 @@ pub async fn pass_placed(
         }
         let run = remaining.remove(best);
         let class = slot_class(run.exec);
-        let free = |c: SlotClass, l: u32, li: u32| if c == SlotClass::Local { l } else { li };
+        let remote_limit = capacity::remote_limit(&sample, machine, recent_light);
+        let free = |c: SlotClass, l: u32, li: u32| match c {
+            SlotClass::Local => l,
+            SlotClass::Light => li,
+            SlotClass::Remote if no_spawn_reason.is_some() => 0,
+            SlotClass::Remote => remote_room(remote_limit),
+        };
         let mut memory_held = false;
         let memory_limit = |class: SlotClass, cap: &Capacity| {
-            let limit = match class {
-                SlotClass::Local => &cap.limit,
-                SlotClass::Light => &cap.light_limit,
+            let limit = if class == SlotClass::Light {
+                &cap.light_limit
+            } else {
+                &cap.limit
             };
             limit.as_deref() == Some("memory")
         };
@@ -689,14 +730,22 @@ pub async fn pass_placed(
             ) {
                 return Some(format!("waiting: {r}"));
             }
-            if run.exec == ExecLevel::Remote
-                && let Some(r) = host_gate(&run, hosts, host_cfg, machine, &live_hosts, recent, now)
-            {
-                return Some(r);
-            }
             holds.get(&run.id).cloned()
         };
         let local_reason = 'decide: {
+            if class == SlotClass::Remote {
+                if let Some(r) = &no_spawn_reason {
+                    break 'decide Some(r.clone());
+                }
+                // the host's reason says more than this machine's
+                let host = host_gate(&run, hosts, host_cfg, machine, &live_hosts, recent, now);
+                if let Some(r) = host.or_else(other_gate) {
+                    break 'decide Some(r);
+                }
+                memory_held = remote_limit == Some("memory");
+                break 'decide remote_limit
+                    .map(|l| capacity::explain(l, true, &sample, machine, &cap));
+            }
             if free_local == 0 && free_light == 0 {
                 memory_held = memory_limit(class, &cap);
                 break 'decide Some(slot_reason(class, &cap));
@@ -760,7 +809,8 @@ pub async fn pass_placed(
                 runtime,
                 account: crate::spawn::sticky_account(&cfg, runtime, run.account.as_deref()),
                 needs_op: run.kind == RunKind::Work || !cfg.guards.secrets_allow.is_empty(),
-                light: run.kind == RunKind::Review || class == SlotClass::Light,
+                // on a worker host the agent of a remote run takes a light slot there
+                light: run.kind == RunKind::Review || class != SlotClass::Local,
                 prefer: prefer.as_deref(),
             };
             let room = LocalRoom {
@@ -822,6 +872,26 @@ pub async fn pass_placed(
         };
 
         if let Some(reason) = reason {
+            let disk_min = run
+                .requires
+                .iter()
+                .map(|g| &g.requires)
+                .chain([&cfg.requires])
+                .filter_map(|r| r.disk_min_gb)
+                .fold(machine.min_disk_gb, f64::max);
+            // the janitor frees this machine's disk: no use for a run it cannot take
+            let name = cfg.machine.name.as_deref();
+            let layers: Vec<_> = [&cfg.requires]
+                .into_iter()
+                .chain(run.requires.iter().map(|g| &g.requires))
+                .collect();
+            let here = open_on.is_none()
+                && asked_elsewhere(&run, name).is_none()
+                && (workers.is_empty()
+                    || adopt
+                    || parked_here
+                    || placement::hub_may_take(&layers, &workers, name));
+            report.disk_held |= here && sample.disk_free_gb < disk_min;
             if run.waiting_reason.as_deref() != Some(reason.as_str()) {
                 report.decisions.push(Decision {
                     project: run.project.clone(),
@@ -856,7 +926,7 @@ pub async fn pass_placed(
         match &on {
             Some((i, _)) => {
                 let w = &mut workers[*i];
-                if run.kind == RunKind::Review || class == SlotClass::Light {
+                if run.kind == RunKind::Review || class != SlotClass::Local {
                     w.light_live += 1;
                 } else {
                     w.live += 1;
@@ -873,8 +943,12 @@ pub async fn pass_placed(
                         light_live += 1;
                         recent_light += 1;
                     }
+                    SlotClass::Remote => {
+                        remote_agents += 1;
+                        recent_light += 1;
+                    }
                 }
-                cap = recompute(live, light_live, recent_local, recent_light);
+                cap = recompute(live, light_live, remote_agents, recent_local, recent_light);
                 (free_local, free_light) = (cap.slots, cap.light_slots);
                 recent.record(now, class);
             }

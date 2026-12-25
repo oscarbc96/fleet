@@ -191,7 +191,7 @@ pub fn fill(
         (w.live, w.light_live, w.placed_since_beat) = (0, 0, 0);
         let on_host = |r: &&RunRow| r.host.as_deref() == Some(w.cfg.name.as_str());
         for run in open.iter().filter(on_host).filter(|r| holds_slot(r)) {
-            if run.kind == RunKind::Review || slot_class(run.exec) == SlotClass::Light {
+            if run.kind == RunKind::Review || slot_class(run.exec) != SlotClass::Local {
                 w.light_live += 1;
             } else {
                 w.live += 1;

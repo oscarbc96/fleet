@@ -882,8 +882,12 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
         idx += 1;
     }
     let c = &model.capacity;
+    let remote = match c.remote_live {
+        0 => String::new(),
+        n => format!("  remote {n}"),
+    };
     lines.push(header(&format!(
-        "RUNNING ({})   local {}/{}  light {}/{}  mem {:.1} GB free",
+        "RUNNING ({})   local {}/{}  light {}/{}{remote}  mem {:.1} GB free",
         model.running.len(),
         c.live,
         c.live + c.slots,

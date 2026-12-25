@@ -177,6 +177,17 @@ async fn load_counts_slot_holders_of_the_host() {
 }
 
 #[tokio::test]
+async fn a_remote_run_placed_on_a_worker_takes_its_light_slot() {
+    let s = MemStore::new().await;
+    let remote = ExecLevel::Remote;
+    let vm = Some("vm");
+    let runs = vec![placed_run(&s, "A-1", RunKind::Work, remote, RunState::Running, vm).await];
+    let mut workers = vec![worker(&[])];
+    hosts::fill(&mut workers, &[], &runs, &HashMap::new());
+    assert_eq!((workers[0].live, workers[0].light_live), (0, 1));
+}
+
+#[tokio::test]
 async fn a_run_started_before_the_last_beat_and_not_listed_is_not_newly_placed() {
     let s = MemStore::new().await;
     let (vm, local, running) = (Some("vm"), ExecLevel::Local, RunState::Running);

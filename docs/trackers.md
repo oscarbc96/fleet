@@ -109,7 +109,8 @@ raised. A network error waits and never gives up. While `op` is locked the outbo
 
 Every `every`, fleetd starts the oldest ready tickets of each project, up to `max` runs, with a
 brief built from the ticket. It raises `AUTO-STARTED <id>` (or `AUTO-QUEUED <id>` when the
-slots are taken) instead of `NEW_ISSUE`. A ticket whose run failed is not tried again before
+slots are taken, and always for a remote project, whose host decides,
+except on a hub without local room whose worker takes the run: that is `AUTO-STARTED`) instead of `NEW_ISSUE`. A ticket whose run failed is not tried again before
 `retry_after`. `fleet auto-start run` runs a pass by hand (`--dry-run` shows what would start).
 
 `[auto_manage]` (off by default) opens a manager tab running `auto_manage.command` (default

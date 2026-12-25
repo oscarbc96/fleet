@@ -2592,7 +2592,10 @@ fn capacity_render(json: bool, lenient: bool) -> anyhow::Result<String> {
                 c.call("capacity", &serde_json::json!({}))?;
             hosts = Some(reply.hosts);
             idle_review = reply.capacity.idle_review;
-            (reply.capacity.live, reply.capacity.light_live)
+            (
+                (reply.capacity.live, reply.capacity.light_live),
+                reply.capacity.remote_live,
+            )
         }
         Err(ConnectError::Down) => capacity_live_offline(&paths)?,
         Err(ConnectError::Other(_)) if lenient => capacity_live_offline(&paths)?,
@@ -2605,7 +2608,8 @@ fn capacity_render(json: bool, lenient: bool) -> anyhow::Result<String> {
         &cfg.capacity,
         Some(&cfg.power),
         &disk,
-        live,
+        live.0,
+        live.1,
         idle_review,
         json,
     )?;
@@ -2964,9 +2968,9 @@ fn janitor_offline(
 }
 
 /// Live workers from the database file, read-only; only used with fleetd down.
-fn capacity_live_offline(paths: &Paths) -> anyhow::Result<(u32, u32)> {
+fn capacity_live_offline(paths: &Paths) -> anyhow::Result<((u32, u32), u32)> {
     if !paths.db_path.exists() {
-        return Ok((0, 0));
+        return Ok(((0, 0), 0));
     }
     let rt = tokio::runtime::Builder::new_current_thread().build()?;
     let open = rt.block_on(async {
@@ -2979,7 +2983,10 @@ fn capacity_live_offline(paths: &Paths) -> anyhow::Result<(u32, u32)> {
             .await
     });
     match open {
-        Ok(open) => Ok(fleet_orchestrator::queue::live_counts(&open)),
+        Ok(open) => Ok((
+            fleet_orchestrator::queue::live_counts(&open),
+            fleet_orchestrator::queue::remote_live(&open),
+        )),
         Err(_) => fail("fleetd is starting, retry"),
     }
 }

@@ -254,7 +254,7 @@ async fn has_room(
         account,
         needs_op: run.kind == RunKind::Work || !cfg.guards.secrets_allow.is_empty(),
         light: run.kind == RunKind::Review
-            || crate::queue::slot_class(run.exec) == crate::queue::SlotClass::Light,
+            || crate::queue::slot_class(run.exec) != crate::queue::SlotClass::Local,
         prefer: Some(to),
     };
     let room = LocalRoom {
