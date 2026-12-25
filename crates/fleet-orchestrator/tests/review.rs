@@ -161,6 +161,7 @@ impl Fx {
 
     async fn work_at(&self, cwd: &Path) -> RunRow {
         let p = SpawnParams {
+            manager: None,
             host: None,
             account: None,
             requires: None,

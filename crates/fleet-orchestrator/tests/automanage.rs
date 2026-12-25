@@ -11,6 +11,7 @@ use fleet_orchestrator::automanage;
 use fleet_orchestrator::clock::FakeClock;
 use fleet_orchestrator::config::{self, Config};
 use fleet_orchestrator::events::{EventKind, Hub};
+use fleet_orchestrator::manager::lane_consumer;
 use fleet_orchestrator::paths::Paths;
 use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::SubscribeParams;
@@ -181,10 +182,12 @@ async fn attached_manager_resets() {
     fx.advance(500);
     let hub = fx.ctx.hub.clone();
     let (_rx, _ack) = hub.subscribe(SubscribeParams {
+        lanes: false,
         consumer: Some("manager:demo".into()),
         project: Some("demo".into()),
         judgment_only: true,
         tail: None,
+        manager: None,
     });
     assert!(hub.is_attached("manager:demo"));
     assert!(fx.pass().await.is_empty());
@@ -251,10 +254,12 @@ async fn auto_manage_on_opens_tab_once_per_absence_then_hourly() {
 
 fn attach(fx: &Fx) -> impl Sized {
     fx.ctx.hub.subscribe(SubscribeParams {
+        lanes: false,
         consumer: Some("manager:demo".into()),
         project: Some("demo".into()),
         judgment_only: true,
         tail: None,
+        manager: None,
     })
 }
 
@@ -431,6 +436,165 @@ async fn manage_all_skips_recent_and_attached() {
     let _sub = attach(&fx);
     assert_eq!(all(&fx).await.unwrap(), vec!["no project needs a manager"]);
     assert_eq!(fx.windows().len(), 2);
+}
+
+fn attach_named(fx: &Fx, name: &str) -> impl Sized {
+    fx.ctx.hub.subscribe(SubscribeParams {
+        lanes: true,
+        consumer: Some(lane_consumer("demo", name)),
+        project: Some("demo".into()),
+        judgment_only: true,
+        tail: None,
+        manager: None,
+    })
+}
+
+async fn alpha_run(fx: &Fx) -> fleet_orchestrator::store::RunRow {
+    fx.store
+        .insert_managed_run(open_run(), Some("alpha"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn named_tab_does_not_mark_the_default_opened() {
+    let fx = Fx::new(false).await;
+    let p = fx.store.list_projects().await.unwrap().remove(0);
+    fleet_orchestrator::manage::open_manager(&fx.ctx, &p, None, Some("alpha"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.store.meta_get("manager_opened:demo").await.unwrap(),
+        None
+    );
+    assert!(
+        fx.store
+            .meta_get("manager_opened:demo/alpha")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn manage_all_skips_watched_runs() {
+    let fx = Fx::new(false).await;
+    alpha_run(&fx).await;
+    let sub = attach_named(&fx, "alpha");
+    fx.advance(61);
+    let all = || fleet_orchestrator::manage::manage_all(&fx.ctx);
+    assert_eq!(all().await.unwrap(), vec!["no project needs a manager"]);
+    assert!(fx.windows().is_empty());
+    // gone, but it may only be reconnecting
+    drop(sub);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(all().await.unwrap(), vec!["no project needs a manager"]);
+    fx.advance(61);
+    let out = all().await.unwrap();
+    assert!(out[0].starts_with("opened demo"), "{out:?}");
+    let w = fx.windows();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains(" demo-manager "), "{w:?}");
+}
+
+#[tokio::test]
+async fn manage_all_opens_for_a_default_run_next_to_a_watched_one() {
+    let fx = Fx::new(false).await;
+    alpha_run(&fx).await;
+    let _sub = attach_named(&fx, "alpha");
+    let mut own = open_run();
+    own.ticket = "T-2".into();
+    fx.store.insert_run(own).await.unwrap();
+    let out = fleet_orchestrator::manage::manage_all(&fx.ctx)
+        .await
+        .unwrap();
+    assert!(out[0].starts_with("opened demo"), "{out:?}");
+}
+
+/// A judgment event of a run of `alpha`.
+async fn alpha_judgment(fx: &Fx) -> i64 {
+    let run = alpha_run(fx).await;
+    fx.store
+        .append_event(EventKind::NeedsOwner.new_event(Some("demo"), Some(run.id), Some("T-1"), "x"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn auto_manage_counts_detached_lanes() {
+    let fx = Fx::new(true).await;
+    alpha_judgment(&fx).await;
+    fx.advance(61);
+    fx.pass().await;
+    fx.advance(601);
+    assert_eq!(fx.pass().await, vec!["demo".to_string()]);
+    let w = fx.windows();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains(" demo-manager "), "{w:?}");
+    assert!(!w[0].contains("FLEET_MANAGER"), "{w:?}");
+}
+
+#[tokio::test]
+async fn auto_manage_leaves_an_attached_lane_alone() {
+    let fx = Fx::new(true).await;
+    alpha_judgment(&fx).await;
+    let _sub = attach_named(&fx, "alpha");
+    fx.advance(61);
+    fx.pass().await;
+    fx.advance(601);
+    assert!(fx.pass().await.is_empty());
+    assert_eq!(fx.alerts(), 0);
+    assert!(fx.windows().is_empty());
+}
+
+#[tokio::test]
+async fn auto_manage_reads_a_lane_from_its_own_cursor() {
+    let fx = Fx::new(true).await;
+    let id = alpha_judgment(&fx).await;
+    fx.store
+        .advance_cursor(&lane_consumer("demo", "alpha"), id)
+        .await
+        .unwrap();
+    fx.advance(61);
+    fx.pass().await;
+    fx.advance(601);
+    assert!(fx.pass().await.is_empty());
+    assert_eq!(fx.alerts(), 0);
+}
+
+/// The default manager is there: no lane is read for it.
+#[tokio::test]
+async fn attached_default_scans_no_lane() {
+    let fx = Fx::new(true).await;
+    alpha_judgment(&fx).await;
+    let _sub = fx.ctx.hub.subscribe(SubscribeParams {
+        lanes: false,
+        consumer: Some("manager:demo".into()),
+        project: Some("demo".into()),
+        judgment_only: true,
+        tail: None,
+        manager: None,
+    });
+    fx.advance(61);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    fx.store.take_event_reads();
+    assert!(fx.pass().await.is_empty());
+    let reads = fx.store.take_event_reads();
+    assert!(reads.is_empty(), "{reads:?}");
+}
+
+/// A detached lane with nothing waiting is read once in a pass.
+#[tokio::test]
+async fn detached_lane_is_scanned_once_per_pass() {
+    let fx = Fx::new(true).await;
+    let id = alpha_judgment(&fx).await;
+    let alpha = lane_consumer("demo", "alpha");
+    fx.store.advance_cursor(&alpha, id).await.unwrap();
+    fx.advance(61);
+    fx.store.take_event_reads();
+    assert!(fx.pass().await.is_empty());
+    // the base consumer's and the lane's
+    assert_eq!(fx.store.take_event_reads(), [0, id]);
 }
 
 #[tokio::test]
@@ -611,14 +775,67 @@ async fn no_spawn_reaches_project_managers_but_is_not_waiting_judgment() {
     assert_eq!(fx.alerts(), 0);
     // a manager:<project> follower still receives it
     let (mut rx, _ack) = fx.ctx.hub.subscribe(SubscribeParams {
+        lanes: false,
         consumer: Some("manager:demo".into()),
         project: Some("demo".into()),
         judgment_only: true,
         tail: None,
+        manager: None,
     });
     let v = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("manager receives NO_SPAWN")
         .unwrap();
     assert!(v.to_string().contains("NO_SPAWN"), "{v}");
+}
+
+#[tokio::test]
+async fn auto_manage_keeps_the_absence_over_a_restart() {
+    let mut fx = Fx::new(false).await;
+    alpha_judgment(&fx).await;
+    fx.advance(61);
+    fx.pass().await;
+    fx.advance(601);
+    fx.pass().await;
+    assert_eq!(fx.alerts(), 1);
+    // a restarted daemon: the lane is inside its grace again
+    fx.ctx.hub = Hub::new(fx.store.clone(), fx.clock.clone());
+    assert!(fx.pass().await.is_empty());
+    fx.advance(61);
+    fx.pass().await;
+    fx.advance(601);
+    fx.pass().await;
+    assert_eq!(fx.alerts(), 1);
+}
+
+/// Schema v10 gives a project a `manager:<p>` row that no follower used (a cursor, never seen):
+/// the next upgrade must not make it look like a manager is missing.
+#[tokio::test]
+async fn an_upgrade_raises_nothing_for_a_seeded_row() {
+    let fx = Fx::new(true).await;
+    fx.store
+        .append_event(EventKind::Spawned.new_event(Some("demo"), None, Some("T-1"), "x"))
+        .await
+        .unwrap();
+    let db = fx.dir.path().join("state/fleet.db");
+    let db = ::turso::Builder::new_local(&db.to_string_lossy())
+        .build()
+        .await
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO consumers(name, cursor) VALUES ('manager:demo', 1)",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fx.ctx.hub.check_reload("0.6.0").await.unwrap(), 0);
+    assert_eq!(fx.ctx.hub.check_reload("0.6.1").await.unwrap(), 0);
+    fx.advance(61);
+    fx.pass().await;
+    fx.advance(601);
+    assert!(fx.pass().await.is_empty());
+    assert_eq!(fx.alerts(), 0);
+    assert!(fx.windows().is_empty());
 }

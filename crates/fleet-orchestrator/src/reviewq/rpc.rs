@@ -126,6 +126,27 @@ async fn add(ctx: &SpawnCtx, checks: &Runner, p: ReviewAddParams) -> Result<Valu
     .map_err(internal)
 }
 
+/// An item's manager is its run's, else that of the ticket's latest work run.
+async fn manager_of(
+    store: &dyn crate::store::Store,
+    item: &crate::store::ReviewItem,
+) -> crate::Result<Option<String>> {
+    let run = match item.run_id {
+        Some(id) => match store.get_run(id).await {
+            Ok(run) => Some(run),
+            Err(crate::Error::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        },
+        None if item.ticket == "-" => None,
+        None => {
+            store
+                .find_run(&item.project, &item.ticket, crate::paths::RunKind::Work)
+                .await?
+        }
+    };
+    Ok(run.and_then(|r| r.manager))
+}
+
 /// The rows `review ls` shows: pending, changes and FYI, or everything with `all`.
 pub async fn ls(
     store: &dyn crate::store::Store,
@@ -145,8 +166,12 @@ pub async fn ls(
         })
         .await?;
     items.sort_by_key(|i| i.id);
+    let mut shown = views(&items);
+    for (view, item) in shown.iter_mut().zip(&items) {
+        view.manager = manager_of(store, item).await?;
+    }
     Ok(ReviewLsReply {
-        items: views(&items),
+        items: shown,
         bash_pending: super::bash_pending_count(bash_home),
     })
 }

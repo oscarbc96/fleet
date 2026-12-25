@@ -212,10 +212,12 @@ async fn no_spawn_wakes_followers_as_a_judgment_event() {
     let store = fake_store::open(dir.path(), clock.clone()).await;
     let hub = Hub::new(store.clone(), clock);
     let (mut rx, _ack) = hub.subscribe(SubscribeParams {
+        lanes: false,
         consumer: None,
         project: None,
         judgment_only: true,
         tail: None,
+        manager: None,
     });
     // a live subscription starts at the newest event: a sentinel tells us it is positioned
     loop {

@@ -507,6 +507,7 @@ async fn requires_cpu_gate() {
         root: root.clone(),
     };
     let p = SpawnParams {
+        manager: None,
         host: None,
         account: None,
         requires: Some("cpu<60".into()),

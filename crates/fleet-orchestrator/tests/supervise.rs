@@ -203,10 +203,12 @@ async fn unseen_needs_two_absent_ticks_and_never_the_first_after_start() {
         .ctx
         .hub
         .subscribe(fleet_orchestrator::protocol::SubscribeParams {
+            lanes: false,
             consumer: Some("manager:demo".into()),
             project: Some("demo".into()),
             judgment_only: true,
             tail: None,
+            manager: None,
         });
     fx.clock.advance(Duration::from_secs(TICK));
     assert_eq!(u.pass(&fx.ctx).await.unwrap(), 0);
@@ -219,10 +221,12 @@ async fn unseen_needs_two_absent_ticks_and_never_the_first_after_start() {
         .ctx
         .hub
         .subscribe(fleet_orchestrator::protocol::SubscribeParams {
+            lanes: false,
             consumer: Some("manager:demo".into()),
             project: Some("demo".into()),
             judgment_only: true,
             tail: None,
+            manager: None,
         });
     fx.clock.advance(Duration::from_secs(TICK));
     assert_eq!(u.pass(&fx.ctx).await.unwrap(), 0);
@@ -253,15 +257,65 @@ async fn unseen_skipped_with_manager_attached() {
         .ctx
         .hub
         .subscribe(fleet_orchestrator::protocol::SubscribeParams {
+            lanes: false,
             consumer: Some("manager:demo".into()),
             project: Some("demo".into()),
             judgment_only: true,
             tail: None,
+            manager: None,
         });
     assert!(fx.ctx.hub.is_attached("manager:demo"));
     let u = warm_unseen(&fx).await;
     assert_eq!(unseen_ticks(&fx, &u).await, 0);
     assert!(fx.items("unseen-blocked").await.is_empty());
+}
+
+fn follow(fx: &Fx, consumer: &str) -> impl Sized + use<> {
+    fx.ctx
+        .hub
+        .subscribe(fleet_orchestrator::protocol::SubscribeParams {
+            lanes: true,
+            consumer: Some(consumer.into()),
+            project: Some("demo".into()),
+            judgment_only: true,
+            tail: None,
+            manager: None,
+        })
+}
+
+/// A blocked run of `manager`.
+async fn blocked(fx: &Fx, ticket: &str, manager: Option<&str>) {
+    let run = fx.spawn(ticket).await;
+    fx.store.set_run_manager(run.id, manager).await.unwrap();
+    set_state(fx, run.id, fleet_orchestrator::state::RunState::Blocked).await;
+}
+
+#[tokio::test]
+async fn unseen_accepts_either_manager() {
+    let fx = Fx::new().await;
+    blocked(&fx, "T-1", Some("alpha")).await;
+    let u = warm_unseen(&fx).await;
+    let own = follow(&fx, "manager:demo/alpha");
+    assert_eq!(unseen_ticks(&fx, &u).await, 0, "its own manager");
+    drop(own);
+    let default = follow(&fx, "manager:demo");
+    assert_eq!(unseen_ticks(&fx, &u).await, 0, "the default manager");
+    drop(default);
+    assert_eq!(unseen_ticks(&fx, &u).await, 1, "neither");
+    assert_eq!(fx.items("unseen-blocked").await.len(), 1);
+}
+
+#[tokio::test]
+async fn unseen_default_run_needs_the_default() {
+    let fx = Fx::new().await;
+    blocked(&fx, "T-1", None).await;
+    blocked(&fx, "T-2", Some("alpha")).await;
+    let u = warm_unseen(&fx).await;
+    let _own = follow(&fx, "manager:demo/alpha");
+    assert_eq!(unseen_ticks(&fx, &u).await, 1);
+    let items = fx.items("unseen-blocked").await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].ticket, "T-1");
 }
 
 #[tokio::test]
@@ -318,4 +372,35 @@ async fn closing_with_a_stopped_verdict_still_closes_the_unseen_item() {
         2,
         "filed and closed"
     );
+}
+
+#[tokio::test]
+async fn unseen_text_names_who_is_away() {
+    let fx = Fx::new().await;
+    blocked(&fx, "T-1", None).await;
+    let u = warm_unseen(&fx).await;
+    assert_eq!(unseen_ticks(&fx, &u).await, 1);
+    blocked(&fx, "T-2", Some("alpha")).await;
+    assert_eq!(unseen_ticks(&fx, &u).await, 1);
+    // a default run while a named manager is there
+    let other = Fx::new().await;
+    blocked(&other, "T-1", None).await;
+    let _alpha = follow(&other, "manager:demo/alpha");
+    let u = warm_unseen(&other).await;
+    assert_eq!(unseen_ticks(&other, &u).await, 1);
+    let mut events = fx.events("unseen").await;
+    events.extend(other.events("unseen").await);
+    let text: Vec<String> = events
+        .iter()
+        .map(|e| e.payload.as_ref().unwrap().to_string())
+        .collect();
+    let want = [
+        "T-1 is blocked and no manager is attached",
+        "T-2 is blocked and neither manager alpha nor the default manager is attached",
+        "T-1 is blocked and the default manager is not attached",
+    ];
+    assert_eq!(text.len(), want.len(), "{text:?}");
+    for (got, want) in text.iter().zip(want) {
+        assert!(got.contains(want), "{got} lacks {want}");
+    }
 }

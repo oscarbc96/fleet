@@ -400,7 +400,7 @@ pub async fn on_worker_review(
         rounds: None,
         oc_session: None,
     };
-    let run = enqueue_run(ctx, new, None, &brief, &spec, &sf).await?;
+    let run = enqueue_run(ctx, new, None, None, &brief, &spec, &sf).await?;
     Ok(Some(run.id))
 }
 

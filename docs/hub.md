@@ -2,9 +2,10 @@
 
 In hub mode one Mac, the hub, places runs on other Macs, the worker hosts, over the tailnet. A
 placed run has its tab, worktree, git, commit signing and model on the worker host. The hub keeps
-the queue, the run state, pull request checks and merges.
+the queue, the run state, pull request checks and merges. [Named managers](managers.md) live on the
+hub; worker hosts need no change for them.
 
-> **Experimental in 0.6.0.** Automated tests cover hub mode, but it has not yet been tried between two
+> **Experimental.** Automated tests cover hub mode, but it has not yet been tried between two
 > real Macs. Commands, config and the protocol between machines may change. Try it first with a
 > project you can afford to redo.
 

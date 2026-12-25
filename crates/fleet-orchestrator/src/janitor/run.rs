@@ -241,6 +241,7 @@ pub(crate) fn reserved_run() -> RunRow {
         account: None,
         switch_to: None,
         host: None,
+        manager: None,
         requires: Vec::new(),
         approvals: 0,
         changes_requested: false,

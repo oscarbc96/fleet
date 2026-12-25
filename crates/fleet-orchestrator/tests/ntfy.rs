@@ -476,6 +476,7 @@ async fn events_filter_respected() {
 
 fn event(kind: &str, payload: serde_json::Value) -> EventRow {
     EventRow {
+        manager: None,
         id: 1,
         ts: 0,
         project: Some("demo".into()),
@@ -573,6 +574,7 @@ fn events_run() -> fleet_orchestrator::store::RunRow {
     use fleet_orchestrator::paths::RunKind;
     use fleet_orchestrator::state::RunState;
     fleet_orchestrator::store::RunRow {
+        manager: None,
         account: None,
         switch_to: None,
         host: None,

@@ -19,6 +19,30 @@ FLEET_BIN="${FLEET_BIN:-$(command -v fleet)}"
 [ -n "$FLEET_BIN" ] || { echo "FLEET_BIN unset and fleet not on PATH" >&2; exit 1; }
 ```
 
+## Named managers
+
+Several managers can share a repository. If `FLEET_MANAGER` is set, you are the manager of that
+name:
+
+- List with `ls --project "$("$FLEET_BIN" config --project)" --mine`, `top --all --mine` and
+  `review ls --here --mine`.
+- Leave other managers' runs alone unless the owner asks. To pass a run on:
+  `"$FLEET_BIN" handover T --to NAME` (`default` for the manager without a name).
+- New issues and `IDLE` go to the default manager, not to you.
+- Before you answer a run that was blocked while you were away, read `inbox.md` in
+  `"$FLEET_BIN" dir T` and `"$FLEET_BIN" peek T`: the default manager may have answered it.
+- A host `UNDELIVERED` (the ticket column is the host) is the default manager's while
+  `"$FLEET_BIN" top --all` shows the default `up`.
+
+If it is not set, you are the default manager. A run or review item with a name in the manager
+column of `ls` or `review ls` belongs to that manager: leave it alone too, unless the owner asks
+or an event about it reaches you. Such an event means that its manager is not attached: handle it.
+
+Events that a named manager already read are not sent again. At the start of a session and on
+`IDLE`, check `"$FLEET_BIN" top --all`: a `blocked`, `review` or `failed` run of your project whose manager is
+`down` (row `<project>/<name>` under `MANAGERS`) is yours. Take it with
+`"$FLEET_BIN" handover T --to default`, then act on it.
+
 ## Start of session
 
 1. `"$FLEET_BIN" init --auto` picks the tracker backend for the project (it writes the
@@ -28,8 +52,10 @@ FLEET_BIN="${FLEET_BIN:-$(command -v fleet)}"
    managers).
 4. `"$FLEET_BIN" review sync`, then `"$FLEET_BIN" review ls --here`: act on items with
    requested changes first.
-5. Watch events with one long-running follower (a monitoring tool, not a sleep loop):
-   `"$FLEET_BIN" events --follow`.
+5. Watch events with one long-running follower (a monitoring tool, not a sleep loop). Always
+   name the project: without it an unnamed manager's follower gets every project's events, other
+   managers' included. In the same shell call that sets `FLEET_BIN`:
+   `P="$("$FLEET_BIN" config --project)" && "$FLEET_BIN" events --follow --project "$P"`
 
 ## Events
 
@@ -44,6 +70,7 @@ One line each: `<KIND> <ticket> <detail> (#id)`.
 | `HOLDER_STALLED` | The line's ticket waits for a build slot; the detail names the stalled holder: `"$FLEET_BIN" peek HOLDER`. |
 | `NUDGE_CAP`, `REFUSAL` | `"$FLEET_BIN" peek T`. Looping: send the next step. Refused: rephrase the brief if the work is legitimate, else tell the owner. |
 | `NEEDS_OWNER` | Pass it on in one line. |
+| `HANDOVER` | A run is now yours: read the state in the detail and act on it as if it had just happened. |
 | `PR_COMMENT` | A review comment waits (see PR commands). |
 | `NEW_ISSUE` | A new ticket in the tracker: triage it. |
 | `MERGED`, `TICKET_CLOSED` | Record it and clean up. |

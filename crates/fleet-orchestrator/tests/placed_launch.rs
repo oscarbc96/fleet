@@ -177,6 +177,7 @@ impl Fx {
 
     async fn queued(&self, ticket: &str) -> RunRow {
         let p = SpawnParams {
+            manager: None,
             host: None,
             account: None,
             requires: None,

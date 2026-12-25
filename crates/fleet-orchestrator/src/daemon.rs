@@ -638,6 +638,7 @@ pub fn run_view(r: RunRow, launch: Option<crate::store::LaunchRow>) -> RunView {
         review_auto: true,
         badge: badge_name(r.prog_state.as_deref(), r.prog_kind.as_deref()),
         fail_kind: r.fail_kind,
+        manager: r.manager,
     }
 }
 
@@ -656,11 +657,19 @@ fn badge_name(state: Option<&str>, kind: Option<&str>) -> Option<String> {
 #[async_trait]
 impl Handler for DaemonHandler {
     async fn subscribe(&self, id: Option<u64>, params: Value, stream: tokio::net::UnixStream) {
-        let p: SubscribeParams = match serde_json::from_value(params) {
+        let parsed = serde_json::from_value::<SubscribeParams>(params)
+            .map_err(bad)
+            .and_then(|p| {
+                if let Some(name) = &p.manager {
+                    crate::manager::parse(name).map_err(bad)?;
+                }
+                Ok(p)
+            });
+        let p = match parsed {
             Ok(p) => p,
             Err(e) => {
                 use tokio::io::AsyncWriteExt;
-                let resp = Response::err(id, bad(e));
+                let resp = Response::err(id, e);
                 let mut stream = stream;
                 if let Ok(line) = serde_json::to_string(&resp) {
                     let _ = stream.write_all(format!("{line}\n").as_bytes()).await;
@@ -703,7 +712,9 @@ impl Handler for DaemonHandler {
     }
 
     async fn handle(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        if matches!(method, "spawn" | "adopt" | "auto_start.run") && is_worker(&self.sched.global) {
+        if matches!(method, "spawn" | "handover" | "adopt" | "auto_start.run")
+            && is_worker(&self.sched.global)
+        {
             return Err(bad("this machine is a worker host: spawn on the hub"));
         }
         match method {
@@ -958,6 +969,14 @@ impl Handler for DaemonHandler {
                 }
                 Ok(view)
             }
+            "handover" => {
+                let p: crate::protocol::HandoverParams =
+                    serde_json::from_value(params).map_err(bad)?;
+                let v = crate::handover::handover(&self.spawn, &p)
+                    .await
+                    .map_err(op_err)?;
+                serde_json::to_value(v).map_err(internal)
+            }
             "set" | "ask" | "report" | "hook_status" | "opencode.event" => {
                 let hook = ReviewHook {
                     ctx: self.spawn.clone(),
@@ -1065,6 +1084,13 @@ impl Handler for DaemonHandler {
             "manage" => {
                 let p: crate::protocol::ManageParams =
                     serde_json::from_value(params).map_err(bad)?;
+                let name = match &p.name {
+                    Some(n) => crate::manager::parse(n).map_err(bad)?,
+                    None => None,
+                };
+                if p.all && name.is_some() {
+                    return Err(bad("--name cannot be used with --all"));
+                }
                 let _one = self.manage_gate.lock().await;
                 let lines = if p.all {
                     crate::manage::manage_all(&self.spawn)
@@ -1091,7 +1117,15 @@ impl Handler for DaemonHandler {
                         root: project.root,
                         adopted_at: None,
                     };
-                    vec![crate::manage::open_line(&self.spawn, &row, p.session.as_deref()).await]
+                    vec![
+                        crate::manage::open_line(
+                            &self.spawn,
+                            &row,
+                            p.session.as_deref(),
+                            name.as_deref(),
+                        )
+                        .await,
+                    ]
                 };
                 serde_json::to_value(crate::protocol::LinesReply { lines }).map_err(internal)
             }

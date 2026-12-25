@@ -23,6 +23,7 @@ fn hub(store: &Arc<MemStore>) -> Arc<Hub> {
 
 fn run() -> RunRow {
     RunRow {
+        manager: None,
         account: None,
         switch_to: None,
         host: None,
@@ -128,10 +129,12 @@ async fn notify_goes_to_dash_when_attached() {
     let store = mem().await;
     let h = hub(&store);
     let (mut rx, _acks) = h.subscribe(SubscribeParams {
+        lanes: false,
         consumer: Some("dash".into()),
         project: None,
         judgment_only: true,
         tail: None,
+        manager: None,
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     let n = Rex::new(h.dashes.clone(), Osascript::new(bin), true);
@@ -175,10 +178,12 @@ async fn handled_item_sends_clear() {
     let store = mem().await;
     let h = hub(&store);
     let (mut rx, _acks) = h.subscribe(SubscribeParams {
+        lanes: false,
         consumer: Some("dash".into()),
         project: None,
         judgment_only: true,
         tail: None,
+        manager: None,
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     let n = Rex::new(h.dashes.clone(), Osascript::new(bin), true);
@@ -262,10 +267,12 @@ async fn host_notice_reaches_the_screen_with_a_dash_attached() {
     // nobody to reach
     assert_eq!(send(&macos_off).unwrap(), Handoff::Undelivered);
     let (mut rx, _acks) = h.subscribe(SubscribeParams {
+        lanes: false,
         consumer: Some("dash".into()),
         project: None,
         judgment_only: true,
         tail: None,
+        manager: None,
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     // macOS notifications off: the dash shows it, and nothing else

@@ -181,6 +181,7 @@ impl Moves {
 
     pub async fn queued_with(&self, edit: impl FnOnce(&mut SpawnParams)) -> RunRow {
         let mut p = SpawnParams {
+            manager: None,
             host: None,
             account: None,
             requires: None,

@@ -4,6 +4,9 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
+use fleet_orchestrator::protocol::{LinesReply, ManageParams};
+use fleet_orchestrator::rpc::client::{Client, ClientError};
+
 use support::TestEnv;
 
 fn git(dir: &Path, args: &[&str]) {
@@ -102,4 +105,78 @@ fn manage_unknown_project_uses_its_own_config() {
     let w = rig.windows();
     assert_eq!(w.len(), 1, "{w:?}");
     assert!(w[0].contains("-s S-proj"), "project config ignored: {w:?}");
+}
+
+impl Rig {
+    /// `manage` over the socket, as the CLI sends it.
+    fn manage(&self, name: Option<&str>, all: bool) -> Result<LinesReply, ClientError> {
+        let params = ManageParams {
+            project_root: (!all).then(|| self.repo.display().to_string()),
+            all,
+            name: name.map(str::to_owned),
+            ..Default::default()
+        };
+        let mut c = Client::connect(&self.env.paths()).unwrap();
+        c.call("manage", &params)
+    }
+}
+
+/// The `--env` values of a logged `window new` call.
+fn envs(call: &str) -> Vec<&str> {
+    let mut words = call.split(' ');
+    let mut out = Vec::new();
+    while let Some(w) = words.next() {
+        if w == "--env" {
+            out.extend(words.next());
+        }
+    }
+    out
+}
+
+#[test]
+fn named_tab() {
+    let rig = Rig::new("");
+    let _d = rig.start();
+    let named = rig.manage(Some("alpha"), false).unwrap();
+    assert!(named.lines[0].starts_with("opened demo"), "{named:?}");
+    rig.manage(None, false).unwrap();
+    rig.manage(Some("default"), false).unwrap();
+    let w = rig.windows();
+    assert_eq!(w.len(), 3, "{w:?}");
+    assert!(w[0].contains(" demo-alpha-manager "), "{w:?}");
+    assert_eq!(envs(&w[0]), ["FLEET_MANAGER=alpha"], "{w:?}");
+    // the session is called like the tab
+    assert!(w[0].contains(" -n demo-alpha-manager"), "{w:?}");
+    for plain in &w[1..] {
+        assert!(plain.contains(" demo-manager "), "{w:?}");
+        assert!(envs(plain).is_empty(), "{w:?}");
+        assert!(plain.contains(" -n demo-manager"), "{w:?}");
+    }
+}
+
+fn refusal(r: Result<LinesReply, ClientError>) -> String {
+    match r {
+        Err(ClientError::Rpc(e)) => e.message,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn name_with_all_is_refused() {
+    let rig = Rig::new("");
+    let _d = rig.start();
+    assert_eq!(
+        refusal(rig.manage(Some("alpha"), true)),
+        "--name cannot be used with --all"
+    );
+    assert!(rig.windows().is_empty());
+}
+
+#[test]
+fn manage_refuses_a_bad_name() {
+    let rig = Rig::new("");
+    let _d = rig.start();
+    let e = refusal(rig.manage(Some("Al pha"), false));
+    assert!(e.starts_with("invalid manager name"), "{e}");
+    assert!(rig.windows().is_empty());
 }

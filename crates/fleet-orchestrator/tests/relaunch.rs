@@ -182,6 +182,7 @@ impl Fx {
             root,
         };
         let params = SpawnParams {
+            manager: None,
             host: None,
             account: None,
             requires: None,

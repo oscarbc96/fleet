@@ -998,8 +998,8 @@ impl Executor {
                     spawned: None,
                     stopped_at: None,
                 };
-                let run =
-                    spawn::enqueue_run(ctx, new, Some(&link), &spec.brief, &guard, &sf).await?;
+                let run = spawn::enqueue_run(ctx, new, None, Some(&link), &spec.brief, &guard, &sf)
+                    .await?;
                 append_inbox(Path::new(&run.run_dir), &unread)?;
                 if spec.account.is_some() {
                     ctx.store

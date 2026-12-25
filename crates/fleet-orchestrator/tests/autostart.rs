@@ -563,10 +563,12 @@ impl IdleProbe for Free {
 async fn idle_not_sent_after_start() {
     let fx = Fx::new().await;
     let (_rx, _acks) = fx.ctx.hub.subscribe(SubscribeParams {
+        lanes: false,
         consumer: Some("manager:demo".into()),
         project: Some("demo".into()),
         judgment_only: true,
         tail: None,
+        manager: None,
     });
     let every = Duration::from_secs(1800);
     fx.mirror("A-1", "ready", 10).await;

@@ -967,3 +967,40 @@ async fn reviewq_set_is_store_only() {
         .unwrap();
     assert_eq!(out[0].review_note, "no");
 }
+
+#[tokio::test]
+async fn review_ls_manager() {
+    let f = fx().await;
+    let s = f.store.as_ref();
+    // T-1: latest work run is beta's, the first one alpha's and closed
+    let first = f.run("T-1").await;
+    s.set_run_manager(first.id, Some("alpha")).await.unwrap();
+    s.transition(
+        first.id,
+        fleet_orchestrator::state::RunState::Closed,
+        fleet_orchestrator::state::Cause::Cancel,
+        None,
+    )
+    .await
+    .unwrap();
+    let latest = f.run("T-1").await;
+    s.set_run_manager(latest.id, Some("beta")).await.unwrap();
+    f.run("T-2").await;
+    for (url, ticket, run_id) in [
+        ("https://x/1", "T-1", Some(first.id)),
+        ("https://x/2", "T-1", None),
+        ("https://x/3", "T-2", None),
+        ("https://x/4", "-", None),
+        ("https://x/5", "T-9", None),
+    ] {
+        let mut i = item(url, ReviewState::Pending);
+        i.ticket = ticket.into();
+        i.run_id = run_id;
+        add(s, i).await.unwrap();
+    }
+    let reply = fleet_orchestrator::reviewq::rpc::ls(s, f.dir.path(), &Default::default())
+        .await
+        .unwrap();
+    let managers: Vec<_> = reply.items.iter().map(|i| i.manager.as_deref()).collect();
+    assert_eq!(managers, [Some("alpha"), Some("beta"), None, None, None]);
+}

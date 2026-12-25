@@ -55,6 +55,7 @@ fn sample() -> Model {
         hosts: Vec::new(),
         fyi: 0,
         workers: Vec::new(),
+        scope: Default::default(),
     }
 }
 
@@ -72,6 +73,7 @@ fn draw(model: &Model, sel: usize) -> String {
 
 fn ev(kind: &str, ticket: &str, ts: i64, payload: serde_json::Value) -> EventRow {
     EventRow {
+        manager: None,
         id: 1,
         ts,
         project: Some("demo".into()),
@@ -423,6 +425,7 @@ async fn enter_prefers_row_session_over_list_blocks() {
 
 fn view(id: i64, ticket: &str, kind: RunKind, state: RunState) -> RunView {
     RunView {
+        manager: None,
         id,
         project: "demo".into(),
         ticket: ticket.into(),
@@ -855,6 +858,7 @@ fn textless_state_changed_then_blocked_leaves_one_row() {
 
 fn item(id: i64, ticket: &str, state: &str, created: i64) -> ReviewItemView {
     ReviewItemView {
+        manager: None,
         id,
         project: "demo".into(),
         ticket: ticket.into(),
@@ -2989,4 +2993,91 @@ fn a_flapping_link_keeps_the_stranded_line_and_alerts_once() {
     let out = out(a);
     assert_eq!(out.matches("state=blocked").count(), 1, "{out:?}");
     assert_eq!(out.matches("state=clear").count(), 0, "{out:?}");
+}
+
+#[test]
+fn dash_column_and_scope() {
+    use fleet_orchestrator::manager::Scope;
+    let run = |id, ticket: &str, manager: Option<&str>| {
+        let mut v = view(id, ticket, RunKind::Work, RunState::Running);
+        v.manager = manager.map(Into::into);
+        v
+    };
+    let mut side = run(3, "T-3", None);
+    side.project = "side-app".into();
+    let named = [run(1, "T-1", None), run(2, "T-2", Some("alpha")), side];
+    let build = |scope: Scope, views: &[RunView]| {
+        let old = Model {
+            scope,
+            ..Model::default()
+        };
+        let mut m = Model::from_runs(views, &old);
+        m.set_workers(vec![stranded("vm")]);
+        let mut alpha = item(8, "T-10", "pending", 900);
+        alpha.manager = Some("alpha".into());
+        let mut fyi = item(9, "T-11", "fyi", 900);
+        fyi.manager = None;
+        m.set_review(&[item(7, "T-9", "pending", 800), alpha, fyi]);
+        m
+    };
+
+    let mut plain = Model::from_runs(&[run(1, "T-1", None)], &Model::default());
+    plain.set_review(&[item(7, "T-9", "pending", 800)]);
+    let s = draw(&plain, 0);
+    assert!(s.contains("demo T-1 coder"), "{s}");
+    assert!(s.contains("#7 T-9 pr "), "{s}");
+
+    let s = draw(&build(Scope::All, &named), 0);
+    assert!(s.contains("demo T-1 - coder"), "{s}");
+    assert!(s.contains("demo T-2 alpha coder"), "{s}");
+    assert!(s.contains("side-app T-3 coder"), "{s}");
+    assert!(s.contains("#7 T-9 - pr "), "{s}");
+    assert!(s.contains("#8 T-10 alpha pr "), "{s}");
+
+    let mut m = build(Scope::Only(Some("alpha".into())), &named);
+    let s = draw(&m, 0);
+    assert!(s.contains("demo T-2 alpha coder"), "{s}");
+    assert!(
+        !s.contains("T-1 ") && !s.contains("T-3") && !s.contains("T-9"),
+        "{s}"
+    );
+    assert!(s.contains("#8 T-10 alpha pr "), "{s}");
+    assert!(!s.contains("FYI"), "{s}");
+    assert_eq!(host_lines(&m).len(), 1);
+
+    // events of another manager add no row; one about a row shown here asks for a resync
+    let mut other = with_run(ev("BLOCKED", "T-1", 990, json!({"detail": "q"})), 1);
+    assert!(!m.apply(&other));
+    assert!(!m.rows().any(|r| r.ticket == "T-1"));
+    other.run_id = Some(2);
+    other.ticket = Some("T-2".into());
+    assert!(m.apply(&other));
+    let mut own = with_run(ev("BLOCKED", "T-4", 991, json!({"detail": "q"})), 4);
+    own.manager = Some("alpha".into());
+    assert!(m.apply(&own));
+    assert!(draw(&m, 0).contains("T-4 alpha "));
+
+    let s = draw(&build(Scope::Only(None), &named), 0);
+    assert!(s.contains("demo T-1 coder"), "{s}");
+    assert!(!s.contains("T-2") && !s.contains("T-10"), "{s}");
+}
+
+#[test]
+fn handover_asks_for_a_resync() {
+    use fleet_orchestrator::manager::Scope;
+    let mut handed = with_run(ev("HANDOVER", "T-1", 990, json!({})), 1);
+    handed.manager = Some("alpha".into());
+
+    // the receiver: the run is not on its screen yet
+    let mut receiver = Model {
+        scope: Scope::Only(Some("alpha".into())),
+        ..Model::default()
+    };
+    assert!(receiver.apply(&handed));
+
+    // every manager's view: the column still has the old name
+    let mut all = Model::default();
+    all.running.push(row("T-1", "running", 1, ""));
+    all.running[0].run_id = 1;
+    assert!(all.apply(&handed));
 }

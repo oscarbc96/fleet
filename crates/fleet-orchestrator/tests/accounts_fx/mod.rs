@@ -176,6 +176,7 @@ impl AccFx {
 
     pub fn params(&self, account: Option<&str>) -> SpawnParams {
         SpawnParams {
+            manager: None,
             host: None,
             account: account.map(str::to_owned),
             requires: None,

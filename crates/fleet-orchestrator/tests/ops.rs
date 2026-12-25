@@ -115,6 +115,7 @@ impl Fx {
 
     fn params(&self, ticket: &str) -> SpawnParams {
         SpawnParams {
+            manager: None,
             host: None,
             account: None,
             requires: None,
@@ -1955,6 +1956,40 @@ async fn a_refused_config_label_does_not_stick_to_the_run() {
     }
     let got = fx.store.get_run(run.id).await.unwrap();
     assert_eq!(got.rex_session.as_deref(), Some("S-test"));
+}
+
+/// A running view for the column tests.
+fn shown(project: &str, ticket: &str, manager: Option<&str>) -> RunView {
+    serde_json::from_value(serde_json::json!({
+        "id": 1, "project": project, "ticket": ticket, "kind": "work", "attempt": 1,
+        "state": "running", "exec": "local", "runtime": "claude", "persona": "coder",
+        "model": null, "launch_n": 1, "window_id": null, "block_id": null,
+        "waiting_reason": null, "run_dir": "/r", "updated_at": 0, "manager": manager,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn ls_column_only_where_a_name_exists() {
+    let views = [
+        shown("demo", "T-1", Some("alpha")),
+        shown("demo", "T-2", None),
+        shown("side-app", "T-3", None),
+    ];
+    let line = |ticket: &str, manager: &str| {
+        format!(
+            "  {ticket:<12} {manager}work-1    running   claude/coder/-                     local      0s\n"
+        )
+    };
+    assert_eq!(
+        ops::format_ls(&views, 0),
+        format!(
+            "demo\n{}{}side-app\n{}",
+            line("T-1", "alpha      "),
+            line("T-2", "-          "),
+            line("T-3", ""),
+        )
+    );
 }
 
 #[tokio::test]

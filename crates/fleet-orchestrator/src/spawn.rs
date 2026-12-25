@@ -19,6 +19,7 @@ use crate::events::{EventKind, Hub, raise_needs_owner};
 use crate::guard::{GuardSpec, write_run_files};
 use crate::link::wire::{HeldLaunch, HostCall, HostReply, LaunchRef, SpawnSpec};
 use crate::link::worker;
+use crate::manager;
 use crate::notify::{Notifier, Quiet};
 use crate::ops::SayOutcome;
 use crate::paths::{Paths, RunKind};
@@ -323,14 +324,17 @@ pub async fn prepare_run_warned(
     p: &SpawnParams,
 ) -> Result<(RunRow, Vec<String>)> {
     let ticket = p.ticket.as_str();
+    // the daemon trusts no client: the name is checked before anything is stored
+    let requested = p.manager.as_deref().map(manager::parse).transpose()?;
+    let manager = requested.flatten();
     validate_ticket(ticket)?;
     let prev = ctx
         .store
         .find_run(&project.name, ticket, RunKind::Work)
         .await?;
-    if prev.as_ref().is_some_and(|r| r.state != RunState::Closed) {
+    if let Some(open) = prev.as_ref().filter(|r| r.state != RunState::Closed) {
         // --force is not a double start in M1: an open run is never replaced here.
-        return Err(err(format!("{ticket} already has an open run")));
+        return Err(already_open(ticket, open, manager.as_deref()));
     }
     if let Some(w) = &p.worktree
         && (w.branch.is_empty() || w.branch.starts_with('-'))
@@ -487,7 +491,21 @@ pub async fn prepare_run_warned(
         worktree: p.worktree.clone(),
         session_unresolved: may_leave,
     };
-    let mut run = enqueue_run(ctx, new, None, &brief, &spec, &sf).await?;
+    let mut run = match enqueue_run(ctx, new, manager.as_deref(), None, &brief, &spec, &sf).await {
+        Ok(run) => run,
+        // another spawn of the ticket got there first
+        Err(Error::RunExists) => {
+            let open = ctx
+                .store
+                .find_run(&project.name, ticket, RunKind::Work)
+                .await?;
+            return Err(match open {
+                Some(open) => already_open(ticket, &open, manager.as_deref()),
+                None => Error::RunExists,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     // the requested account is the run's own from the start: a held run keeps asking for it
     if let Some(account) = &p.account {
         ctx.store.set_run_account(run.id, Some(account)).await?;
@@ -502,6 +520,17 @@ pub async fn prepare_run_warned(
     )
     .await;
     Ok((run, applied.warnings))
+}
+
+/// Refusal of a second run of a ticket. It names whose the open one is, unless neither side
+/// uses a name.
+fn already_open(ticket: &str, open: &RunRow, requested: Option<&str>) -> Error {
+    let mut text = format!("{ticket} already has an open run");
+    let owner = open.manager.as_deref();
+    if owner.is_some() || requested.is_some() {
+        text = format!("{text} ({})", manager::label(owner));
+    }
+    err(text)
 }
 
 /// Longest a spawn waits for the tracker (open plus read).
@@ -557,6 +586,7 @@ fn unreadable(why: &str) -> Error {
 pub(crate) async fn enqueue_run(
     ctx: &SpawnCtx,
     new: NewRun,
+    manager: Option<&str>,
     link: Option<&LinkLaunch>,
     brief: &str,
     spec: &GuardSpec,
@@ -565,7 +595,7 @@ pub(crate) async fn enqueue_run(
     let run_dir = new.run_dir.clone();
     let run = match link {
         Some(l) => ctx.store.insert_linked_run(new, l).await?,
-        None => ctx.store.insert_run(new).await?,
+        None => ctx.store.insert_managed_run(new, manager).await?,
     };
     if let Err(e) = write_run_dir(ctx, &run_dir, brief, spec, sf) {
         // never leave an orphan dir or a run that can never start

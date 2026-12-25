@@ -10,7 +10,9 @@ use crate::config::ExecLevel;
 use crate::forge::CheckState;
 use crate::paths::RunKind;
 use crate::project::Project;
-use crate::protocol::{AskParams, HookStatusParams, OpencodeEventParams, ReportParams, SetParams};
+use crate::protocol::{
+    AskParams, HandoverReply, HookStatusParams, OpencodeEventParams, ReportParams, SetParams,
+};
 use crate::state::{Cause, RunState};
 
 pub mod gate;
@@ -212,6 +214,8 @@ pub struct RunRow {
     pub switch_to: Option<String>,
     /// Worker host the hub placed the run on (`None`: this machine).
     pub host: Option<String>,
+    /// Named manager the run belongs to (`None`: the default one).
+    pub manager: Option<String>,
 }
 
 macro_rules! str_enum {
@@ -482,6 +486,22 @@ pub struct EventRow {
     pub kind: String,
     pub judgment: bool,
     pub payload: Option<serde_json::Value>,
+    /// Named manager the event was for when it was written (`None`: the default one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
+}
+
+/// Whose events [`Store::events_after`] returns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ManagerFilter {
+    #[default]
+    Any,
+    /// Events of no named manager.
+    Default,
+    Named(String),
+    /// What every manager of the project reads: the machine-wide events (with or without
+    /// `with_global`, see there) and the project's `RELOAD`.
+    Shared,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -490,9 +510,11 @@ pub struct EventFilter {
     pub run_id: Option<RunId>,
     pub kind: Option<String>,
     pub judgment_only: bool,
-    /// With `project`: also match the machine-wide power events (no project) and the host
-    /// notices whose `projects` (those with open runs there when written) name it.
+    /// With `project`: also match the machine-wide events (no project): the power events, the
+    /// host notices whose `projects` (those with open runs there when written) name it, and
+    /// every `UNDELIVERED` without a run (a notice about a host that did not reach the owner).
     pub with_global: bool,
+    pub manager: ManagerFilter,
 }
 
 #[derive(Debug, Clone)]
@@ -623,6 +645,9 @@ pub trait Store: Send + Sync {
     /// Set `adopted_at` to now (`upsert_project` keeps the old value on conflict).
     async fn mark_adopted(&self, project: &str) -> Result<()>;
     async fn insert_run(&self, run: NewRun) -> Result<RunRow>;
+    /// [`Store::insert_run`] of a run that is `manager`'s from its first event on (a reviewer
+    /// keeps its parent's), creating that manager's consumer, in one transaction.
+    async fn insert_managed_run(&self, run: NewRun, manager: Option<&str>) -> Result<RunRow>;
     /// Insert a run adopted from the bash fleet straight into `state`, with its first launch
     /// (none for a queued run), in one transaction. `enqueued_at` stamps a queued run; the
     /// other states keep the insert time. Fails with `RunExists` while the ticket has an open run.
@@ -733,6 +758,8 @@ pub trait Store: Send + Sync {
     async fn max_event_id(&self) -> Result<Option<EventId>>;
     async fn cursor(&self, consumer: &str) -> Result<EventId>;
     async fn set_cursor(&self, consumer: &str, cursor: EventId) -> Result<()>;
+    /// [`Store::set_cursor`] that never moves the cursor back.
+    async fn advance_cursor(&self, consumer: &str, to: EventId) -> Result<()>;
     /// False when the launch already has an outcome.
     async fn insert_outcome(&self, outcome: Outcome) -> Result<bool>;
     /// Add to the note of a launch's outcome; nothing when it has none yet.
@@ -967,6 +994,19 @@ pub trait Store: Send + Sync {
     /// Launches of the account that have not ended, oldest first.
     async fn live_launches_for_account(&self, account: &str) -> Result<Vec<LaunchRow>>;
     async fn set_run_account(&self, run: RunId, account: Option<&str>) -> Result<()>;
+    /// Give the run to a manager (`None`: the default one). The consumer of a named manager's
+    /// events is created with it, at cursor 0 when it is new.
+    async fn set_run_manager(&self, run: RunId, manager: Option<&str>) -> Result<()>;
+    /// Give the ticket's open work and review runs to `to` and tell it with one `HANDOVER`
+    /// event carrying the state the runs are in, in one transaction. The reply says whose the
+    /// work run was (with that closed, the open reviewer) and how many runs changed manager;
+    /// 0 writes nothing. `None`: the ticket has no open run.
+    async fn hand_over(
+        &self,
+        project: &str,
+        ticket: &str,
+        to: Option<&str>,
+    ) -> Result<Option<HandoverReply>>;
     /// Replace the run's own `requires` gates.
     async fn set_run_gates(&self, run: RunId, gates: &[RunGate]) -> Result<()>;
     async fn set_switch_to(&self, run: RunId, account: Option<&str>) -> Result<()>;

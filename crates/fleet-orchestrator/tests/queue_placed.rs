@@ -541,6 +541,7 @@ async fn spawn_fx() -> Spawn {
 
 fn with_host(fx: &Spawn, host: &str) -> SpawnParams {
     SpawnParams {
+        manager: None,
         host: Some(host.into()),
         account: None,
         requires: None,

@@ -6,14 +6,17 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use events_support::{MemStore, Probe, idle_count, mem, serve};
-use fleet_orchestrator::clock::FakeClock;
-use fleet_orchestrator::events::{EventKind, Hub};
+use events_support::{Lanes, MemStore, Probe, idle_count, lanes, mem, serve};
+use fleet_orchestrator::clock::{Clock, FakeClock};
+use fleet_orchestrator::events::{EventKind, Hub, LANE_GRACE_SECS, LANE_HANDOFF};
+use fleet_orchestrator::manager::{base_consumer, lane_consumer, shared_consumer};
 use fleet_orchestrator::paths::Paths;
 use fleet_orchestrator::protocol::{AskParams, SubscribeParams};
 use fleet_orchestrator::spool::SpoolOp;
 use fleet_orchestrator::state::RunState;
+use fleet_orchestrator::store::turso::LogRead;
 use fleet_orchestrator::store::{EventRow, Store};
+use fleet_orchestrator::top;
 use support::fake_store::FakeStore;
 use support::{ChildGuard, TestEnv};
 
@@ -166,10 +169,12 @@ async fn dash_consumer_stores_no_cursor() {
     let h = hub(&store);
     for consumer in [Some("dash".to_owned()), None] {
         let (mut rx, acks) = h.subscribe(SubscribeParams {
+            lanes: false,
             consumer,
             project: None,
             judgment_only: true,
             tail: None,
+            manager: None,
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         let id = h
@@ -276,10 +281,12 @@ async fn acks_are_applied_while_the_backlog_is_blocked() {
         blocked(&h, &format!("e{i}")).await;
     }
     let (mut rx, acks) = h.subscribe(SubscribeParams {
+        lanes: false,
         consumer: Some("manager:demo".into()),
         project: Some("demo".into()),
         judgment_only: true,
         tail: None,
+        manager: None,
     });
     // Take one message and stop reading: the output channel fills and the sender blocks.
     rx.recv().await.unwrap();
@@ -293,10 +300,12 @@ async fn subscribed_manager_is_listed_without_an_ack() {
     let store = mem().await;
     let h = hub(&store);
     let (_rx, _acks) = h.subscribe(SubscribeParams {
+        lanes: false,
         consumer: Some("manager:demo".into()),
         project: Some("demo".into()),
         judgment_only: true,
         tail: None,
+        manager: None,
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
@@ -341,10 +350,12 @@ async fn idle_fires_at_once_after_the_condition_returns() {
     let clock = Arc::new(FakeClock::new("2026-12-19T10:00:00Z".parse().unwrap()));
     let h = Hub::new(store.clone(), clock.clone());
     let (_rx, _acks) = h.subscribe(SubscribeParams {
+        lanes: false,
         consumer: Some("manager:demo".into()),
         project: Some("demo".into()),
         judgment_only: true,
         tail: None,
+        manager: None,
     });
     let probe = Probe(std::sync::Mutex::new((0, 2)));
     let every = Duration::from_secs(30 * 60);
@@ -411,10 +422,12 @@ async fn events_without_follow_starts_at_tail() {
             .unwrap();
     }
     let (mut rx, _acks) = h.subscribe(SubscribeParams {
+        lanes: false,
         consumer: Some("manager:demo".into()),
         project: None,
         judgment_only: true,
         tail: Some(3),
+        manager: None,
     });
     let mut got = Vec::new();
     while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
@@ -437,10 +450,12 @@ async fn hub_seen_ignores_throwaway_consumers() {
     let h = hub(&store);
     for i in 0..50 {
         let _s = h.subscribe(SubscribeParams {
+            lanes: false,
             consumer: Some(format!("look:{i}")),
             project: None,
             judgment_only: true,
             tail: None,
+            manager: None,
         });
     }
     assert_eq!(h.seen_len(), 0);
@@ -580,10 +595,12 @@ async fn worker_ask_wakes_subscribers_without_another_emit() {
         Arc::new(FakeClock::new("2026-12-19T10:00:00Z".parse().unwrap())),
     );
     let (mut rx, _acks) = h.subscribe(SubscribeParams {
+        lanes: false,
         consumer: None,
         project: None,
         judgment_only: true,
         tail: None,
+        manager: None,
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     store
@@ -603,4 +620,581 @@ async fn worker_ask_wakes_subscribers_without_another_emit() {
         .expect("no wake for BLOCKED")
         .unwrap();
     assert_eq!(msg["params"]["kind"], EventKind::Blocked.wire());
+}
+
+const ALPHA: Option<&str> = Some("alpha");
+const BETA: Option<&str> = Some("beta");
+const NONE: [i64; 0] = [];
+
+#[test]
+fn handover_is_a_judgment_event() {
+    assert_eq!(EventKind::Handover.wire(), "HANDOVER");
+    assert!(EventKind::Handover.judgment());
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_named_followers_get_only_their_events() {
+    let f = lanes().await;
+    let mut base = f.follow(None).await;
+    let mut alpha = f.follow(ALPHA).await;
+    let mut beta = f.follow(BETA).await;
+    let on_alpha = f.event(ALPHA).await;
+    let on_beta = f.event(BETA).await;
+    let power = f.plain(EventKind::NoSpawn, None).await;
+    assert_eq!(alpha.got().await, [on_alpha, power]);
+    assert_eq!(beta.got().await, [on_beta, power]);
+    assert_eq!(base.got().await, [power]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn named_cursor_survives_a_restart() {
+    let mut f = lanes().await;
+    let first = f.event(ALPHA).await;
+    let second = f.event(ALPHA).await;
+    let mut alpha = f.follow(ALPHA).await;
+    assert_eq!(alpha.got().await, [first, second]);
+    alpha.ack(first).await;
+    alpha.leave().await;
+    f.hub = Hub::new(f.store.clone(), f.clock.clone());
+    assert_eq!(f.follow(ALPHA).await.got().await, [second]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn detached_lane_reaches_default_once() {
+    let f = lanes().await;
+    let mut base = f.follow(None).await;
+    let id = f.event(ALPHA).await;
+    assert_eq!(base.got().await, NONE);
+    f.tick_after(61).await;
+    assert_eq!(base.got().await, [id]);
+    assert_eq!(
+        f.hub.detached_lanes("demo").await.unwrap(),
+        ["alpha", "beta"]
+    );
+    assert!(f.hub.detached_lanes("side-app").await.unwrap().is_empty());
+    base.ack(id).await;
+    f.tick_after(1).await;
+    assert_eq!(base.got().await, NONE);
+    base.leave().await;
+    assert_eq!(f.follow(None).await.got().await, NONE);
+    assert_eq!(f.follow(ALPHA).await.got().await, NONE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lane_waits_for_the_grace() {
+    let f = lanes().await;
+    let mut base = f.follow(None).await;
+    let alpha = f.follow(ALPHA).await;
+    // long after the daemon started: only the drop counts
+    f.tick_after(1000).await;
+    alpha.leave().await;
+    let id = f.event(ALPHA).await;
+    f.tick_after(59).await;
+    assert_eq!(base.got().await, NONE);
+    f.tick_after(2).await;
+    assert_eq!(base.got().await, [id]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn attach_waits_for_unacked() {
+    let f = lanes().await;
+    let mut base = f.follow(None).await;
+    f.tick_after(61).await;
+    let five = f.event(ALPHA).await;
+    assert_eq!(base.got().await, [five]);
+    let mut alpha = f.follow(ALPHA).await;
+    assert!(f.hub.is_attached(&lane_consumer("demo", "alpha")));
+    assert_eq!(alpha.got().await, NONE);
+    base.ack(five).await;
+    let six = f.event(ALPHA).await;
+    assert_eq!(alpha.got().await, [six]);
+    assert_eq!(base.got().await, NONE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn attach_after_default_died_unacked() {
+    let f = lanes().await;
+    let mut base = f.follow(None).await;
+    f.tick_after(61).await;
+    let five = f.event(ALPHA).await;
+    assert_eq!(base.got().await, [five]);
+    let mut alpha = f.follow(ALPHA).await;
+    assert_eq!(alpha.got().await, NONE);
+    base.leave().await;
+    assert_eq!(alpha.got().await, [five]);
+}
+
+/// An ack that arrives right before the connection ends still counts.
+#[tokio::test(start_paused = true)]
+async fn last_ack_of_a_leaving_default_counts() {
+    let f = lanes().await;
+    for _ in 0..20 {
+        let mut base = f.follow(None).await;
+        f.tick_after(61).await;
+        let id = f.event(ALPHA).await;
+        assert_eq!(base.got().await, [id]);
+        base.send_ack(id);
+        base.leave().await;
+        assert_eq!(f.cursor(ALPHA).await, id);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_ack_never_rewinds_a_lane() {
+    let f = lanes().await;
+    let mut base = f.follow(None).await;
+    f.tick_after(61).await;
+    let five = f.event(ALPHA).await;
+    assert_eq!(base.got().await, [five]);
+    let mut alpha = f.follow(ALPHA).await;
+    let six = f.event(ALPHA).await;
+    assert_eq!(alpha.got().await, NONE);
+    tokio::time::sleep(LANE_HANDOFF).await;
+    assert_eq!(alpha.got().await, [five, six]);
+    alpha.ack(six).await;
+    base.ack(five).await;
+    assert_eq!(f.cursor(ALPHA).await, six);
+    assert_eq!(f.cursor(None).await, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lane_ack_leaves_the_base_cursor() {
+    let f = lanes().await;
+    let mut base = f.follow(None).await;
+    f.tick_after(61).await;
+    let four = f.event(None).await;
+    let nine = f.event(ALPHA).await;
+    assert_eq!(base.got().await, [four, nine]);
+    base.ack(nine).await;
+    // a second ack of the same id is no base event either
+    base.ack(nine).await;
+    assert_eq!(f.cursor(ALPHA).await, nine);
+    assert!(f.cursor(None).await < four);
+    base.ack(four).await;
+    assert_eq!(f.cursor(None).await, four);
+}
+
+/// The default follower was stuck while the named one came, read and left again.
+#[tokio::test(start_paused = true)]
+async fn stuck_default_does_not_repeat_what_the_named_one_acked() {
+    let f = lanes().await;
+    let mut base = f.follow(None).await;
+    f.tick_after(61).await;
+    let mut ids = Vec::new();
+    for _ in 0..400 {
+        ids.push(f.event(ALPHA).await);
+    }
+    events_support::settle().await;
+    let mut alpha = f.follow(ALPHA).await;
+    tokio::time::sleep(LANE_HANDOFF).await;
+    assert_eq!(alpha.got().await, ids);
+    alpha.ack(*ids.last().unwrap()).await;
+    assert_eq!(alpha.got().await, NONE);
+    alpha.leave().await;
+    f.tick_after(61).await;
+    // only what had filled its output before
+    assert_eq!(base.got().await, ids[..256]);
+}
+
+/// [`FakeClock`] that gives an earlier time once, as after a step of the wall clock.
+struct Glitch {
+    inner: Arc<FakeClock>,
+    once: std::sync::Mutex<Option<jiff::Timestamp>>,
+}
+
+impl Clock for Glitch {
+    fn now(&self) -> jiff::Timestamp {
+        let once = self.once.lock().unwrap().take();
+        once.unwrap_or_else(|| self.inner.now())
+    }
+
+    fn boot_time(&self) -> jiff::Timestamp {
+        self.inner.boot_time()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.inner.monotonic()
+    }
+}
+
+/// An event the default follower could not take keeps the later ones of its lane behind it.
+#[tokio::test(start_paused = true)]
+async fn failed_claim_holds_back_the_rest_of_the_lane() {
+    let mut f = lanes().await;
+    let start = f.clock.now();
+    let clock = Arc::new(Glitch {
+        inner: f.clock.clone(),
+        once: Default::default(),
+    });
+    f.hub = Hub::new(f.store.clone(), clock.clone());
+    let mut base = f.follow(None).await;
+    f.tick_after(61).await;
+    let mut ids = Vec::new();
+    for _ in 0..400 {
+        ids.push(f.event(ALPHA).await);
+    }
+    events_support::settle().await;
+    // the output is full: the next reading of the clock is the claim of the 257th event
+    *clock.once.lock().unwrap() = Some(start);
+    assert_eq!(base.got().await, ids);
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_follower_gets_every_event() {
+    let f = lanes().await;
+    let ids = [
+        f.event(ALPHA).await,
+        f.event(None).await,
+        f.event(ALPHA).await,
+        f.plain(EventKind::NoSpawn, None).await,
+        f.event(BETA).await,
+    ];
+    let base = base_consumer("demo");
+    let mut old = f.follow_as(&base, Some("demo"), false).await;
+    let _alpha = f.follow(ALPHA).await;
+    assert_eq!(old.got().await, ids);
+    old.ack(ids[4]).await;
+    assert_eq!(f.cursor(None).await, ids[4]);
+    f.tick_after(61).await;
+    assert_eq!(old.got().await, NONE);
+}
+
+/// `--consumer manager:demo` without a project reads every project, on its one cursor.
+#[tokio::test(start_paused = true)]
+async fn base_consumer_without_its_project_has_no_lanes() {
+    let f = lanes().await;
+    let ids = [
+        f.event(ALPHA).await,
+        f.plain(EventKind::Reload, Some("side-app")).await,
+    ];
+    let mut all = f.follow_as(&base_consumer("demo"), None, true).await;
+    f.tick_after(61).await;
+    assert_eq!(all.got().await, ids);
+    all.ack(ids[1]).await;
+    assert_eq!(f.cursor(None).await, ids[1]);
+    assert_eq!(f.cursor(ALPHA).await, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_and_new_issue_go_to_default_only() {
+    let f = lanes().await;
+    let mut alpha = f.follow(ALPHA).await;
+    let free = || Probe(std::sync::Mutex::new((0, 2)));
+    f.tick(free()).await;
+    assert_eq!(idle_count(&f.store).await, 0);
+    let mut base = f.follow(None).await;
+    f.tick(free()).await;
+    assert_eq!(idle_count(&f.store).await, 1);
+    let idle = f.store.max_event_id().await.unwrap().unwrap();
+    let issue = f.plain(EventKind::NewIssue, Some("demo")).await;
+    assert_eq!(base.got().await, [idle, issue]);
+    assert_eq!(alpha.got().await, NONE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_once_per_project() {
+    let f = lanes().await;
+    let mut names = vec![base_consumer("demo")];
+    for m in ["alpha", "beta"] {
+        names.extend([lane_consumer("demo", m), shared_consumer("demo", m)]);
+    }
+    for n in &names {
+        f.store.set_cursor(n, 0).await.unwrap();
+    }
+    f.hub.check_reload("0.6.0").await.unwrap();
+    assert_eq!(f.hub.check_reload("0.6.1").await.unwrap(), 1);
+    let id = f.store.max_event_id().await.unwrap().unwrap();
+    for manager in [None, ALPHA, BETA] {
+        assert_eq!(f.follow(manager).await.got().await, [id], "{manager:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_starts_at_the_latest_event() {
+    let f = lanes().await;
+    f.plain(EventKind::NoSpawn, None).await;
+    let mut alpha = f.follow(ALPHA).await;
+    assert_eq!(alpha.got().await, NONE);
+    let cleared = f.plain(EventKind::NoSpawnCleared, None).await;
+    assert_eq!(alpha.got().await, [cleared]);
+    alpha.ack(cleared).await;
+    let shared = shared_consumer("demo", "alpha");
+    assert_eq!(f.store.cursor(&shared).await.unwrap(), cleared);
+    assert_eq!((f.cursor(ALPHA).await, f.cursor(None).await), (0, 0));
+    // what happens while it is away waits for it
+    alpha.leave().await;
+    let again = f.plain(EventKind::NoSpawn, None).await;
+    assert_eq!(f.follow(ALPHA).await.got().await, [again]);
+}
+
+/// `top`'s state and last-seen time of `alpha`, as if nothing was attached.
+async fn alpha_in_top(f: &Lanes) -> (String, Option<i64>) {
+    let now = f.clock.now().as_second();
+    let t = top::build(&*f.store, &|_| false, now, false).await.unwrap();
+    let row = t.managers.into_iter().find(|m| m.name.as_deref() == ALPHA);
+    let row = row.expect("no row of alpha");
+    (row.state, row.last_seen_s)
+}
+
+/// Only the manager's own acks say when it was last seen.
+#[tokio::test(start_paused = true)]
+async fn lane_acks_refresh_the_last_seen_time() {
+    let f = lanes().await;
+    let shared = shared_consumer("demo", "alpha");
+    let mut alpha = f.follow(ALPHA).await;
+    let start = f.store.cursor(&shared).await.unwrap();
+    // an event every manager reads stays unacked: its cursor must not move
+    let power = f.plain(EventKind::NoSpawn, None).await;
+    assert_eq!(alpha.got().await, [power]);
+    for _ in 0..5 {
+        f.tick_after(300).await;
+        let id = f.event(ALPHA).await;
+        assert_eq!(alpha.got().await, [id]);
+        alpha.ack(id).await;
+    }
+    alpha.leave().await;
+    f.tick_after(61).await;
+    assert_eq!(alpha_in_top(&f).await, ("stale".into(), Some(61)));
+    assert_eq!(f.store.cursor(&shared).await.unwrap(), start);
+
+    let mut base = f.follow(None).await;
+    assert_eq!(base.got().await, [power]);
+    let id = f.event(ALPHA).await;
+    assert_eq!(base.got().await, [id]);
+    base.ack(id).await;
+    assert_eq!(f.cursor(ALPHA).await, id);
+    f.tick_after(9).await;
+    assert_eq!(alpha_in_top(&f).await, ("stale".into(), Some(70)));
+    assert_eq!(f.store.cursor(&shared).await.unwrap(), start);
+}
+
+/// What was logged while the guard lived.
+#[derive(Clone, Default)]
+struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logged {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_last_seen_refresh_keeps_the_subscription() {
+    let logged = Logged::default();
+    let writer = logged.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let f = lanes().await;
+    let mut alpha = f.follow(ALPHA).await;
+    let first = f.event(ALPHA).await;
+    assert_eq!(alpha.got().await, [first]);
+    f.store.fail_next_advance(&shared_consumer("demo", "alpha"));
+    alpha.ack(first).await;
+    let next = f.event(ALPHA).await;
+    assert_eq!(alpha.got().await, [next]);
+    alpha.ack(next).await;
+    assert_eq!(f.cursor(ALPHA).await, next);
+    let text = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.contains("WARN") && text.contains("last seen not refreshed"),
+        "{text}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_lanes_do_not_read_the_log_again() {
+    let f = lanes().await;
+    let mut base = f.follow(None).await;
+    f.tick_after(61).await;
+    let mut last = 0;
+    for _ in 0..20 {
+        last = f.event(None).await;
+    }
+    assert_eq!(base.got().await.len(), 20);
+    f.store.take_event_reads();
+    let next = f.event(None).await;
+    assert_eq!(base.got().await, [next]);
+    let reads = f.store.take_event_reads();
+    assert!(!reads.is_empty());
+    assert!(reads.iter().all(|at| *at >= last), "{reads:?} from {last}");
+    // the stored cursors stay where the last ack left them
+    assert_eq!((f.cursor(ALPHA).await, f.cursor(BETA).await), (0, 0));
+    let id = f.event(ALPHA).await;
+    assert_eq!(base.got().await, [id]);
+}
+
+/// An event written while a follower finds its lane empty still arrives, once.
+#[tokio::test(start_paused = true)]
+async fn event_written_during_an_empty_read_is_not_lost() {
+    for read in [LogRead::MaxId, LogRead::Empty] {
+        for manager in [None, ALPHA] {
+            let f = lanes().await;
+            let mut follower = f.follow(manager).await;
+            assert_eq!(follower.got().await, NONE);
+            f.store.write_after_next(read, f.new_event(manager));
+            let other = f.event(BETA).await;
+            assert_eq!(
+                follower.got().await,
+                [other + 1],
+                "{manager:?} after {read:?}"
+            );
+            assert_eq!(f.store.max_event_id().await.unwrap(), Some(other + 1));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_default_followers_share_a_lane() {
+    let f = lanes().await;
+    let mut one = f.follow(None).await;
+    let mut two = f.follow(None).await;
+    f.tick_after(61).await;
+    let id = f.event(ALPHA).await;
+    assert_eq!(one.got().await, [id]);
+    assert_eq!(two.got().await, [id]);
+    one.ack(id).await;
+    f.tick_after(1).await;
+    assert_eq!(one.got().await, NONE);
+    assert_eq!(two.got().await, NONE);
+    // the second one ends without an ack of its own
+    two.leave().await;
+    assert_eq!(f.follow(None).await.got().await, NONE);
+    let next = f.event(ALPHA).await;
+    assert_eq!(one.got().await, [next]);
+}
+
+/// A named manager reconnects before its first connection ended.
+#[tokio::test(start_paused = true)]
+async fn second_connection_of_a_named_manager() {
+    let f = lanes().await;
+    let mut base = f.follow(None).await;
+    let mut first = f.follow(ALPHA).await;
+    let acked = f.event(ALPHA).await;
+    let open = f.event(ALPHA).await;
+    assert_eq!(first.got().await, [acked, open]);
+    first.ack(acked).await;
+    let mut second = f.follow(ALPHA).await;
+    assert_eq!(second.got().await, [open]);
+    let both = f.event(ALPHA).await;
+    assert_eq!(first.got().await, [both]);
+    assert_eq!(second.got().await, [both]);
+    first.leave().await;
+    f.tick_after(61).await;
+    let last = f.event(ALPHA).await;
+    assert_eq!(second.got().await, [last]);
+    second.ack(both).await;
+    second.leave().await;
+    assert_eq!(f.follow(ALPHA).await.got().await, [last]);
+    assert_eq!(base.got().await, NONE);
+}
+
+#[test]
+fn grace_outlasts_a_reconnect() {
+    assert_eq!(LANE_GRACE_SECS, 60);
+    assert_eq!(LANE_HANDOFF, Duration::from_secs(5));
+}
+
+#[test]
+fn client_prints_older_ids() {
+    use std::io::{Read, Write};
+    let (env, paths) = setup();
+    let listener = std::os::unix::net::UnixListener::bind(&paths.socket_path).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleet"));
+    cmd.env_clear()
+        .envs(env.env_vars())
+        .arg("events")
+        .args(ARGS)
+        .stdout(Stdio::piped());
+    let mut child = ChildGuard(cmd.spawn().unwrap());
+    let mut conn = support::accept_timeout(&listener, Duration::from_secs(20)).expect("no client");
+    conn.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut lines = BufReader::new(conn.try_clone().unwrap()).lines();
+    let mut read = || -> serde_json::Value {
+        serde_json::from_str(&lines.next().expect("client left").unwrap()).unwrap()
+    };
+    assert_eq!(read()["method"], "hello");
+    let hello = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {
+        "daemon_version": "t", "protocol": [1, 0], "pid": 1, "socket": "s"}});
+    writeln!(conn, "{hello}").unwrap();
+    let sub = read();
+    assert_eq!(sub["method"], "subscribe");
+    let mut acks = Vec::new();
+    for id in [9, 4, 9] {
+        let row = serde_json::json!({"jsonrpc": "2.0", "method": "event", "params": {
+            "id": id, "ts": 0, "project": "demo", "run_id": null, "ticket": "T-1",
+            "kind": "BLOCKED", "judgment": true, "payload": {"detail": "x"}}});
+        writeln!(conn, "{row}").unwrap();
+        acks.push(read()["params"]["id"].as_i64().unwrap());
+    }
+    // every line is printed before its ack
+    child.kill().unwrap();
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    assert_eq!(out, "BLOCKED T-1 x (#9)\nBLOCKED T-1 x (#4)\n");
+    assert_eq!(acks, [9, 4, 9]);
+    assert_eq!(sub["params"]["lanes"], true);
+    assert_eq!(sub["params"]["consumer"], "manager:demo");
+}
+
+#[tokio::test]
+async fn a_look_for_a_manager_shows_what_its_follower_would_get() {
+    let f = lanes().await;
+    let default = f.event(None).await;
+    let alpha = f.event(Some("alpha")).await;
+    f.event(Some("beta")).await;
+    let global = f.plain(EventKind::NoSpawn, None).await;
+    for (name, want) in [("alpha", [alpha, global]), ("default", [default, global])] {
+        let (mut rx, _acks) = f.hub.subscribe(SubscribeParams {
+            consumer: Some("look:1".into()),
+            project: Some("demo".into()),
+            judgment_only: true,
+            tail: Some(10),
+            lanes: false,
+            manager: Some(name.into()),
+        });
+        let mut ids = Vec::new();
+        while let Ok(Some(v)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+            ids.push(v["params"]["id"].as_i64().unwrap());
+        }
+        assert_eq!(ids, want, "{name}");
+    }
+}
+
+/// A notice about a host that did not reach the owner has no project and no run: every manager
+/// that follows with a project gets it. With a project or a run it goes where it always did.
+#[tokio::test(start_paused = true)]
+async fn lost_host_notices_reach_followers_with_a_project() {
+    let f = lanes().await;
+    let mut base = f.follow(None).await;
+    let mut alpha = f.follow(ALPHA).await;
+    let lost = f
+        .hub
+        .emit(EventKind::Undelivered.new_event(None, None, Some("vm"), "x"))
+        .await
+        .unwrap();
+    assert_eq!(base.got().await, [lost]);
+    assert_eq!(alpha.got().await, [lost]);
+
+    f.plain(EventKind::Undelivered, Some("side-app")).await;
+    let own = f.plain(EventKind::Undelivered, Some("demo")).await;
+    let mut run = f.new_event(BETA);
+    run.kind = EventKind::Undelivered.wire().into();
+    run.project = None;
+    f.hub.emit(run).await.unwrap();
+    assert_eq!(base.got().await, [own]);
+    assert_eq!(alpha.got().await, NONE);
 }

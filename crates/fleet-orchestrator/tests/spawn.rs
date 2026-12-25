@@ -1,4 +1,5 @@
 mod fake_store;
+mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use fleet_orchestrator::paths::Paths;
 use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::SpawnParams;
 use fleet_orchestrator::rex::RexCli;
+use fleet_orchestrator::rpc::client::{Client, ClientError};
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::NewLaunch;
@@ -109,6 +111,7 @@ impl Fx {
 
     fn params(&self, ticket: &str) -> SpawnParams {
         SpawnParams {
+            manager: None,
             host: None,
             account: None,
             requires: None,
@@ -258,6 +261,144 @@ async fn spawn_twice_refused() {
     let e = fx.prepare(&fx.params("T-1")).await.unwrap_err().to_string();
     assert_eq!(e, "T-1 already has an open run");
     assert_eq!(fx.windows(), 1);
+}
+
+#[tokio::test]
+async fn spawn_stores_the_manager() {
+    let fx = Fx::new().await;
+    let mut p = fx.params("T-1");
+    p.manager = Some("alpha".into());
+    let run = fx.prepare(&p).await.unwrap();
+    assert_eq!(run.manager.as_deref(), Some("alpha"));
+    let stored = fx.ctx.store.get_run(run.id).await.unwrap();
+    assert_eq!(stored.manager.as_deref(), Some("alpha"));
+    assert_eq!(fx.windows(), 0);
+    let run = fx.start(run).await;
+    if let Some(t) = spawn::launch(&fx.ctx, run.id, Cause::RelaunchReplace)
+        .await
+        .unwrap()
+    {
+        t.await.unwrap();
+    }
+    let run = fx.ctx.store.get_run(run.id).await.unwrap();
+    assert_eq!(run.manager.as_deref(), Some("alpha"));
+}
+
+#[tokio::test]
+async fn run_created_belongs_to_the_named_manager() {
+    let fx = Fx::new().await;
+    let mut p = fx.params("T-1");
+    p.manager = Some("alpha".into());
+    let run = fx.prepare(&p).await.unwrap();
+    let created: Vec<_> = fake_store::all_events(&fx.store)
+        .await
+        .into_iter()
+        .filter(|e| e.kind == "run_created")
+        .map(|e| (e.run_id, e.manager))
+        .collect();
+    assert_eq!(created, [(Some(run.id), Some("alpha".into()))]);
+    let lanes = fx.ctx.store.list_consumers().await.unwrap();
+    assert!(
+        lanes.contains(&"manager:demo/alpha".to_string()),
+        "{lanes:?}"
+    );
+}
+
+#[tokio::test]
+async fn failing_manager_write_leaves_no_queued_run() {
+    let fx = Fx::new().await;
+    let mut p = fx.params("T-1");
+    p.manager = Some("alpha".into());
+    fx.store.fail_next_manager_write();
+    let e = fx.prepare(&p).await.unwrap_err().to_string();
+    assert!(e.contains("injected fault"), "{e}");
+    let runs = fx.ctx.store.list_runs(Default::default()).await.unwrap();
+    assert!(runs.is_empty(), "{runs:?}");
+}
+
+#[tokio::test]
+async fn second_manager_is_refused_naming_the_first() {
+    for (first, second, want) in [
+        (
+            Some("alpha"),
+            Some("beta"),
+            "T-1 already has an open run (manager alpha)",
+        ),
+        (
+            None,
+            Some("beta"),
+            "T-1 already has an open run (the default manager)",
+        ),
+        (
+            Some("alpha"),
+            None,
+            "T-1 already has an open run (manager alpha)",
+        ),
+        (
+            Some("alpha"),
+            Some("alpha"),
+            "T-1 already has an open run (manager alpha)",
+        ),
+        (None, Some("default"), "T-1 already has an open run"),
+        (None, None, "T-1 already has an open run"),
+    ] {
+        let fx = Fx::new().await;
+        let mut p = fx.params("T-1");
+        p.manager = first.map(Into::into);
+        fx.prepare(&p).await.unwrap();
+        p.manager = second.map(Into::into);
+        let e = fx.prepare(&p).await.unwrap_err().to_string();
+        assert_eq!(e, want, "{first:?} then {second:?}");
+    }
+}
+
+#[tokio::test]
+async fn racing_spawns_name_the_winner() {
+    let fx = Fx::new().await;
+    let mut alpha = fx.params("T-1");
+    alpha.manager = Some("alpha".into());
+    let mut beta = fx.params("T-1");
+    beta.manager = Some("beta".into());
+    let (a, b) = tokio::join!(fx.prepare(&alpha), fx.prepare(&beta));
+    let (winner, lost) = match (a, b) {
+        (Ok(run), Err(e)) | (Err(e), Ok(run)) => (run, e.to_string()),
+        other => panic!("one of the two must win: {other:?}"),
+    };
+    let name = winner.manager.unwrap();
+    assert_eq!(
+        lost,
+        format!("T-1 already has an open run (manager {name})")
+    );
+}
+
+#[test]
+fn daemon_refuses_a_bad_name() {
+    let env = support::TestEnv::new();
+    let fx_root = env.temp.path().join("demo");
+    fs::create_dir_all(fx_root.join(".fleet/tickets")).unwrap();
+    let git = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&fx_root)
+        .status()
+        .unwrap();
+    assert!(git.success());
+    let brief = env.temp.path().join("brief.md");
+    fs::write(&brief, "do it\n").unwrap();
+    let _d = env.start_fleetd();
+    let mut c = Client::connect(&env.paths()).unwrap();
+    let p = serde_json::json!({
+        "project_root": fx_root,
+        "ticket": "T-1",
+        "brief_path": brief,
+        "manager": "A/b",
+    });
+    let e = c.call::<_, serde_json::Value>("spawn", &p).unwrap_err();
+    assert!(
+        matches!(e, ClientError::Rpc(ref r) if r.message.starts_with("invalid manager name \"A/b\"")),
+        "{e:?}"
+    );
+    let runs: Vec<serde_json::Value> = c.call("ls", &serde_json::json!({})).unwrap();
+    assert!(runs.is_empty(), "{runs:?}");
 }
 
 #[tokio::test]

@@ -5,6 +5,7 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use fleet_orchestrator::adopt::AdoptReport;
 use fleet_orchestrator::clock::SystemClock;
 use fleet_orchestrator::config;
+use fleet_orchestrator::manager::{self, Scope};
 use fleet_orchestrator::ops::SayResult;
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::{self, Project};
@@ -41,6 +42,8 @@ enum Cmd {
         all: bool,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        view: Mine,
     },
     /// Inspect configuration.
     #[command(args_conflicts_with_subcommands = true)]
@@ -70,6 +73,9 @@ enum Cmd {
     Get { ticket: String },
     /// Message a worker: typed in when idle, else saved to its inbox.
     Say {
+        /// The manager you act for.
+        #[arg(long, value_name = "NAME")]
+        manager: Option<String>,
         ticket: String,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         text: Vec<String>,
@@ -119,6 +125,9 @@ enum Cmd {
         /// host the project allows, or `local` for the hub. Needs no --replace.
         #[arg(long)]
         host: Option<String>,
+        /// The manager you act for.
+        #[arg(long, value_name = "NAME")]
+        manager: Option<String>,
     },
     /// Close a run: book its launches, redact its logs, close the tab.
     Close {
@@ -128,6 +137,16 @@ enum Cmd {
         verdict: String,
         #[arg(long)]
         note: Option<String>,
+        /// The manager you act for.
+        #[arg(long, value_name = "NAME")]
+        manager: Option<String>,
+    },
+    /// Hand a ticket's open runs to another manager.
+    Handover {
+        ticket: String,
+        /// Manager name; `default` is the manager without a name.
+        #[arg(long, value_name = "NAME")]
+        to: String,
     },
     /// Run one palette action (the Rex palette and the dashboard call this).
     Palette {
@@ -170,6 +189,10 @@ enum Cmd {
         /// Without --follow: how many recent events to show.
         #[arg(long, default_value_t = 20)]
         last: usize,
+        /// Only the events of this named manager, or of `default` (needs a project).
+        /// `FLEET_MANAGER=default` alone is no name and shows every manager's.
+        #[arg(long, value_name = "NAME", conflicts_with = "consumer")]
+        manager: Option<String>,
     },
     /// Queue a worker for a ticket and open its tab when a slot is free.
     Spawn {
@@ -222,6 +245,9 @@ enum Cmd {
         /// Run on this account only.
         #[arg(long)]
         account: Option<String>,
+        /// The manager the run belongs to.
+        #[arg(long, value_name = "NAME")]
+        manager: Option<String>,
     },
     /// Accounts: one login of a runtime each.
     Account {
@@ -261,6 +287,12 @@ enum Cmd {
         all: bool,
         #[arg(long)]
         json: bool,
+        /// Only your manager's runs and line; the review counts stay those of the whole machine.
+        #[arg(long)]
+        mine: bool,
+        /// The manager you act for (with --mine).
+        #[arg(long, value_name = "NAME")]
+        manager: Option<String>,
     },
     /// How quiet each open run is.
     Health {
@@ -290,6 +322,9 @@ enum Cmd {
         /// Every project with open or queued runs and no attached manager.
         #[arg(long, conflicts_with_all = ["dir", "session"])]
         all: bool,
+        /// Open the tab of this named manager.
+        #[arg(long, conflicts_with = "all")]
+        name: Option<String>,
     },
     /// Run one queue pass now and print what started and what still waits.
     Drain {
@@ -370,7 +405,10 @@ enum Cmd {
     /// Worker: store report.md (from FILE or stdin) and register it.
     Report { file: Option<String> },
     /// Read-only dashboard.
-    Dash,
+    Dash {
+        #[command(flatten)]
+        view: Mine,
+    },
     /// Install integrations.
     Setup {
         #[command(subcommand)]
@@ -403,6 +441,69 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PrCmd,
     },
+}
+
+/// Which manager's rows a view shows.
+#[derive(clap::Args)]
+struct Mine {
+    /// Only the rows of your manager.
+    #[arg(long)]
+    mine: bool,
+    /// The manager you act for (with --mine).
+    #[arg(long, value_name = "NAME")]
+    manager: Option<String>,
+}
+
+impl Mine {
+    fn scope(&self) -> Scope {
+        scope(self.mine, self.manager.as_deref())
+    }
+}
+
+fn scope(mine: bool, flag: Option<&str>) -> Scope {
+    // resolved either way: a bad name is refused
+    let own = acting_manager(flag);
+    if mine { Scope::Only(own) } else { Scope::All }
+}
+
+/// The manager this command acts for; a bad name ends it with status 2.
+fn acting_manager(flag: Option<&str>) -> Option<String> {
+    let name = manager::resolve(flag, |k| std::env::var(k).ok());
+    checked_name(name.map_err(|e| match flag {
+        Some(_) => e,
+        None => fleet_orchestrator::Error::Other(format!("{}: {e}", manager::ENV)),
+    }))
+}
+
+fn checked_name(name: fleet_orchestrator::Result<Option<String>>) -> Option<String> {
+    name.unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2)
+    })
+}
+
+/// End the command when the running fleetd would not know this manager name.
+fn require_names(c: &Client, name: Option<&str>) {
+    if let Err(e) = c.require_names(name) {
+        fail(&e)
+    }
+}
+
+/// [`require_names`] for a view, which narrows by name only with `--mine`.
+fn require_scope(c: &Client, scope: &Scope) {
+    if let Scope::Only(name) = scope {
+        require_names(c, name.as_deref());
+    }
+}
+
+/// Say on stderr that the run is another manager's. A failed `get` is left to the command.
+fn note_foreign(c: &mut Client, run: &RunRef, own: Option<&str>) {
+    if let Ok(v) = c.call::<_, RunView>("get", run)
+        && v.manager.as_deref() != own
+    {
+        let owner = manager::label(v.manager.as_deref());
+        eprintln!("note: {} belongs to {owner}", run.ticket);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -530,6 +631,9 @@ enum ReviewCmd {
     /// Record work the fleet finished on its own (read, then mark seen).
     Fyi(ReviewAddArgs),
     /// List the queue (read-only database view when fleetd is down).
+    #[command(mut_arg("mine", |a| a.help(
+        "Only the items of your manager; the `bash queue` line counts the whole machine"
+    )))]
     Ls {
         /// Include finished items.
         #[arg(long)]
@@ -537,6 +641,8 @@ enum ReviewCmd {
         /// Only the project of the current directory.
         #[arg(long)]
         here: bool,
+        #[command(flatten)]
+        view: Mine,
     },
     /// Mark an item reviewed.
     Done {
@@ -893,7 +999,12 @@ fn main() -> anyhow::Result<()> {
                 &input,
             );
         }
-        Some(Cmd::Ls { project, all, json }) => ls(&paths, project, all, json)?,
+        Some(Cmd::Ls {
+            project,
+            all,
+            json,
+            view,
+        }) => ls(&paths, project, all, json, view.scope())?,
         Some(Cmd::Review { cmd }) => review(&paths, cmd),
         Some(Cmd::Pr { cmd }) => pr_cmd(&paths, cmd),
         Some(Cmd::Palette {
@@ -927,13 +1038,21 @@ fn main() -> anyhow::Result<()> {
             let v = get_run(&paths, &ticket);
             println!("{}", serde_json::to_string(&v)?);
         }
-        Some(Cmd::Say { ticket, text }) => {
+        Some(Cmd::Say {
+            manager,
+            ticket,
+            text,
+        }) => {
+            let own = acting_manager(manager.as_deref());
             let mut c = connect_long(&paths);
+            require_names(&c, own.as_deref());
+            let run = run_ref(&ticket);
+            note_foreign(&mut c, &run, own.as_deref());
             let out: SayResult = call_or_exit(
                 &mut c,
                 "say",
                 &SayParams {
-                    run: run_ref(&ticket),
+                    run,
                     text: text.join(" "),
                 },
             );
@@ -980,8 +1099,12 @@ fn main() -> anyhow::Result<()> {
             light,
             force,
             host,
+            manager,
         }) => {
+            let own = acting_manager(manager.as_deref());
             let mut c = connect_long(&paths);
+            require_names(&c, own.as_deref());
+            note_foreign(&mut c, &run_ref(&ticket), own.as_deref());
             let rex_session = host.as_deref().and_then(|h| hub_session(&paths, h));
             let out: serde_json::Value = call_or_exit(
                 &mut c,
@@ -1018,6 +1141,7 @@ fn main() -> anyhow::Result<()> {
             ticket,
             verdict,
             note,
+            manager,
         }) => {
             let Some(verdict) = Verdict::parse(&verdict).filter(|v| {
                 matches!(
@@ -1027,7 +1151,10 @@ fn main() -> anyhow::Result<()> {
             }) else {
                 fail("verdict must be pass, fail, abandoned or unverified");
             };
+            let own = acting_manager(manager.as_deref());
             let mut c = connect_long(&paths);
+            require_names(&c, own.as_deref());
+            note_foreign(&mut c, &run_ref(&ticket), own.as_deref());
             let v: serde_json::Value = call_or_exit(
                 &mut c,
                 "close",
@@ -1044,6 +1171,7 @@ fn main() -> anyhow::Result<()> {
                 println!("closed {ticket}");
             }
         }
+        Some(Cmd::Handover { ticket, to }) => handover(&paths, &ticket, &to),
         // Config commands read files only: they never talk to fleetd.
         Some(Cmd::Config { cmd, path, project }) => config_cmd(&paths, cmd, path, project)?,
         Some(Cmd::Ticket { cmd }) => ticket_cmd(&paths, cmd)?,
@@ -1071,7 +1199,12 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Some(Cmd::Capacity { json }) => capacity(json)?,
-        Some(Cmd::Top { all, json }) => top(&paths, all, json)?,
+        Some(Cmd::Top {
+            all,
+            json,
+            mine,
+            manager,
+        }) => top(&paths, all, json, scope(mine, manager.as_deref()))?,
         Some(Cmd::Health { json }) => health(&paths, json)?,
         Some(Cmd::Stats {
             all_projects,
@@ -1081,7 +1214,15 @@ fn main() -> anyhow::Result<()> {
         }) => stats(&paths, all_projects, since, by, json)?,
         Some(Cmd::Account { cmd }) => account(&paths, cmd)?,
         Some(Cmd::Switch { run, name, now }) => switch(&paths, run, name, now),
-        Some(Cmd::Manage { dir, session, all }) => manage(&paths, dir, session, all)?,
+        Some(Cmd::Manage {
+            dir,
+            session,
+            all,
+            name,
+        }) => {
+            let name = name.and_then(|n| checked_name(manager::parse(&n)));
+            manage(&paths, dir, session, all, name)?
+        }
         Some(Cmd::Drain { project }) => drain(&paths, project)?,
         Some(Cmd::Prune { days, dry_run }) => prune(&paths, days, dry_run)?,
         Some(Cmd::Janitor { dry_run, force }) => janitor(dry_run, force)?,
@@ -1175,11 +1316,33 @@ fn main() -> anyhow::Result<()> {
             all,
             follow,
             last,
+            manager: flag,
         }) => {
+            let mut name = acting_manager(flag.as_deref());
+            let mut project = project;
+            // a manager is one of a project's; an explicit consumer says whose itself
+            if (flag.is_some() || name.is_some()) && consumer.is_none() && project.is_none() {
+                project = cwd_project();
+                if project.is_none() {
+                    if flag.is_some() {
+                        eprintln!(
+                            "events --manager needs a project: pass --project or run it inside one"
+                        );
+                        std::process::exit(2);
+                    }
+                    eprintln!(
+                        "note: {} is ignored: events needs a project (pass --project)",
+                        manager::ENV
+                    );
+                    name = None;
+                }
+            }
             let paths = paths_from_env();
             let opts = fleet_orchestrator::events::FollowOpts {
                 project,
                 consumer,
+                // `--manager default` asks for the default manager's events, not for all
+                manager: name.or_else(|| flag.map(|_| manager::DEFAULT.to_owned())),
                 all,
                 follow,
                 last,
@@ -1225,8 +1388,10 @@ fn main() -> anyhow::Result<()> {
             force,
             account,
             host,
+            manager,
         }) => {
             use fleet_orchestrator::protocol::{SpawnParams, WorktreeReq};
+            let manager = acting_manager(manager.as_deref());
             if let Some(r) = &requires
                 && let Err(e) = fleet_orchestrator::ticket_cfg::parse_requires_flag(r)
             {
@@ -1253,10 +1418,12 @@ fn main() -> anyhow::Result<()> {
                 Err(ConnectError::Down) => fail(NOT_RUNNING),
                 Err(e) => fail(&e.to_string()),
             };
+            require_names(&client, manager.as_deref());
             let here = std::env::current_dir()?;
             let project = fleet_orchestrator::project::resolve(&here, &[])?;
             let abs = |p: PathBuf| std::path::absolute(p);
             let params = SpawnParams {
+                manager,
                 host,
                 account,
                 requires,
@@ -1384,10 +1551,17 @@ fn main() -> anyhow::Result<()> {
         Some(Cmd::Doctor) => doctor(&paths),
         Some(Cmd::Hosts { cmd }) => hosts(&paths, cmd)?,
         Some(Cmd::Seed { rebuild }) => seed(&paths, rebuild)?,
-        Some(Cmd::Dash) => {
+        Some(Cmd::Dash { view }) => {
+            let scope = view.scope();
             let paths = paths_from_env();
+            // with fleetd down the dash opens and waits, with a name as without one
+            if let Scope::Only(Some(_)) = &scope
+                && let Ok(c) = connect_upgrading(&paths)
+            {
+                require_scope(&c, &scope);
+            }
             let term = fleet_orchestrator::rex::RexCli::new(paths.rex_bin.clone());
-            fleet_orchestrator::dash::run(&paths, std::sync::Arc::new(term))?;
+            fleet_orchestrator::dash::run(&paths, std::sync::Arc::new(term), scope)?;
         }
         None => {}
     }
@@ -2472,10 +2646,13 @@ fn open_ro(paths: &Paths) -> Option<(tokio::runtime::Runtime, TursoStore)> {
     }
 }
 
-fn top(paths: &Paths, all: bool, json: bool) -> anyhow::Result<()> {
+fn top(paths: &Paths, all: bool, json: bool, scope: Scope) -> anyhow::Result<()> {
     use fleet_orchestrator::protocol::{TopParams, TopReply};
     let reply: TopReply = match connect_upgrading(paths) {
-        Ok(mut c) => call_or_exit(&mut c, "top", &TopParams { all }),
+        Ok(mut c) => {
+            require_scope(&c, &scope);
+            call_or_exit(&mut c, "top", &TopParams { all })
+        }
         Err(ConnectError::Down | ConnectError::Other(_)) => {
             eprintln!("{DOWN_NOTICE}");
             match open_ro(paths) {
@@ -2487,6 +2664,7 @@ fn top(paths: &Paths, all: bool, json: bool) -> anyhow::Result<()> {
         }
         Err(e @ ConnectError::VersionMismatch { .. }) => fail(&e.to_string()),
     };
+    let reply = fleet_orchestrator::top::scoped(reply, &scope);
     let now = now_s();
     if json {
         let cap: serde_json::Value = serde_json::from_str(&capacity_render(true, true)?)?;
@@ -2630,6 +2808,7 @@ fn manage(
     dir: Option<PathBuf>,
     session: Option<String>,
     all: bool,
+    name: Option<String>,
 ) -> anyhow::Result<()> {
     use fleet_orchestrator::protocol::{LinesReply, ManageParams};
     let project_root = if all {
@@ -2642,6 +2821,7 @@ fn manage(
         Some(std::path::absolute(dir)?.display().to_string())
     };
     let mut c = connect_or_exit(paths);
+    require_names(&c, name.as_deref());
     // the daemon asks Rex for a window: it answers when that is done
     c.clear_read_timeout();
     let reply: LinesReply = call_or_exit(
@@ -2651,12 +2831,32 @@ fn manage(
             project_root,
             session,
             all,
+            name,
         },
     );
     for l in reply.lines {
         println!("{l}");
     }
     Ok(())
+}
+
+fn handover(paths: &Paths, ticket: &str, to: &str) {
+    use fleet_orchestrator::protocol::{HandoverParams, HandoverReply};
+    let to = checked_name(manager::parse(to));
+    let mut c = connect_long(paths);
+    require_names(&c, to.as_deref());
+    let params = HandoverParams {
+        run: run_ref(ticket),
+        to: to.clone(),
+    };
+    let r: HandoverReply = call_or_exit(&mut c, "handover", &params);
+    let to = manager::label(to.as_deref());
+    if r.moved == 0 {
+        println!("{ticket} already belongs to {to}");
+    } else {
+        let from = manager::label(r.from.as_deref());
+        println!("{ticket} moved from {from} to {to}");
+    }
 }
 
 fn drain(paths: &Paths, project: Option<String>) -> anyhow::Result<()> {
@@ -2802,10 +3002,18 @@ fn print_rows(views: &[RunView]) {
     );
 }
 
-fn ls(paths: &Paths, project: Option<String>, all: bool, json: bool) -> anyhow::Result<()> {
+fn ls(
+    paths: &Paths,
+    project: Option<String>,
+    all: bool,
+    json: bool,
+    scope: Scope,
+) -> anyhow::Result<()> {
     match connect_upgrading(paths) {
         Ok(mut c) => {
-            let rows: Vec<RunView> = c.call("ls", &ListParams { project, all })?;
+            require_scope(&c, &scope);
+            let mut rows: Vec<RunView> = c.call("ls", &ListParams { project, all })?;
+            rows.retain(|r| scope.admits(r.manager.as_deref()));
             if json {
                 println!("{}", serde_json::to_string(&rows)?);
                 return Ok(());
@@ -2838,7 +3046,8 @@ fn ls(paths: &Paths, project: Option<String>, all: bool, json: bool) -> anyhow::
         Ok::<_, fleet_orchestrator::Error>(views)
     });
     match rows {
-        Ok(views) => {
+        Ok(mut views) => {
+            views.retain(|r| scope.admits(r.manager.as_deref()));
             print_rows(&views);
             Ok(())
         }
@@ -3334,7 +3543,7 @@ fn review(paths: &Paths, cmd: ReviewCmd) {
     match cmd {
         ReviewCmd::Add(a) => review_add(paths, a, false),
         ReviewCmd::Fyi(a) => review_add(paths, a, true),
-        ReviewCmd::Ls { all, here } => review_ls(paths, all, here),
+        ReviewCmd::Ls { all, here, view } => review_ls(paths, all, here, view.scope()),
         ReviewCmd::Done { reference, note } => review_set(paths, Some(reference), "done", note),
         ReviewCmd::Yes { reference } => review_set(paths, Some(reference), "yes", None),
         ReviewCmd::No { reference } => review_set(paths, Some(reference), "no", None),
@@ -3430,7 +3639,7 @@ fn review_store_ro(paths: &Paths) -> Option<TursoStore> {
     }
 }
 
-fn review_ls(paths: &Paths, all: bool, here: bool) {
+fn review_ls(paths: &Paths, all: bool, here: bool, scope: Scope) {
     use fleet_orchestrator::protocol::{ReviewLsParams, ReviewLsReply};
     let project = here.then(|| {
         std::env::current_dir()
@@ -3440,8 +3649,11 @@ fn review_ls(paths: &Paths, all: bool, here: bool) {
             .unwrap_or_else(|e| fail(&e))
     });
     let p = ReviewLsParams { all, project };
-    let reply: ReviewLsReply = match connect_upgrading(paths) {
-        Ok(mut c) => call_or_exit(&mut c, "review.ls", &p),
+    let mut reply: ReviewLsReply = match connect_upgrading(paths) {
+        Ok(mut c) => {
+            require_scope(&c, &scope);
+            call_or_exit(&mut c, "review.ls", &p)
+        }
         Err(ConnectError::Down | ConnectError::Other(_)) => {
             eprintln!("{DOWN_NOTICE}");
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -3464,13 +3676,15 @@ fn review_ls(paths: &Paths, all: bool, here: bool) {
         }
         Err(e @ ConnectError::VersionMismatch { .. }) => fail(&e.to_string()),
     };
+    reply.items.retain(|i| scope.admits(i.manager.as_deref()));
     print!("{}", format_review_ls(&reply.items));
     if let Some(n) = reply.bash_pending.filter(|n| *n > 0) {
         println!("bash queue: {n} pending (read-only)");
     }
 }
 
-/// Columns `#n state project ticket kind url title [review_note]`, two spaces apart.
+/// Columns `#n state project ticket kind url title [review_note]`, two spaces apart. A project
+/// with a named manager among its rows has the manager after the ticket, `-` for the default.
 fn format_review_ls(items: &[fleet_orchestrator::protocol::ReviewItemView]) -> String {
     let rows: Vec<Vec<String>> = items
         .iter()
@@ -3496,10 +3710,29 @@ fn format_review_ls(items: &[fleet_orchestrator::protocol::ReviewItemView]) -> S
             *w = (*w).max(c.chars().count());
         }
     }
+    let named: std::collections::HashSet<&str> = items
+        .iter()
+        .filter(|i| i.manager.is_some())
+        .map(|i| i.project.as_str())
+        .collect();
+    let managers: Vec<Option<&str>> = items
+        .iter()
+        .map(|i| {
+            named
+                .contains(i.project.as_str())
+                .then(|| i.manager.as_deref().unwrap_or("-"))
+        })
+        .collect();
+    let manager_width = managers
+        .iter()
+        .flatten()
+        .map(|m| m.chars().count())
+        .max()
+        .unwrap_or(0);
     let mut out = String::new();
-    for r in rows {
+    for (r, manager) in rows.into_iter().zip(managers) {
         let last = r.len() - 1;
-        let line: Vec<String> = r
+        let mut line: Vec<String> = r
             .iter()
             .enumerate()
             .map(|(n, c)| {
@@ -3510,6 +3743,9 @@ fn format_review_ls(items: &[fleet_orchestrator::protocol::ReviewItemView]) -> S
                 }
             })
             .collect();
+        if let Some(m) = manager {
+            line.insert(4, format!("{m:<manager_width$}"));
+        }
         out.push_str(line.join("  ").trim_end());
         out.push('\n');
     }
@@ -3721,7 +3957,7 @@ fn palette(
                 println!("'{}' dash", bin.replace('\'', "'\\''"));
             }
         }
-        "review-queue" => review_ls(paths, false, false),
+        "review-queue" => review_ls(paths, false, false, Scope::All),
         _ => usage(&format!("unknown palette action: {action}")),
     }
 }

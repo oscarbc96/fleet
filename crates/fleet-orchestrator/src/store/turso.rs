@@ -33,11 +33,14 @@ const MIGRATIONS: &[&str] = &[
     // v9 (M6a). `runs.host` is the worker host of a placed run. `hosts`, `placed_runs` are the
     // hub's; `link_runs`, `link_launches`, `link_outbox` a worker host's.
     include_str!("schema_v9.sql"),
+    // v10 (named managers). `runs.manager` and `events.manager` NULL = the default manager.
+    // A follower now names its project, so `manager:<p>` starts where the unnamed `manager` was.
+    include_str!("schema_v10.sql"),
 ];
 
 const RUN_COLS: &str = "id, project, ticket, kind, attempt, parent_run, state, exec, runtime, persona, model, effort, \
 cwd, run_dir, rex_session, priority, enqueued_at, waiting_reason, review_sha, verdict, created_at, updated_at, \
-prog_state, prog_kind, prog_msg, prog_at, pr, checks, checks_sha, ci_reruns, fix_rounds, merged_at, exec_host, stalled_at, limited_until, fail_kind, rounds, oc_session, requires, approvals, changes_requested, pr_rounds, account, switch_to, host";
+prog_state, prog_kind, prog_msg, prog_at, pr, checks, checks_sha, ci_reruns, fix_rounds, merged_at, exec_host, stalled_at, limited_until, fail_kind, rounds, oc_session, requires, approvals, changes_requested, pr_rounds, account, switch_to, host, manager";
 
 const LAUNCH_COLS: &str = "id, run_id, n, window_id, block_id, started_at, ended_at, verdict, messages, \
 tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, account, runtime, model, nudges, nudged_at, nudge_sig, \
@@ -65,6 +68,14 @@ pub struct TursoStore {
     /// Test hook: fail the next `apply_spool_linked` after its writes, before the commit.
     #[cfg(feature = "test-hooks")]
     fail_linked: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "test-hooks")]
+    fail_manager: std::sync::atomic::AtomicBool,
+    /// Test hook: fail the next `advance_cursor` of this consumer.
+    #[cfg(feature = "test-hooks")]
+    fail_advance: std::sync::Mutex<Option<String>>,
+    /// A spool op to apply right before the next `hand_over` opens its transaction.
+    #[cfg(feature = "test-hooks")]
+    before_hand_over: std::sync::Mutex<Option<(String, SpoolOp)>>,
     /// Test hook: fail the next `update_run_params`.
     #[cfg(feature = "test-hooks")]
     fail_update_params: std::sync::atomic::AtomicBool,
@@ -83,6 +94,22 @@ pub struct TursoStore {
     /// Test hook: another writer fails the run just before the next transition to `failed`.
     #[cfg(feature = "test-hooks")]
     lose_failure_race: std::sync::atomic::AtomicBool,
+    /// Test hook: an event to write right after the next such call read the log.
+    #[cfg(feature = "test-hooks")]
+    late_event: std::sync::Mutex<Option<(LogRead, NewEvent)>>,
+    /// Test hook: the cursor of every `events_after` call.
+    #[cfg(feature = "test-hooks")]
+    event_reads: std::sync::Mutex<Vec<EventId>>,
+}
+
+/// A read of the event log that a test can place a write behind.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogRead {
+    /// `max_event_id`.
+    MaxId,
+    /// An `events_after` that found nothing.
+    Empty,
 }
 
 /// The store's connection, noting whether the open transaction inserted an event, so the
@@ -242,6 +269,7 @@ fn run_row(r: &R) -> Result<RunRow> {
         account: r.os(42)?,
         switch_to: r.os(43)?,
         host: r.os(44)?,
+        manager: r.os(45)?,
     })
 }
 
@@ -873,7 +901,7 @@ async fn apply_once(
     Ok(res)
 }
 
-async fn insert_run_on(c: &Conn, now: i64, run: NewRun) -> Result<RunRow> {
+async fn insert_run_on(c: &Conn, now: i64, run: NewRun, own: Option<&str>) -> Result<RunRow> {
     let kind = run.kind.as_str().to_string();
     let key = vec![
         Value::Text(run.project.clone()),
@@ -899,11 +927,21 @@ async fn insert_run_on(c: &Conn, now: i64, run: NewRun) -> Result<RunRow> {
         Some(r) => r.i(0)? + 1,
         None => 1,
     };
+    // a reviewer belongs to the manager of the work
+    let manager = match run.parent_run {
+        Some(parent) => run_manager(c, parent).await?,
+        None => {
+            if let Some(m) = own {
+                ensure_lane(c, &run.project, m).await?;
+            }
+            own.map(str::to_owned)
+        }
+    };
     let ins = exec(
         c,
         "INSERT INTO runs(project, ticket, kind, attempt, parent_run, state, exec, runtime, persona, model, effort, \
-         cwd, run_dir, priority, enqueued_at, created_at, updated_at, rex_session, review_sha, exec_host, rounds, oc_session, requires) \
-         VALUES (?1,?2,?3,?4,?5,'queued',?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?14,?15,?16,?17,?18,?19,?20)",
+         cwd, run_dir, priority, enqueued_at, created_at, updated_at, rex_session, review_sha, exec_host, rounds, oc_session, requires, manager) \
+         VALUES (?1,?2,?3,?4,?5,'queued',?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?14,?15,?16,?17,?18,?19,?20,?21)",
         vec![
             Value::Text(run.project.clone()),
             Value::Text(run.ticket.clone()),
@@ -932,6 +970,7 @@ async fn insert_run_on(c: &Conn, now: i64, run: NewRun) -> Result<RunRow> {
                         .map_err(|e| Error::Db(format!("runs.requires: {e}")))?,
                 )
             },
+            text(&manager),
         ],
     )
     .await;
@@ -1095,12 +1134,96 @@ async fn stored_payload(c: &Conn, e: &NewEvent) -> Result<Value> {
     Ok(Value::Text(payload.to_string()))
 }
 
+/// The first column of the first row; `None` when it is NULL or there is no row.
+async fn opt_str(c: &Connection, sql: &str, params: Vec<Value>) -> Result<Option<String>> {
+    one(c, sql, params).await?.map_or(Ok(None), |r| r.os(0))
+}
+
+async fn run_manager(c: &Connection, run: RunId) -> Result<Option<String>> {
+    let sql = "SELECT manager FROM runs WHERE id=?1";
+    opt_str(c, sql, vec![Value::Integer(run)]).await
+}
+
+/// The manager an event is for: that of its run, else that of the ticket's latest work run.
+/// What the tracker finds and starts on its own is for the default manager.
+async fn event_manager(c: &Connection, e: &NewEvent) -> Result<Option<String>> {
+    const DEFAULT_ONLY: [EventKind; 4] = [
+        EventKind::NewIssue,
+        EventKind::AutoStarted,
+        EventKind::AutoQueued,
+        EventKind::AutoStartFailed,
+    ];
+    if let Some(run) = e.run_id {
+        return run_manager(c, run).await;
+    }
+    let (Some(project), Some(ticket)) = (&e.project, &e.ticket) else {
+        return Ok(None);
+    };
+    if DEFAULT_ONLY.iter().any(|k| k.wire() == e.kind) {
+        return Ok(None);
+    }
+    opt_str(
+        c,
+        "SELECT manager FROM runs WHERE project=?1 AND ticket=?2 AND kind='work' \
+         ORDER BY attempt DESC LIMIT 1",
+        vec![Value::Text(project.clone()), Value::Text(ticket.clone())],
+    )
+    .await
+}
+
+/// `from <old manager>: <state>[: <reason>]`. The reason of a blocked run is that of its latest
+/// `BLOCKED` event, which may have none; `waiting_reason` only counts without such an event, as
+/// it keeps a question that was answered long ago.
+async fn handover_detail(c: &Connection, run: &RunRow) -> Result<String> {
+    let mut detail = format!(
+        "from {}: {}",
+        crate::manager::label(run.manager.as_deref()),
+        run.state.as_str()
+    );
+    if run.state != RunState::Blocked {
+        return Ok(detail);
+    }
+    let latest = one(
+        c,
+        "SELECT payload FROM events WHERE run_id=?1 AND kind=?2 ORDER BY id DESC LIMIT 1",
+        vec![
+            Value::Integer(run.id),
+            Value::Text(EventKind::Blocked.wire().into()),
+        ],
+    )
+    .await?;
+    let reason = match latest {
+        Some(row) => row
+            .os(0)?
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
+            .and_then(|p| p["detail"].as_str().map(str::to_owned)),
+        None => run.waiting_reason.clone(),
+    };
+    if let Some(reason) = reason.filter(|r| !r.is_empty()) {
+        detail = format!("{detail}: {reason}");
+    }
+    Ok(detail)
+}
+
+/// Create the consumer of a named manager's events unless it exists.
+async fn ensure_lane(c: &Connection, project: &str, manager: &str) -> Result<()> {
+    let lane = crate::manager::lane_consumer(project, manager);
+    exec(
+        c,
+        "INSERT INTO consumers(name, cursor) VALUES (?1, 0) ON CONFLICT(name) DO NOTHING",
+        vec![Value::Text(lane)],
+    )
+    .await
+    .map(drop)
+}
+
 async fn insert_event_on(c: &Conn, ts: i64, e: &NewEvent) -> Result<EventId> {
     let payload = stored_payload(c, e).await?;
+    let manager = event_manager(c, e).await?;
     c.inserted.store(true, std::sync::atomic::Ordering::SeqCst);
     exec(
         c,
-        "INSERT INTO events(ts, project, run_id, ticket, kind, judgment, payload) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        "INSERT INTO events(ts, project, run_id, ticket, kind, judgment, payload, manager) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         vec![
             Value::Integer(ts),
             text(&e.project),
@@ -1109,6 +1232,7 @@ async fn insert_event_on(c: &Conn, ts: i64, e: &NewEvent) -> Result<EventId> {
             Value::Text(e.kind.clone()),
             Value::Integer(i64::from(e.judgment)),
             payload,
+            text(&manager),
         ],
     )
     .await?;
@@ -1182,6 +1306,16 @@ impl TursoStore {
             #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
             #[cfg(feature = "test-hooks")]
+            late_event: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            fail_manager: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            fail_advance: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            before_hand_over: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            event_reads: Default::default(),
+            #[cfg(feature = "test-hooks")]
             lose_failure_race: Default::default(),
         })
     }
@@ -1218,6 +1352,16 @@ impl TursoStore {
             stall_transition: Default::default(),
             #[cfg(feature = "test-hooks")]
             fail_clear_waiting: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            late_event: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            fail_manager: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            fail_advance: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            before_hand_over: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            event_reads: Default::default(),
             #[cfg(feature = "test-hooks")]
             lose_failure_race: Default::default(),
         })
@@ -1262,6 +1406,76 @@ impl TursoStore {
     pub fn fail_next_linked_before_commit(&self) {
         self.fail_linked
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test hook: the next `insert_managed_run` with a manager fails after its writes and
+    /// before the commit.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next_manager_write(&self) {
+        self.fail_manager
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test hook: the next `advance_cursor` of `consumer` fails and writes nothing.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next_advance(&self, consumer: &str) {
+        *self.fail_advance.lock().unwrap() = Some(consumer.into());
+    }
+
+    /// Test hook: apply `op` (spool id `uuid`) right before the next `hand_over` opens its
+    /// transaction, as a worker writing at that moment would.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn write_before_next_hand_over(&self, uuid: &str, op: SpoolOp) {
+        *self.before_hand_over.lock().unwrap() = Some((uuid.into(), op));
+    }
+
+    /// The fault of `fail_next_manager_write`.
+    fn manager_fault(&self) -> Result<()> {
+        #[cfg(feature = "test-hooks")]
+        if self
+            .fail_manager
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Db("injected fault before the commit".into()));
+        }
+        Ok(())
+    }
+
+    /// Test hook: write `event` right after the next call of kind `read` took its answer and
+    /// before the caller has it.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn write_after_next(&self, read: LogRead, event: NewEvent) {
+        *self.late_event.lock().unwrap() = Some((read, event));
+    }
+
+    /// Test hook: the cursors `events_after` was called with since the last call of this.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn take_event_reads(&self) -> Vec<EventId> {
+        std::mem::take(&mut *self.event_reads.lock().unwrap())
+    }
+
+    /// The write of `write_after_next`. The connection must not be locked.
+    #[cfg(feature = "test-hooks")]
+    async fn late_write(&self, read: LogRead) -> Result<()> {
+        let due = self
+            .late_event
+            .lock()
+            .unwrap()
+            .take_if(|(at, _)| *at == read);
+        if let Some((_, event)) = due {
+            self.append_event(event).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    async fn late_write(&self, _: LogRead) -> Result<()> {
+        Ok(())
     }
 
     /// The fault of `fail_next_linked_before_commit`.
@@ -1573,7 +1787,20 @@ impl Store for TursoStore {
 
     async fn insert_run(&self, run: NewRun) -> Result<RunRow> {
         let c = self.begin().await?;
-        let r = insert_run_on(&c, self.now(), run).await;
+        let r = insert_run_on(&c, self.now(), run, None).await;
+        finish(&c, r).await
+    }
+
+    async fn insert_managed_run(&self, run: NewRun, manager: Option<&str>) -> Result<RunRow> {
+        let c = self.begin().await?;
+        let r = async {
+            let row = insert_run_on(&c, self.now(), run, manager).await?;
+            if manager.is_some() {
+                self.manager_fault()?;
+            }
+            Ok(row)
+        }
+        .await;
         finish(&c, r).await
     }
 
@@ -2002,23 +2229,40 @@ impl Store for TursoStore {
     ) -> Result<Vec<EventRow>> {
         let mut conds = vec!["id > ?1".to_string()];
         let mut params = vec![Value::Integer(cursor)];
+        let shared = f.manager == ManagerFilter::Shared;
         if let Some(p) = f.project {
             // as it reads inside the `projects` array of a host's notice
             let quoted = serde_json::Value::from(p.as_str()).to_string();
             params.push(Value::Text(p));
             let n = params.len();
-            conds.push(if f.with_global {
-                // and the notices of the hosts that held open runs of the project
+            let mut own = format!("project = ?{n}");
+            if shared {
+                own = format!("({own} AND kind = 'RELOAD')");
+            }
+            conds.push(if f.with_global || shared {
+                // and the notices of the hosts that held open runs of the project, and every
+                // notice about a host that did not reach the owner
                 params.push(Value::Text(quoted));
                 let q = params.len();
                 format!(
-                    "(project = ?{n} OR (project IS NULL AND (kind IN ('NO_SPAWN','NO_SPAWN_CLEARED') \
+                    "({own} OR (project IS NULL AND (kind IN ('NO_SPAWN','NO_SPAWN_CLEARED') \
                      OR (kind = 'NEEDS_OWNER' AND run_id IS NULL \
-                     AND instr(json_extract(payload, '$.projects'), ?{q}) > 0))))"
+                     AND instr(json_extract(payload, '$.projects'), ?{q}) > 0) \
+                     OR (kind = 'undelivered' AND run_id IS NULL))))"
                 )
             } else {
-                format!("project = ?{n}")
+                own
             });
+        } else if shared {
+            return Err(Error::Other("shared events are read per project".into()));
+        }
+        match f.manager {
+            ManagerFilter::Any | ManagerFilter::Shared => {}
+            ManagerFilter::Default => conds.push("manager IS NULL".into()),
+            ManagerFilter::Named(m) => {
+                params.push(Value::Text(m));
+                conds.push(format!("manager = ?{}", params.len()));
+            }
         }
         if let Some(r) = f.run_id {
             params.push(Value::Integer(r));
@@ -2033,14 +2277,19 @@ impl Store for TursoStore {
         }
         params.push(Value::Integer(i64::from(limit)));
         let sql = format!(
-            "SELECT id, ts, project, run_id, ticket, kind, judgment, payload FROM events WHERE {} ORDER BY id ASC LIMIT ?{}",
+            "SELECT id, ts, project, run_id, ticket, kind, judgment, payload, manager FROM events WHERE {} ORDER BY id ASC LIMIT ?{}",
             conds.join(" AND "),
             params.len()
         );
+        #[cfg(feature = "test-hooks")]
+        self.event_reads.lock().unwrap().push(cursor);
         let c = self.lock().await?;
-        all(&c, &sql, params)
-            .await?
-            .iter()
+        let rows = all(&c, &sql, params).await?;
+        drop(c);
+        if rows.is_empty() {
+            self.late_write(LogRead::Empty).await?;
+        }
+        rows.iter()
             .map(|r| {
                 Ok(EventRow {
                     id: r.i(0)?,
@@ -2057,6 +2306,7 @@ impl Store for TursoStore {
                                 .map_err(|e| Error::Db(format!("event payload: {e}")))
                         })
                         .transpose()?,
+                    manager: r.os(8)?,
                 })
             })
             .collect()
@@ -2064,7 +2314,10 @@ impl Store for TursoStore {
 
     async fn max_event_id(&self) -> Result<Option<EventId>> {
         let c = self.lock().await?;
-        match one(&c, "SELECT max(id) FROM events", vec![]).await? {
+        let row = one(&c, "SELECT max(id) FROM events", vec![]).await?;
+        drop(c);
+        self.late_write(LogRead::MaxId).await?;
+        match row {
             Some(r) => r.oi(0),
             None => Ok(None),
         }
@@ -2099,6 +2352,34 @@ impl Store for TursoStore {
         )
         .await
         .map(|_| ());
+        finish(&c, r).await
+    }
+
+    async fn advance_cursor(&self, consumer: &str, to: EventId) -> Result<()> {
+        #[cfg(feature = "test-hooks")]
+        if self
+            .fail_advance
+            .lock()
+            .unwrap()
+            .take_if(|c| c == consumer)
+            .is_some()
+        {
+            return Err(Error::Db("injected fault: advance_cursor".into()));
+        }
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "INSERT INTO consumers(name, cursor, seen_at) VALUES (?1,?2,?3) \
+             ON CONFLICT(name) DO UPDATE SET cursor=max(consumers.cursor, excluded.cursor), \
+             seen_at=excluded.seen_at",
+            vec![
+                Value::Text(consumer.into()),
+                Value::Integer(to),
+                Value::Integer(self.now()),
+            ],
+        )
+        .await
+        .map(drop);
         finish(&c, r).await
     }
 
@@ -2454,7 +2735,7 @@ impl Store for TursoStore {
     async fn insert_linked_run(&self, run: NewRun, l: &LinkLaunch) -> Result<RunRow> {
         let c = self.begin().await?;
         let r = async {
-            let row = insert_run_on(&c, self.now(), run).await?;
+            let row = insert_run_on(&c, self.now(), run, None).await?;
             let link = LinkLaunch {
                 local_run: row.id,
                 ..l.clone()
@@ -3422,6 +3703,88 @@ impl Store for TursoStore {
     async fn set_run_account(&self, run: RunId, account: Option<&str>) -> Result<()> {
         let v = account.map_or(Value::Null, |a| Value::Text(a.into()));
         self.set_run_col(run, "account", v).await
+    }
+
+    async fn set_run_manager(&self, run: RunId, manager: Option<&str>) -> Result<()> {
+        let c = self.begin().await?;
+        let r = async {
+            let project = get_run_on(&c, run).await?.project;
+            exec(
+                &c,
+                "UPDATE runs SET manager=?1 WHERE id=?2",
+                vec![opt_text(manager.map(Into::into)), Value::Integer(run)],
+            )
+            .await?;
+            match manager {
+                Some(m) => ensure_lane(&c, &project, m).await,
+                None => Ok(()),
+            }
+        }
+        .await;
+        finish(&c, r).await
+    }
+
+    async fn hand_over(
+        &self,
+        project: &str,
+        ticket: &str,
+        to: Option<&str>,
+    ) -> Result<Option<HandoverReply>> {
+        #[cfg(feature = "test-hooks")]
+        {
+            let due = self.before_hand_over.lock().unwrap().take();
+            if let Some((uuid, op)) = due {
+                self.apply_spool_once(&uuid, op).await?;
+            }
+        }
+        let c = self.begin().await?;
+        let r = async {
+            // the work run speaks for the ticket; with it closed, a still open reviewer does
+            let Some(row) = one(
+                &c,
+                &format!(
+                    "SELECT {RUN_COLS} FROM runs WHERE project=?1 AND ticket=?2 AND \
+                     state<>'closed' ORDER BY kind='work' DESC LIMIT 1"
+                ),
+                vec![Value::Text(project.into()), Value::Text(ticket.into())],
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let run = run_row(&row)?;
+            let moved = exec(
+                &c,
+                "UPDATE runs SET manager=?1 WHERE project=?2 AND ticket=?3 AND state<>'closed' \
+                 AND manager IS NOT ?1",
+                vec![
+                    opt_text(to.map(Into::into)),
+                    Value::Text(project.into()),
+                    Value::Text(ticket.into()),
+                ],
+            )
+            .await?;
+            if moved > 0 {
+                if let Some(m) = to {
+                    ensure_lane(&c, project, m).await?;
+                }
+                let detail = handover_detail(&c, &run).await?;
+                // after the update: the event takes the new manager
+                let event = EventKind::Handover.new_event(
+                    Some(project),
+                    Some(run.id),
+                    Some(ticket),
+                    &detail,
+                );
+                insert_event_on(&c, self.now(), &event).await?;
+            }
+            Ok(Some(HandoverReply {
+                from: run.manager,
+                moved: u32::try_from(moved).map_err(|e| Error::Db(e.to_string()))?,
+            }))
+        }
+        .await;
+        finish(&c, r).await
     }
 
     async fn set_run_gates(&self, run: RunId, gates: &[RunGate]) -> Result<()> {

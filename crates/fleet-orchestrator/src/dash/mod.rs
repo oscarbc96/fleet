@@ -30,6 +30,7 @@ use crate::capacity::Capacity;
 use crate::hosts::{
     HostView, OWN_RUNS_REASON, SKEWED_REASON, STRANDED_REASON, UNLISTED_REASON, shown,
 };
+use crate::manager::Scope;
 use crate::paths::{Paths, RunKind};
 use crate::placement::HostState;
 use crate::protocol::{
@@ -82,6 +83,8 @@ pub struct Row {
     pub host_line: bool,
     /// Set for a review queue item (`#<n> <ticket> <kind> <title>`), not a run.
     pub review: Option<ReviewRow>,
+    /// Named manager of the run or item.
+    pub manager: Option<String>,
 }
 
 /// What a review queue row carries beyond the shared columns.
@@ -145,6 +148,7 @@ impl Row {
             host_state: None,
             host_line: false,
             review: None,
+            manager: None,
         }
     }
 
@@ -155,6 +159,7 @@ impl Row {
         r.since = i.created_at;
         r.signal = i.created_at;
         r.text = i.title.clone();
+        r.manager = i.manager.clone();
         r.review = Some(ReviewRow {
             id: i.id,
             url: i.url.clone(),
@@ -252,6 +257,7 @@ impl Row {
             host_state: v.host_state.clone(),
             host_line: false,
             review: None,
+            manager: v.manager.clone(),
         }
     }
 }
@@ -318,6 +324,8 @@ pub struct Model {
     pub workers: Vec<HostView>,
     /// Review items filed as FYI: shown as a `FYI <n>` line under the NEEDS YOU header.
     pub fyi: usize,
+    /// Whose runs and review items are shown.
+    pub scope: Scope,
 }
 
 /// Identity of a selected line, stable across resyncs.
@@ -365,8 +373,10 @@ impl Model {
     /// join NEEDS YOU (after the runs, oldest first), FYI items are only counted.
     pub fn set_review(&mut self, items: &[ReviewItemView]) {
         self.needs_you.retain(|r| r.review.is_none());
-        self.fyi = items.iter().filter(|i| i.state == "fyi").count();
-        for i in items {
+        let scope = self.scope.clone();
+        let own = || items.iter().filter(|i| scope.admits(i.manager.as_deref()));
+        self.fyi = own().filter(|i| i.state == "fyi").count();
+        for i in own() {
             if matches!(i.state.as_str(), "pending" | "changes") {
                 self.needs_you.push(Row::from_review(i));
             }
@@ -431,6 +441,7 @@ impl Model {
             hosts: old.hosts.clone(),
             workers: old.workers.clone(),
             fyi: old.fyi,
+            scope: old.scope.clone(),
             ..Model::default()
         };
         m.needs_you.extend(
@@ -440,6 +451,9 @@ impl Model {
                 .cloned(),
         );
         for v in views {
+            if !m.scope.admits(v.manager.as_deref()) {
+                continue;
+            }
             let mut row = Row::from_view(v);
             let section = if row.owner {
                 Section::Needs
@@ -556,6 +570,11 @@ impl Model {
         if matches!(ev.kind.as_str(), "review_added" | "review_changed") {
             return true;
         }
+        // Another manager owns the run now, and no state change follows: refetch for the one
+        // that gave it away, the one that got it and the column.
+        if ev.kind == "HANDOVER" {
+            return true;
+        }
         let Some(ticket) = ev.ticket.as_deref() else {
             return false;
         };
@@ -574,6 +593,10 @@ impl Model {
             })
         {
             return true;
+        }
+        // another manager's event: a row shown here may have just left this view
+        if !self.scope.admits(ev.manager.as_deref()) {
+            return ev.run_id.is_some_and(|id| self.find(id).is_some());
         }
         let project = ev.project.clone().unwrap_or_default();
         let (state, section) = match ev.kind.as_str() {
@@ -679,6 +702,7 @@ impl Model {
         };
         if let Some(id) = ev.run_id {
             row.run_id = id;
+            row.manager = ev.manager.clone();
         }
         if row.project.is_empty() {
             row.project = project;
@@ -795,6 +819,16 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
         .as_deref()
         .or_else(|| model.down.then_some("fleetd down (retrying every 2s)"));
     let mut idx = 0usize;
+    // the manager column of the projects that have a named one among their rows
+    let named: HashSet<&str> = model
+        .rows()
+        .filter(|r| r.manager.is_some())
+        .map(|r| r.project.as_str())
+        .collect();
+    let who = |r: &Row| match named.contains(r.project.as_str()) {
+        true => format!(" {}", r.manager.as_deref().unwrap_or("-")),
+        false => String::new(),
+    };
     lines.push(header(&format!("NEEDS YOU ({})", model.needs_you.len())));
     if model.fyi > 0 {
         if idx == sel {
@@ -808,7 +842,8 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
             sel_line = lines.len();
         }
         if let Some(rv) = &r.review {
-            let mut text = format!("#{} {} {} {}", rv.id, r.ticket, rv.kind, r.text);
+            let ticket = format!("{}{}", r.ticket, who(r));
+            let mut text = format!("#{} {ticket} {} {}", rv.id, rv.kind, r.text);
             if rv.state == "changes" {
                 text.push_str(" (changes)");
             }
@@ -830,10 +865,11 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
         }
         lines.push(row_line(
             format!(
-                "{}{} {} {} {} {} {} {}  {}",
+                "{}{} {}{} {} {} {} {} {}  {}",
                 tab_mark(r),
                 r.project,
                 r.ticket,
+                who(r),
                 worker_col(r, &model.workers),
                 state_col(r),
                 age(model.now, r.since),
@@ -873,10 +909,11 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
         }
         lines.push(row_line(
             format!(
-                "{}{} {} {} {} {} {} {}",
+                "{}{} {}{} {} {} {} {} {}",
                 tab_mark(r),
                 r.project,
                 r.ticket,
+                who(r),
                 worker_col(r, &model.workers),
                 state_col(r),
                 age(model.now, r.signal),
@@ -894,10 +931,11 @@ pub fn render(frame: &mut Frame, model: &Model, sel: usize) {
         }
         lines.push(row_line(
             format!(
-                "{}{} {}{} {}",
+                "{}{} {}{}{} {}",
                 tab_mark(r),
                 r.project,
                 r.ticket,
+                who(r),
                 host_mark(r, &model.workers),
                 r.text
             ),
@@ -1492,7 +1530,7 @@ const DEBOUNCE: Duration = Duration::from_millis(250);
 const LIST_BLOCKS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Run the dashboard until `q`. Alerts go to stdout (the dash's own terminal).
-pub fn run(paths: &Paths, term: Arc<dyn Terminal>) -> anyhow::Result<()> {
+pub fn run(paths: &Paths, term: Arc<dyn Terminal>, scope: Scope) -> anyhow::Result<()> {
     block_on_then_leave(async {
         let (keys, key_rx) = mpsc::unbounded_channel::<KeyCode>();
         std::thread::spawn(move || {
@@ -1507,7 +1545,8 @@ pub fn run(paths: &Paths, term: Arc<dyn Terminal>) -> anyhow::Result<()> {
         });
 
         let mut screen = ratatui::init();
-        let result = run_loop(paths, term, &mut screen, std::io::stdout(), key_rx).await;
+        let out = std::io::stdout();
+        let result = run_scoped(paths, term, &mut screen, out, key_rx, scope).await;
         ratatui::restore();
         result
     })
@@ -1543,8 +1582,25 @@ where
     B: ratatui::backend::Backend,
     B::Error: std::error::Error + Send + std::marker::Sync + 'static,
 {
+    run_scoped(paths, term, terminal, alerts_out, keys, Scope::All).await
+}
+
+/// [`run_loop`] showing only the rows of `scope`.
+async fn run_scoped<B>(
+    paths: &Paths,
+    term: Arc<dyn Terminal>,
+    terminal: &mut ratatui::Terminal<B>,
+    alerts_out: impl Write,
+    keys: mpsc::UnboundedReceiver<KeyCode>,
+    scope: Scope,
+) -> anyhow::Result<()>
+where
+    B: ratatui::backend::Backend,
+    B::Error: std::error::Error + Send + std::marker::Sync + 'static,
+{
     let mut writes = Vec::new();
-    let result = handle_events(paths, term, terminal, alerts_out, keys, &mut writes).await;
+    let events = handle_events(paths, term, terminal, alerts_out, keys, scope, &mut writes);
+    let result = events.await;
     let sent = async {
         for write in writes {
             let _ = write.await;
@@ -1566,6 +1622,7 @@ async fn handle_events<B>(
     terminal: &mut ratatui::Terminal<B>,
     alerts_out: impl Write,
     mut keys: mpsc::UnboundedReceiver<KeyCode>,
+    scope: Scope,
     writes: &mut Vec<JoinHandle<()>>,
 ) -> anyhow::Result<()>
 where
@@ -1586,6 +1643,7 @@ where
         auto_review: crate::config::load(paths, None, &toml::Table::new())
             .map(|(c, _)| c.review.auto)
             .unwrap_or(true),
+        scope,
         ..Model::default()
     };
     let mut sel = 0usize;

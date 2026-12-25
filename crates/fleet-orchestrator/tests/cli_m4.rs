@@ -40,6 +40,7 @@ mod top_health_stats {
     fn top_text_golden() {
         let now = 10_000;
         let view = |ticket: &str| RunView {
+            manager: None,
             id: 1,
             project: "demo".into(),
             ticket: ticket.into(),
@@ -82,6 +83,7 @@ mod top_health_stats {
             },
             managers: vec![
                 ManagerRow {
+                    name: None,
                     project: "demo".into(),
                     state: "up".into(),
                     last_seen_s: Some(5),
@@ -89,6 +91,7 @@ mod top_health_stats {
                     queued: 0,
                 },
                 ManagerRow {
+                    name: None,
                     project: "side".into(),
                     state: "down".into(),
                     last_seen_s: None,
@@ -103,6 +106,207 @@ mod top_health_stats {
             std::fs::write(golden, &out).unwrap();
         }
         assert_eq!(out, std::fs::read_to_string(golden).unwrap());
+    }
+
+    const NOW: i64 = 100_000;
+
+    async fn top_store(dir: &std::path::Path) -> fleet_orchestrator::store::turso::TursoStore {
+        let clock = Arc::new(FakeClock::new(jiff::Timestamp::from_second(NOW).unwrap()));
+        fleet_orchestrator::store::turso::TursoStore::open(&dir.join("fleet.db"), clock)
+            .await
+            .unwrap()
+    }
+
+    /// A work run of `manager`, running or left queued.
+    async fn managed(
+        s: &fleet_orchestrator::store::turso::TursoStore,
+        ticket: &str,
+        manager: Option<&str>,
+        run: bool,
+    ) {
+        use fleet_orchestrator::state::Cause;
+        use fleet_orchestrator::store::{NewRun, Store};
+        let id = s
+            .insert_run(NewRun {
+                requires: Vec::new(),
+                project: "demo".into(),
+                ticket: ticket.into(),
+                kind: RunKind::Work,
+                parent_run: None,
+                exec: fleet_orchestrator::config::ExecLevel::Local,
+                exec_host: None,
+                runtime: None,
+                persona: None,
+                model: None,
+                effort: None,
+                cwd: None,
+                run_dir: "/tmp/run".into(),
+                rex_session: None,
+                priority: 0,
+                review_sha: None,
+                rounds: None,
+                oc_session: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        s.set_run_manager(id, manager).await.unwrap();
+        if run {
+            let steps = [
+                (RunState::Spawning, Cause::Scheduler),
+                (RunState::Running, Cause::SpawnOk),
+            ];
+            s.transition_chain(id, &steps, None).await.unwrap();
+        }
+    }
+
+    /// Default: 2 open, 1 queued. alpha: 1 open, 2 queued.
+    async fn two_managers(s: &fleet_orchestrator::store::turso::TursoStore) {
+        for (ticket, manager, run) in [
+            ("T-1", None, true),
+            ("T-2", None, true),
+            ("T-3", None, false),
+            ("T-4", Some("alpha"), true),
+            ("T-5", Some("alpha"), false),
+            ("T-6", Some("alpha"), false),
+        ] {
+            managed(s, ticket, manager, run).await;
+        }
+    }
+
+    fn rows(t: &TopReply) -> Vec<(String, Option<String>, u32, u32)> {
+        t.managers
+            .iter()
+            .map(|m| (m.project.clone(), m.name.clone(), m.open, m.queued))
+            .collect()
+    }
+
+    #[test]
+    fn top_named_rows() {
+        rt().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let s = top_store(dir.path()).await;
+            two_managers(&s).await;
+            let t = fleet_orchestrator::top::build(&s, &|c| c == "manager:demo/alpha", NOW, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                rows(&t),
+                [
+                    ("demo".into(), None, 2, 1),
+                    ("demo".into(), Some("alpha".into()), 1, 2),
+                ]
+            );
+            assert_eq!(t.managers[1].state, "up");
+            assert_eq!(t.queued["demo"], 3);
+            let v = fleet_orchestrator::top::to_json(&t, serde_json::json!({}), NOW);
+            assert!(v["managers"][0].get("name").is_none(), "{v}");
+            assert_eq!(v["managers"][1]["name"], "alpha");
+            for r in v["runs"].as_array().unwrap() {
+                let want = (r["ticket"] == "T-4").then_some("alpha");
+                assert_eq!(r.get("manager").and_then(|m| m.as_str()), want, "{r}");
+                assert_eq!(r.get("manager").is_some(), want.is_some(), "{r}");
+            }
+            let text = fleet_orchestrator::top::render(&t, "capacity: -", NOW);
+            assert!(text.contains("\ndemo/alpha "), "{text}");
+        });
+    }
+
+    #[test]
+    fn top_hides_old_names() {
+        use fleet_orchestrator::store::Store;
+        rt().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let s = top_store(dir.path()).await;
+            let old = NOW - fleet_orchestrator::top::STALE_S - 1;
+            for consumer in [
+                "manager:demo/gone",
+                "manager:demo/recent",
+                "manager:demo/attached",
+                "manager:demo/busy",
+                "manager:demo/queues",
+                "manager:demo/shared-only@shared",
+            ] {
+                let seen = if consumer.ends_with("recent") {
+                    NOW - 1
+                } else {
+                    old
+                };
+                s.touch_consumer(consumer, seen).await.unwrap();
+                if !consumer.ends_with("@shared") {
+                    let shared = format!("{consumer}@shared");
+                    s.touch_consumer(&shared, seen).await.unwrap();
+                }
+            }
+            managed(&s, "T-1", Some("busy"), true).await;
+            managed(&s, "T-2", Some("queues"), false).await;
+            let t =
+                fleet_orchestrator::top::build(&s, &|c| c == "manager:demo/attached", NOW, false)
+                    .await
+                    .unwrap();
+            let names: Vec<_> = t.managers.iter().map(|m| m.name.as_deref()).collect();
+            assert_eq!(
+                names,
+                ["attached", "busy", "queues", "recent"].map(Some),
+                "{:?}",
+                t.managers
+            );
+            assert!(t.managers.iter().all(|m| m.project == "demo"));
+        });
+    }
+
+    #[test]
+    fn top_last_seen_is_the_shared_rows() {
+        use fleet_orchestrator::store::Store;
+        rt().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let s = top_store(dir.path()).await;
+            let old = fleet_orchestrator::top::STALE_S + 1;
+            // the default follower acks a detached lane, which refreshes its row
+            for name in ["idle", "busy"] {
+                s.touch_consumer(&format!("manager:demo/{name}"), NOW)
+                    .await
+                    .unwrap();
+                s.touch_consumer(&format!("manager:demo/{name}@shared"), NOW - old)
+                    .await
+                    .unwrap();
+            }
+            managed(&s, "T-1", Some("busy"), true).await;
+            let t = fleet_orchestrator::top::build(&s, &|_| false, NOW, false)
+                .await
+                .unwrap();
+            assert_eq!(rows(&t), [("demo".into(), Some("busy".into()), 1, 0)]);
+            assert_eq!(t.managers[0].last_seen_s, Some(old));
+            assert_eq!(t.managers[0].state, "down");
+        });
+    }
+
+    #[test]
+    fn top_scoped() {
+        use fleet_orchestrator::manager::Scope;
+        use fleet_orchestrator::top::scoped;
+        rt().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let s = top_store(dir.path()).await;
+            two_managers(&s).await;
+            let t = fleet_orchestrator::top::build(&s, &|_| false, NOW, false)
+                .await
+                .unwrap();
+            let tickets =
+                |t: &TopReply| -> Vec<String> { t.runs.iter().map(|r| r.ticket.clone()).collect() };
+            let alpha = scoped(t.clone(), &Scope::Only(Some("alpha".into())));
+            assert_eq!(tickets(&alpha), ["T-4"]);
+            assert_eq!(rows(&alpha), [("demo".into(), Some("alpha".into()), 1, 2)]);
+            assert_eq!(alpha.queued["demo"], 2);
+            let own = scoped(t.clone(), &Scope::Only(None));
+            assert_eq!(tickets(&own), ["T-1", "T-2"]);
+            assert_eq!(rows(&own), [("demo".into(), None, 2, 1)]);
+            assert_eq!(own.queued["demo"], 1);
+            let none = scoped(t.clone(), &Scope::Only(Some("beta".into())));
+            assert!(none.runs.is_empty() && none.managers.is_empty() && none.queued.is_empty());
+            let all = scoped(t, &Scope::All);
+            assert_eq!((all.runs.len(), all.managers.len()), (3, 2));
+        });
     }
 
     fn quiet_of(fresh: Option<&str>) -> i64 {

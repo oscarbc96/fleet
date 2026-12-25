@@ -170,6 +170,7 @@ impl Fx {
         cwd: Option<&Path>,
     ) -> RunRow {
         let params = SpawnParams {
+            manager: None,
             host: None,
             account: None,
             requires: None,

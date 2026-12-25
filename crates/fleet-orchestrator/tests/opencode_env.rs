@@ -30,6 +30,7 @@ fn paths(root: &Path, extra: &[(&str, &str)]) -> Paths {
 
 fn run(root: &Path, exec: ExecLevel) -> RunRow {
     RunRow {
+        manager: None,
         account: None,
         switch_to: None,
         host: None,

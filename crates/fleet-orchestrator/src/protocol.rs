@@ -7,7 +7,7 @@ use crate::state::{RunState, WorkerState};
 use crate::store::{Uuid, Verdict};
 
 /// (major, minor). A major mismatch is refused by `hello`.
-pub const PROTOCOL_VERSION: (u32, u32) = (1, 6);
+pub const PROTOCOL_VERSION: (u32, u32) = (1, 7);
 
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
@@ -159,6 +159,9 @@ pub struct SpawnParams {
     /// `--host`: only run there (the project must already list it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Named manager the run is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -475,6 +478,13 @@ pub struct SubscribeParams {
     /// no cursor and register no consumer.
     #[serde(default)]
     pub tail: Option<u32>,
+    /// The client takes event ids out of order, as a manager serving several lanes gets them.
+    #[serde(default)]
+    pub lanes: bool,
+    /// Read only with `tail`: the events of this manager's follower (`default` for the default
+    /// manager) instead of every manager's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -538,6 +548,9 @@ pub struct RunView {
     /// Why a failed run failed (`process_exited`, `relaunch_cap`, `failover_end`, `worker_failed`).
     #[serde(default)]
     pub fail_kind: Option<String>,
+    /// Named manager the run belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
 }
 
 fn yes() -> bool {
@@ -720,6 +733,9 @@ pub struct ReviewItemView {
     pub reason: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Named manager the item belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
 }
 
 impl From<&crate::store::ReviewItem> for ReviewItemView {
@@ -737,6 +753,7 @@ impl From<&crate::store::ReviewItem> for ReviewItemView {
             reason: i.reason.clone(),
             created_at: i.created_at,
             updated_at: i.updated_at,
+            manager: None,
         }
     }
 }
@@ -861,6 +878,9 @@ pub struct ManagerRow {
     pub last_seen_s: Option<i64>,
     pub open: u32,
     pub queued: u32,
+    /// Name of the manager; `None` is the default one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Reply of the `top` RPC. `runs` holds the open runs that are not queued.
@@ -922,6 +942,25 @@ pub struct ManageParams {
     pub session: Option<String>,
     #[serde(default)]
     pub all: bool,
+    /// Name of the manager to open; `None` is the default one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Params of `handover`: `to` is a manager name, `None` the default manager.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoverParams {
+    pub run: RunRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+/// Reply of `handover`: whose the run was and how many runs changed manager.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    pub moved: u32,
 }
 
 /// Reply of `manage` and `prune`: the lines to print.

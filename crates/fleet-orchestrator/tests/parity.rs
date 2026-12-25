@@ -2218,10 +2218,12 @@ mod ev {
         let clock = Arc::new(FakeClock::new("2026-12-19T10:00:00Z".parse().unwrap()));
         let h = Hub::new(store.clone(), clock.clone());
         let (_rx, _acks) = h.subscribe(SubscribeParams {
+            lanes: false,
             consumer: Some("manager:demo".into()),
             project: Some("demo".into()),
             judgment_only: true,
             tail: None,
+            manager: None,
         });
         let probe = Probe(std::sync::Mutex::new((0, 3)));
         let every = Duration::from_secs(30 * 60);

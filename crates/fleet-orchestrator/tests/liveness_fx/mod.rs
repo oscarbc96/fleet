@@ -167,6 +167,7 @@ impl Fx {
 
     fn params(&self, ticket: &str, runtime: Option<&str>) -> SpawnParams {
         SpawnParams {
+            manager: None,
             host: None,
             account: None,
             requires: None,

@@ -118,7 +118,7 @@ async fn v8_db_upgrades_in_place() {
     assert_eq!(s.latest_launch(2).await.unwrap().unwrap().id, "l2");
     assert!(s.list_hosts().await.unwrap().is_empty());
     drop(s);
-    assert_eq!(user_version(&p).await, ["Integer(9)"]);
+    assert_eq!(user_version(&p).await, ["Integer(10)"]);
     assert_eq!(snapshot(&p).await, before);
     let bak = dir.path().join("fleet.db.v8.bak");
     assert_eq!(user_version(&bak).await, ["Integer(8)"]);
@@ -138,7 +138,7 @@ async fn v9_failure_leaves_v8() {
     raw(&p, &["DROP TABLE link_outbox"]).await;
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, ["Integer(9)"]);
+    assert_eq!(user_version(&p).await, ["Integer(10)"]);
     assert_eq!(snapshot(&p).await, before);
 }
 

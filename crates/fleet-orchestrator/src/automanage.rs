@@ -1,4 +1,5 @@
 //! "No live manager": judgment events wait while nobody is attached as `manager:<project>`.
+//! The events of a named manager count too once its lane is detached.
 //! After `auto_manage.after` the owner is told once per absence and a review item is filed;
 //! with `auto_manage.enabled` a manager tab is opened once per absence, and again no sooner than
 //! 60 minutes later while the manager is still absent. Nothing pending resets the absence; the
@@ -9,8 +10,9 @@
 
 use crate::Result;
 use crate::events::EventKind;
+use crate::manager::{self, Consumer};
 use crate::spawn::SpawnCtx;
-use crate::store::EventFilter;
+use crate::store::{EventFilter, ManagerFilter};
 
 /// Minimum gap between two automatic manager tabs of one absence.
 const REOPEN_SECS: i64 = 3600;
@@ -49,22 +51,7 @@ pub async fn pass(ctx: &SpawnCtx) -> Result<Vec<String>> {
         if p.adopted_at.is_none() {
             continue;
         }
-        let consumer = format!("manager:{}", p.name);
-        let cursor = ctx.store.cursor(&consumer).await?;
-        // project-scoped: the machine-wide NO_SPAWN events (no project) never count here
-        let pending = ctx
-            .store
-            .events_after(
-                cursor,
-                EventFilter {
-                    project: Some(p.name.clone()),
-                    judgment_only: true,
-                    ..Default::default()
-                },
-                1,
-            )
-            .await?
-            .len();
+        let consumer = manager::base_consumer(&p.name);
         let cfg = (ctx.cfg_for)(&p.name);
         let am = &cfg.auto_manage;
         if ctx.hub.is_attached(&consumer) {
@@ -86,8 +73,21 @@ pub async fn pass(ctx: &SpawnCtx) -> Result<Vec<String>> {
             continue;
         }
         clear(ctx, &attached_key(&p.name)).await?;
-        if pending == 0 {
-            clear(ctx, &since_key(&p.name)).await?;
+        let mut pending = waiting(ctx, &p.name, &consumer, ManagerFilter::Default).await?;
+        let mut scanned = Vec::new();
+        for name in ctx.hub.detached_lanes(&p.name).await? {
+            if pending {
+                break;
+            }
+            let lane = manager::lane_consumer(&p.name, &name);
+            pending = waiting(ctx, &p.name, &lane, ManagerFilter::Named(name)).await?;
+            scanned.push(lane);
+        }
+        if !pending {
+            // a lane inside its grace may still turn out unwatched: the absence goes on
+            if !waiting_in_grace(ctx, &p.name, &scanned).await? {
+                clear(ctx, &since_key(&p.name)).await?;
+            }
             continue;
         }
         let since = match meta_i64(ctx, &since_key(&p.name)).await? {
@@ -143,7 +143,7 @@ pub async fn pass(ctx: &SpawnCtx) -> Result<Vec<String>> {
                     continue;
                 }
                 // a `fleet manage` tab may be up but not attached yet: leave it alone
-                let manual = meta_i64(ctx, &crate::manage::opened_key(&p.name)).await?;
+                let manual = meta_i64(ctx, &crate::manage::opened_key(&p.name, None)).await?;
                 if manual.is_some_and(|m| now - m < crate::manage::RECENT_SECS) {
                     if did {
                         acted.push(p.name.clone());
@@ -159,7 +159,7 @@ pub async fn pass(ctx: &SpawnCtx) -> Result<Vec<String>> {
                     ctx.store
                         .meta_set(&opened_key(&p.name), &now.to_string())
                         .await?;
-                    match crate::manage::open_manager(ctx, &p, None).await {
+                    match crate::manage::open_manager(ctx, &p, None, None).await {
                         Ok(_) => {
                             ctx.store
                                 .meta_set(&opens_key(&p.name, &day), &(opens + 1).to_string())
@@ -178,6 +178,47 @@ pub async fn pass(ctx: &SpawnCtx) -> Result<Vec<String>> {
         }
     }
     Ok(acted)
+}
+
+/// True when a judgment event of the project waits past the cursor of `consumer`.
+async fn waiting(
+    ctx: &SpawnCtx,
+    project: &str,
+    consumer: &str,
+    manager: ManagerFilter,
+) -> Result<bool> {
+    let cursor = ctx.store.cursor(consumer).await?;
+    // project-scoped: the machine-wide NO_SPAWN events (no project) never count here
+    let filter = EventFilter {
+        project: Some(project.to_owned()),
+        judgment_only: true,
+        manager,
+        ..Default::default()
+    };
+    Ok(!ctx.store.events_after(cursor, filter, 1).await?.is_empty())
+}
+
+/// True when a judgment event waits in a lane whose manager is not attached. `scanned` are the
+/// detached lanes, which turned out empty, so such a lane is inside its grace.
+async fn waiting_in_grace(ctx: &SpawnCtx, project: &str, scanned: &[String]) -> Result<bool> {
+    for consumer in ctx.store.list_consumers().await? {
+        let Some(Consumer {
+            project: of,
+            name: Some(name),
+            shared: false,
+        }) = manager::parse_consumer(&consumer)
+        else {
+            continue;
+        };
+        if of != project || ctx.hub.is_attached(&consumer) || scanned.contains(&consumer) {
+            continue;
+        }
+        let lane = ManagerFilter::Named(name.to_owned());
+        if waiting(ctx, project, &consumer, lane).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Empty value means unset.

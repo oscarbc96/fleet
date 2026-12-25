@@ -167,6 +167,7 @@ impl Fx {
 
     pub fn params(&self, rounds: Option<u32>) -> SpawnParams {
         SpawnParams {
+            manager: None,
             host: None,
             account: None,
             requires: None,

@@ -123,6 +123,7 @@ pub fn age(secs: i64) -> String {
 
 /// Text of `fleet ls`: per project, `ticket kind-attempt state runtime/persona[*]/model exec age reason`.
 /// `*` marks a light run; the exec column carries the `ci` tag. `now` is epoch seconds.
+/// A project with a run of a named manager has a manager column after the ticket (`-`: none).
 pub fn format_ls(views: &[RunView], now: i64) -> String {
     let mut out = String::new();
     let mut projects: Vec<&str> = views.iter().map(|v| v.project.as_str()).collect();
@@ -130,6 +131,7 @@ pub fn format_ls(views: &[RunView], now: i64) -> String {
     projects.dedup();
     for p in projects {
         out.push_str(&format!("{p}\n"));
+        let named = views.iter().any(|v| v.project == p && v.manager.is_some());
         for v in views.iter().filter(|v| v.project == p) {
             let worker = format!(
                 "{}/{}{}/{}",
@@ -154,8 +156,13 @@ pub fn format_ls(views: &[RunView], now: i64) -> String {
             } else {
                 waiting.to_owned()
             };
+            let manager = if named {
+                format!("{:<10} ", v.manager.as_deref().unwrap_or("-"))
+            } else {
+                String::new()
+            };
             let line = format!(
-                "  {:<12} {:<9} {:<9} {:<34} {:<10} {:<5} {}",
+                "  {:<12} {manager}{:<9} {:<9} {:<34} {:<10} {:<5} {}",
                 v.ticket,
                 format!("{}-{}", v.kind.as_str(), v.attempt),
                 v.state.as_str(),

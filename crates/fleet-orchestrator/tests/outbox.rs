@@ -189,6 +189,7 @@ impl Fx {
 
     fn params(&self) -> SpawnParams {
         SpawnParams {
+            manager: None,
             host: None,
             account: None,
             requires: None,

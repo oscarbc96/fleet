@@ -186,6 +186,7 @@ impl Fx {
 
     async fn queued(&self, ticket: &str) -> RunRow {
         let p = SpawnParams {
+            manager: None,
             host: None,
             account: None,
             requires: None,
@@ -1263,6 +1264,7 @@ async fn relaunch_of_queued_placed_run_stays_queued() {
 
     // asked for another machine and not placed yet
     let p = SpawnParams {
+        manager: None,
         host: Some("vm".into()),
         account: None,
         requires: None,

@@ -40,6 +40,9 @@ impl From<std::io::Error> for ClientError {
     }
 }
 
+/// First protocol whose daemon knows manager names.
+const NAMES_PROTOCOL: (u32, u32) = (1, 7);
+
 /// Default connect deadline and read/write timeout.
 pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -103,6 +106,22 @@ impl Client {
                 socket: String::new(),
             },
         })
+    }
+
+    /// Refuse a manager name a daemon from before named managers would drop without a word.
+    pub fn require_names(&self, name: Option<&str>) -> Result<(), String> {
+        let (major, minor) = self.hello.protocol;
+        match name {
+            Some(n) if n != crate::manager::DEFAULT && (major, minor) < NAMES_PROTOCOL => {
+                Err(format!(
+                    "manager {n}: fleetd is too old (protocol {major}.{minor}, needs {}.{}); {}",
+                    NAMES_PROTOCOL.0,
+                    NAMES_PROTOCOL.1,
+                    crate::hints::restart_fleetd()
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Override the read/write timeout (for long calls).

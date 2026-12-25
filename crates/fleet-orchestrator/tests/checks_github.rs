@@ -123,6 +123,7 @@ async fn fleetd_watches_pr_and_says_on_red() {
             root: root.clone(),
         };
         let p = SpawnParams {
+            manager: None,
             host: None,
             account: None,
             requires: None,
@@ -478,6 +479,7 @@ async fn poll_calls_per_pr_pinned() {
         root: root.clone(),
     };
     let p = SpawnParams {
+        manager: None,
         host: None,
         account: None,
         requires: None,

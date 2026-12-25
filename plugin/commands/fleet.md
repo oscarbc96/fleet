@@ -10,5 +10,6 @@ FLEET_BIN="${FLEET_BIN:-$(command -v fleet)}"
 "$FLEET_BIN" ls
 ```
 
-Lead with the runs that need the owner or the manager (blocked, review, failed), then
-count the rest by state. Keep it short. Change nothing.
+Lead with the runs that need the owner or the manager (blocked, review, failed), then count the rest
+by state. If a project has a manager column, it shows whose run it is (`-` is the default manager):
+say so for the runs you list. Keep it short. Change nothing.

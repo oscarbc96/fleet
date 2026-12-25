@@ -31,6 +31,14 @@ Queued runs start by explicit priority, then reviews (a review run, or a run wit
 
 When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
 
+### Upgrading to 0.6.1
+
+- Nothing changes unless you give a manager a name. New: several managers can share one repository ([docs/managers.md](docs/managers.md)).
+- The state database moves to schema v10. Before migrating, fleet copies it to `<state dir>/fleet.db.v<old>.bak`: `fleet.db.v9.bak` from 0.6.0. To go back, follow the steps under 0.6.0 below with that file. When you go back to 0.6.0 itself, keep the `[machine]`, `[hub]` and `[[hosts]]` config: only builds before 0.6.0 refuse it.
+- Restart running `events --follow` processes once, with `--project <name>`: an old one, or one without a project, keeps showing every manager's events. The `fleet-manager` skill now follows with `--project`, so after `claude plugin update fleet@fleet` managers should restart their follower.
+- If you once used `events --project` and later stopped, you may be shown old events again, once.
+- Hub mode stays experimental, as in 0.6.0.
+
 ### Upgrading to 0.6.0
 
 - Standalone users change nothing. Without `[machine] mode = "hub"`, fleet opens no port and works as before, except for the `report.md` rule below.

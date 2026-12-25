@@ -501,6 +501,21 @@ fn worker_daemon(env: &support::TestEnv) -> support::Fleetd {
     daemon
 }
 
+#[test]
+fn worker_role_refuses_handover() {
+    let env = worker_env();
+    let daemon = worker_daemon(&env);
+    let r = rpc(
+        &daemon.socket,
+        "handover",
+        serde_json::json!({"run": {"project": "x", "ticket": "T-2", "kind": "work"}}),
+    );
+    assert_eq!(
+        r["error"]["message"], "this machine is a worker host: spawn on the hub",
+        "{r}"
+    );
+}
+
 #[tokio::test]
 async fn worker_role_does_not_schedule() {
     let env = worker_env();

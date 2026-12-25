@@ -459,6 +459,7 @@ async fn start_one(
         source: e,
     })?;
     let params = SpawnParams {
+        manager: None,
         host: None,
         account: None,
         requires: None,

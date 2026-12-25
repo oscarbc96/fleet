@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 
 use crate::Result;
+use crate::manager::{Scope, base_consumer, lane_consumer, parse_consumer};
 use crate::ops::{age, format_ls};
 use crate::protocol::{ManagerRow, ReviewCounts, RunView, TopReply};
 use crate::state::RunState;
@@ -38,16 +39,21 @@ pub async fn build<S: Store + ?Sized>(
         })
         .await?;
     let mut queued: BTreeMap<String, u32> = BTreeMap::new();
-    let mut open: BTreeMap<String, u32> = BTreeMap::new();
+    // open and queued runs of each (project, manager)
+    let mut counted: BTreeMap<(String, Option<String>), (u32, u32)> = BTreeMap::new();
     let mut views = Vec::new();
     for r in runs {
         let is_open = r.state != RunState::Closed;
-        if r.state == RunState::Queued {
-            *queued.entry(r.project.clone()).or_default() += 1;
-            continue;
-        }
         if is_open {
-            *open.entry(r.project.clone()).or_default() += 1;
+            let (open, waiting) = counted
+                .entry((r.project.clone(), r.manager.clone()))
+                .or_default();
+            if r.state == RunState::Queued {
+                *waiting += 1;
+                *queued.entry(r.project.clone()).or_default() += 1;
+                continue;
+            }
+            *open += 1;
         }
         views.push(crate::park::view(store, r).await?);
     }
@@ -66,26 +72,48 @@ pub async fn build<S: Store + ?Sized>(
             _ => {}
         }
     }
-    let seen: BTreeMap<String, Option<i64>> = store
-        .list_consumers_seen()
-        .await?
+    // Rows come from the base and lane consumers. A named manager was last seen when its
+    // shared row says so: only it writes that one, while the default follower also acks
+    // (and so touches) the lane of a detached manager.
+    let mut seen: BTreeMap<(String, Option<String>), Option<i64>> = BTreeMap::new();
+    let mut shared: BTreeMap<(String, Option<String>), Option<i64>> = BTreeMap::new();
+    for (n, s) in store.list_consumers_seen().await? {
+        let Some(c) = parse_consumer(&n) else {
+            continue;
+        };
+        let key = (c.project.to_owned(), c.name.map(str::to_owned));
+        if c.shared {
+            shared.insert(key, s);
+        } else {
+            seen.insert(key, s);
+        }
+    }
+    let mut keys: BTreeSet<(String, Option<String>)> = seen.keys().cloned().collect();
+    keys.extend(counted.keys().cloned());
+    let managers = keys
         .into_iter()
-        .filter_map(|(n, s)| n.strip_prefix("manager:").map(|p| (p.to_owned(), s)))
-        .collect();
-    let mut projects: BTreeSet<String> = seen.keys().cloned().collect();
-    projects.extend(open.keys().cloned());
-    projects.extend(queued.keys().cloned());
-    let managers = projects
-        .into_iter()
-        .map(|p| {
-            let last_seen_s = seen.get(&p).copied().flatten().map(|s| (now - s).max(0));
-            ManagerRow {
-                state: manager_state(attached(&format!("manager:{p}")), last_seen_s).into(),
-                last_seen_s,
-                open: open.get(&p).copied().unwrap_or(0),
-                queued: queued.get(&p).copied().unwrap_or(0),
-                project: p,
+        .filter_map(|key| {
+            let rows = if key.1.is_some() { &shared } else { &seen };
+            let last_seen_s = rows.get(&key).copied().flatten().map(|s| (now - s).max(0));
+            let (open, queued) = counted.get(&key).copied().unwrap_or_default();
+            let (project, name) = key;
+            let consumer = match &name {
+                Some(n) => lane_consumer(&project, n),
+                None => base_consumer(&project),
+            };
+            let state = manager_state(attached(&consumer), last_seen_s);
+            // a name nobody uses any more
+            if name.is_some() && state == "down" && open == 0 && queued == 0 {
+                return None;
             }
+            Some(ManagerRow {
+                state: state.into(),
+                last_seen_s,
+                open,
+                queued,
+                project,
+                name,
+            })
         })
         .collect();
     Ok(TopReply {
@@ -94,6 +122,22 @@ pub async fn build<S: Store + ?Sized>(
         review: counts,
         managers,
     })
+}
+
+/// The reply narrowed to the runs and managers of `scope`.
+pub fn scoped(mut reply: TopReply, scope: &Scope) -> TopReply {
+    if *scope == Scope::All {
+        return reply;
+    }
+    reply.runs.retain(|r| scope.admits(r.manager.as_deref()));
+    reply.managers.retain(|m| scope.admits(m.name.as_deref()));
+    reply.queued = reply
+        .managers
+        .iter()
+        .filter(|m| m.queued > 0)
+        .map(|m| (m.project.clone(), m.queued))
+        .collect();
+    reply
 }
 
 fn worker(v: &RunView) -> String {
@@ -115,7 +159,7 @@ pub fn to_json(t: &TopReply, capacity: Value, now: i64) -> Value {
         .runs
         .iter()
         .map(|v| {
-            json!({
+            let mut run = json!({
                 "project": v.project,
                 "ticket": v.ticket,
                 "state": v.state.as_str(),
@@ -123,7 +167,11 @@ pub fn to_json(t: &TopReply, capacity: Value, now: i64) -> Value {
                 "age": age(now - v.updated_at),
                 "proc": v.badge.as_deref().unwrap_or("-"),
                 "last": v.waiting_reason.as_deref().or(v.question.as_deref()).unwrap_or(""),
-            })
+            });
+            if let Some(m) = &v.manager {
+                run["manager"] = json!(m);
+            }
+            run
         })
         .collect();
     json!({
@@ -155,10 +203,14 @@ pub fn render(t: &TopReply, capacity_line: &str, now: i64) -> String {
         ));
         for m in &t.managers {
             let seen = m.last_seen_s.map_or("-".to_owned(), age);
+            let project = match &m.name {
+                Some(n) => format!("{}/{n}", m.project),
+                None => m.project.clone(),
+            };
             out.push_str(
                 format!(
                     "{:<16} {:<10} {:<6} {:<5} {}\n",
-                    m.project, seen, m.state, m.open, m.queued
+                    project, seen, m.state, m.open, m.queued
                 )
                 .trim_end(),
             );
