@@ -31,6 +31,13 @@ Queued runs start by explicit priority, then reviews (a review run, or a run wit
 
 When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
 
+### Upgrading to 0.6.2
+
+- From 0.6.1: no database migration and no config change. From an older version the state database is migrated, so read the 0.6.1 and 0.6.0 notes below first.
+- Runs on a remote host (`remote:<host>`) no longer take light slots on this Mac, so they cannot keep reviews waiting. The host's `max_runs` limits them, and starting one still needs free memory and disk here. A waiting remote run now names what its host lacks, and `fleet capacity` shows each host's load and limit. If `light_max` was what limited your remote runs, check `max_runs`. See [docs/hosts.md](docs/hosts.md).
+- Auto start reports a ticket of a remote project as `AUTO-QUEUED`, because its host decides when it starts.
+- opencode workers now get `HOME`, so `fleet set` finds its state directory, and with fleet from mise the shell guard no longer denies every command. Relaunch opencode runs that were started before the upgrade. 0.5.7 has this fix too.
+
 ### Upgrading to 0.6.1
 
 - Nothing changes unless you give a manager a name. New: several managers can share one repository ([docs/managers.md](docs/managers.md)).
