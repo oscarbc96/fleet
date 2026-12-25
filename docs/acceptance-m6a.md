@@ -445,7 +445,7 @@ Do not log out or restart these Macs until you are done, because that can start 
 2. `launchctl bootout gui/$(id -u)/dev.mise.fleetd`
 3. In `~/Library/Application Support/fleet`, first check that the copy for step 4 exists. It is
    named after the schema of the old version: `fleet.db.v7.bak` from 0.5.0, `fleet.db.v8.bak` from
-   0.5.1 to 0.5.5. Then move `fleet.db`, `fleet.db-wal` and `fleet.db-shm` (those that exist) into
+   0.5.1 to 0.5.6. Then move `fleet.db`, `fleet.db-wal` and `fleet.db-shm` (those that exist) into
    a new directory. Delete nothing.
 
    ```sh
