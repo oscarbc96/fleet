@@ -31,6 +31,11 @@ Queued runs start by explicit priority, then reviews (a review run, or a run wit
 
 When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
 
+### Upgrading to 0.5.7
+
+- Bug fixes only: no database migration and no config change. opencode workers now get `HOME`, so `fleet set` finds its state directory, and with fleet from mise the shell guard no longer denies every command. Relaunch opencode runs that were started before the upgrade. See [docs/opencode.md](docs/opencode.md).
+- 0.6.0 and 0.6.1 do not have this fix.
+
 ### Upgrading to 0.5.6
 
 - No database migration. fleet now parks idle workers in review when queued work waits only for memory. This is on by default; set `park_idle_review = false` under `[capacity]` and restart `fleetd` to turn it off. See [docs/parking.md](docs/parking.md).
