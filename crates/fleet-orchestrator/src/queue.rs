@@ -714,10 +714,16 @@ pub async fn pass_placed(
         let adopt = live_here.as_ref().is_some_and(|l| l.contains(&run.id));
         // a run with a launch open on a host goes only there: its worktree and unpushed work
         // live there, and its worker may still run
+        let mut parked_here = false;
         let open_on = if run.host.is_none() && workers.is_empty() {
             None
         } else {
             let launches = store.list_launches(run.id).await?;
+            // a parked session is on this machine: its wake waits here for whatever holds it,
+            // unless the owner asked for another machine
+            parked_here = run.host.is_none()
+                && asked_elsewhere(&run, cfg.machine.name.as_deref()).is_none()
+                && crate::park::holds_last(store, run.id, &launches).await?;
             current_launch(&launches)
                 .filter(|l| l.ended_at.is_none())
                 .and_then(|l| l.host.clone().map(|h| (h, unanswered(l))))
@@ -740,7 +746,7 @@ pub async fn pass_placed(
             Place::Wait(why)
         } else if live_here.is_none() && tabbed.iter().any(|r| r.id == run.id) {
             Place::Wait("waiting: the tab of the last launch cannot be checked".into())
-        } else if open_on.is_none() && (workers.is_empty() || adopt) {
+        } else if open_on.is_none() && (workers.is_empty() || adopt || parked_here) {
             Place::Local
         } else {
             let mut layers = vec![&cfg.requires];

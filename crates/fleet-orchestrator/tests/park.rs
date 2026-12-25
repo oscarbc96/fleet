@@ -3,18 +3,24 @@ mod accounts_fx;
 mod fake_store;
 mod opencode_db;
 mod opencode_fx;
+mod queue_fx;
+mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use accounts_fx::{AccFx, NOW};
+use fleet_orchestrator::config::HostRole;
+use fleet_orchestrator::link::wire::{AccountSeen, Beat, OpState};
 use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::ops::{self, SayOutcome};
 use fleet_orchestrator::park;
 use fleet_orchestrator::paths::RunKind;
+use fleet_orchestrator::placement::{HostState, WorkerHost};
 use fleet_orchestrator::protocol::{HookStatusParams, ListParams, RunRef, SpawnOverrides};
-use fleet_orchestrator::queue::Spawner;
+use fleet_orchestrator::queue::{self, Spawner};
+use fleet_orchestrator::remote::hostcache::NoHosts;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::{LinkLaunch, NewLaunch, RunFilter, RunRow, Store, Verdict};
@@ -671,4 +677,86 @@ async fn a_message_for_a_busy_worker_that_was_parked_meanwhile_wakes_it() {
     let now = read(&run, "inbox.now.md");
     assert_eq!(now.matches("rename the flag").count(), 1, "{now}");
     assert_eq!(read(&run, "inbox.md"), "");
+}
+
+/// One queue pass of a hub with room; `vm` is up, has room and account `a`.
+async fn hub_pass(fx: &AccFx) {
+    let mut cfg = queue_fx::vm_cfg(Some(4));
+    cfg.role = HostRole::Worker;
+    cfg.accept = vec!["demo".into()];
+    let mut s = queue_fx::sample(64.0, 0.0);
+    s.ncpu = 16;
+    let vm = WorkerHost {
+        cfg,
+        state: HostState::Up,
+        draining: false,
+        beat: Some(Beat {
+            sample: s,
+            live: vec![],
+            lock_used: 0,
+            lock_total: 2,
+            op: OpState::Unlocked,
+            accounts: vec![AccountSeen {
+                name: "a".into(),
+                runtime: "claude".into(),
+            }],
+            runtimes: vec!["claude".into()],
+            version: "0.6.0".into(),
+            link: (1, 0),
+        }),
+        live: 0,
+        light_live: 0,
+        placed_since_beat: 0,
+    };
+    let mut hub = fx.cfg.clone();
+    hub.machine.name = Some("mac".into());
+    hub.requires.hosts = Some(vec!["local".into(), "vm".into()]);
+    queue::pass_placed(
+        &*fx.store,
+        &queue_fx::FakeSampler(queue_fx::sample(64.0, 0.0)),
+        &|_| hub.clone(),
+        &*fx.clock,
+        &fx.ctx,
+        &fx.cfg.capacity,
+        &queue::RecentSpawns::default(),
+        &NoHosts,
+        &|_| None,
+        &[vm],
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_held_wake_of_a_parked_run_stays_on_the_hub() {
+    let (fx, run) = idle_in_review().await;
+    park_it(&fx).await;
+    fx.limit("a", NOW + 3600).await;
+    let out = ops::say(&fx.ctx, &work(), "rename the flag").await.unwrap();
+    assert_eq!(out.outcome, SayOutcome::QueuedInbox, "{}", out.message);
+    let holds = fx.ctx.account_holds(&[fx.run(run.id).await]).await.unwrap();
+
+    hub_pass(&fx).await;
+    let held = fx.run(run.id).await;
+    assert_eq!((held.state, held.host), (RunState::Queued, None));
+    // it says what holds it here
+    assert_eq!(held.waiting_reason.as_ref(), holds.get(&run.id));
+    assert!(held.waiting_reason.is_some());
+    assert_eq!(read(&run, "inbox.md").matches("rename the flag").count(), 1);
+    assert_eq!(fx.windows().len(), 1);
+
+    fx.clock.advance(Duration::from_secs(3700));
+    hub_pass(&fx).await;
+    for _ in 0..500 {
+        if fx.run(run.id).await.state == RunState::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let awake = fx.run(run.id).await;
+    assert_eq!((awake.state, awake.host), (RunState::Running, None));
+    let win = fx.windows().pop().unwrap();
+    assert!(win.contains("--resume"), "{win}");
+    let now = read(&run, "inbox.now.md");
+    assert_eq!(now.matches("rename the flag").count(), 1, "{now}");
 }

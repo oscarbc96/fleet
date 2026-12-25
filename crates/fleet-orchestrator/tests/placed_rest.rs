@@ -6,6 +6,8 @@ mod move_fx;
 mod queue_fx;
 mod support;
 
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use fleet_orchestrator::Error;
@@ -14,7 +16,9 @@ use fleet_orchestrator::daemon::focus_target;
 use fleet_orchestrator::link::leftover;
 use fleet_orchestrator::link::wire::{HostCall, HostReply};
 use fleet_orchestrator::ops::{self, SayOutcome};
+use fleet_orchestrator::park;
 use fleet_orchestrator::paths::RunKind;
+use fleet_orchestrator::spawn;
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::{LinkLaunch, NewRun, RunRow, Store, Verdict};
 use move_fx::{Moves, opened, run_ref, sent};
@@ -282,4 +286,44 @@ async fn focus_asks_for_the_launch_that_is_open() {
     // back on the hub: the tab of a host is not one of this Rex
     let here = RunRow { host: None, ..run };
     assert!(focus_target(&here, &launches).is_none());
+}
+
+/// Also when its wake waits in the queue, where a parked run stays on the hub by itself.
+#[tokio::test]
+async fn relaunch_to_a_host_moves_a_parked_run() {
+    for held in [false, true] {
+        let m = Moves::new().await;
+        let run = m.queued().await;
+        spawn::start(&m.ctx, run.id).await.unwrap();
+        let run = m.state(run.id, RunState::Running).await;
+        let l = m.launches(run.id).await.pop().unwrap();
+        let dir = m.t().join("claude/projects/-p");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{}.jsonl", l.id)), "{}\n").unwrap();
+        let to = async |s, c| m.store.transition(run.id, s, c, None).await.unwrap();
+        to(RunState::Review, Cause::Worker).await;
+        let idle = m
+            .store
+            .set_program_status(run.id, Some("idle"), Some("review"), None);
+        idle.await.unwrap();
+        let ps = m.t().join("fake-ps");
+        fs::write(&ps, "#!/bin/sh\necho '1 0 0.0 01:00 claude'\n").unwrap();
+        fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
+        let parked = park::park_one(&m.ctx, &[m.run(run.id).await], &ps).await;
+        assert_eq!(parked.unwrap(), Some(run.id));
+        if held {
+            to(RunState::Failed, Cause::Daemon).await;
+            assert!(m.store.requeue_with_params(run.id, "{}", 0).await.unwrap());
+        }
+        m.say_later(&run, "rename the flag\n");
+        m.link.answer("spawn", opened("/home/w/side-app"));
+
+        m.relaunch_to(&run, "vm").await.unwrap();
+        let run = m.state(run.id, RunState::Running).await;
+        assert_eq!(run.host.as_deref(), Some("vm"), "held: {held}");
+        let calls = m.link.calls();
+        let (host, call) = calls.last().unwrap();
+        assert_eq!(host, "vm");
+        assert_eq!(sent(call).inbox, "rename the flag\n");
+    }
 }
