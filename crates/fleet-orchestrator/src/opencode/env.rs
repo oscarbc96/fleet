@@ -29,13 +29,9 @@ fn is_shim(p: &Path) -> bool {
     p.components().any(|c| c.as_os_str() == "shims") && p.to_string_lossy().contains("mise")
 }
 
-/// The real path of `tool`: `$FLEET_MISE_BIN which <tool>` in `cwd`, then PATH.
-pub fn system_which(tool: &str, cwd: &Path) -> Option<PathBuf> {
-    let mise = std::env::var("FLEET_MISE_BIN")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "mise".into());
-    let out = std::process::Command::new(mise)
+/// `<mise> which <tool>` in `cwd`.
+fn mise_which(mise: &Path, tool: &str, cwd: &Path) -> Option<PathBuf> {
+    std::process::Command::new(mise)
         .args(["which", tool])
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
@@ -46,7 +42,16 @@ pub fn system_which(tool: &str, cwd: &Path) -> Option<PathBuf> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
+        .filter(|p| p.is_absolute())
+}
+
+/// The real path of `tool`: `$FLEET_MISE_BIN which <tool>` in `cwd`, then PATH.
+pub fn system_which(tool: &str, cwd: &Path) -> Option<PathBuf> {
+    let mise = std::env::var("FLEET_MISE_BIN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "mise".into());
+    let out = mise_which(Path::new(&mise), tool, cwd);
     if out.as_deref().is_some_and(|p| !is_shim(p)) {
         return out;
     }
@@ -56,9 +61,54 @@ pub fn system_which(tool: &str, cwd: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file() && !is_shim(p))
 }
 
+/// The fleet binary an opencode worker calls. A mise shim is mise itself: under the run's `XDG_*`
+/// it does not find its data, and in a folder with an untrusted `mise.toml` it refuses to run.
+/// Both would make the guard deny every command, so the worker gets the binary behind the shim.
+/// When mise cannot name it, the shim is all there is and stays.
+pub(crate) fn worker_fleet_bin(fleet_bin: &Path, home: &Path) -> PathBuf {
+    let bin = std::path::absolute(fleet_bin).unwrap_or_else(|_| fleet_bin.to_path_buf());
+    if !is_shim(&bin) {
+        return bin;
+    }
+    // the shim links to the mise binary, which need not be on fleetd's PATH
+    let mise = std::env::var_os("FLEET_MISE_BIN")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| bin.canonicalize().ok().filter(|p| !is_shim(p)))
+        .unwrap_or_else(|| "mise".into());
+    // from the home dir: the version of the owner's own config, not of a project's
+    match mise_which(&mise, crate::BIN_NAME, home) {
+        Some(real) if real.is_file() && !is_shim(&real) => stable_install(&real),
+        _ => {
+            tracing::warn!(shim = %bin.display(), "mise does not resolve this shim; opencode workers may not be able to run it");
+            bin
+        }
+    }
+}
+
+/// `<tool>/<version>/fleet` through mise's `global` or `latest` link when one points at that
+/// version: mise moves the links on an upgrade, while the version dir may be pruned under a
+/// running worker.
+fn stable_install(real: &Path) -> PathBuf {
+    let links = || {
+        let (dir, name) = (real.parent()?, real.file_name()?);
+        let target = dir.canonicalize().ok()?;
+        ["global", "latest"]
+            .iter()
+            .map(|l| dir.with_file_name(l))
+            .find(|l| l.canonicalize().is_ok_and(|t| t == target))
+            .map(|l| l.join(name))
+    };
+    links().unwrap_or_else(|| real.to_path_buf())
+}
+
+/// What a worker needs of the owner's environment besides `HOME`, passed when set. Nothing that
+/// gives access goes here: `SSH_AUTH_SOCK` would let the worker use every key of the agent.
+const OWNER_VARS: [&str; 4] = ["USER", "LOGNAME", "TMPDIR", "LANG"];
+
 /// The env of an opencode run (see the module doc). The caller must `env_clear()` the child
 /// before applying it, so nothing of the owner's environment (opencode config, XDG dirs, mise)
-/// leaks in. `which` resolves a tool name to its binary
+/// leaks in, except `HOME` and [`OWNER_VARS`]. `which` resolves a tool name to its binary
 /// in the run's cwd; shim results are dropped.
 pub fn build_env(
     paths: &Paths,
@@ -123,6 +173,7 @@ pub fn build_env(
 
     let mut env: Vec<(String, String)> = vec![
         ("PATH".into(), path),
+        ("HOME".into(), paths.home.display().to_string()),
         ("ZDOTDIR".into(), zdot.display().to_string()),
         ("SHELL".into(), "/bin/bash".into()),
         ("MISE_DISABLED".into(), "1".into()),
@@ -152,6 +203,11 @@ pub fn build_env(
         ("FLEET_EXEC".into(), run.exec.as_str().into()),
         ("FLEET_BIN".into(), fleet_bin.display().to_string()),
     ];
+    for k in OWNER_VARS {
+        if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
+            env.push((k.into(), v));
+        }
+    }
     if let Some(id) = launch_id(&run_dir) {
         env.push(("FLEET_LAUNCH".into(), id));
     }

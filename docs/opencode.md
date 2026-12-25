@@ -45,8 +45,21 @@ The worker starts through `env -i`, so nothing of the owner's shell leaks in. It
 (`data/`, `config/`, `state/`, `cache/`), an empty `ZDOTDIR`, `MISE_DISABLED=1`, `HK=0`,
 `OPENCODE_DISABLE_AUTOUPDATE=1`, `OPENCODE_DISABLE_MODELS_FETCH=1` and
 `OPENCODE_CONFIG_CONTENT={"lsp":false,"formatter":false}` (the launch adds more, see below). It
-also gets `FLEET_RUN`, `FLEET_TICKET`, `FLEET_EXEC`, `FLEET_BIN` and `FLEET_LAUNCH`. opencode
-always runs with `--standalone`, `--auto`, and a session id that the run keeps across launches
+also gets `FLEET_RUN`, `FLEET_TICKET`, `FLEET_EXEC`, `FLEET_BIN` and `FLEET_LAUNCH`.
+
+From the owner it gets `HOME` (fleet, git, ssh, cargo and `op` need it) and, when they are set for
+fleetd, `USER`, `LOGNAME`, `TMPDIR` and `LANG`. No other variable is passed, so no token reaches
+the worker that way. `SSH_AUTH_SOCK` is left out on purpose: it would let the worker use every key
+in the agent. An agent named in `~/.ssh/config` (`IdentityAgent`) works without it.
+
+`FLEET_BIN` is never a mise shim when mise can name the binary behind it. The shim is mise itself:
+it does not find its data under the run's `XDG_*`, and it refuses to run in a folder with an
+untrusted `mise.toml`, so the guard would deny every command. fleet asks mise at each launch and
+uses the path through mise's `global` or `latest` link (`.../installs/<tool>/global/fleet`), which
+follows an upgrade that removes the old version. If no link points at the active version, it is
+the path of that version, and the run needs a `fleet relaunch` once mise removes it.
+
+opencode always runs with `--standalone`, `--auto`, and a session id that the run keeps across launches
 (`ses_fleet<ticket><epoch>`).
 
 The opencode 2.3+ TUI has no `--agent` or `--model` flag, so the launch adds the persona and the

@@ -192,6 +192,44 @@ fn env_has_isolation_vars() {
 }
 
 #[test]
+fn env_has_the_owners_basics_and_no_secrets() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path(), &[]);
+    // SAFETY: one process per test under nextest
+    unsafe {
+        std::env::set_var("USER", "someone");
+        std::env::set_var("LOGNAME", "someone");
+        std::env::set_var("TMPDIR", "/tmp/of-someone/");
+        std::env::set_var("LANG", "en_US.UTF-8");
+        std::env::set_var("SSH_AUTH_SOCK", "/agent.sock");
+        std::env::set_var("GITHUB_TOKEN", "hunter2");
+    }
+    let r = run(t.path(), ExecLevel::Local);
+    let build = || build_env(&p, &cfg(&[]), &r, None, &which_map(&[]));
+    let env = build();
+    assert_eq!(get(&env, "HOME"), p.home.to_str());
+    for (k, v) in [
+        ("USER", "someone"),
+        ("LOGNAME", "someone"),
+        ("TMPDIR", "/tmp/of-someone/"),
+        ("LANG", "en_US.UTF-8"),
+    ] {
+        assert_eq!(get(&env, k), Some(v), "{k}");
+    }
+    assert_eq!(get(&env, "SSH_AUTH_SOCK"), None);
+    assert_eq!(get(&env, "GITHUB_TOKEN"), None);
+    // not set for fleetd, or empty: not passed
+    // SAFETY: as above
+    unsafe {
+        std::env::remove_var("LANG");
+        std::env::set_var("TMPDIR", "");
+    }
+    let env = build();
+    assert_eq!(get(&env, "LANG"), None);
+    assert_eq!(get(&env, "TMPDIR"), None);
+}
+
+#[test]
 fn env_light_sets_fleet_light() {
     let t = tempfile::tempdir().unwrap();
     let p = paths(t.path(), &[]);

@@ -411,7 +411,11 @@ async fn p23_opencode_isolated_rounds() {
         path.starts_with(&rd.join("guardbin").display().to_string()),
         "guardbin first: {path}"
     );
-    assert!(!env.iter().any(|(k, _)| k == "HOME"), "{env:?}");
+    // the owner's home (fleet, git and ssh need it), but none of the owner's agent or config
+    assert_eq!(get("HOME"), Some(fx.ctx.paths.home.display().to_string()));
+    for k in ["SSH_AUTH_SOCK", "OPENCODE_CONFIG", "CARGO_MANIFEST_DIR"] {
+        assert_eq!(get(k), None, "{k}");
+    }
     let session = run_session(&fx, &run).await;
     assert!(session.starts_with("ses_fleett1"), "{session}");
     for want in [
