@@ -210,6 +210,8 @@ pub struct RunRow {
     pub account: Option<String>,
     /// Account the run is waiting to move to.
     pub switch_to: Option<String>,
+    /// Worker host the hub placed the run on (`None`: this machine).
+    pub host: Option<String>,
 }
 
 macro_rules! str_enum {
@@ -389,6 +391,8 @@ pub struct NewLaunch {
     pub model: Option<String>,
     /// Claude home of the account; `None` is the default home.
     pub claude_home: Option<String>,
+    /// Worker host that holds the launch's window, block, pid and transcript; `None` is the hub.
+    pub host: Option<String>,
 }
 
 /// The launch of a run imported from the bash fleet (`fleet import`).
@@ -434,6 +438,15 @@ pub struct LaunchRow {
     pub claude_home: Option<String>,
     /// Claude session id; `None` is the launch id.
     pub session_id: Option<String>,
+    /// Worker host of the launch; `None` is the hub.
+    pub host: Option<String>,
+}
+
+impl LaunchRow {
+    /// The launch's window, block and transcript are on this machine.
+    pub fn on_hub(&self) -> bool {
+        self.host.is_none()
+    }
 }
 
 /// One janitor log row (`janitor_actions`).
@@ -477,7 +490,8 @@ pub struct EventFilter {
     pub run_id: Option<RunId>,
     pub kind: Option<String>,
     pub judgment_only: bool,
-    /// With `project`: also match the machine-wide power events (no project).
+    /// With `project`: also match the machine-wide power events (no project) and the host
+    /// notices whose `projects` (those with open runs there when written) name it.
     pub with_global: bool,
 }
 
@@ -516,6 +530,65 @@ pub struct AccountState {
     pub limited_until: Option<i64>,
     pub reason: Option<String>,
     pub updated_at: i64,
+}
+
+/// One worker host as the hub last saw it (`hosts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRow {
+    pub name: String,
+    pub state: String,
+    pub detail: Option<String>,
+    pub version: Option<String>,
+    pub link_major: Option<u32>,
+    pub link_minor: Option<u32>,
+    pub last_beat: Option<i64>,
+    pub op_state: Option<String>,
+    /// The last beat as JSON.
+    pub beat: Option<String>,
+    /// Written by [`Store::set_host_drain`]; an upsert of a known host keeps it.
+    pub drain: bool,
+    pub down_since: Option<i64>,
+    /// Written by [`Store::claim_strand_alert`]; [`Store::upsert_host`] never sets it.
+    pub strand_notified_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+/// Host facts of a placed run, on the hub (`placed_runs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedRow {
+    pub run_id: RunId,
+    pub host: String,
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub host_cwd: Option<String>,
+    pub rex_session: Option<String>,
+    pub label: Option<String>,
+    pub program_status: Option<String>,
+    pub updated_at: i64,
+}
+
+/// A hub launch held by this worker host (`link_launches`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkLaunch {
+    pub launch_id: LaunchId,
+    pub local_run: RunId,
+    pub hub_run: RunId,
+    /// The hub's launch number.
+    pub hub_n: u32,
+    /// What was opened for the launch, as JSON.
+    pub spawned: Option<String>,
+    pub stopped_at: Option<i64>,
+}
+
+/// One message waiting to be sent to the hub (`link_outbox`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxEntry {
+    pub uuid: Uuid,
+    pub kind: String,
+    pub launch_id: LaunchId,
+    pub body: String,
+    pub created_at: i64,
 }
 
 /// One spooled operation. The store owns this type (and the params above); the spool and
@@ -591,6 +664,16 @@ pub trait Store: Send + Sync {
     /// Atomically move `queued` to `spawning`; true for exactly one caller.
     async fn claim_queued(&self, id: RunId) -> Result<bool>;
     async fn insert_launch(&self, launch: NewLaunch) -> Result<LaunchRow>;
+    /// A launch a host made on its own, with the number the host gave it: it may repeat the
+    /// number of a launch the host refused.
+    async fn insert_adopted_launch(&self, launch: NewLaunch, n: u32) -> Result<LaunchRow>;
+    /// Record what a launch actually ran with; a `None` leaves the column alone.
+    async fn set_launch_ran(
+        &self,
+        id: &str,
+        account: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<()>;
     /// `window_id` `None` leaves the stored window untouched (rex gave none).
     async fn set_launch_rex(&self, id: &str, window_id: Option<&str>, block_id: &str)
     -> Result<()>;
@@ -652,6 +735,8 @@ pub trait Store: Send + Sync {
     async fn set_cursor(&self, consumer: &str, cursor: EventId) -> Result<()>;
     /// False when the launch already has an outcome.
     async fn insert_outcome(&self, outcome: Outcome) -> Result<bool>;
+    /// Add to the note of a launch's outcome; nothing when it has none yet.
+    async fn append_outcome_note(&self, launch: &str, text: &str) -> Result<()>;
     /// Outcome rows of a run, oldest first.
     async fn list_outcomes(&self, run: RunId) -> Result<Vec<Outcome>>;
     /// Outcome rows of one project (every project for `None`), newest first, at most `limit`.
@@ -679,6 +764,56 @@ pub trait Store: Send + Sync {
         op: SpoolOp,
         ts_ms: Option<i64>,
     ) -> Result<ApplyResult>;
+    /// Set `runs.host`. Only while the run is queued or has no live launch; `false`, with
+    /// nothing written, otherwise. A `spawning` run is always refused. Placing on a host also
+    /// clears `cwd`, a path of the hub.
+    async fn place_run(&self, id: RunId, host: Option<&str>) -> Result<bool>;
+    /// Insert or update a host. `drain` of a known host and `strand_notified_at` are kept,
+    /// except that a host that is `up` or `locked` ends its down period and forgets the alert.
+    async fn upsert_host(&self, h: &HostRow) -> Result<()>;
+    /// Ordered by name.
+    async fn list_hosts(&self) -> Result<Vec<HostRow>>;
+    /// Creates an unknown host in state `never`.
+    async fn set_host_drain(&self, name: &str, on: bool) -> Result<()>;
+    /// True once per down period of a `down` host. `event` is appended in the same
+    /// transaction as the claim, so there is no claim without it.
+    async fn claim_strand_alert(&self, name: &str, now: i64, event: NewEvent) -> Result<bool>;
+    async fn placed(&self, id: RunId) -> Result<Option<PlacedRow>>;
+    async fn upsert_placed(&self, p: &PlacedRow) -> Result<()>;
+    async fn link_launch(&self, id: &str) -> Result<Option<LinkLaunch>>;
+    /// Oldest first.
+    async fn link_launches(&self) -> Result<Vec<LinkLaunch>>;
+    /// The newest link row of a local run.
+    async fn link_launch_of_run(&self, run: RunId) -> Result<Option<LinkLaunch>>;
+    /// Insert by `launch_id` and point `link_runs` at its run pair. For a known launch only
+    /// `spawned` and `stopped_at` are written, and `None` keeps what is stored.
+    async fn insert_link_launch(&self, l: &LinkLaunch) -> Result<()>;
+    /// [`Store::insert_run`] and [`Store::insert_link_launch`] of the new run in one
+    /// transaction; `local_run` of `l` is ignored.
+    async fn insert_linked_run(&self, run: NewRun, l: &LinkLaunch) -> Result<RunRow>;
+    /// Store `spawned` of a known launch and queue `out` in the same transaction, only when
+    /// none was stored before.
+    async fn record_link_launch(&self, l: &LinkLaunch, out: &OutboxEntry) -> Result<()>;
+    /// Mark a dead-worker run `relaunch_cap` and queue `out`, once, in one transaction.
+    async fn cap_link_run(&self, run: RunId, out: &OutboxEntry) -> Result<()>;
+    /// [`Store::apply_spool_at`] that also queues `out` in the same transaction, only when
+    /// the op is applied now. A uuid of `out` that is already queued is an error.
+    async fn apply_spool_linked(
+        &self,
+        uuid: Uuid,
+        op: &SpoolOp,
+        ts_ms: i64,
+        out: &[OutboxEntry],
+    ) -> Result<ApplyResult>;
+    /// `false` when the uuid is already queued.
+    async fn link_outbox_push(&self, e: &OutboxEntry) -> Result<bool>;
+    /// Queue `e` and record `(run, key)` on the `link` channel in one transaction; false, with
+    /// nothing queued, when that was recorded before.
+    async fn link_outbox_push_once(&self, run: RunId, key: &str, e: &OutboxEntry) -> Result<bool>;
+    /// Oldest first, at most `max` entries and `max_bytes` of bodies; the first entry is
+    /// returned whatever its size.
+    async fn link_outbox_head(&self, max: usize, max_bytes: usize) -> Result<Vec<OutboxEntry>>;
+    async fn link_outbox_ack(&self, uuids: &[Uuid]) -> Result<()>;
     /// Read-only check of what `notify_once` wrote.
     async fn was_notified(&self, run: RunId, reason: &str) -> Result<bool>;
     /// True the first time `(run, reason)` is seen.
@@ -703,8 +838,12 @@ pub trait Store: Send + Sync {
     async fn set_run_rex_session(&self, id: RunId, session: &str) -> Result<()>;
     /// Small key/value settings (`None` when unset).
     async fn meta_get(&self, key: &str) -> Result<Option<String>>;
+    /// Every entry whose key starts with `prefix`, by key.
+    async fn meta_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>>;
     async fn meta_set(&self, key: &str, value: &str) -> Result<()>;
     async fn meta_delete(&self, key: &str) -> Result<()>;
+    /// The meta keys that start with `prefix`.
+    async fn meta_keys(&self, prefix: &str) -> Result<Vec<String>>;
     /// Names of every event consumer that has a cursor, sorted.
     async fn list_consumers(&self) -> Result<Vec<String>>;
     /// Every consumer with the time it was last seen, sorted by name.
@@ -736,6 +875,11 @@ pub trait Store: Send + Sync {
     async fn touch_plugin(&self, launch: &str, at: i64) -> Result<()>;
     /// Add `t` to the tokens of the launch (a launch without tokens starts from zero).
     async fn add_launch_tokens(&self, launch: &str, t: Tokens) -> Result<()>;
+    /// Raise each of the launch's token counts, and those of its outcome, to at least the one
+    /// in `total`. A count no database can sum is cut down first.
+    async fn raise_launch_tokens(&self, launch: &str, total: Tokens) -> Result<()>;
+    /// The run a launch id belongs to.
+    async fn launch_run(&self, launch: &str) -> Result<Option<RunId>>;
     /// Mark `(source, key)` as imported into `target`; true the first time.
     async fn import_mark(&self, source: &str, key: &str, target: &str, at: i64) -> Result<bool>;
     /// The target recorded by [`Store::import_mark`], `None` when never imported.
@@ -823,6 +967,8 @@ pub trait Store: Send + Sync {
     /// Launches of the account that have not ended, oldest first.
     async fn live_launches_for_account(&self, account: &str) -> Result<Vec<LaunchRow>>;
     async fn set_run_account(&self, run: RunId, account: Option<&str>) -> Result<()>;
+    /// Replace the run's own `requires` gates.
+    async fn set_run_gates(&self, run: RunId, gates: &[RunGate]) -> Result<()>;
     async fn set_switch_to(&self, run: RunId, account: Option<&str>) -> Result<()>;
     /// Runs with a pending switch, by id.
     async fn runs_with_switch(&self) -> Result<Vec<RunRow>>;

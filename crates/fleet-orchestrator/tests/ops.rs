@@ -17,7 +17,7 @@ use fleet_orchestrator::rpc::client::Client;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{NewRun, RunRow, Store, Verdict};
+use fleet_orchestrator::store::{NewLaunch, NewRun, RunRow, Store, Verdict};
 use tempfile::TempDir;
 
 const LAUNCH_SID_TOKENS: (u64, u64) = (7, 11);
@@ -87,6 +87,7 @@ impl Fx {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            link: Default::default(),
         };
         Fx {
             dir,
@@ -114,6 +115,7 @@ impl Fx {
 
     fn params(&self, ticket: &str) -> SpawnParams {
         SpawnParams {
+            host: None,
             account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),
@@ -466,6 +468,88 @@ async fn say_queued_saved() {
     assert!(inbox.contains("read the spec"));
     assert!(fx.store.latest_launch(run.id).await.unwrap().is_none());
     assert!(fx.calls().is_empty(), "no rex call: {}", fx.calls());
+}
+
+/// A launch takes the inbox along under the run's lock, so a message waits for it.
+#[tokio::test]
+async fn say_writes_the_inbox_only_under_the_run_lock() {
+    for state in ["queued", "busy", "dead"] {
+        let fx = Fx::new().await;
+        let run = match state {
+            "queued" => fx.queue("T-1").await,
+            _ => fx.spawn("T-1").await,
+        };
+        match state {
+            "busy" => fx.screen("b1", "\u{273b} Working\u{2026}\n"),
+            "dead" => fs::remove_file(fx.rex().join("alive/b1")).unwrap(),
+            _ => {}
+        }
+        let inbox = || fs::read_to_string(fx.run_dir().join("inbox.md")).unwrap_or_default();
+        let lock = fx.ctx.run_locks.lock_for(run.id);
+        let held = lock.lock().await;
+        let r = fx.r("T-1");
+        let mut say = std::pin::pin!(ops::say(&fx.ctx, &r, "later please"));
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut say).await;
+        assert!(early.is_err(), "{state}");
+        assert!(!inbox().contains("later please"), "{state}");
+        drop(held);
+        let said = tokio::time::timeout(Duration::from_secs(60), say).await;
+        let out = said.expect("no deadlock").unwrap();
+        let read = |f| fs::read_to_string(fx.run_dir().join(f)).unwrap_or_default();
+        // a relaunch has moved it on to the new worker
+        let kept = inbox() + &read("inbox.now.md") + &read("inbox.delivered.md");
+        assert!(kept.contains("later please"), "{state}: {}", out.message);
+    }
+}
+
+#[tokio::test]
+async fn say_behind_a_relaunch_reaches_the_new_worker_once() {
+    for state in ["queued", "busy", "dead"] {
+        let fx = Fx::new().await;
+        let (run, block) = match state {
+            "queued" => (fx.queue("T-1").await, "b1"),
+            _ => (fx.spawn("T-1").await, "b2"),
+        };
+        match state {
+            "busy" => fx.screen("b1", "\u{273b} Working\u{2026}\n"),
+            "dead" => fs::remove_file(fx.rex().join("alive/b1")).unwrap(),
+            _ => {}
+        }
+        let lock = fx.ctx.run_locks.lock_for(run.id);
+        let held = lock.lock().await;
+        let r = fx.r("T-1");
+        let o = SpawnOverrides::default();
+        // both wait for the lock, the relaunch first
+        let (relaunched, said, ()) = tokio::join!(
+            ops::relaunch(&fx.ctx, &r, true, false, &o),
+            async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let say = ops::say(&fx.ctx, &r, "later please");
+                tokio::time::timeout(Duration::from_secs(60), say).await
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                drop(held);
+            }
+        );
+        relaunched.unwrap();
+        let out = said.expect("no deadlock").unwrap();
+        assert_eq!(out.outcome, SayOutcome::Typed, "{state}: {}", out.message);
+        let sent = fx.sent();
+        let typed: Vec<_> = sent
+            .lines()
+            .filter(|l| l.contains("later please"))
+            .collect();
+        assert_eq!(typed.len(), 1, "{state}: {sent}");
+        assert!(
+            typed[0].contains(&format!("\"{block}\"")),
+            "{state}: {sent}"
+        );
+        let read = |f| fs::read_to_string(fx.run_dir().join(f)).unwrap_or_default();
+        assert!(!read("inbox.md").contains("later please"), "{state}");
+        let delivered = read("inbox.delivered.md");
+        assert_eq!(delivered.matches("later please").count(), 1, "{state}");
+    }
 }
 
 #[tokio::test]
@@ -1327,6 +1411,11 @@ fn vm_host() -> config::HostCfg {
         session: "fleet".into(),
         tmp: "/tmp".into(),
         run_gb: 4.0,
+        role: Default::default(),
+        key_ref: None,
+        key_ref_next: None,
+        tailnet: None,
+        accept: Vec::new(),
     }
 }
 
@@ -1620,6 +1709,252 @@ async fn manual_relaunch_refused_while_no_spawn_unless_forced() {
         t.await.unwrap();
     }
     assert_eq!(fx.state(&run).await, RunState::Running);
+}
+
+/// The session of a placed run is its host's: the local Rex is never asked for it.
+#[tokio::test]
+async fn resolve_sessions_leaves_placed_runs_alone() {
+    let mut fx = Fx::new().await;
+    fs::write(fx.rex().join("sessions.json"), DUP_SESSIONS).unwrap();
+    let labelled = fx.queue("T-1").await;
+    let bare = without_session(&fx, "T-2").await;
+    assert!(fx.store.place_run(labelled.id, Some("vm")).await.unwrap());
+    assert!(fx.store.place_run(bare, Some("vm")).await.unwrap());
+    fx.store
+        .set_run_rex_session(labelled.id, "test")
+        .await
+        .unwrap();
+    let mut cfg = fx.cfg.clone();
+    cfg.rex_session = Some("test".into());
+    fx.ctx.cfg_for = Arc::new(move |_| cfg.clone());
+    fleet_orchestrator::reconcile::resolve_sessions(&fx.ctx)
+        .await
+        .unwrap();
+    let get = async |id| fx.store.get_run(id).await.unwrap().rex_session;
+    assert_eq!(get(labelled.id).await.as_deref(), Some("test"));
+    assert_eq!(get(bare).await, None);
+}
+
+/// `spawn --host <worker>` never resolves a label on the local Rex.
+#[tokio::test]
+async fn spawn_for_a_worker_host_keeps_the_label() {
+    let fx = Fx::with(|c| {
+        c.rex_session = Some("hub-only".into());
+        c.requires.hosts = Some(vec!["vm".into()]);
+        let mut h = vm_host();
+        h.role = config::HostRole::Worker;
+        c.hosts.push(h);
+    })
+    .await;
+    for (given, want) in [(None, None), (Some("there"), Some("there"))] {
+        let mut p = fx.params("T-1");
+        p.ticket = format!("T-{}", if given.is_some() { 2 } else { 1 });
+        p.host = Some("vm".into());
+        p.rex_session = given.map(str::to_owned);
+        p.brief_path = Some(
+            fx.project
+                .root
+                .join(".fleet/tickets/T-1.md")
+                .display()
+                .to_string(),
+        );
+        let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+            .await
+            .unwrap();
+        assert_eq!(run.rex_session.as_deref(), want);
+    }
+}
+
+/// A project whose runs may go to the worker host `vm` or stay here.
+async fn vm_or_local(label: &str) -> Fx {
+    let fx = Fx::with(|c| {
+        c.rex_session = Some(label.into());
+        c.requires.hosts = Some(vec!["vm".into(), "local".into()]);
+        let mut h = vm_host();
+        h.role = config::HostRole::Worker;
+        c.hosts.push(h);
+    })
+    .await;
+    fs::write(fx.rex().join("sessions.json"), DUP_SESSIONS).unwrap();
+    fx
+}
+
+/// With a worker host among the candidates the session waits for the placement; a launch here
+/// resolves it then.
+#[tokio::test]
+async fn a_label_waits_until_the_run_is_known_to_stay_here() {
+    let fx = vm_or_local("test").await;
+    let mut p = fx.params("T-1");
+    p.rex_session = None;
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+        .await
+        .unwrap();
+    assert_eq!(run.rex_session, None);
+    fleet_orchestrator::reconcile::resolve_sessions(&fx.ctx)
+        .await
+        .unwrap();
+    let get = async || fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(get().await.rex_session, None, "still queued");
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let run = get().await;
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(run.rex_session.as_deref(), Some("S-test"));
+}
+
+/// A label this Rex does not know refuses no run that may go to a worker host.
+#[tokio::test]
+async fn an_unknown_label_does_not_refuse_a_run_a_host_may_take() {
+    let fx = vm_or_local("hub-only").await;
+    let mut p = fx.params("T-1");
+    p.rex_session = None;
+    spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+        .await
+        .unwrap();
+}
+
+/// `--host local` rules the worker hosts out: the label is resolved at spawn, as ever.
+#[tokio::test]
+async fn a_label_is_resolved_at_spawn_when_only_this_machine_is_left() {
+    let fx = vm_or_local("test").await;
+    let mut p = fx.params("T-1");
+    p.rex_session = None;
+    p.host = Some("local".into());
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+        .await
+        .unwrap();
+    assert_eq!(run.rex_session.as_deref(), Some("S-test"));
+}
+
+/// A run queued for a worker host and not placed yet keeps its label at a daemon start.
+#[tokio::test]
+async fn resolve_sessions_leaves_runs_queued_for_a_host_alone() {
+    let fx = vm_or_local("test").await;
+    let mut p = fx.params("T-1");
+    p.host = Some("vm".into());
+    p.rex_session = Some("test".into());
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+        .await
+        .unwrap();
+    fleet_orchestrator::reconcile::resolve_sessions(&fx.ctx)
+        .await
+        .unwrap();
+    let got = fx.store.get_run(run.id).await.unwrap().rex_session;
+    assert_eq!(got.as_deref(), Some("test"));
+}
+
+/// The tab of a launch on a worker host is not ours to close, nor to report as left open.
+#[tokio::test]
+async fn close_reports_no_tab_for_a_host_launch() {
+    let fx = Fx::new().await;
+    let run = fx.queue("T-1").await;
+    let st = &fx.store;
+    assert!(st.claim_queued(run.id).await.unwrap());
+    st.insert_launch(NewLaunch {
+        id: "v1".into(),
+        run_id: run.id,
+        host: Some("vm".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    st.set_launch_rex("v1", Some("w1"), "b1").await.unwrap();
+    st.transition(run.id, RunState::Running, Cause::SpawnOk, None)
+        .await
+        .unwrap();
+    let left = ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Pass, None)
+        .await
+        .unwrap();
+    assert_eq!(left, None);
+    let calls = fs::read_to_string(fx.rex().join("calls.log")).unwrap_or_default();
+    assert!(!calls.contains("close_window"), "{calls}");
+}
+
+fn window_news(fx: &Fx) -> Vec<String> {
+    let calls = fx.calls();
+    calls
+        .lines()
+        .filter(|l| l.contains(" window new "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The worker host is dropped from `requires.hosts` while the run is queued: the launch still
+/// resolves the label spawn left alone, and Rex never sees it.
+#[tokio::test]
+async fn a_label_left_at_spawn_is_resolved_after_a_config_change() {
+    for given in [None, Some("test")] {
+        let mut fx = vm_or_local("test").await;
+        fs::write(fx.rex().join("strict_ids"), "").unwrap();
+        let mut p = fx.params("T-1");
+        p.rex_session = given.map(str::to_owned);
+        let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+            .await
+            .unwrap();
+        assert_eq!(run.rex_session.as_deref(), given);
+        let mut cfg = fx.cfg.clone();
+        cfg.requires.hosts = None;
+        cfg.hosts.clear();
+        fx.ctx.cfg_for = Arc::new(move |_| cfg.clone());
+        spawn::start(&fx.ctx, run.id).await.unwrap();
+        let got = fx.store.get_run(run.id).await.unwrap();
+        assert_eq!(got.state, RunState::Running);
+        assert_eq!(got.rex_session.as_deref(), Some("S-test"), "{given:?}");
+        let opened = window_news(&fx);
+        assert_eq!(opened.len(), 1);
+        assert!(opened[0].contains("window new -s S-test "), "{opened:?}");
+        let left = ops::close(&fx.ctx, &fx.r("T-1"), Verdict::Pass, None)
+            .await
+            .unwrap();
+        assert_eq!(left, None, "{given:?}");
+    }
+}
+
+/// Once a run was launched here its session is known: a relaunch looks nothing up.
+#[tokio::test]
+async fn a_relaunch_here_does_not_look_the_session_up_again() {
+    let fx = vm_or_local("test").await;
+    let mut p = fx.params("T-1");
+    p.rex_session = None;
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+        .await
+        .unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    let lookups = || fx.calls().matches("session.list {}").count();
+    assert_eq!(lookups(), 1);
+    if let Some(t) = ops::relaunch(&fx.ctx, &fx.r("T-1"), true, false, &Default::default())
+        .await
+        .unwrap()
+    {
+        t.await.unwrap();
+    }
+    assert_eq!(window_news(&fx).len(), 2);
+    assert_eq!(lookups(), 1);
+}
+
+/// A refused project label is not kept: the relaunch follows the corrected config.
+#[tokio::test]
+async fn a_refused_config_label_does_not_stick_to_the_run() {
+    let mut fx = vm_or_local("hub-only").await;
+    let mut p = fx.params("T-1");
+    p.rex_session = None;
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &p)
+        .await
+        .unwrap();
+    let _ = spawn::start(&fx.ctx, run.id).await;
+    let got = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!((got.state, got.rex_session), (RunState::Failed, None));
+    assert_eq!(window_news(&fx).len(), 0);
+    let mut cfg = fx.cfg.clone();
+    cfg.rex_session = Some("test".into());
+    fx.ctx.cfg_for = Arc::new(move |_| cfg.clone());
+    if let Some(t) = ops::relaunch(&fx.ctx, &fx.r("T-1"), false, false, &Default::default())
+        .await
+        .unwrap()
+    {
+        t.await.unwrap();
+    }
+    let got = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(got.rex_session.as_deref(), Some("S-test"));
 }
 
 #[tokio::test]

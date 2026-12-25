@@ -6,9 +6,11 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use jiff::Timestamp;
+use uuid::Uuid;
 
 use crate::Result;
 use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
+use crate::link::worker;
 use crate::protocol::{RunRef, SetParams};
 use crate::rex::{ProcState, RexError};
 use crate::spawn::{SpawnCtx, adopt_live};
@@ -84,6 +86,10 @@ impl crate::spool::SetHook for StatusFollowUp<'_> {
             return false;
         };
         let cfg = (self.0.cfg_for)(&run.project);
+        // as for a live set, a worker host runs no review flow: the hub does
+        if cfg.link_role() == Some(crate::config::HubRole::Worker) {
+            return true;
+        }
         if let Err(e) = crate::review::after_set(self.0, &cfg, p, was).await {
             tracing::warn!(error = %e, run_dir = %p.run_dir, "review flow failed after set");
         }
@@ -128,7 +134,22 @@ async fn recover_spawning(ctx: &SpawnCtx, id: i64, now_s: i64) -> Result<()> {
         return Ok(());
     }
     let launch = ctx.store.latest_launch(id).await?;
-    if let Some(launch) = launch.filter(|l| l.ended_at.is_none()) {
+    if let Some(host) = run.host.as_deref() {
+        // Rex here knows nothing of it. A launch its host has not answered is asked about again,
+        // now or when the host says hello; without one nothing was sent, so it is requeued
+        let launches = ctx.store.list_launches(id).await?;
+        if let Some(l) = crate::link::apply::current_launch(&launches)
+            .filter(|l| l.host.as_deref() == Some(host) && l.ended_at.is_none())
+        {
+            let at = crate::link::wire::LaunchRef {
+                run: id,
+                launch_id: l.id.clone(),
+                launch_n: l.n,
+            };
+            drop(_guard);
+            return crate::spawn::resend_placed(ctx, host, &at).await;
+        }
+    } else if let Some(launch) = launch.filter(|l| l.ended_at.is_none()) {
         // Rex unreachable: cannot tell whether a tab is open, look again next pass
         let Ok(blocks) = ctx.term.list_blocks(None).await else {
             return Ok(());
@@ -168,6 +189,7 @@ async fn recover_spawning(ctx: &SpawnCtx, id: i64, now_s: i64) -> Result<()> {
             }
             if let Some(l) = ctx.store.latest_launch(other.id).await?
                 && l.ended_at.is_none()
+                && l.on_hub()
             {
                 owned.extend(l.block_id);
             }
@@ -283,10 +305,13 @@ impl Liveness {
     /// `set` path, report gate included. A file older than the last state change is refused by
     /// the store and ignored. Returns whether the run changed.
     async fn status_file(&self, ctx: &SpawnCtx, run: &RunRow) -> Result<bool> {
-        if !matches!(
-            run.state,
-            RunState::Running | RunState::Blocked | RunState::Review
-        ) {
+        // a placed run's files are its host's to apply
+        if run.host.is_some()
+            || !matches!(
+                run.state,
+                RunState::Running | RunState::Blocked | RunState::Review
+            )
+        {
             return Ok(false);
         }
         let path = Path::new(&run.run_dir).join("status");
@@ -308,7 +333,8 @@ impl Liveness {
         let Some(launch) = ctx.store.latest_launch(run.id).await? else {
             return Ok(false);
         };
-        if launch.started_at.is_none_or(|s| at.as_second() < s)
+        if !launch.on_hub()
+            || launch.started_at.is_none_or(|s| at.as_second() < s)
             || crate::spool::pending_for_launch(&ctx.paths, &launch.id)
         {
             return Ok(false);
@@ -334,7 +360,9 @@ impl Liveness {
         }
         let word = crate::worker::worker_word(state);
         // one op per version of the file, so a restarted daemon never applies it twice
-        let uuid = format!("status-file/{}/{mtime_ms}", launch.id);
+        // a real uuid: the hub drops a signal of a worker host with any other id
+        let name = format!("status-file/{}/{mtime_ms}", launch.id);
+        let uuid = Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()).to_string();
         let op = SpoolOp::Set(SetParams {
             run_dir: run.run_dir.clone(),
             launch_id: launch.id.clone(),
@@ -482,13 +510,23 @@ impl Liveness {
         if ctx.store.meta_get(&key).await.ok().flatten().is_some() {
             return false;
         }
+        let reason = crate::reviewq::Reason::OpencodePlugin.as_str();
+        let why = "plugin sent no event; liveness falls back to output";
+        match worker::hub_notice(&*ctx.store, run.id, &key, reason, why).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return false,
+            Err(e) => {
+                tracing::warn!(error = %e, "queueing the opencode_plugin notice failed");
+                return false;
+            }
+        }
         match crate::reviewq::daemon_item(
             &ctx.hub,
             Some(run),
             &run.project,
             &run.ticket,
-            crate::reviewq::Reason::OpencodePlugin.as_str(),
-            "plugin sent no event; liveness falls back to output",
+            reason,
+            why,
             None,
         )
         .await
@@ -712,7 +750,7 @@ impl Liveness {
         self.prune(&open.iter().map(|r| r.id).collect());
         for run in open {
             let cfg = (ctx.cfg_for)(&run.project).liveness;
-            if run.state != RunState::Running && run.stalled_at.is_some() {
+            if (run.state != RunState::Running || run.host.is_some()) && run.stalled_at.is_some() {
                 ctx.store.set_stalled(run.id, None).await?;
                 clear_needs_owner(
                     ctx.notifier.as_ref(),
@@ -762,6 +800,13 @@ impl Liveness {
                     }
                     continue;
                 }
+            }
+            // the rest judges a tab and files of this machine: a placed run belongs to its host
+            if run.host.is_some() {
+                if run.state == RunState::Spawning {
+                    recover_spawning(ctx, run.id, now_s).await?;
+                }
+                continue;
             }
             match self.status_file(ctx, &run).await {
                 Ok(true) => continue,
@@ -995,6 +1040,8 @@ impl Liveness {
                                 .await?;
                         }
                         report.relaunched.push(run.id);
+                    } else if crate::link::exec::cap_linked(ctx, &run, n, window).await? {
+                        report.capped.push(run.id);
                     } else {
                         raise_needs_owner(
                             &ctx.hub,
@@ -1012,6 +1059,10 @@ impl Liveness {
                 }
                 _ => {}
             }
+        }
+        // a worker host has no queue pass: its linked runs are placed here
+        if let Err(e) = crate::link::exec::relaunch_linked(ctx).await {
+            tracing::warn!(error = %e, "relaunching linked runs failed");
         }
         self.holder_pass(ctx, &holders, &waiters, reset_at, now, &ps)
             .await?;
@@ -1090,23 +1141,30 @@ impl Liveness {
                     ))
                     .await?;
             }
-            if first_for_holder
-                && let Err(e) = crate::reviewq::daemon_item(
-                    &ctx.hub,
-                    Some(run),
-                    &run.project,
-                    &run.ticket,
-                    crate::reviewq::Reason::HolderStalled.as_str(),
-                    &format!(
-                        "{} holds a build slot and has been quiet for {} min while other runs wait",
-                        run.ticket,
-                        quiet / 60
-                    ),
-                    None,
-                )
-                .await
-            {
-                tracing::warn!(error = %e, "filing the holder_stalled item failed");
+            if first_for_holder {
+                let reason = crate::reviewq::Reason::HolderStalled.as_str();
+                let text = format!(
+                    "{} holds a build slot and has been quiet for {} min while other runs wait",
+                    run.ticket,
+                    quiet / 60
+                );
+                let key = format!("{reason}/{}/{now_s}", launch.id);
+                if worker::hub_notice(&*ctx.store, run.id, &key, reason, &text)
+                    .await?
+                    .is_none()
+                    && let Err(e) = crate::reviewq::daemon_item(
+                        &ctx.hub,
+                        Some(run),
+                        &run.project,
+                        &run.ticket,
+                        reason,
+                        &text,
+                        None,
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %e, "filing the holder_stalled item failed");
+                }
             }
         }
         Ok(())
@@ -1187,15 +1245,22 @@ impl Liveness {
                 .await?;
             }
             nudge::Step::Cap => {
-                if ctx
-                    .store
-                    .notify_once(run.id, &format!("nudge_cap:{}", launch.id))
-                    .await?
-                {
-                    let text = format!(
-                        "{} nudges with no change to the status, report or worktree",
-                        launch.nudges
-                    );
+                let text = format!(
+                    "{} nudges with no change to the status, report or worktree",
+                    launch.nudges
+                );
+                let reason = crate::reviewq::Reason::NudgeCap.as_str();
+                let key = format!("{reason}/{}", launch.id);
+                let linked = worker::hub_notice(&*ctx.store, run.id, &key, reason, &text).await?;
+                let fresh = match linked {
+                    Some(queued) => queued,
+                    None => {
+                        ctx.store
+                            .notify_once(run.id, &format!("nudge_cap:{}", launch.id))
+                            .await?
+                    }
+                };
+                if fresh {
                     ctx.hub
                         .emit(EventKind::NudgeCap.new_event(
                             Some(&run.project),
@@ -1204,6 +1269,9 @@ impl Liveness {
                             &text,
                         ))
                         .await?;
+                    if linked.is_some() {
+                        return Ok(());
+                    }
                     if let Err(e) = ctx
                         .notifier
                         .notify("fleet", &format!("{} ignores nudges", run.ticket))

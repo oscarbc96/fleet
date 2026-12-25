@@ -32,6 +32,7 @@ pub enum Reason {
     WorkerFailed,
     TrackerWriteFailed,
     OpLocked,
+    OpMissing,
     DiskLow,
     NoManager,
     Stalled,
@@ -54,6 +55,7 @@ impl Reason {
             Self::WorkerFailed => "worker_failed",
             Self::TrackerWriteFailed => "tracker_write_failed",
             Self::OpLocked => "op_locked",
+            Self::OpMissing => "op_missing",
             Self::DiskLow => "disk_low",
             Self::NoManager => "no_manager",
             Self::Stalled => "stalled",
@@ -75,6 +77,7 @@ const ALL: &[Reason] = &[
     Reason::WorkerFailed,
     Reason::TrackerWriteFailed,
     Reason::OpLocked,
+    Reason::OpMissing,
     Reason::DiskLow,
     Reason::NoManager,
     Reason::Stalled,
@@ -124,6 +127,7 @@ pub const DECISION_REASONS: &[&str] = &[
     Reason::WorkerFailed.as_str(),
     Reason::TrackerWriteFailed.as_str(),
     Reason::OpLocked.as_str(),
+    Reason::OpMissing.as_str(),
     Reason::DiskLow.as_str(),
     Reason::NoManager.as_str(),
     Reason::Stalled.as_str(),
@@ -406,9 +410,13 @@ pub fn parse_pr_url(url: &str) -> Option<(RepoRef, u64)> {
 }
 
 /// The run's PR URL, derived from the origin of its worktree; `None` without a PR or a GitHub
-/// origin.
-pub async fn run_pr_url(run: &RunRow) -> Option<String> {
+/// origin. A placed run's repo is the one its host reported.
+pub async fn run_pr_url(store: &dyn Store, run: &RunRow) -> Option<String> {
     let n = run.pr?;
+    if run.host.is_some() {
+        let row = crate::placed::row(store, run).await.ok()??;
+        return Some(pr_url(&crate::placed::repo(&row)?, n));
+    }
     let cwd = run.cwd.as_deref()?;
     let out = tokio::process::Command::new("git")
         .arg("-C")
@@ -430,7 +438,7 @@ async fn mirror_url(store: &dyn Store, run: &RunRow) -> Option<String> {
 }
 
 async fn run_url(store: &dyn Store, run: &RunRow) -> String {
-    if let Some(u) = run_pr_url(run).await {
+    if let Some(u) = run_pr_url(store, run).await {
         return u;
     }
     if let Some(u) = mirror_url(store, run).await {
@@ -488,6 +496,17 @@ pub async fn daemon_item(
     Ok(id)
 }
 
+/// The review item of a notice a worker host sent for its run. Standalone fleet files these two
+/// kinds where it raises them; a host has no review queue of its own.
+pub(crate) async fn file_notice(hub: &Hub, run: &RunRow, reason: &str, text: &str) -> Result<()> {
+    let kind = match reason.split_once('/') {
+        Some((k @ ("refusal" | "claude-login"), _)) => k,
+        _ => return Ok(()),
+    };
+    daemon_item(hub, Some(run), &run.project, &run.ticket, kind, text, None).await?;
+    Ok(())
+}
+
 /// Close the daemon's pending `unseen-*` items of a run that ended, whatever the verdict.
 pub async fn close_unseen(hub: &Hub, run: &RunRow) -> Result<()> {
     let store = hub.store().as_ref();
@@ -543,7 +562,7 @@ pub async fn auto_fyi(hub: &Hub, run: &RunRow) -> Result<Option<i64>> {
     if !by_run.is_empty() {
         return Ok(None);
     }
-    let (kind, url) = match run_pr_url(run).await {
+    let (kind, url) = match run_pr_url(store, run).await {
         Some(u) => (ReviewKind::Pr, u),
         None => (ReviewKind::Ticket, run_url(store, run).await),
     };
@@ -607,16 +626,17 @@ mod reason_tests {
             Reason::WorkerFailed => 3,
             Reason::TrackerWriteFailed => 4,
             Reason::OpLocked => 5,
-            Reason::DiskLow => 6,
-            Reason::NoManager => 7,
-            Reason::Stalled => 8,
-            Reason::NudgeCap => 9,
-            Reason::HolderStalled => 10,
-            Reason::FailoverRelaunch => 11,
-            Reason::ManagerCrashLoop => 12,
-            Reason::OpencodePlugin => 13,
-            Reason::PrComment => 14,
-            Reason::PrFixCap => 15,
+            Reason::OpMissing => 6,
+            Reason::DiskLow => 7,
+            Reason::NoManager => 8,
+            Reason::Stalled => 9,
+            Reason::NudgeCap => 10,
+            Reason::HolderStalled => 11,
+            Reason::FailoverRelaunch => 12,
+            Reason::ManagerCrashLoop => 13,
+            Reason::OpencodePlugin => 14,
+            Reason::PrComment => 15,
+            Reason::PrFixCap => 16,
         }
     }
 
@@ -624,7 +644,7 @@ mod reason_tests {
     fn all_covers_every_variant_and_round_trips() {
         let mut seen: Vec<usize> = ALL.iter().map(|r| index(*r)).collect();
         seen.sort_unstable();
-        assert_eq!(seen, (0..16).collect::<Vec<_>>(), "ALL misses a variant");
+        assert_eq!(seen, (0..17).collect::<Vec<_>>(), "ALL misses a variant");
         for r in ALL {
             assert_eq!(Reason::parse(r.as_str()), Some(*r));
             assert_eq!(Reason::parse(&r.as_str().replace('_', "-")), Some(*r));

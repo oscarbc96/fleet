@@ -53,6 +53,7 @@ async fn running(
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();

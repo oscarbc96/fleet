@@ -24,6 +24,27 @@ pub const OP_LOCKED_META: &str = "tracker.op_locked";
 /// NEEDS_OWNER reason of the daemon-wide lock alert (run 0).
 pub const OP_LOCKED: &str = crate::reviewq::Reason::OpLocked.as_str();
 const OP_LOCKED_TEXT: &str = "1Password locked: tracker sync paused";
+
+/// One of the two daemon-wide `op` alerts.
+struct Alert {
+    /// Meta flag: the alert is up.
+    meta: &'static str,
+    /// NEEDS_OWNER reason (run 0).
+    reason: &'static str,
+    text: &'static str,
+}
+
+const LOCKED: Alert = Alert {
+    meta: OP_LOCKED_META,
+    reason: OP_LOCKED,
+    text: OP_LOCKED_TEXT,
+};
+
+const MISSING: Alert = Alert {
+    meta: "tracker.op_missing",
+    reason: crate::reviewq::Reason::OpMissing.as_str(),
+    text: crate::secrets::OP_NOT_FOUND,
+};
 /// Longest backoff after errors.
 const MAX_BACKOFF_SECS: i64 = 30 * 60;
 
@@ -33,8 +54,9 @@ fn alert_run() -> RunRow {
     r
 }
 
-/// The one daemon-wide "1Password locked" alert. The checks runner and the tracker sync both
-/// report into it; the meta flag makes the alert fire only when it goes from 0 to 1.
+/// The daemon-wide "1Password locked" and "`op` is missing" alerts, one of each. The checks
+/// runner and the tracker sync both report into it; the meta flag makes an alert fire only
+/// when it goes from 0 to 1.
 pub struct OpLockAlert {
     inner: Arc<AlertInner>,
     /// Lock edges, applied in order by one task.
@@ -43,6 +65,7 @@ pub struct OpLockAlert {
 
 enum Edge {
     Locked,
+    Missing,
     Unlocked,
     /// Answered once every earlier edge is applied.
     Flush(tokio::sync::oneshot::Sender<()>),
@@ -69,8 +92,16 @@ impl OpLockAlert {
         tokio::spawn(async move {
             while let Some(edge) = rx.recv().await {
                 let r = match edge {
-                    Edge::Locked => worker.raise().await,
-                    Edge::Unlocked => worker.clear().await,
+                    // an `op` that says it is locked is there
+                    Edge::Locked => match worker.clear(&MISSING).await {
+                        Ok(()) => worker.raise(&LOCKED).await,
+                        e => e,
+                    },
+                    Edge::Missing => worker.raise(&MISSING).await,
+                    Edge::Unlocked => match worker.clear(&LOCKED).await {
+                        Ok(()) => worker.clear(&MISSING).await,
+                        e => e,
+                    },
                     Edge::Flush(done) => {
                         let _ = done.send(());
                         Ok(())
@@ -93,6 +124,11 @@ impl OpLockAlert {
         let _ = self.edges.send(Edge::Locked);
     }
 
+    /// Queue the news that there is no `op` (what `LockSink::op_missing` does).
+    pub fn queue_missing(&self) {
+        let _ = self.edges.send(Edge::Missing);
+    }
+
     /// Wait until every edge queued so far is applied.
     pub async fn flush(&self) {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -103,51 +139,56 @@ impl OpLockAlert {
 
     /// Raise the alert unless it is already up.
     pub async fn raise(&self) -> Result<()> {
-        self.inner.raise().await
+        self.inner.raise(&LOCKED).await
     }
 
     /// Clear the alert and the flag when it is up.
     pub async fn clear(&self) -> Result<()> {
-        self.inner.clear().await
+        self.inner.clear(&LOCKED).await
     }
 }
 
 impl AlertInner {
-    async fn flagged(&self) -> Result<bool> {
-        Ok(self.store.meta_get(OP_LOCKED_META).await?.as_deref() == Some("1"))
+    async fn flagged(&self, alert: &Alert) -> Result<bool> {
+        Ok(self.store.meta_get(alert.meta).await?.as_deref() == Some("1"))
     }
 
-    async fn raise(&self) -> Result<()> {
+    async fn raise(&self, alert: &Alert) -> Result<()> {
         let _g = self.gate.lock().await;
-        if self.flagged().await? {
+        if self.flagged(alert).await? {
             return Ok(());
         }
-        self.store.meta_set(OP_LOCKED_META, "1").await?;
+        self.store.meta_set(alert.meta, "1").await?;
         raise_needs_owner(
             &self.hub,
             &*self.notifier,
             &alert_run(),
-            OP_LOCKED,
-            OP_LOCKED_TEXT,
+            alert.reason,
+            alert.text,
         )
         .await
     }
 
-    async fn clear(&self) -> Result<()> {
+    async fn clear(&self, alert: &Alert) -> Result<()> {
         let _g = self.gate.lock().await;
-        if !self.flagged().await? {
+        if !self.flagged(alert).await? {
             return Ok(());
         }
-        self.store.meta_set(OP_LOCKED_META, "").await?;
-        clear_needs_owner(&*self.notifier, &alert_run(), OP_LOCKED);
-        self.store.clear_notified(0, OP_LOCKED).await
+        self.store.meta_set(alert.meta, "").await?;
+        clear_needs_owner(&*self.notifier, &alert_run(), alert.reason);
+        self.store.clear_notified(0, alert.reason).await
     }
 }
 
 /// The trait is not async: the edge is queued and one task applies them in order.
 impl LockSink for Arc<OpLockAlert> {
     fn op_locked(&self) {
+        crate::link::worker::op_lock_seen();
         let _ = self.edges.send(Edge::Locked);
+    }
+
+    fn op_missing(&self) {
+        let _ = self.edges.send(Edge::Missing);
     }
 
     fn op_unlocked(&self) {
@@ -250,6 +291,7 @@ pub struct SyncRunner {
 enum Outcome {
     Done,
     Locked,
+    OpMissing,
     Limited,
     Failed(String),
 }
@@ -265,6 +307,11 @@ impl SyncRunner {
     /// A caller outside the pass (a ticket RPC) met a locked 1Password: raise the shared alert.
     pub fn note_locked(&self) {
         self.alert.queue_locked();
+    }
+
+    /// As `note_locked`, for a missing `op`.
+    pub fn note_op_missing(&self) {
+        self.alert.queue_missing();
     }
 
     /// The daemon's tick: skipped when the previous pass still runs.
@@ -322,21 +369,22 @@ impl SyncRunner {
             }
             return Ok(rep);
         }
-        let mut locked = false;
+        // why `op` cannot be used, once a project has met it
+        let mut stopped: Option<&str> = None;
         for p in projects {
             let row = ctx.store.get_sync(&p.name).await?.unwrap_or(SyncRow {
                 project: p.name.clone(),
                 ..Default::default()
             });
-            if locked {
+            if let Some(why) = stopped {
                 // `next_at` stays: retried on the next tick
                 ctx.store
                     .put_sync(SyncRow {
-                        last_err: Some("1Password locked".into()),
+                        last_err: Some(why.into()),
                         ..row
                     })
                     .await?;
-                rep.skipped.push((p.name, "1Password locked".into()));
+                rep.skipped.push((p.name, why.into()));
                 continue;
             }
             let cfg = (ctx.cfg_for)(&p.name);
@@ -352,17 +400,23 @@ impl SyncRunner {
                 Outcome::Done => {
                     rep.synced.push(p.name);
                 }
-                Outcome::Locked => {
-                    locked = true;
+                outcome @ (Outcome::Locked | Outcome::OpMissing) => {
+                    let why = if matches!(outcome, Outcome::Locked) {
+                        self.alert.queue_locked();
+                        "1Password locked"
+                    } else {
+                        self.alert.queue_missing();
+                        crate::secrets::OP_NOT_FOUND
+                    };
+                    stopped = Some(why);
                     // `next_at` stays: the project is retried on the next tick
                     ctx.store
                         .put_sync(SyncRow {
-                            last_err: Some("1Password locked".into()),
+                            last_err: Some(why.into()),
                             ..row
                         })
                         .await?;
-                    rep.skipped.push((p.name, "1Password locked".into()));
-                    self.alert.queue_locked();
+                    rep.skipped.push((p.name, why.into()));
                 }
                 Outcome::Limited => rep.skipped.push((p.name, "rate limited".into())),
                 Outcome::Failed(msg) => {
@@ -546,6 +600,7 @@ impl SyncRunner {
     ) -> Result<Outcome> {
         match e {
             TrackerError::Locked => Ok(Outcome::Locked),
+            TrackerError::OpMissing => Ok(Outcome::OpMissing),
             TrackerError::RateLimited { retry_at } => {
                 ctx.store
                     .put_sync(SyncRow {

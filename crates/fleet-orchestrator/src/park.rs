@@ -70,6 +70,19 @@ pub(crate) async fn holds_launch<S: Store + ?Sized>(store: &S, launch: &LaunchRo
         .is_some_and(|m| m.launch == launch.id))
 }
 
+/// Whether the parked session is still the last one that ran, whatever the state of the run: a
+/// queued wake goes on with it, on this machine.
+pub(crate) async fn holds_last<S: Store + ?Sized>(
+    store: &S,
+    run: RunId,
+    launches: &[LaunchRow],
+) -> Result<bool> {
+    let Some(m) = mark(store, run).await? else {
+        return Ok(false);
+    };
+    Ok(source(launches).is_some_and(|l| l.id == m.launch))
+}
+
 /// Whether the run is parked now: in review, its last launch ended by [`park_one`].
 pub async fn is_parked<S: Store + ?Sized>(
     store: &S,
@@ -182,6 +195,8 @@ pub async fn after_status(ctx: &SpawnCtx, p: &HookStatusParams) {
 pub async fn park_one(ctx: &SpawnCtx, open: &[RunRow], ps: &Path) -> Result<Option<RunId>> {
     let mut runs: Vec<&RunRow> = open
         .iter()
+        // a placed run uses the memory of its host
+        .filter(|r| r.host.is_none())
         .filter(|r| r.state == RunState::Review && !crate::queue::is_review(r))
         .collect();
     runs.sort_by_key(|r| {
@@ -217,6 +232,12 @@ async fn park(
     let run = store.get_run(id).await?;
     if run.state != RunState::Review || run.kind != RunKind::Work {
         return Ok(Err("not in review"));
+    }
+    if run.host.is_some() {
+        return Ok(Err("it is placed on a host"));
+    }
+    if crate::link::exec::is_linked(ctx, id).await? {
+        return Ok(Err("it belongs to the hub"));
     }
     if run.switch_to.is_some()
         || store

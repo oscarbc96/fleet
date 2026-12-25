@@ -25,6 +25,7 @@ fn run() -> RunRow {
     RunRow {
         account: None,
         switch_to: None,
+        host: None,
         requires: Vec::new(),
         approvals: 0,
         changes_requested: false,
@@ -247,4 +248,34 @@ async fn no_dash_and_macos_off_records_undelivered() {
         .collect();
     assert_eq!(kinds, vec!["NEEDS_OWNER", "undelivered"]);
     assert!(lines(&log).is_empty());
+}
+
+#[tokio::test]
+async fn host_notice_reaches_the_screen_with_a_dash_attached() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bin, log) = fake_osascript(tmp.path());
+    let store = mem().await;
+    let h = hub(&store);
+    let macos_on = Rex::new(h.dashes.clone(), Osascript::new(bin.clone()), true);
+    let macos_off = Rex::new(h.dashes.clone(), Osascript::new(bin), false);
+    let send = |n: &Rex| n.host_notice("vm", "host_stranded", "fleet: host vm", "down");
+    // nobody to reach
+    assert_eq!(send(&macos_off).unwrap(), Handoff::Undelivered);
+    let (mut rx, _acks) = h.subscribe(SubscribeParams {
+        consumer: Some("dash".into()),
+        project: None,
+        judgment_only: true,
+        tail: None,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // macOS notifications off: the dash shows it, and nothing else
+    assert_eq!(send(&macos_off).unwrap(), Handoff::Delivered);
+    assert!(lines(&log).is_empty());
+    assert_eq!(send(&macos_on).unwrap(), Handoff::Delivered);
+    assert_eq!(lines(&log).len(), 1, "{:?}", lines(&log));
+    let m = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(m["method"], "notify");
 }

@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 
 use fleet_orchestrator::capacity::Capacity;
 use fleet_orchestrator::dash::{
-    Alerts, Handled, Model, OscRecord, ReviewCall, ReviewInput, ReviewRow, Row, SelKey,
+    Alerts, Handled, HostsUi, Model, OscRecord, ReviewCall, ReviewInput, ReviewRow, Row, SelKey,
     closed_windows, focus_selected, handle_line, handle_review_key, osc7501, record_for_row,
-    render, run_loop,
+    render, render_hosts, run_loop,
 };
+use fleet_orchestrator::hosts::HostView;
 use fleet_orchestrator::paths::Paths;
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::protocol::ReviewItemView;
@@ -53,6 +54,7 @@ fn sample() -> Model {
         auto_review: false,
         hosts: Vec::new(),
         fyi: 0,
+        workers: Vec::new(),
     }
 }
 
@@ -447,6 +449,8 @@ fn view(id: i64, ticket: &str, kind: RunKind, state: RunState) -> RunView {
         stalled: false,
         parked: false,
         host: None,
+        placed_on: None,
+        host_state: None,
         review_auto: false,
         badge: None,
         fail_kind: None,
@@ -2379,4 +2383,610 @@ fn ctrl_c_quits_from_any_state() {
     press(&r, 1, KeyCode::Char('c'), &mut ui, &mut ri);
     assert!(ri.prompt.is_some());
     assert_eq!(press(&r, 1, code, &mut ui, &mut ri), Keyed::No);
+}
+
+// ---- worker hosts (hub) ----
+
+fn host_view(name: &str, state: &str) -> HostView {
+    HostView {
+        name: name.into(),
+        role: "worker".into(),
+        state: state.into(),
+        draining: false,
+        detail: None,
+        runs: 1,
+        open_runs: 1,
+        max_runs: 4,
+        free_gb: Some(12.5),
+        disk_free_gb: Some(100.0),
+        op: Some("unlocked".into()),
+        accounts: Vec::new(),
+        runtimes: Vec::new(),
+        version: Some("0.6.0".into()),
+        link: Some((1, 0)),
+        strand_notified_at: None,
+        last_beat_age_s: Some(7),
+    }
+}
+
+fn six_hosts() -> Vec<HostView> {
+    let mut never = host_view("h-never", "never");
+    never.runs = 0;
+    never.free_gb = None;
+    never.op = None;
+    never.version = None;
+    never.last_beat_age_s = None;
+    let mut up = host_view("h-up", "up");
+    up.draining = true;
+    let mut locked = host_view("h-locked", "locked");
+    locked.op = Some("locked".into());
+    vec![
+        never,
+        up,
+        host_view("h-stale", "stale"),
+        host_view("h-down", "down"),
+        host_view("h-skewed", "skewed"),
+        locked,
+    ]
+}
+
+#[test]
+fn hosts_view_renders() {
+    let mut m = sample();
+    m.workers = six_hosts();
+    let mut t = Terminal::new(TestBackend::new(100, 12)).unwrap();
+    t.draw(|f| render_hosts(f, &m, &HostsUi::default()))
+        .unwrap();
+    let got: Vec<String> = t
+        .backend()
+        .buffer()
+        .content()
+        .chunks(100)
+        .map(|r| {
+            r.iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    let want = [
+        "HOSTS (6)",
+        "  NAME      STATE          RUNS  FREE   OP        VERSION  BEAT",
+        "> h-never   never          0/4   -      -         -        -",
+        "  h-up      up (draining)  1/4   12.5G  unlocked  0.6.0    7s",
+        "  h-stale   stale          1/4   12.5G  unlocked  0.6.0    7s",
+        "  h-down    down           1/4   12.5G  unlocked  0.6.0    7s",
+        "  h-skewed  skewed         1/4   12.5G  unlocked  0.6.0    7s",
+        "  h-locked  locked         1/4   12.5G  locked    0.6.0    7s",
+        "",
+        "",
+        "up/down select  d drain/undrain  H back  q quit",
+        "",
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn standalone_screen_is_unchanged() {
+    let m = run_model();
+    let s = draw(&m, 0);
+    assert!(!s.contains("H hosts"), "{s}");
+    assert!(!s.contains('@'), "{s}");
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    assert_eq!(
+        press(&m, 0, KeyCode::Char('H'), &mut ui, &mut ri),
+        Keyed::No
+    );
+    assert!(ui.hosts.is_none());
+    let mut hub = m.clone();
+    hub.workers = vec![host_view("vm", "up")];
+    assert!(draw(&hub, 0).contains("H hosts"));
+    assert_eq!(
+        press(&hub, 0, KeyCode::Char('H'), &mut ui, &mut ri),
+        Keyed::Yes
+    );
+    assert!(ui.hosts.is_some());
+}
+
+#[test]
+fn placed_rows_show_their_host_and_no_tab_mark() {
+    let mut a = view(1, "T-1", RunKind::Work, RunState::Running);
+    a.placed_on = Some("vm".into());
+    let mut b = view(2, "T-2", RunKind::Work, RunState::Running);
+    b.placed_on = Some("vm2".into());
+    b.host_state = Some("down".into());
+    let c = view(3, "T-3", RunKind::Work, RunState::Running);
+    let m = Model::from_runs(&[a, b, c], &Model::default());
+    let s = draw(&m, 0);
+    let line = |t: &str| s.lines().find(|l| l.contains(t)).unwrap().to_string();
+    assert!(line("T-1").contains("coder @vm "), "{s}");
+    assert!(!line("T-1").contains("[no tab]"), "{s}");
+    assert!(line("T-2").contains("coder @vm2 down "), "{s}");
+    assert!(!line("T-3").contains('@'), "{s}");
+}
+
+#[test]
+fn drain_from_dash_confirms() {
+    let mut m = run_model();
+    m.workers = vec![host_view("vm", "up"), host_view("vm2", "up")];
+    m.workers[1].draining = true;
+    let (mut ui, mut ri) = (Ui::default(), ReviewInput::default());
+    let mut key = |code, ui: &mut Ui| press(&m, 0, code, ui, &mut ri);
+    key(KeyCode::Char('H'), &mut ui);
+    assert_eq!(key(KeyCode::Char('d'), &mut ui), Keyed::Yes);
+    assert!(
+        screen(&m, 0, &ui)
+            .last()
+            .unwrap()
+            .contains("drain vm? (y/n)")
+    );
+    assert_eq!(key(KeyCode::Char('n'), &mut ui), Keyed::Yes);
+    assert!(!screen(&m, 0, &ui).iter().any(|l| l.contains("(y/n)")));
+    key(KeyCode::Down, &mut ui);
+    key(KeyCode::Char('d'), &mut ui);
+    assert!(
+        screen(&m, 0, &ui)
+            .last()
+            .unwrap()
+            .contains("undrain vm2? (y/n)")
+    );
+    assert_eq!(
+        key(KeyCode::Char('y'), &mut ui),
+        Keyed::Run(RunCall::Drain {
+            name: "vm2".into(),
+            on: false
+        })
+    );
+    // run keys do nothing in this view
+    assert_eq!(key(KeyCode::Char('x'), &mut ui), Keyed::Yes);
+    assert_eq!(key(KeyCode::Char('q'), &mut ui), Keyed::No);
+    assert_eq!(key(KeyCode::Esc, &mut ui), Keyed::Yes);
+    assert!(ui.hosts.is_none());
+}
+
+/// A fleetd with one placed run, T-1 on `vm`, and one worker host. Every call is logged to
+/// `calls`; a `focus` waits while the file `hold` exists next to the socket. A `focus` or
+/// `peek` that finds the file `hang` there is never answered, nor is any call to change
+/// something. With the file `slow` there, a connection's first answer takes 300 ms. The file
+/// `item` puts T-9 into the review queue.
+fn hub_fleetd(sock: &Path, focus: serde_json::Value) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let listener = UnixListener::bind(sock).unwrap();
+    let (calls, hold) = (sock.with_extension("calls"), sock.with_extension("hold"));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let (calls, hold, focus) = (calls.clone(), hold.clone(), focus.clone());
+            std::thread::spawn(move || {
+                let mut out = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let method = req["method"].as_str().unwrap_or_default().to_string();
+                    let mut log = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&calls)
+                        .unwrap();
+                    // one write: two connections log at once
+                    let entry = format!("{method} {}\n", req["params"]);
+                    log.write_all(entry.as_bytes()).unwrap();
+                    let hangs = ["focus", "peek", "hosts.drain", "close", "review.set"];
+                    if hangs.contains(&method.as_str()) && calls.with_extension("hang").exists() {
+                        loop {
+                            std::thread::park();
+                        }
+                    }
+                    let result = match method.as_str() {
+                        "hello" => {
+                            if calls.with_extension("slow").exists() {
+                                std::thread::sleep(std::time::Duration::from_millis(300));
+                            }
+                            json!({"daemon_version": "0", "protocol": [1, 6],
+                                "pid": 1, "socket": ""})
+                        }
+                        "ls" => json!([{"id": 1, "project": "demo", "ticket": "T-1",
+                            "kind": "work", "attempt": 1, "state": "running",
+                            "exec": "local", "runtime": "claude", "launch_n": 1,
+                            "placed_on": "vm", "run_dir": "/nowhere", "updated_at": 1}]),
+                        "capacity" => json!({"slots": 1, "light_slots": 1, "limit": null,
+                            "light_limit": null, "live": 0, "light_live": 0, "free_gb": 1.0}),
+                        "review.ls" if calls.with_extension("item").exists() => {
+                            json!({"items": [item(9, "T-9", "pending", 1)]})
+                        }
+                        "review.ls" => json!({"items": []}),
+                        "hosts.ls" => serde_json::to_value(vec![host_view("vm", "up")]).unwrap(),
+                        "peek" => json!({"text": "REMOTE-SCREEN"}),
+                        "focus" => {
+                            while hold.exists() {
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                            focus.clone()
+                        }
+                        _ => json!({}),
+                    };
+                    let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                    let _ = writeln!(out, "{reply}");
+                }
+            });
+        }
+    });
+}
+
+/// Run the dashboard over [`hub_fleetd`], starting with T-1 on screen.
+async fn drive_hub(focus: serde_json::Value, script: impl AsyncFnOnce(&mut Driver)) -> Vec<String> {
+    drive_hub_calls(focus, script).await.0
+}
+
+/// [`drive_hub`], with the calls fleetd had when the dashboard quit.
+async fn drive_hub_calls(
+    focus: serde_json::Value,
+    script: impl AsyncFnOnce(&mut Driver),
+) -> (Vec<String>, String) {
+    let fx = one_window_rex();
+    let t = fx.dir.path().to_path_buf();
+    let paths = dash_paths(&t);
+    fs::create_dir_all(paths.socket_path.parent().unwrap()).unwrap();
+    hub_fleetd(&paths.socket_path, focus);
+    let (keys, key_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, frames) = tokio::sync::watch::channel(Vec::new());
+    let mut screen = Terminal::new(Watched {
+        inner: TestBackend::new(100, 30),
+        frames: tx,
+    })
+    .unwrap();
+    let dash = run_loop(&paths, Arc::new(fx.cli()), &mut screen, Vec::new(), key_rx);
+    let mut d = Driver {
+        dir: t.clone(),
+        keys,
+        frames,
+    };
+    let script = async {
+        d.until("the synced rows", |s| selected(s, "T-1")).await;
+        script(&mut d).await;
+        d.press(KeyCode::Char('q'));
+    };
+    let both = async {
+        let (done, ()) = tokio::join!(dash, script);
+        done.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(12), both)
+        .await
+        .expect("the dashboard did not quit");
+    let sent = hub_calls(&d);
+    // a placed run is never looked for in the local Rex
+    let log = fs::read_to_string(t.join("calls.log")).unwrap_or_default();
+    assert!(!log.contains("focus_window"), "{log}");
+    assert!(!log.contains("capture"), "{log}");
+    (d.frames.borrow().clone(), sent)
+}
+
+fn hub_calls(d: &Driver) -> String {
+    fs::read_to_string(dash_paths(&d.dir).socket_path.with_extension("calls")).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn enter_on_placed_run_shows_label() {
+    for (selected_ok, session, label) in [
+        (true, "sess-9", "T-1 work"),
+        (false, "sess-9", "T-1 work"),
+        // host down, nothing stored yet
+        (false, "-", "-"),
+    ] {
+        let reply = json!({"selected": selected_ok, "host": "vm",
+            "session": session, "label": label});
+        let want = format!("on vm, session {session}, tab {label}");
+        let frames = drive_hub(reply, async |d| {
+            d.press(KeyCode::Enter);
+            d.until("the line", |s| s.contains(&want)).await;
+            assert!(hub_calls(d).contains("focus {\"run\""), "{}", hub_calls(d));
+        })
+        .await;
+        for f in frames {
+            assert!(!f.contains("jumped") && !f.contains("focused"), "{f}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_held_focus_delays_no_key() {
+    let reply = json!({"selected": true, "host": "vm", "session": "s", "label": "l"});
+    drive_hub(reply, async |d| {
+        let hold = dash_paths(&d.dir).socket_path.with_extension("hold");
+        fs::write(&hold, "").unwrap();
+        d.press(KeyCode::Enter);
+        d.until("the wait", |s| s.contains("jump: waiting for vm"))
+            .await;
+        d.press(KeyCode::Char('/'));
+        d.until("the filter", |s| s.contains("enter keep")).await;
+        d.press(KeyCode::Esc);
+        fs::remove_file(&hold).unwrap();
+        d.until("the line", |s| s.contains("on vm, session s, tab l"))
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn peek_placed_uses_rpc() {
+    drive_hub(json!({}), async |d| {
+        d.press(KeyCode::Char('p'));
+        d.until("the popup", |s| s.contains("REMOTE-SCREEN")).await;
+        assert!(hub_calls(d).contains("peek {"), "{}", hub_calls(d));
+        d.press(KeyCode::Esc);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn hosts_view_drains_over_rpc() {
+    drive_hub(json!({}), async |d| {
+        d.press(KeyCode::Char('H'));
+        d.until("the hosts", |s| s.contains("HOSTS (1)")).await;
+        d.press(KeyCode::Char('d'));
+        d.press(KeyCode::Char('y'));
+        d.until("the result", |s| s.contains("drain: vm")).await;
+        assert!(
+            hub_calls(d).contains("hosts.drain {\"name\":\"vm\"}"),
+            "{}",
+            hub_calls(d)
+        );
+    })
+    .await;
+}
+
+/// `q` while a host is not answering: the process must not wait for the call to time out.
+#[test]
+fn quitting_waits_for_no_host() {
+    for (code, method, footer) in [
+        (KeyCode::Enter, "focus", "jump: waiting for vm"),
+        (KeyCode::Char('p'), "peek", "peek: waiting for vm"),
+    ] {
+        let pressed = std::cell::Cell::new(None);
+        fleet_orchestrator::dash::block_on_then_leave(async {
+            drive_hub(json!({}), async |d| {
+                let hang = dash_paths(&d.dir).socket_path.with_extension("hang");
+                fs::write(hang, "").unwrap();
+                d.press(code);
+                d.until(footer, |s| s.contains(footer)).await;
+                let sent = format!("{method} {{");
+                while !hub_calls(d).contains(&sent) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                pressed.set(Some(std::time::Instant::now()));
+            })
+            .await;
+            Ok(())
+        })
+        .unwrap();
+        let took = pressed.get().unwrap().elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{method}: {took:?}"
+        );
+    }
+}
+
+/// Keys that ask fleetd to change something, and the call they make.
+const WRITES: [(&[KeyCode], &str); 5] = [
+    (
+        &[KeyCode::Char('H'), KeyCode::Char('d'), KeyCode::Char('y')],
+        "hosts.drain {",
+    ),
+    (&[KeyCode::Char('x'), KeyCode::Char('p')], "close {"),
+    (&[KeyCode::Char('r'), KeyCode::Char('y')], "relaunch {"),
+    (
+        &[KeyCode::Char('s'), KeyCode::Char('a'), KeyCode::Enter],
+        "say {",
+    ),
+    // on the row above T-1
+    (&[KeyCode::Up, KeyCode::Char('d')], "review.set {"),
+];
+
+/// Show T-9 of the review queue: a drain syncs the lists again.
+async fn with_review_item(d: &mut Driver) {
+    fs::write(dash_paths(&d.dir).socket_path.with_extension("item"), "").unwrap();
+    for c in ['H', 'd', 'y'] {
+        d.press(KeyCode::Char(c));
+    }
+    d.until("the drain", |s| s.contains("drain: vm")).await;
+    d.press(KeyCode::Esc);
+    d.until("the item", |s| s.contains("T-9") && selected(s, "T-1"))
+        .await;
+}
+
+/// `q` right after a key that changes something: fleetd still gets the call.
+#[tokio::test]
+async fn quitting_sends_the_write_in_flight() {
+    for (keys, sent) in WRITES {
+        let (_, calls) = drive_hub_calls(json!({}), async |d| {
+            if sent.starts_with("review.set") {
+                with_review_item(d).await;
+            }
+            let slow = dash_paths(&d.dir).socket_path.with_extension("slow");
+            fs::write(slow, "").unwrap();
+            for k in keys {
+                d.press(*k);
+            }
+        })
+        .await;
+        assert!(calls.contains(sent), "{sent}: {calls}");
+    }
+}
+
+/// A write that is never answered holds the way out for 2 s, not until it times out.
+#[test]
+fn quitting_waits_for_a_hung_write_only_briefly() {
+    let pressed = std::cell::Cell::new(None);
+    fleet_orchestrator::dash::block_on_then_leave(async {
+        drive_hub(json!({}), async |d| {
+            let sock = dash_paths(&d.dir).socket_path;
+            fs::write(sock.with_extension("hang"), "").unwrap();
+            for c in ['H', 'd', 'y'] {
+                d.press(KeyCode::Char(c));
+            }
+            while !hub_calls(d).contains("hosts.drain {") {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            pressed.set(Some(std::time::Instant::now()));
+        })
+        .await;
+        Ok(())
+    })
+    .unwrap();
+    let took = pressed.get().unwrap().elapsed();
+    assert!(
+        took > std::time::Duration::from_millis(1500) && took < std::time::Duration::from_secs(8),
+        "{took:?}"
+    );
+}
+
+#[test]
+fn rows_take_their_host_mark_from_the_hosts_list() {
+    let mut a = view(1, "T-1", RunKind::Work, RunState::Running);
+    a.placed_on = Some("vm".into());
+    let mut b = view(2, "T-2", RunKind::Work, RunState::Running);
+    b.placed_on = Some("vm2".into());
+    b.host_state = Some("down".into());
+    let mut c = view(3, "T-3", RunKind::Work, RunState::Running);
+    c.placed_on = Some("gone".into());
+    c.host_state = Some("unknown".into());
+    let mut m = Model::from_runs(&[a, b, c], &Model::default());
+    // fetched after the run list: vm went down and vm2 came back
+    m.workers = vec![host_view("vm", "down"), host_view("vm2", "up")];
+    let s = draw(&m, 0);
+    let line = |t: &str| s.lines().find(|l| l.contains(t)).unwrap().to_string();
+    assert!(line("T-1").contains("@vm down "), "{s}");
+    assert!(line("T-2").contains("@vm2 "), "{s}");
+    assert!(!line("T-2").contains("down"), "{s}");
+    assert!(line("T-3").contains("@gone unknown "), "{s}");
+}
+
+fn stranded(name: &str) -> HostView {
+    let mut h = host_view(name, "down");
+    h.strand_notified_at = Some(400);
+    h
+}
+
+fn host_lines(m: &Model) -> Vec<String> {
+    m.needs_you
+        .iter()
+        .filter(|r| r.host_line)
+        .map(|r| format!("{} {}", r.ticket, r.text))
+        .collect()
+}
+
+#[test]
+fn host_notices_are_needs_you_lines_until_the_host_is_back() {
+    let mut m = Model {
+        now: 1000,
+        ..Model::default()
+    };
+    let mut skewed = host_view("vm2", "skewed");
+    skewed.detail = Some("link 2.0\u{1b}[31m".into());
+    m.set_workers(vec![
+        stranded("vm"),
+        skewed,
+        host_view("vm3", "down"),
+        host_view("vm4", "up"),
+    ]);
+    let lines = host_lines(&m);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let all = lines.join("\n");
+    assert!(all.contains("vm host vm down"), "{all}");
+    assert!(all.contains("fleet relaunch RUN --host NAME"), "{all}");
+    assert!(all.contains("link 2.0[31m"), "{all}");
+    let screen = draw(&m, 0);
+    assert!(screen.contains("NEEDS YOU (2)"), "{screen}");
+    assert!(screen.contains("host vm down"), "{screen}");
+    assert!(!screen.contains("[no tab]"), "{screen}");
+
+    let mut a = Alerts::new(Vec::<u8>::new());
+    a.sync(&m).unwrap();
+    let announced = a.into_inner();
+    let mut a = Alerts::new(Vec::<u8>::new());
+    a.sync(&m).unwrap();
+    // neither the event nor a resync adds a row or clears the line
+    let event = EventRow {
+        project: None,
+        run_id: None,
+        ..ev(
+            "NEEDS_OWNER",
+            "vm",
+            5,
+            json!({"detail": "host_stranded: host vm down"}),
+        )
+    };
+    assert!(m.apply(&event), "a resync is due");
+    assert_eq!(m.needs_you.len(), 2, "{:?}", m.needs_you);
+    a.sync(&m).unwrap();
+    m = Model::from_runs(&[], &m);
+    assert_eq!(host_lines(&m).len(), 2);
+    a.sync(&m).unwrap();
+    assert_eq!(a.into_inner(), announced, "no clear while shown");
+
+    let mut a = Alerts::new(Vec::<u8>::new());
+    a.sync(&m).unwrap();
+    m.set_workers(vec![host_view("vm", "up"), host_view("vm2", "up")]);
+    assert!(m.needs_you.is_empty(), "{:?}", m.needs_you);
+    a.sync(&m).unwrap();
+    let out = String::from_utf8(a.into_inner()).unwrap();
+    assert!(out.len() > announced.len(), "{out}");
+}
+
+#[test]
+fn the_stranded_line_goes_with_the_last_open_run() {
+    let mut m = Model::default();
+    m.set_workers(vec![stranded("vm")]);
+    assert_eq!(host_lines(&m).len(), 1);
+    // every run there was closed or moved: nothing is left to act on
+    let mut h = stranded("vm");
+    h.runs = 0;
+    h.open_runs = 0;
+    m.set_workers(vec![h]);
+    assert!(m.needs_you.is_empty(), "{:?}", m.needs_you);
+    // an open run that holds no slot keeps the line
+    let mut h = stranded("vm");
+    h.runs = 0;
+    m.set_workers(vec![h]);
+    assert_eq!(host_lines(&m).len(), 1);
+}
+
+#[test]
+fn enter_on_a_host_line_points_at_the_hosts_view() {
+    let mut m = Model::default();
+    m.set_workers(vec![stranded("vm")]);
+    let mut ui = Ui::default();
+    let open = |_: &str| true;
+    let k = handle_key(
+        &m,
+        0,
+        KeyCode::Enter,
+        &mut ui,
+        &mut ReviewInput::default(),
+        &open,
+    );
+    assert_eq!(k, Keyed::Yes);
+    assert_eq!(
+        ui.flash.as_deref(),
+        Some("a host line has no tab: H shows the hosts")
+    );
+}
+
+#[test]
+fn a_flapping_link_keeps_the_stranded_line_and_alerts_once() {
+    let mut m = Model::default();
+    let mut a = Alerts::new(Vec::<u8>::new());
+    for state in ["down", "stale", "down", "stale", "down"] {
+        let mut h = stranded("vm");
+        h.state = state.into();
+        m.set_workers(vec![h]);
+        assert_eq!(host_lines(&m).len(), 1, "{state}");
+        a.sync(&m).unwrap();
+    }
+    let out = out(a);
+    assert_eq!(out.matches("state=blocked").count(), 1, "{out:?}");
+    assert_eq!(out.matches("state=clear").count(), 0, "{out:?}");
 }

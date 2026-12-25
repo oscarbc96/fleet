@@ -1,8 +1,10 @@
 //! `fleet doctor`: the environment checks. Every external lookup goes through the `env`
 //! closure (PATH, `FLEET_OP_BIN`, `REX_BLOCK`), so tests inject fakes.
 
+use std::io::{ErrorKind, Read};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
@@ -56,7 +58,7 @@ fn is_exec(p: &Path) -> bool {
 }
 
 /// `name` as a path (when it has a slash) or found on PATH.
-fn find_bin(name: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+pub(crate) fn find_bin(name: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     if name.components().count() > 1 {
         return is_exec(name).then(|| name.to_path_buf());
     }
@@ -67,7 +69,12 @@ fn find_bin(name: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf
 }
 
 /// Run `bin args` with PATH from `env`, stdin closed; `None` on spawn failure or after 8 s.
-fn run(bin: &Path, args: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Option<(bool, String)> {
+/// A child the command leaves behind may hold stdout open: reading stops at the same 8 s.
+pub(crate) fn run(
+    bin: &Path,
+    args: &[&str],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<(bool, String)> {
     run_within(bin, args, env, Duration::from_secs(8))
 }
 
@@ -78,6 +85,11 @@ fn run_within(
     env: &dyn Fn(&str) -> Option<String>,
     limit: Duration,
 ) -> Option<(bool, String)> {
+    // Spawn a path, never a bare name: with a bare name and a set PATH std uses fork+exec and
+    // waits on a status pipe. On macOS a command spawned in parallel can inherit that pipe, so
+    // spawn() blocks until that other command exits, before our deadline starts. A path lets
+    // std use posix_spawn.
+    let bin = find_bin(bin, env)?;
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -88,22 +100,52 @@ fn run_within(
     }
     let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + limit;
+    let (status, out) = wait_reading(&mut child, Some(deadline)).ok()?;
+    let out = String::from_utf8(out).unwrap_or_default();
+    Some((status.success(), out.trim().to_string()))
+}
+
+/// Waits for `child` while reading its piped stdout. A child still running at the deadline is
+/// killed and the result is `TimedOut`. A helper it leaves behind may hold stdout open: reading
+/// stops at the deadline too, and what arrived is returned.
+pub(crate) fn wait_reading(
+    child: &mut Child,
+    deadline: Option<Instant>,
+) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+    let mut pipe = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+    // SAFETY: fcntl on a descriptor that `pipe` owns and keeps open
+    let nonblocking = unsafe {
+        let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
+        flags >= 0 && libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    };
+    let (mut out, mut chunk) = (Vec::new(), [0; 4096]);
+    let (mut status, mut eof) = (None, !nonblocking);
     loop {
-        match child.try_wait().ok()? {
-            Some(st) => {
-                let mut out = String::new();
-                if let Some(mut so) = child.stdout.take() {
-                    use std::io::Read;
-                    let _ = so.read_to_string(&mut out);
+        if status.is_none() {
+            status = child.try_wait()?;
+        }
+        let mut more = false;
+        if !eof {
+            match pipe.read(&mut chunk) {
+                Ok(0) => eof = true,
+                Ok(n) => {
+                    out.extend_from_slice(&chunk[..n]);
+                    more = true;
                 }
-                return Some((st.success(), out.trim().to_string()));
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(_) => eof = true,
             }
-            None if Instant::now() >= deadline => {
+        }
+        let late = deadline.is_some_and(|d| Instant::now() >= d);
+        match status {
+            Some(st) if eof || late => return Ok((st, out)),
+            None if late => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(ErrorKind::TimedOut.into());
             }
-            None => std::thread::sleep(Duration::from_millis(10)),
+            _ if !more => std::thread::sleep(Duration::from_millis(10)),
+            _ => {}
         }
     }
 }
@@ -170,6 +212,35 @@ fn unreadable(paths: &Paths, e: impl std::fmt::Display) -> Check {
         "store",
         format!("cannot read {}: {e}", paths.db_path.display()),
     )
+}
+
+/// One warning per worker host whose fleet differs from this one.
+async fn version_checks(cfg: &Config, store: &TursoStore) -> Vec<Check> {
+    let mine = env!("CARGO_PKG_VERSION");
+    let rows = store.list_hosts().await.unwrap_or_default();
+    cfg.hosts
+        .iter()
+        .filter(|h| h.role == crate::config::HostRole::Worker)
+        .filter_map(|h| {
+            let theirs = rows.iter().find(|r| r.name == h.name)?.version.as_deref()?;
+            (theirs != mine).then(|| {
+                // the version is the host's own claim
+                let theirs: String = theirs
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(40)
+                    .collect();
+                mk(
+                    Status::Warn,
+                    "host-version",
+                    format!(
+                        "{} runs fleet {theirs}, this is {mine}: fleet hosts upgrade {}",
+                        h.name, h.name
+                    ),
+                )
+            })
+        })
+        .collect()
 }
 
 /// The database opened read-only with its registered projects. No store when there is no db
@@ -510,6 +581,16 @@ pub async fn store_check(store: &dyn Store) -> Check {
     }
 }
 
+/// A warning when a message for the hub has waited over an hour.
+pub async fn outbox_check(store: &dyn Store) -> Option<Check> {
+    let age = crate::link::worker::stale_outbox(store).await?;
+    let detail = format!(
+        "the oldest message for the hub has waited {} min",
+        age.as_secs() / 60
+    );
+    Some(mk(Status::Warn, "link-outbox", detail))
+}
+
 /// Load the config once and run every check; a config error becomes `MISS config` and the
 /// checks still run against the embedded defaults.
 pub fn run_checks(paths: &Paths, env: &dyn Fn(&str) -> Option<String>) -> Vec<Check> {
@@ -760,12 +841,16 @@ pub fn checks_loaded(
     out.extend(persona_checks(cfg, paths));
     out.extend(claude_plugin_checks(cfg, paths));
     out.extend(cswap_checks(cfg, paths, env));
+    if let (Some(r), Some(store)) = (&runtime, &store) {
+        out.extend(r.block_on(version_checks(cfg, store)));
+    }
     out.extend(store_warning);
     if let Some(r) = &runtime {
         let store = store.as_ref().map(|s| s as &dyn Store);
         out.extend(r.block_on(account_checks(cfg, paths, store)));
         if let Some(store) = store {
             out.push(r.block_on(store_check(store)));
+            out.extend(r.block_on(outbox_check(store)));
         }
     }
 
@@ -820,4 +905,24 @@ pub fn checks_loaded(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+
+    fn env(key: &str) -> Option<String> {
+        (key == "PATH").then(|| "/usr/bin:/bin".to_string())
+    }
+
+    #[test]
+    fn a_bare_name_is_found_on_path() {
+        let out = run(Path::new("echo"), &["hi"], &env);
+        assert_eq!(out, Some((true, "hi".to_string())));
+    }
+
+    #[test]
+    fn a_missing_name_gives_none() {
+        assert_eq!(run(Path::new("fleet-no-such-program"), &[], &env), None);
+    }
 }

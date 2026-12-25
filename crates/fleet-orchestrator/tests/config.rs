@@ -284,6 +284,11 @@ fn host_rules_name_and_tag() {
         session: "fleet".into(),
         tmp: "/tmp".into(),
         run_gb: 4.0,
+        role: Default::default(),
+        key_ref: None,
+        key_ref_next: None,
+        tailnet: None,
+        accept: Vec::new(),
     };
     let req = config::Requires {
         not_hosts: vec!["big-disk".into()],
@@ -1035,5 +1040,182 @@ fn account_runtime_must_be_known() {
             e.contains("accounts.a: runtime must be \"claude\" or \"opencode\""),
             "{e}"
         );
+    }
+}
+
+// Hub mode (M6a).
+
+fn load_err(global: &str) -> String {
+    load_global(global).unwrap_err().to_string()
+}
+
+#[test]
+fn no_machine_table_is_standalone() {
+    let (c, _) = load_global("").unwrap();
+    assert_eq!(c.machine.mode, config::MachineMode::Standalone);
+    assert_eq!(c.link_role(), None);
+    assert_eq!(c.machine_name(), "local");
+    assert_eq!(c.hub.port, 7493);
+    assert_eq!(c.hub.strand_after, Duration::from_secs(30 * 60));
+}
+
+#[test]
+fn m5_hosts_table_still_loads() {
+    let (c, _) = load_global(
+        "[[hosts]]\nname = \"VM_1\"\nrex = \"vm.example.com\"\nslots = 3\ntags = [\"big\"]\n",
+    )
+    .unwrap();
+    let h = c.host("VM_1").unwrap();
+    assert_eq!(h.role, config::HostRole::Exec);
+    assert!(h.accept.is_empty());
+    assert!(h.key_ref.is_none() && h.key_ref_next.is_none() && h.tailnet.is_none());
+}
+
+#[test]
+fn federated_is_refused() {
+    let e = load_err("[machine]\nmode = \"federated\"\n");
+    assert!(
+        e.contains("machine.mode: federated is not available yet"),
+        "{e}"
+    );
+}
+
+#[test]
+fn hub_needs_role_and_name() {
+    let e = load_err("[machine]\nmode = \"hub\"\nname = \"mac\"\n");
+    assert!(e.contains("hub.role"), "{e}");
+    let e = load_err("[machine]\nmode = \"hub\"\n[hub]\nrole = \"coordinator\"\n");
+    assert!(e.contains("machine.name"), "{e}");
+    let (c, _) =
+        load_global("[machine]\nmode = \"hub\"\nname = \"mac\"\n[hub]\nrole = \"coordinator\"\n")
+            .unwrap();
+    assert_eq!(c.link_role(), Some(config::HubRole::Coordinator));
+    assert_eq!(c.machine_name(), "mac");
+}
+
+const WORKER: &str = "[machine]\nmode = \"hub\"\nname = \"vm\"\n[hub]\nrole = \"worker\"\n";
+const COORDINATOR: &str =
+    "[machine]\nmode = \"hub\"\nname = \"mac\"\n[hub]\nrole = \"coordinator\"\n";
+
+fn worker_host(extra: &str) -> String {
+    format!(
+        "{COORDINATOR}[[hosts]]\nname = \"vm\"\nrex = \"vm.example.com\"\nrole = \"worker\"\n{extra}"
+    )
+}
+
+#[test]
+fn worker_needs_addr_and_key_ref() {
+    let e = load_err(&format!("{WORKER}key_ref = \"op://v/i/f\"\n"));
+    assert!(e.contains("hub.addr"), "{e}");
+    let e = load_err(&format!("{WORKER}addr = \"mac.example.ts.net:7493\"\n"));
+    assert!(e.contains("hub.key_ref"), "{e}");
+    let (c, _) = load_global(&format!(
+        "{WORKER}addr = \"mac.example.ts.net:7493\"\nkey_ref = \"op://v/i/f\"\n"
+    ))
+    .unwrap();
+    assert_eq!(c.link_role(), Some(config::HubRole::Worker));
+}
+
+#[test]
+fn coordinator_worker_host_needs_key_ref_and_tailnet() {
+    let e = load_err(&worker_host("tailnet = \"vm.example.ts.net\"\n"));
+    assert!(e.contains("hosts.vm.key_ref"), "{e}");
+    let e = load_err(&worker_host("key_ref = \"op://v/i/f\"\n"));
+    assert!(e.contains("hosts.vm.tailnet"), "{e}");
+}
+
+#[test]
+fn key_refs_must_be_op() {
+    for body in [
+        format!("{WORKER}addr = \"a:1\"\nkey_ref = \"plain\"\n"),
+        worker_host("tailnet = \"vm.example.ts.net\"\nkey_ref = \"plain\"\n"),
+        worker_host(
+            "tailnet = \"vm.example.ts.net\"\nkey_ref = \"op://v/i/f\"\nkey_ref_next = \"plain\"\n",
+        ),
+        "[hub]\nkey_ref = \"plain\"\n".to_string(),
+    ] {
+        let e = load_err(&body);
+        assert!(e.contains("must be an op:// reference"), "{e}");
+        assert!(!e.contains("plain"), "{e}");
+    }
+}
+
+#[test]
+fn tailnet_must_be_full_name() {
+    let ok = "key_ref = \"op://v/i/f\"\ntailnet = ";
+    for bad in ["vm", "vm.", ".ts.net", "100.64.0.1", "a b.ts.net"] {
+        let e = load_err(&worker_host(&format!("{ok}\"{bad}\"\n")));
+        assert!(e.contains("hosts.vm.tailnet"), "{bad}: {e}");
+    }
+    for good in ["vm.example.ts.net", "vm.example.ts.net."] {
+        load_global(&worker_host(&format!("{ok}\"{good}\"\n"))).unwrap();
+    }
+}
+
+#[test]
+fn host_names_are_strict() {
+    let long = "a".repeat(64);
+    for bad in ["VM_1", "-a", "a|b", "local", long.as_str(), ""] {
+        let host = format!(
+            "{COORDINATOR}[[hosts]]\nname = \"{bad}\"\nrex = \"vm.example.com\"\nrole = \"worker\"\nkey_ref = \"op://v/i/f\"\ntailnet = \"vm.example.ts.net\"\n"
+        );
+        let e = load_err(&host);
+        assert!(e.contains("name must match"), "{bad}: {e}");
+        let machine =
+            format!("[machine]\nmode = \"hub\"\nname = \"{bad}\"\n[hub]\nrole = \"coordinator\"\n");
+        let e = load_err(&machine);
+        assert!(e.contains("machine.name"), "{bad}: {e}");
+    }
+    // old exec host names keep loading, in hub mode too
+    load_global(&format!(
+        "{COORDINATOR}[[hosts]]\nname = \"VM_1\"\nrex = \"vm.example.com\"\n"
+    ))
+    .unwrap();
+    // the rule is for hub mode only
+    load_global("[machine]\nname = \"My Mac\"\n").unwrap();
+    load_global("[[hosts]]\nname = \"VM_1\"\nrex = \"v\"\nrole = \"worker\"\n").unwrap();
+}
+
+#[test]
+fn worker_host_must_not_use_machine_name() {
+    let e = load_err(&format!(
+        "{COORDINATOR}[[hosts]]\nname = \"mac\"\nrex = \"vm.example.com\"\nrole = \"worker\"\nkey_ref = \"op://v/i/f\"\ntailnet = \"vm.example.ts.net\"\n"
+    ));
+    assert!(e.contains("hosts.mac") && e.contains("machine.name"), "{e}");
+    // an exec host is not a link peer
+    load_global(&format!(
+        "{COORDINATOR}[[hosts]]\nname = \"mac\"\nrex = \"vm.example.com\"\n"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn accept_globs_are_checked() {
+    let e = load_err("[hub]\naccept = [\"side-[\"]\n");
+    assert!(e.contains("hub.accept"), "{e}");
+    let e = load_err("[[hosts]]\nname = \"vm\"\nrex = \"v\"\naccept = [\"side-[\"]\n");
+    assert!(e.contains("hosts.vm.accept"), "{e}");
+    load_global("[hub]\naccept = [\"side-*\"]\n").unwrap();
+}
+
+#[test]
+fn project_config_cannot_set_machine_or_hub() {
+    let env = TestEnv::new();
+    let p = paths(&env);
+    let root = env.temp.path().join("demo");
+    write(
+        &root.join(".fleet.toml"),
+        "[machine]\nmode = \"federated\"\n[hub]\nrole = \"worker\"\n",
+    );
+    let proj = Project {
+        name: "demo".into(),
+        root,
+    };
+    let (c, w) = config::load(&p, Some(&proj), &none()).unwrap();
+    assert_eq!(c.machine.mode, config::MachineMode::Standalone);
+    assert_eq!(c.hub.role, None);
+    for shown in ["[machine]", "[hub]"] {
+        let msg = format!("{shown} is global only; ignored");
+        assert!(w.iter().any(|m| m.contains(&msg)), "{w:?}");
     }
 }

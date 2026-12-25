@@ -115,6 +115,7 @@ impl Fx {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            link: Default::default(),
         };
         Fx {
             dir,
@@ -166,6 +167,7 @@ impl Fx {
 
     fn params(&self, ticket: &str, runtime: Option<&str>) -> SpawnParams {
         SpawnParams {
+            host: None,
             account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),

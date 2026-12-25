@@ -284,6 +284,7 @@ async fn launch_lifecycle() {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();
@@ -309,6 +310,7 @@ async fn launch_lifecycle() {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();
@@ -358,6 +360,7 @@ async fn running(
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -453,6 +456,7 @@ async fn spool_refusals_are_stored_and_replayed() {
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -552,6 +556,7 @@ async fn spool_report_gate_refuses() {
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -769,6 +774,7 @@ async fn f9_readers_and_setters() {
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -1104,6 +1110,7 @@ async fn latest_launch_is_highest_n() {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();
@@ -1129,6 +1136,25 @@ async fn index_violation_maps_to_run_exists_other_constraints_do_not() {
         &e.to_string()
     ));
     assert!(!fleet_orchestrator::store::turso::is_one_open_run_violation(&e2.to_string()));
+}
+
+#[tokio::test]
+async fn meta_keys_lists_one_prefix() {
+    let (_d, s, _) = open().await;
+    for k in [
+        "kept:b",
+        "kept:a",
+        "kept",
+        "kept;",
+        "kept9",
+        "KEPT:a",
+        "kept:\u{e9}",
+    ] {
+        s.meta_set(k, "v").await.unwrap();
+    }
+    let got = s.meta_keys("kept:").await.unwrap();
+    assert_eq!(got, ["kept:a", "kept:b", "kept:\u{e9}"]);
+    assert!(s.meta_keys("none:").await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1451,7 +1477,7 @@ async fn migrates_v3_to_v4() {
     assert_eq!(user_version(&p).await, 3);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 8);
+    assert_eq!(user_version(&p).await, 9);
     // the pre-migration copy is what a downgrade restores
     let bak = dir.path().join("fleet.db.v3.bak");
     assert!(bak.exists(), "backup of the v3 file");
@@ -1518,6 +1544,7 @@ async fn launch_books_runtime_and_model() {
             account: None,
             runtime: Some("claude".into()),
             model: Some("opus".into()),
+            host: None,
         })
         .await
         .unwrap();
@@ -1604,6 +1631,7 @@ async fn status_op_from_stale_launch_refused() {
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -1736,6 +1764,7 @@ async fn scheduler_relaunch_count_uses_stable_cause_and_skips_null() {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();
@@ -1825,7 +1854,7 @@ async fn migrates_v4_to_v5_with_review_rows() {
     assert_eq!(user_version(&p).await, 4);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 8);
+    assert_eq!(user_version(&p).await, 9);
     let bak = dir.path().join("fleet.db.v4.bak");
     assert_eq!(user_version(&bak).await, 4, "downgrade copy");
     // reopening a v5 file is a no-op
@@ -2140,7 +2169,7 @@ fn review_enums_round_trip() {
 
 #[test]
 fn protocol_is_1_5() {
-    assert_eq!(fleet_orchestrator::protocol::PROTOCOL_VERSION, (1, 5));
+    assert_eq!(fleet_orchestrator::protocol::PROTOCOL_VERSION, (1, 6));
 }
 
 #[tokio::test]
@@ -2217,7 +2246,7 @@ async fn migrates_v5_to_v6() {
     assert_eq!(user_version(&p).await, 5);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 8);
+    assert_eq!(user_version(&p).await, 9);
     assert_eq!(
         user_version(&dir.path().join("fleet.db.v5.bak")).await,
         5,
@@ -2341,6 +2370,7 @@ async fn launch_nudge_roundtrip() {
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -2376,6 +2406,7 @@ async fn add_launch_tokens_sums() {
         account: None,
         runtime: None,
         model: None,
+        host: None,
     })
     .await
     .unwrap();
@@ -2550,7 +2581,7 @@ async fn migrates_v6_to_v7() {
     assert_eq!(user_version(&p).await, 6);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 8);
+    assert_eq!(user_version(&p).await, 9);
     assert_eq!(
         user_version(&dir.path().join("fleet.db.v6.bak")).await,
         6,
@@ -2713,7 +2744,7 @@ async fn migrates_v7_to_v8() {
     assert_eq!(user_version(&p).await, 7);
     let s = TursoStore::open(&p, clock()).await.unwrap();
     drop(s);
-    assert_eq!(user_version(&p).await, 8);
+    assert_eq!(user_version(&p).await, 9);
     assert_eq!(
         user_version(&dir.path().join("fleet.db.v7.bak")).await,
         7,

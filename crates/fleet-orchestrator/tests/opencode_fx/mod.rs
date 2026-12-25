@@ -92,6 +92,7 @@ impl Fx {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            link: Default::default(),
         };
         let fx = Fx {
             dir,
@@ -166,6 +167,7 @@ impl Fx {
 
     pub fn params(&self, rounds: Option<u32>) -> SpawnParams {
         SpawnParams {
+            host: None,
             account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),

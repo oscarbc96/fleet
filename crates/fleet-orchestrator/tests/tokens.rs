@@ -233,6 +233,7 @@ async fn tokens_read_launch_session() {
         round: 0,
         claude_home: Some(home.path().display().to_string()),
         session_id: Some(SID.into()),
+        host: None,
     };
     let default = std::path::Path::new("/nonexistent");
     let t = tokens::claude(launch_home(default, &launch), launch_session(&launch))

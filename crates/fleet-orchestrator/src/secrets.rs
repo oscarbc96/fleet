@@ -15,6 +15,9 @@ pub enum SecretError {
     NotARef(String),
     #[error("1Password is locked")]
     Locked,
+    /// Not a lock: unlocking would change nothing.
+    #[error("`op` is not on fleetd's PATH")]
+    OpMissing,
     #[error("secret not found: {0}")]
     Missing(String),
     #[error("secret lookup failed: {0}")]
@@ -32,6 +35,8 @@ pub trait SecretSource: Send + Sync {
 /// reports answers.
 pub trait LockSink: Send + Sync {
     fn op_locked(&self);
+    /// There is no `op` to run; `op_unlocked` or `op_locked` says it is back.
+    fn op_missing(&self);
     /// `op` ran and answered without a lock (a value, or an error that is not a lock): clear
     /// the alert. Never called for answers that did not come from `op`.
     fn op_unlocked(&self);
@@ -61,6 +66,9 @@ pub struct OpCli {
     /// `op read` is killed after this long and reported as locked.
     timeout: Duration,
 }
+
+/// Said of a missing `op`, here and by the doctor of a host.
+pub(crate) const OP_NOT_FOUND: &str = "`op` is not on fleetd's PATH";
 
 /// How long `op read` may take: a prompt nobody answers must not pin a thread forever.
 const OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -95,8 +103,7 @@ impl OpCli {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| match e.kind() {
-                // no `op` binary: the vault cannot be reached, same as locked
-                std::io::ErrorKind::NotFound => SecretError::Locked,
+                std::io::ErrorKind::NotFound => SecretError::OpMissing,
                 k => SecretError::Io(format!("cannot run op: {k}")),
             })?;
         fn drain<R: Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
@@ -175,12 +182,7 @@ impl SecretSource for OpCli {
         }
         let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
         let has = |ns: &[&str]| ns.iter().any(|n| stderr.contains(n));
-        if has(&[
-            "not currently signed in",
-            "locked",
-            "authorization prompt dismissed",
-            "connecting to desktop app",
-        ]) {
+        if lock_message(&stderr) {
             return Err(SecretError::Locked);
         }
         self.responded();
@@ -194,6 +196,19 @@ impl SecretSource for OpCli {
             .to_string();
         Err(SecretError::Io(scrub(&first)))
     }
+}
+
+/// Whether `op`'s stderr says the vault is locked.
+pub(crate) fn lock_message(stderr: &str) -> bool {
+    let stderr = stderr.to_lowercase();
+    [
+        "not currently signed in",
+        "locked",
+        "authorization prompt dismissed",
+        "connecting to desktop app",
+    ]
+    .iter()
+    .any(|n| stderr.contains(n))
 }
 
 enum Entry {

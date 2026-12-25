@@ -134,6 +134,7 @@ impl Fx {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            link: Default::default(),
         });
         let fx = Fx {
             dir,
@@ -204,6 +205,7 @@ impl Fx {
 
     pub async fn spawn_with(&self, ticket: &str, model: Option<&str>) -> RunRow {
         let params = SpawnParams {
+            host: None,
             account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),

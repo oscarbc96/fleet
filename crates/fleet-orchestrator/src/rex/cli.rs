@@ -172,6 +172,22 @@ fn str_field(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// The entries of a `{"sessions":[...]}` listing, `None` for one without a session id. A null
+/// list is an empty one (Rex's schema allows it); no list at all when `v` has another shape.
+pub(crate) fn session_entries(v: &Value) -> Option<Vec<Option<SessionInfo>>> {
+    let all = match v.get("sessions")? {
+        Value::Null => return Some(Vec::new()),
+        all => all.as_array()?,
+    };
+    let entry = |s: &Value| {
+        Some(SessionInfo {
+            id: str_field(s, "session_id")?,
+            label: str_field(s, "label").unwrap_or_default(),
+        })
+    };
+    Some(all.iter().map(entry).collect())
+}
+
 #[async_trait]
 impl Terminal for RexCli {
     async fn whoami(&self) -> Result<String> {
@@ -183,17 +199,36 @@ impl Terminal for RexCli {
 
     async fn sessions(&self) -> Result<Vec<SessionInfo>> {
         let v = self.api(None, "session.list", json!({})).await?;
-        Ok(v.get("sessions")
+        Ok(session_entries(&v)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect())
+    }
+
+    async fn ensure_session(&self, name: &str) -> Result<()> {
+        if name.starts_with('-') {
+            return Err(bad("new", "session name must not start with '-'"));
+        }
+        // an id is Rex's to give: creating from it would only make a session labelled with it
+        if name.starts_with("session:") {
+            return Ok(());
+        }
+        let v = self.api(None, "session.list", json!({})).await?;
+        let known = v
+            .get("sessions")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|s| {
-                Some(SessionInfo {
-                    id: str_field(s, "session_id")?,
-                    label: str_field(s, "label").unwrap_or_default(),
-                })
-            })
-            .collect())
+            .any(|s| {
+                ["session_id", "label"]
+                    .iter()
+                    .any(|k| str_field(s, k).as_deref() == Some(name))
+            });
+        if !known {
+            self.run("new", &["new".into(), name.into()]).await?;
+        }
+        Ok(())
     }
 
     async fn open_window(&self, w: OpenWindow) -> Result<WindowRef> {

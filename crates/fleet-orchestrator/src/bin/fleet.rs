@@ -9,8 +9,8 @@ use fleet_orchestrator::ops::SayResult;
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::{self, Project};
 use fleet_orchestrator::protocol::{
-    AdoptParams, CloseParams, HelloResult, ListParams, NotifyTestParams, PeekParams,
-    RelaunchParams, RunRef, RunView, SayParams, ShutdownParams, SpawnOverrides,
+    AdoptParams, CloseParams, FocusParams, FocusReply, HelloResult, ListParams, NotifyTestParams,
+    PeekParams, RelaunchParams, RunRef, RunView, SayParams, ShutdownParams, SpawnOverrides,
 };
 use fleet_orchestrator::rpc::client::{Client, ClientError, ConnectError, connect_upgrading};
 use fleet_orchestrator::state::WorkerState;
@@ -85,6 +85,8 @@ enum Cmd {
         #[arg(default_value_t = 40)]
         lines: u32,
     },
+    /// Select a run's tab; for a run on a worker host, print where it is.
+    Focus { ticket: String },
     /// Interrupt a worker (one ctrl+c), book it stopped and close the run; the tab stays.
     Stop { ticket: String },
     /// Open a failed run again (or, with --replace, a running one).
@@ -113,6 +115,10 @@ enum Cmd {
         /// Launch even while the battery no-spawn state holds.
         #[arg(long)]
         force: bool,
+        /// Move the run to this machine and start it there from its pushed branch: a worker
+        /// host the project allows, or `local` for the hub. Needs no --replace.
+        #[arg(long)]
+        host: Option<String>,
     },
     /// Close a run: book its launches, redact its logs, close the tab.
     Close {
@@ -191,6 +197,9 @@ enum Cmd {
         /// opencode prompt rounds (opencode runs only).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         rounds: Option<u32>,
+        /// Run only on this host of `requires.hosts`.
+        #[arg(long)]
+        host: Option<String>,
         /// Hold the run until the host meets these, e.g. `cpu<60,mem>=8G,ac`.
         #[arg(long)]
         requires: Option<String>,
@@ -369,6 +378,11 @@ enum Cmd {
     },
     /// Check that fleetd runs and the Rex palette actions are installed and current.
     Doctor,
+    /// Remote hosts: list, check, drain, set up and upgrade.
+    Hosts {
+        #[command(subcommand)]
+        cmd: HostsCmd,
+    },
     /// Tickets of the current project's tracker (any backend).
     Ticket {
         #[command(subcommand)]
@@ -611,6 +625,41 @@ enum VmCmd {
     Doctor {
         #[arg(long)]
         host: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostsCmd {
+    /// Worker hosts (from fleetd) and exec hosts.
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check a host over Rex and, when linked, as its fleetd sees it.
+    Doctor { name: String },
+    /// Place no new runs on a worker host.
+    Drain { name: String },
+    /// Place runs on a worker host again.
+    Undrain { name: String },
+    /// Install fleet on a worker host and point it at this hub.
+    Bootstrap {
+        name: String,
+        /// Write the files without asking.
+        #[arg(long)]
+        yes: bool,
+        /// Allow a version older than the host's. An older build refuses a newer database.
+        #[arg(long)]
+        allow_downgrade: bool,
+    },
+    /// Upgrade worker hosts one at a time (default: all).
+    Upgrade {
+        names: Vec<String>,
+        /// Version to install (default: this CLI's).
+        #[arg(long, value_name = "VERSION")]
+        to: Option<String>,
+        /// Allow a version older than the host's. An older build refuses a newer database.
+        #[arg(long)]
+        allow_downgrade: bool,
     },
 }
 
@@ -913,6 +962,7 @@ fn main() -> anyhow::Result<()> {
             let text = v["text"].as_str().unwrap_or("");
             println!("{}", text.trim_end());
         }
+        Some(Cmd::Focus { ticket }) => palette_focus(&paths, run_ref(&ticket), false),
         Some(Cmd::Stop { ticket }) => {
             let mut c = connect_long(&paths);
             let _: serde_json::Value = call_or_exit(&mut c, "stop", &run_ref(&ticket));
@@ -929,8 +979,10 @@ fn main() -> anyhow::Result<()> {
             exec,
             light,
             force,
+            host,
         }) => {
             let mut c = connect_long(&paths);
+            let rex_session = host.as_deref().and_then(|h| hub_session(&paths, h));
             let out: serde_json::Value = call_or_exit(
                 &mut c,
                 "relaunch",
@@ -942,6 +994,8 @@ fn main() -> anyhow::Result<()> {
                         account: None,
                         unpinned: false,
                         resume_session: None,
+                        rex_session,
+                        launch_id: None,
                         runtime,
                         persona,
                         model,
@@ -949,12 +1003,16 @@ fn main() -> anyhow::Result<()> {
                         exec: if light { Some("light".into()) } else { exec },
                     },
                     force,
+                    host,
                 },
             );
             if let Some(w) = out["warning"].as_str() {
                 eprintln!("warning: {w}");
             }
             println!("relaunched {ticket}");
+            for note in out["notes"].as_array().into_iter().flatten() {
+                println!("{}", printable(note.as_str().unwrap_or_default()));
+            }
         }
         Some(Cmd::Close {
             ticket,
@@ -1166,6 +1224,7 @@ fn main() -> anyhow::Result<()> {
             session,
             force,
             account,
+            host,
         }) => {
             use fleet_orchestrator::protocol::{SpawnParams, WorktreeReq};
             if let Some(r) = &requires
@@ -1198,6 +1257,7 @@ fn main() -> anyhow::Result<()> {
             let project = fleet_orchestrator::project::resolve(&here, &[])?;
             let abs = |p: PathBuf| std::path::absolute(p);
             let params = SpawnParams {
+                host,
                 account,
                 requires,
                 project_root: project.root.display().to_string(),
@@ -1224,11 +1284,29 @@ fn main() -> anyhow::Result<()> {
             let paths = paths_from_env();
             // the caller resolves the Rex session; fleetd never runs `whoami`
             let mut params = params;
-            if params.rex_session.is_none() {
+            // a worker host uses its own session, so none of this machine's is looked up
+            if params.rex_session.is_none() || params.host.is_some() {
                 let (cfg, _) =
                     fleet_orchestrator::config::load(&paths, Some(&project), &toml::Table::new())?;
-                params.rex_session =
-                    Some(rex_session(&paths, cfg.rex_session, "pass --session NAME")?);
+                let worker = params.host.as_deref().filter(|h| {
+                    cfg.host(h)
+                        .is_some_and(|h| h.role == fleet_orchestrator::config::HostRole::Worker)
+                });
+                match (worker, &params.rex_session) {
+                    (Some(h), Some(_)) => {
+                        fail(&format!("host {h} uses its own session: drop --session"))
+                    }
+                    // fleetd takes the project's own when the run stays here, so a label
+                    // corrected later is followed
+                    (None, None)
+                        if cfg.rex_session.is_some()
+                            && fleet_orchestrator::placement::may_leave(&cfg, &[]) => {}
+                    (None, None) => {
+                        params.rex_session =
+                            Some(rex_session(&paths, cfg.rex_session, "pass --session NAME")?);
+                    }
+                    _ => {}
+                }
             }
             let run: serde_json::Value = client
                 .call("spawn", &params)
@@ -1304,6 +1382,7 @@ fn main() -> anyhow::Result<()> {
             },
         )?,
         Some(Cmd::Doctor) => doctor(&paths),
+        Some(Cmd::Hosts { cmd }) => hosts(&paths, cmd)?,
         Some(Cmd::Seed { rebuild }) => seed(&paths, rebuild)?,
         Some(Cmd::Dash) => {
             let paths = paths_from_env();
@@ -1322,6 +1401,21 @@ fn tab_still_open(reply: &serde_json::Value, ticket: &str) {
             "closed {ticket}, but its tab could not be closed: {tab}"
         ));
     }
+}
+
+/// The caller's Rex session for a run that `relaunch --host` brings to the hub, when the
+/// project has none. `None` when there is none here either: fleetd refuses the move if the run
+/// needs one.
+fn hub_session(paths: &Paths, host: &str) -> Option<String> {
+    let here = std::env::current_dir().ok()?;
+    let project = fleet_orchestrator::project::resolve(&here, &[]).ok()?;
+    let none = toml::Table::new();
+    let (cfg, _) = fleet_orchestrator::config::load(paths, Some(&project), &none).ok()?;
+    let hub = host == "local" || Some(host) == cfg.machine.name.as_deref();
+    if !hub || cfg.rex_session.is_some() {
+        return None;
+    }
+    rex_session(paths, None, "").ok()
 }
 
 /// The Rex session to open a tab in: the config's, else this one. `advice` says what the
@@ -1720,6 +1814,307 @@ fn doctor(paths: &Paths) {
     }
     if fleet_orchestrator::doctor::any_miss(&list) {
         std::process::exit(1);
+    }
+}
+
+fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
+    use fleet_orchestrator::config::{self, HostCfg, HostRole, HubRole};
+    use fleet_orchestrator::hosts::{HostName, HostView};
+    use fleet_orchestrator::remote::{self, RemoteHost, bootstrap};
+
+    let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
+    let coordinator = cfg.link_role() == Some(HubRole::Coordinator);
+    let workers: Vec<&HostCfg> = cfg
+        .hosts
+        .iter()
+        .filter(|h| h.role == HostRole::Worker)
+        .collect();
+    let remote = |h: &HostCfg| RemoteHost::new(h, &paths.rex_bin);
+    let worker = |name: &str| -> &HostCfg {
+        workers
+            .iter()
+            .copied()
+            .find(|h| h.name == name)
+            .unwrap_or_else(|| fail(&unknown_host(name, "worker host", &workers)))
+    };
+    let need_hub = || {
+        if !coordinator {
+            fail("this needs machine.mode = \"hub\" and hub.role = \"coordinator\"");
+        }
+    };
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
+    match cmd {
+        HostsCmd::Ls { json } => {
+            let mut views: Vec<HostView> = if coordinator {
+                call_or_exit(
+                    &mut connect_or_exit(paths),
+                    "hosts.ls",
+                    &serde_json::json!({}),
+                )
+            } else {
+                Vec::new()
+            };
+            views.extend(
+                cfg.hosts
+                    .iter()
+                    .filter(|h| h.role == HostRole::Exec)
+                    .map(exec_view),
+            );
+            if json {
+                println!("{}", serde_json::to_string(&views)?);
+            } else {
+                print_hosts(&views);
+            }
+        }
+        HostsCmd::Drain { ref name } | HostsCmd::Undrain { ref name } => {
+            need_hub();
+            let name = worker(name).name.clone();
+            let method = match cmd {
+                HostsCmd::Drain { .. } => "hosts.drain",
+                _ => "hosts.undrain",
+            };
+            let _: serde_json::Value = call_or_exit(
+                &mut connect_or_exit(paths),
+                method,
+                &HostName { name: name.clone() },
+            );
+            println!("{name}: {}", &method["hosts.".len()..]);
+        }
+        HostsCmd::Doctor { name } => {
+            let all: Vec<&HostCfg> = cfg.hosts.iter().collect();
+            let h = cfg
+                .host(&name)
+                .unwrap_or_else(|| fail(&unknown_host(&name, "host", &all)));
+            let repo = fleet_orchestrator::vm::current_project().map(|p| p.root);
+            let worker_of_this_hub = coordinator && h.role == HostRole::Worker;
+            // doctor changes nothing: it names the command that opens a missing session
+            let fix = if worker_of_this_hub {
+                format!("run `fleet hosts bootstrap {name}`")
+            } else {
+                format!(
+                    "run `fleet vm doctor --host {name}` outside a project whose `requires` \
+                     excludes {name}"
+                )
+            };
+            let host = remote(h).reporting_only(fix).within(doctor_limit());
+            let checks =
+                remote::doctor::doctor(&host, h, repo.as_deref(), cfg.capacity.min_disk_gb);
+            let mut bad = false;
+            for c in &checks {
+                // text from the host
+                println!("{}", printable(&c.to_string()));
+                bad |= !c.ok;
+            }
+            if worker_of_this_hub {
+                println!("as fleetd on {name} sees it:");
+                let reply = connect_long(paths).call::<_, Vec<remote::doctor::Check>>(
+                    "hosts.doctor",
+                    &HostName { name: name.clone() },
+                );
+                match reply {
+                    Ok(checks) => {
+                        for c in &checks {
+                            // text from the host
+                            println!("{}", printable(&c.to_string()));
+                            bad |= !c.ok;
+                        }
+                    }
+                    Err(e) => {
+                        println!("FAIL link {}", printable(&e.to_string()));
+                        bad = true;
+                    }
+                }
+            }
+            if bad {
+                std::process::exit(1);
+            }
+        }
+        HostsCmd::Bootstrap {
+            name,
+            yes,
+            allow_downgrade,
+        } => {
+            need_hub();
+            let h = worker(&name);
+            let host = remote(h);
+            // works without a running fleetd: the version pinned on the host counts then
+            let reported = Client::connect(paths)
+                .ok()
+                .and_then(|mut c| {
+                    c.call::<_, Vec<HostView>>("hosts.ls", &serde_json::json!({}))
+                        .ok()
+                })
+                .and_then(|views| views.into_iter().find(|v| v.name == name))
+                .and_then(|v| v.version);
+            runtime()?.block_on(async {
+                let addr =
+                    bootstrap::hub_addr(&cfg, &fleet_orchestrator::link::tailnet::TailscaleCli)
+                        .await?;
+                let limits = bootstrap::Limits::current();
+                let version = env!("CARGO_PKG_VERSION");
+                let plan = bootstrap::plan(
+                    &host,
+                    h,
+                    &addr,
+                    version,
+                    reported,
+                    allow_downgrade,
+                    &limits,
+                )
+                .await?;
+                let diff = plan.diff();
+                if diff.is_empty() {
+                    println!("{name}: no changes to the config files");
+                } else {
+                    print!("{diff}");
+                }
+                for note in plan.notes() {
+                    println!("{}", printable(note));
+                }
+                println!(
+                    "{name}: this runs `mise install` for fleet, applies the fleetd service and will \
+                     restart fleetd"
+                );
+                if !yes && !confirmed(&name)? {
+                    fail("nothing done");
+                }
+                bootstrap::apply(&host, &plan, &limits, &mut std::io::stdout()).await?;
+                anyhow::Ok(())
+            })?;
+            println!(
+                "{name}: make the 1Password item {} readable by `op` on that host",
+                h.key_ref.as_deref().unwrap_or_default()
+            );
+        }
+        HostsCmd::Upgrade {
+            names,
+            to,
+            allow_downgrade,
+        } => {
+            let version = to.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+            bootstrap::check_version(&version)?;
+            need_hub();
+            let chosen: Vec<RemoteHost> = if names.is_empty() {
+                workers.iter().map(|h| remote(h)).collect()
+            } else {
+                names.iter().map(|n| remote(worker(n))).collect()
+            };
+            let mut client = connect_or_exit(paths);
+            let view = |name: &str| {
+                let views: Vec<HostView> = client
+                    .call("hosts.ls", &serde_json::json!({}))
+                    .map_err(|e| fleet_orchestrator::Error::Other(e.to_string()))?;
+                Ok(views.into_iter().find(|v| v.name == name))
+            };
+            runtime()?.block_on(bootstrap::upgrade(
+                &chosen,
+                &version,
+                allow_downgrade,
+                &bootstrap::Limits::current(),
+                view,
+                &mut std::io::stdout(),
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+fn unknown_host(name: &str, what: &str, known: &[&fleet_orchestrator::config::HostCfg]) -> String {
+    let names: Vec<&str> = known.iter().map(|h| h.name.as_str()).collect();
+    let names = if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    };
+    format!("unknown {what} {name} (known: {names})")
+}
+
+/// Ask on the terminal; without one, refuse.
+fn confirmed(name: &str) -> anyhow::Result<bool> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        fail("not a terminal: nothing done; pass --yes to go ahead");
+    }
+    print!("go ahead on {name}? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+}
+
+fn exec_view(h: &fleet_orchestrator::config::HostCfg) -> fleet_orchestrator::hosts::HostView {
+    fleet_orchestrator::hosts::HostView {
+        name: h.name.clone(),
+        role: "exec".into(),
+        state: "-".into(),
+        draining: false,
+        detail: None,
+        runs: 0,
+        open_runs: 0,
+        max_runs: h.max_runs.unwrap_or(h.slots),
+        free_gb: None,
+        disk_free_gb: None,
+        op: None,
+        accounts: Vec::new(),
+        runtimes: Vec::new(),
+        version: None,
+        link: None,
+        strand_notified_at: None,
+        last_beat_age_s: None,
+    }
+}
+
+/// The time `hosts doctor` gives all the Rex checks of one host.
+fn doctor_limit() -> std::time::Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("FLEET_TEST_DOCTOR_LIMIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    std::time::Duration::from_secs(30)
+}
+
+/// Text a host sent, safe to print.
+fn printable(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn print_hosts(views: &[fleet_orchestrator::hosts::HostView]) {
+    let dash = || "-".to_owned();
+    let mut rows = vec![
+        [
+            "NAME", "ROLE", "STATE", "RUNS", "FREE", "OP", "VERSION", "BEAT",
+        ]
+        .map(str::to_owned),
+    ];
+    for v in views {
+        let draining = if v.draining { " (draining)" } else { "" };
+        rows.push([
+            v.name.clone(),
+            v.role.clone(),
+            format!("{}{draining}", v.state),
+            format!("{}/{}", v.runs, v.max_runs),
+            v.free_gb.map_or_else(dash, |g| format!("{g:.1}G")),
+            v.op.clone().unwrap_or_else(dash),
+            v.version.as_deref().map_or_else(dash, printable),
+            v.last_beat_age_s.map_or_else(dash, |s| format!("{s}s")),
+        ]);
+    }
+    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..8).map(width).collect();
+    for r in &rows {
+        let line: String = r
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| format!("{c:<w$}  "))
+            .collect();
+        println!("{}", line.trim_end());
     }
 }
 
@@ -2396,11 +2791,14 @@ fn worker_env() -> WorkerEnv {
     })
 }
 
-/// The same text `ops::format_ls` renders, so the exec tag (`remote:vm`) and `stalled` show.
+/// The text of `ops::format_ls`, so the exec tag (`remote:vm`) and `stalled` show, with the host
+/// of a placed run.
 fn print_rows(views: &[RunView]) {
+    let mut views = views.to_vec();
+    fleet_orchestrator::hosts::mark_hosts(&mut views);
     print!(
         "{}",
-        fleet_orchestrator::ops::format_ls(views, jiff::Timestamp::now().as_second())
+        fleet_orchestrator::ops::format_ls(&views, jiff::Timestamp::now().as_second())
     );
 }
 
@@ -3249,6 +3647,7 @@ fn palette(
                     if_open: false,
                     overrides: SpawnOverrides::default(),
                     force: false,
+                    host: None,
                 },
             );
             println!("relaunched {target}");
@@ -3329,7 +3728,20 @@ fn palette(
 
 fn palette_focus(paths: &Paths, r: RunRef, json: bool) {
     use fleet_orchestrator::rex::{RexCli, Terminal};
-    let v = get_run_by_ref(paths, r);
+    let v = get_run_by_ref(paths, r.clone());
+    if v.placed_on.is_some() {
+        let reply: FocusReply =
+            call_or_exit(&mut connect_long(paths), "focus", &FocusParams { run: r });
+        let line = reply
+            .line()
+            .unwrap_or_else(|| fail(&format!("{} is no longer placed", v.ticket)));
+        // there is no local tab for the Rex palette to jump to: it shows the line as its warning
+        if json {
+            fail(&line);
+        }
+        println!("{line}");
+        return;
+    }
     let Some(window) = v.window_id.clone() else {
         fail(&format!("{} has no open tab", v.ticket));
     };

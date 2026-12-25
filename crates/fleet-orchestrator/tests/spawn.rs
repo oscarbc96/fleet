@@ -13,6 +13,7 @@ use fleet_orchestrator::protocol::SpawnParams;
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::state::{Cause, RunState};
+use fleet_orchestrator::store::NewLaunch;
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{RunRow, Store};
 use tempfile::TempDir;
@@ -86,6 +87,7 @@ impl Fx {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            link: Default::default(),
         };
         Fx {
             dir,
@@ -107,6 +109,7 @@ impl Fx {
 
     fn params(&self, ticket: &str) -> SpawnParams {
         SpawnParams {
+            host: None,
             account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),
@@ -856,6 +859,7 @@ fn echo_ctx_probe(fx: &Fx) -> (SpawnCtx, Arc<std::sync::Mutex<Vec<RunState>>>) {
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        link: Default::default(),
     };
     (ctx, states)
 }
@@ -970,6 +974,41 @@ async fn relaunch_whose_old_tab_cannot_be_closed_changes_nothing() {
     assert!(fx.ctx.store.list_outcomes(run.id).await.unwrap().is_empty());
 }
 
+/// The window id of a worker host's launch names another machine's window.
+#[tokio::test]
+async fn relaunch_leaves_the_window_of_a_host_launch_alone() {
+    let fx = Fx::new().await;
+    let run = fx.prepare(&fx.params("T-1")).await.unwrap();
+    let st = &fx.ctx.store;
+    assert!(st.claim_queued(run.id).await.unwrap());
+    st.insert_launch(NewLaunch {
+        id: "v1".into(),
+        run_id: run.id,
+        host: Some("vm".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    st.set_launch_rex("v1", Some("w1"), "b1").await.unwrap();
+    st.transition(run.id, RunState::Running, Cause::SpawnOk, None)
+        .await
+        .unwrap();
+    if let Some(t) = spawn::launch(&fx.ctx, run.id, Cause::RelaunchReplace)
+        .await
+        .unwrap()
+    {
+        t.await.unwrap();
+    }
+    let calls = fx.calls();
+    assert_eq!(fx.windows(), 1, "{calls}");
+    assert!(
+        !calls
+            .lines()
+            .any(|l| l.contains("close_window") && l.contains("\"w1\"")),
+        "{calls}"
+    );
+}
+
 fn vm_host() -> config::HostCfg {
     config::HostCfg {
         name: "vm".into(),
@@ -981,6 +1020,11 @@ fn vm_host() -> config::HostCfg {
         session: "fleet".into(),
         tmp: "/tmp".into(),
         run_gb: 4.0,
+        role: Default::default(),
+        key_ref: None,
+        key_ref_next: None,
+        tailnet: None,
+        accept: Vec::new(),
     }
 }
 

@@ -1,8 +1,10 @@
 #![allow(dead_code)]
 
+pub mod fake_link;
 pub mod mem_store;
 
 use assert_cmd::Command;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -46,6 +48,7 @@ impl TestEnv {
     fn write_host_fakes(&self) {
         std::fs::create_dir_all(self.temp.path().join("tmp")).expect("tmp dir");
         std::fs::create_dir_all(self.temp.path().join("op/items")).expect("op dir");
+        std::fs::create_dir_all(self.temp.path().join("tailscale")).expect("tailscale dir");
     }
 
     /// The paths the CLI and fleetd resolve from this environment.
@@ -76,6 +79,7 @@ impl TestEnv {
             ("FLEET_OPEN_BIN", "open"),
             ("FLEET_IOREG_BIN", "ioreg"),
             ("FLEET_OPENCODE_BIN", "opencode"),
+            ("FLEET_TAILSCALE_BIN", "tailscale"),
         ]
         .into_iter()
         .map(|(k, n)| (k.to_string(), fake(n)))
@@ -84,6 +88,7 @@ impl TestEnv {
         v.push(("FLEET_OPENCODE_CONFIG_DIR".into(), p("opencode-config")));
         v.push(("TMPDIR".into(), p("tmp")));
         v.push(("FAKE_OP_DIR".into(), p("op")));
+        v.push(("FAKE_TAILSCALE_DIR".into(), p("tailscale")));
         // hooks must never write badge sequences to the developer's real terminal
         v.push(("FLEET_BADGE_TTY".into(), "/dev/null".into()));
         v.push(("FLEET_TEST_HOST_LOG".into(), p("host-calls.log")));
@@ -134,7 +139,7 @@ impl TestEnv {
         cmd
     }
 
-    /// Spawn fleetd and wait until its socket answers.
+    /// Spawn fleetd and wait until it answers `hello`.
     pub fn start_fleetd(&self) -> Fleetd {
         start_daemon(
             self.fleetd_command(),
@@ -144,7 +149,7 @@ impl TestEnv {
     }
 }
 
-/// Spawn a daemon and wait for its socket.
+/// Spawn a daemon and wait until it answers `hello`.
 pub fn start_daemon(
     mut cmd: std::process::Command,
     socket: std::path::PathBuf,
@@ -152,13 +157,54 @@ pub fn start_daemon(
 ) -> Fleetd {
     let child = cmd.spawn().expect("spawn fleetd");
     // guarded before the wait: a panic from here on kills the daemon
-    let daemon = Fleetd { child, socket };
+    let mut daemon = Fleetd { child, socket };
+    wait_ready(&mut daemon.child, &daemon.socket, wait);
+    daemon
+}
+
+/// Wait until fleetd on `socket` answers `hello`. A connect is not enough: fleetd binds before
+/// it migrates the store, and serves only after that. Panics when `child` exits first or
+/// `wait` runs out; the caller's guard kills the daemon.
+pub fn wait_ready(child: &mut Child, socket: &std::path::Path, wait: Duration) {
     let deadline = Instant::now() + wait;
-    while UnixStream::connect(&daemon.socket).is_err() {
-        assert!(Instant::now() < deadline, "fleetd did not start");
+    loop {
+        let Err(last) = hello(socket, deadline) else {
+            return;
+        };
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            let mut log = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.read_to_string(&mut log);
+            }
+            panic!("fleetd did not start: {status} before answering hello: {log}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fleetd did not start: no hello answer on {} within {wait:?}: {last}",
+            socket.display()
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
-    daemon
+}
+
+/// One `hello`, waiting for the reply until `deadline`.
+fn hello(socket: &std::path::Path, deadline: Instant) -> std::io::Result<()> {
+    let mut s = UnixStream::connect(socket)?;
+    let left = deadline.saturating_duration_since(Instant::now());
+    s.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+    let (major, minor) = fleet_orchestrator::protocol::PROTOCOL_VERSION;
+    let line = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":\
+         {{\"client_version\":\"test\",\"protocol\":[{major},{minor}]}}}}\n"
+    );
+    s.write_all(line.as_bytes())?;
+    let mut reply = String::new();
+    BufReader::new(s).read_line(&mut reply)?;
+    if reply.contains("\"result\"") {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("reply: {reply:?}")))
+    }
 }
 
 impl Fleetd {
@@ -292,3 +338,60 @@ pub fn bash_home_fixture(env: &TestEnv) -> std::path::PathBuf {
     );
     to
 }
+
+/// Fake `mise` and `fleet` of a remote host, logging to `log` (and each `mise exec` to
+/// `<log>.exec`). Version 9.9.9 cannot be installed: `mise exec` fails on it unless auto-install
+/// is off, as the real one does. A mise config with `not toml` in it fails every `mise exec`.
+/// With `$HOME/down-for` = N, the next N `fleet daemon` calls after a restart fail.
+pub fn host_tools(bin: &std::path::Path, log: &std::path::Path) {
+    let mise = r#"conf="$HOME/.config/mise/config.toml"
+bad() { grep -q '"9\.9\.9"' "$conf" 2>/dev/null; }
+if [ "$1" = exec ]; then
+  grep -q 'not toml' "$conf" 2>/dev/null && { echo 'mise ERROR parse error' >&2; exit 1; }
+  if bad && [ "${MISE_EXEC_AUTO_INSTALL:-1}" != 0 ]; then echo 'mise ERROR install' >&2; exit 1; fi
+  shift; [ "$1" = -- ] && shift
+  if [ "$1" = sh ]; then
+    (shift 4; echo "sh $*" | sed "s|$HOME|~|g") >> 'LOG.exec'
+  else echo "$*" >> 'LOG.exec'; fi
+  exec "$@"
+fi
+echo "mise $*" >> 'LOG'
+if [ "$1" = ls ]; then
+  [ -f "$HOME/ls-fails" ] && { echo 'mise ERROR ls' >&2; exit 1; }
+  for v in $(cat "$HOME/installed" 2>/dev/null); do echo "github:oscarbc96/fleet  $v"; done
+  exit 0
+fi
+if [ "$1" = install ]; then
+  v=$(sed -n 's/.*oscarbc96\/fleet" = [^0-9]*\([0-9][0-9.]*\).*/\1/p' "$conf")
+  if [ -f "$HOME/edit-on-install" ]; then
+    for f in "$conf" "$HOME/.config/fleet/config.toml"; do echo '# mine' >> "$f"; done
+  fi
+  bad && { echo 'mise ERROR cannot install' >&2; exit 1; }
+  echo "$v" >> "$HOME/installed"
+  [ -f "$HOME/install-then-fail" ] && { echo 'mise ERROR hook' >&2; exit 1; }
+  [ -f "$HOME/down-for" ] && cp "$HOME/down-for" "$HOME/down-left"
+fi
+exit 0
+"#;
+    let fleet = r#"[ "$*" = "ls --json" ] && { cat "$HOME/runs.json" 2>/dev/null; exit 0; }
+echo "fleet $*" >> 'LOG'
+left=$(cat "$HOME/down-left" 2>/dev/null || echo 0)
+if [ "$1" = daemon ] && [ "$left" -gt 0 ]; then
+  echo $((left - 1)) > "$HOME/down-left"; echo 'fleetd is not running' >&2; exit 1
+fi
+[ "$1 $2" = "daemon restart" ] && [ -f "$HOME/down-for" ] && cp "$HOME/down-for" "$HOME/down-left"
+exit 0
+"#;
+    for (name, body) in [("mise", mise), ("fleet", fleet)] {
+        let body = body.replace("LOG", &log.display().to_string());
+        script(&bin.join(name), &body);
+    }
+}
+
+/// An executable shell script.
+pub fn script(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+pub mod test_pair;

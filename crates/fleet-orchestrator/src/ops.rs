@@ -4,11 +4,16 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::Pick;
 use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
+use crate::link::HostLink;
+use crate::link::exec::STALE;
+use crate::link::wire::{HostCall, HostReply, LaunchRef};
 use crate::park;
 use crate::paths::RunKind;
 use crate::protocol::{ListParams, RunRef, RunView, SpawnOverrides};
@@ -17,9 +22,13 @@ use crate::review;
 use crate::rex::{ProcState, ProgStatus, RexError};
 use crate::spawn::{self, SpawnCtx, TrustTask};
 use crate::state::{Cause, RunState};
-use crate::store::{LaunchRow, Outcome, RunFilter, RunParams, RunRow, Tokens, Verdict};
+use crate::store::{LaunchRow, Outcome, RunFilter, RunId, RunParams, RunRow, Tokens, Verdict};
 use crate::tracker::TicketState;
 use crate::{Error, Result};
+
+mod relocate;
+pub(crate) use relocate::may_run_here;
+pub use relocate::repair_moves;
 
 fn err(msg: impl Into<String>) -> Error {
     Error::Other(msg.into())
@@ -179,7 +188,7 @@ fn append(path: &Path, text: &str) -> Result<()> {
     f.write_all(text.as_bytes()).map_err(|e| io(path, e))
 }
 
-fn entry(ctx: &SpawnCtx, text: &str) -> String {
+pub(crate) fn entry(ctx: &SpawnCtx, text: &str) -> String {
     format!("\n## {} manager\n{text}\n", stamp(ctx))
 }
 
@@ -189,17 +198,441 @@ pub(crate) async fn target(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(Strin
     let Some(session) = run.rex_session.clone().or(cfg.rex_session) else {
         return Ok(None);
     };
+    Ok(latest(ctx, run)
+        .await?
+        .filter(|l| l.on_hub() && l.block_id.is_some())
+        .map(|l| (session, l)))
+}
+
+/// The worker host that calls for `run` go to; `None` is the hub.
+pub(crate) fn routed(run: &RunRow) -> Option<&str> {
+    run.host.as_deref()
+}
+
+fn link(ctx: &SpawnCtx, run: &RunRow, host: &str) -> Result<Arc<dyn HostLink>> {
+    ctx.link.get().cloned().ok_or_else(|| {
+        err(format!(
+            "run {} is placed on {host}, but this machine has no link to worker hosts",
+            run.id
+        ))
+    })
+}
+
+/// An away host is named the same way whatever cut the link; every other error is as it came.
+fn host_error(host: &str, e: Error) -> Error {
+    match e {
+        Error::HostAway(_) => Error::HostAway(spawn::away_text(host, &e)),
+        e => e,
+    }
+}
+
+async fn ready(ctx: &SpawnCtx, run: &RunRow, host: &str) -> Result<()> {
+    link(ctx, run, host)?
+        .ready(host)
+        .await
+        .map_err(|e| host_error(host, e))
+}
+
+async fn host_call(ctx: &SpawnCtx, run: &RunRow, host: &str, call: HostCall) -> Result<HostReply> {
+    link(ctx, run, host)?
+        .call(host, call)
+        .await
+        .map_err(|e| host_error(host, e))
+}
+
+fn launch_ref(run: &RunRow, l: &LaunchRow) -> LaunchRef {
+    LaunchRef {
+        run: run.id,
+        launch_id: l.id.clone(),
+        launch_n: l.n,
+    }
+}
+
+/// The reply of a kind the link never gives for this call: the work may be done.
+fn unreadable(host: &str) -> Error {
+    Error::HostUnclear(format!("host {host} sent a reply the hub cannot read"))
+}
+
+/// The run's latest launch, but for one its host refused and never opened.
+async fn latest(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<LaunchRow>> {
+    let launches = ctx.store.list_launches(run.id).await?;
+    Ok(crate::link::apply::current_launch(&launches).cloned())
+}
+
+/// The tab on a worker host that may still hold a worker, whatever the run's state.
+async fn open_host_tab(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(String, LaunchRow)>> {
+    Ok(host_tab(ctx, run)
+        .await?
+        .filter(|(_, l)| l.ended_at.is_none()))
+}
+
+/// The launch of a placed run that has a tab on its host, ended or not.
+async fn host_tab(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(String, LaunchRow)>> {
+    Ok(tab_of(&ctx.store.list_launches(run.id).await?))
+}
+
+fn tab_of(launches: &[LaunchRow]) -> Option<(String, LaunchRow)> {
+    crate::link::apply::current_launch(launches)
+        .filter(|l| l.block_id.is_some())
+        .and_then(|l| l.host.clone().map(|h| (h, l.clone())))
+}
+
+/// Launches of worker hosts that are still open, with their host.
+async fn open_on_hosts(ctx: &SpawnCtx, run: &RunRow) -> Result<Vec<(String, LaunchRow)>> {
     Ok(ctx
         .store
-        .latest_launch(run.id)
+        .list_launches(run.id)
         .await?
-        .filter(|l| l.block_id.is_some())
-        .map(|l| (session, l)))
+        .into_iter()
+        .filter(|l| l.ended_at.is_none())
+        .filter_map(|l| l.host.clone().map(|h| (h, l)))
+        .collect())
+}
+
+/// `host.stop` for one launch; the tokens the host counted.
+async fn host_stop(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    host: &str,
+    launch: &LaunchRow,
+    close: Option<Verdict>,
+    note: Option<&str>,
+) -> Result<Option<Tokens>> {
+    let call = HostCall::Stop {
+        at: launch_ref(run, launch),
+        close,
+        note: note.map(str::to_owned),
+    };
+    match host_call(ctx, run, host, call).await? {
+        HostReply::Stopped { tokens } => Ok(tokens),
+        _ => Err(unreadable(host)),
+    }
+}
+
+/// An open launch with no tab on record and no call of this process waiting for its host: the
+/// reply was unclear, or a restart lost it. Its host may have opened a worker.
+pub(crate) fn is_unclear(ctx: &SpawnCtx, l: &LaunchRow) -> bool {
+    l.block_id.is_none() && !ctx.run_locks.call_open(&l.id)
+}
+
+/// A stop the hub still owes a worker host, kept in the store. It is cleared only when
+/// - the host confirms it,
+/// - the launch was never sent, or its run went on because the close failed, or
+/// - the host calls the launch stale while no newer launch of the run there is in its call or
+///   owed a stop itself. A host says stale once a newer launch opened, and that one closed the
+///   tabs before it; one still undecided is waited for all the same, and whatever its reply is,
+///   the older stops are sent again after it ([`settle_older`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwedStop {
+    pub run: i64,
+    pub host: String,
+    pub launch: String,
+    pub n: u32,
+    pub close: Verdict,
+}
+
+const OWED: &str = "stop_owed:";
+
+fn owed_key(launch: &str) -> String {
+    format!("{OWED}{launch}")
+}
+
+impl OwedStop {
+    pub(crate) fn new(host: &str, at: &LaunchRef, close: Verdict) -> OwedStop {
+        OwedStop {
+            run: at.run,
+            host: host.to_owned(),
+            launch: at.launch_id.clone(),
+            n: at.launch_n,
+            close,
+        }
+    }
+
+    fn at(&self) -> LaunchRef {
+        LaunchRef {
+            run: self.run,
+            launch_id: self.launch.clone(),
+            launch_n: self.n,
+        }
+    }
+}
+
+pub(crate) async fn owe_stop(ctx: &SpawnCtx, owed: &OwedStop) -> Result<()> {
+    let value = serde_json::to_string(owed).map_err(|e| Error::Other(e.to_string()))?;
+    ctx.store.meta_set(&owed_key(&owed.launch), &value).await
+}
+
+/// Newest launch first: an older one is only stale once the newer one is confirmed.
+pub(crate) async fn all_owed(ctx: &SpawnCtx) -> Result<Vec<OwedStop>> {
+    let rows = ctx.store.meta_prefix(OWED).await?;
+    let mut owed: Vec<OwedStop> = rows
+        .into_iter()
+        .filter_map(|(k, v)| {
+            serde_json::from_str(&v)
+                .inspect_err(|e| tracing::warn!(key = %k, error = %e, "owed stop unreadable"))
+                .ok()
+        })
+        .collect();
+    owed.sort_by_key(|o| std::cmp::Reverse(o.n));
+    Ok(owed)
+}
+
+/// The stops still owed to `host`.
+pub async fn owed_stops(ctx: &SpawnCtx, host: &str) -> Result<Vec<OwedStop>> {
+    let mut owed = all_owed(ctx).await?;
+    owed.retain(|o| o.host == host);
+    Ok(owed)
+}
+
+/// The launch is confirmed stopped, or never reached its host.
+pub async fn clear_owed_stop(ctx: &SpawnCtx, launch: &str) -> Result<()> {
+    ctx.store.meta_delete(&owed_key(launch)).await
+}
+
+/// How a `host.stop` that failed counts.
+enum Failed {
+    /// The host has nothing to stop.
+    Stale,
+    /// Stale next to a newer launch whose call is still open: asked again once that call has
+    /// its reply.
+    Later,
+    /// Not confirmed, and what to tell.
+    Lost(String),
+}
+
+/// A stale answer is final only when every newer launch on the host is decided: [`OwedStop`].
+async fn judge(ctx: &SpawnCtx, owed: &OwedStop, e: &Error) -> Failed {
+    let (host, head) = (
+        &owed.host,
+        format!("launch {} not confirmed stopped", owed.n),
+    );
+    if matches!(e, Error::HostRefused(why) if why.ends_with(STALE))
+        && let Ok(launches) = ctx.store.list_launches(owed.run).await
+    {
+        let in_call = |l: &LaunchRow| {
+            l.n > owed.n && l.host.as_ref() == Some(host) && ctx.run_locks.call_open(&l.id)
+        };
+        if launches.iter().any(in_call) {
+            return Failed::Later;
+        }
+        // read after the calls: a reply records its stop before its call counts as over
+        let Ok(all) = all_owed(ctx).await else {
+            return Failed::Lost(format!(
+                "host {host}: {head}, the owed stops cannot be read"
+            ));
+        };
+        let newer = |o: &OwedStop| o.run == owed.run && o.host == *host && o.n > owed.n;
+        if !all.iter().any(newer) {
+            return Failed::Stale;
+        }
+    }
+    Failed::Lost(match e {
+        Error::HostAway(why) => {
+            format!("{why}: {head}, tokens not booked, it stops the worker when it is back")
+        }
+        e => format!("host {host}: {head}, {e}"),
+    })
+}
+
+/// Send an owed stop and keep the tokens the host counted. It is cleared when it is confirmed;
+/// otherwise what to tell.
+pub(crate) async fn settle_owed(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    owed: &OwedStop,
+    note: Option<&str>,
+) -> Option<String> {
+    let call = HostCall::Stop {
+        at: owed.at(),
+        close: Some(owed.close),
+        note: note.map(str::to_owned),
+    };
+    let e = match host_call(ctx, run, &owed.host, call).await {
+        Ok(HostReply::Stopped { tokens }) => {
+            if let Some(t) = tokens
+                && let Err(e) = ctx.store.raise_launch_tokens(&owed.launch, t).await
+            {
+                tracing::warn!(ticket = %run.ticket, error = %e, "tokens not booked");
+            }
+            None
+        }
+        Ok(_) => Some(unreadable(&owed.host)),
+        Err(e) => Some(e),
+    };
+    if let Some(e) = e {
+        tracing::warn!(ticket = %run.ticket, host = %owed.host, error = %e, "the host did not stop the launch");
+        match judge(ctx, owed, &e).await {
+            Failed::Stale => {}
+            Failed::Later => return None,
+            Failed::Lost(why) => return Some(why),
+        }
+    }
+    if let Err(e) = clear_owed_stop(ctx, &owed.launch).await {
+        tracing::warn!(ticket = %run.ticket, error = %e, "owed stop not cleared");
+    }
+    let key = confirmed_key(&owed.launch);
+    if let Err(e) = ctx.store.notify_once(run.id, &key).await {
+        tracing::warn!(ticket = %run.ticket, error = %e, "confirmed stop not recorded");
+    }
+    None
+}
+
+/// The `notified` slot of a launch whose host has nothing left to stop.
+fn confirmed_key(launch: &str) -> String {
+    format!("stop_confirmed:{launch}")
+}
+
+/// A close that died before the run was closed leaves a run that waits for workers that are
+/// stopped by now: nothing else ends it, so the owner is told.
+async fn tell_interrupted_close(ctx: &SpawnCtx, id: i64) -> Result<()> {
+    let lock = ctx.run_locks.lock_for(id);
+    let _guard = lock.lock().await;
+    let run = ctx.store.get_run(id).await?;
+    if !matches!(
+        run.state,
+        RunState::Queued | RunState::Spawning | RunState::Closing
+    ) {
+        return Ok(());
+    }
+    let mut stopped = false;
+    for l in ctx.store.list_launches(id).await? {
+        if l.ended_at.is_some() {
+            continue;
+        }
+        if !ctx.store.was_notified(id, &confirmed_key(&l.id)).await? {
+            return Ok(());
+        }
+        stopped = true;
+    }
+    if !stopped {
+        return Ok(());
+    }
+    let text = format!(
+        "{}: the worker is stopped but the close was interrupted, close it again",
+        run.ticket
+    );
+    raise_needs_owner(
+        &ctx.hub,
+        ctx.notifier.as_ref(),
+        &run,
+        "close_interrupted",
+        &text,
+    )
+    .await
+}
+
+/// The `notified` slot that keeps the owner from hearing of one launch at every start.
+pub(crate) fn told_key(launch: &str) -> String {
+    format!("stop_unconfirmed:{launch}")
+}
+
+/// [`settle_owed`], and a stop that is not confirmed goes on the launch's outcome and, once per
+/// launch, to the owner.
+pub(crate) async fn settle_and_tell(ctx: &SpawnCtx, run: &RunRow, owed: &OwedStop) {
+    let Some(why) = settle_owed(ctx, run, owed, None).await else {
+        return;
+    };
+    if let Err(e) = ctx.store.append_outcome_note(&owed.launch, &why).await {
+        tracing::warn!(ticket = %run.ticket, error = %e, "outcome note not written");
+    }
+    let told = ctx
+        .store
+        .was_notified(run.id, &told_key(&owed.launch))
+        .await;
+    if !told.unwrap_or(false) {
+        tell_owner(ctx, run, &why, &[&owed.launch]).await;
+    }
+}
+
+/// Send the owed stops of the run's launches on `host` before launch `n`: a stale answer to them
+/// while the call of launch `n` was open left them owed.
+pub(crate) async fn settle_older(ctx: &SpawnCtx, run: &RunRow, host: &str, n: u32) {
+    let owed = match owed_stops(ctx, host).await {
+        Ok(owed) => owed,
+        Err(e) => {
+            tracing::warn!(ticket = %run.ticket, error = %e, "owed stops not read");
+            return;
+        }
+    };
+    for o in owed {
+        if o.run == run.id && o.n < n && !ctx.run_locks.call_open(&o.launch) {
+            settle_and_tell(ctx, run, &o).await;
+        }
+    }
+}
+
+/// At startup, send what a fleetd before this one still owed. Hosts connect after the start:
+/// each gets until `wait` has passed. One stop that cannot be sent never holds the others.
+pub async fn send_owed_stops(ctx: &SpawnCtx, wait: std::time::Duration) -> Result<()> {
+    let until = tokio::time::Instant::now() + wait;
+    for o in all_owed(ctx).await? {
+        while tokio::time::Instant::now() < until
+            && let Some(link) = ctx.link.get()
+            && link.ready(&o.host).await.is_err()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        send_owed(ctx, &o).await;
+    }
+    Ok(())
+}
+
+/// The stops owed to a host that has just connected.
+pub(crate) async fn settle_host_owed(ctx: &SpawnCtx, host: &str) {
+    match owed_stops(ctx, host).await {
+        Ok(owed) => {
+            for o in owed {
+                send_owed(ctx, &o).await;
+            }
+        }
+        Err(e) => tracing::warn!(host, error = %e, "owed stops not read"),
+    }
+}
+
+/// Send one owed stop, unless its launch is in its call or someone else settled it.
+async fn send_owed(ctx: &SpawnCtx, o: &OwedStop) {
+    if ctx.run_locks.call_open(&o.launch) {
+        return;
+    }
+    // settled by someone else during the wait
+    match ctx.store.meta_get(&owed_key(&o.launch)).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(run = o.run, launch = %o.launch, error = %e, "owed stop not read");
+            return;
+        }
+    }
+    match ctx.store.get_run(o.run).await {
+        Ok(run) => {
+            settle_and_tell(ctx, &run, o).await;
+            if let Err(e) = tell_interrupted_close(ctx, run.id).await {
+                tracing::warn!(ticket = %run.ticket, error = %e, "interrupted close not told");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(run = o.run, launch = %o.launch, error = %e, "owed stop not sent");
+        }
+    }
+}
+
+/// Raise `stop_unconfirmed` for these launches.
+pub(crate) async fn tell_owner(ctx: &SpawnCtx, run: &RunRow, text: &str, launches: &[&str]) {
+    let notifier = ctx.notifier.as_ref();
+    if let Err(e) = raise_needs_owner(&ctx.hub, notifier, run, "stop_unconfirmed", text).await {
+        tracing::warn!(ticket = %run.ticket, error = %e, %text, "the owner was not told");
+        return;
+    }
+    for l in launches {
+        if let Err(e) = ctx.store.notify_once(run.id, &told_key(l)).await {
+            tracing::warn!(ticket = %run.ticket, error = %e, "told launch not recorded");
+        }
+    }
 }
 
 /// Is the launch's process running? A missing block or an exited process is dead; an
 /// unreachable Rex is an error (never read as dead, so nothing is relaunched on a guess).
-async fn alive(ctx: &SpawnCtx, session: &str, block: &str) -> Result<bool> {
+pub(crate) async fn alive(ctx: &SpawnCtx, session: &str, block: &str) -> Result<bool> {
     match ctx.term.process(session, block).await {
         Ok(ProcState::Running { .. }) => Ok(true),
         Ok(ProcState::Exited { .. }) | Err(RexError::NotFound { .. }) => Ok(false),
@@ -259,7 +692,7 @@ fn prompt_holds_text(screen: &str) -> bool {
 /// The manager asked a `review` run for changes: back to `running`, and the open reviewer of
 /// the ticket is abandoned, so the next `review` gets a fresh one (the worker `set` path does
 /// the same through `review::after_set`).
-async fn resume_from_review(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+pub(crate) async fn resume_from_review(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
     ctx.store
         .transition(run.id, RunState::Running, Cause::ChangesAsked, None)
         .await?;
@@ -279,17 +712,50 @@ async fn cancel_review(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
 }
 
 pub async fn say(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
-    say_inner(ctx, r, text, true).await
+    say_again(ctx, r, text, true, false, &|| Ok(())).await
+}
+
+/// [`say`] that asks `may_relaunch` before a worker that is not there gets the message or a
+/// new launch: its refusal leaves the inbox and the run alone.
+pub(crate) async fn say_guarded(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    text: &str,
+    may_relaunch: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<SayResult> {
+    say_again(ctx, r, text, true, false, may_relaunch).await
 }
 
 /// [`say`] for a message already in the inbox: a busy worker is left alone, so a retry every
 /// poll does not pile up copies.
 pub(crate) async fn say_retry(ctx: &SpawnCtx, r: &RunRef, text: &str) -> Result<SayResult> {
-    say_inner(ctx, r, text, false).await
+    say_again(ctx, r, text, false, false, &|| Ok(())).await
 }
 
-async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result<SayResult> {
-    let e = match say_once(ctx, r, text, keep).await {
+/// [`say_inner`] on the heap; also how a say starts again when the run moved or was relaunched
+/// while it waited. Not an `async fn`: the large future is built here, not in the frame of the
+/// caller, which is close to the stack limit. `resent`: a host had the text already and the run
+/// left it, so it is not sent a third time.
+fn say_again<'a>(
+    ctx: &'a SpawnCtx,
+    r: &'a RunRef,
+    text: &'a str,
+    keep: bool,
+    resent: bool,
+    may_relaunch: &'a (dyn Fn() -> Result<()> + Sync),
+) -> Pin<Box<dyn Future<Output = Result<SayResult>> + Send + 'a>> {
+    Box::pin(say_inner(ctx, r, text, keep, resent, may_relaunch))
+}
+
+async fn say_inner(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    text: &str,
+    keep: bool,
+    resent: bool,
+    may_relaunch: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<SayResult> {
+    let e = match say_once(ctx, r, text, keep, resent, may_relaunch).await {
         Ok(said) => return Ok(said),
         Err(e) => e,
     };
@@ -297,25 +763,43 @@ async fn say_inner(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result
     let run = find(ctx, r).await?;
     let launch = ctx.store.latest_launch(run.id).await?;
     if park::is_parked(&*ctx.store, &run, launch.as_ref()).await {
-        return say_once(ctx, r, text, keep).await;
+        return Box::pin(say_once(ctx, r, text, keep, resent, may_relaunch)).await;
     }
     Err(e)
 }
 
-async fn say_once(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result<SayResult> {
-    let run = find(ctx, r).await?;
+async fn say_once(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    text: &str,
+    keep: bool,
+    resent: bool,
+    may_relaunch: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<SayResult> {
+    let mut run = find(ctx, r).await?;
     let dir = PathBuf::from(&run.run_dir);
     let res = |outcome, message: String| SayResult { outcome, message };
-    match run.state {
-        RunState::Closed => return Err(closed(&run.ticket)),
-        RunState::Queued => {
+    let mut on_host = open_host_tab(ctx, &run).await?.is_some();
+    if run.state == RunState::Queued && !on_host {
+        may_relaunch()?;
+        // a launch takes the inbox along under this lock: the run may have left the queue
+        let lock = ctx.run_locks.lock_for(run.id);
+        let _guard = lock.lock().await;
+        run = ctx.store.get_run(run.id).await?;
+        on_host = open_host_tab(ctx, &run).await?.is_some();
+        if run.state == RunState::Queued && !on_host {
             append(&dir.join("inbox.md"), &entry(ctx, text))?;
             return Ok(res(
                 SayOutcome::QueuedInbox,
                 "queued: message saved to inbox".into(),
             ));
         }
-        _ => {}
+    }
+    if run.state == RunState::Closed {
+        return Err(closed(&run.ticket));
+    }
+    if on_host || routed(&run).is_some() {
+        return Box::pin(say_placed(ctx, r, run, text, resent, may_relaunch)).await;
     }
     let tgt = target(ctx, &run).await?;
     let live = match &tgt {
@@ -323,24 +807,35 @@ async fn say_once(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result<
         None => false,
     };
     let Some((session, launch)) = tgt.filter(|_| live) else {
-        if keep {
-            append(&dir.join("inbox.md"), &entry(ctx, text))?;
-        }
+        may_relaunch()?;
         // The liveness check, the decision and the launch are one step under the run's lock: a
         // relaunch that raced in is seen as the live worker and is never retired by this one.
         let lock = ctx.run_locks.lock_for(run.id);
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
         let run = ctx.store.get_run(run.id).await?;
         if run.state == RunState::Closed {
             return Err(closed(&run.ticket));
         }
+        if routed(&run).is_some() {
+            // moved to a worker host meanwhile: its worker gets the message
+            drop(guard);
+            return say_again(ctx, r, text, keep, resent, may_relaunch).await;
+        }
         if let Some((session, l)) = target(ctx, &run).await?
             && alive(ctx, &session, l.block_id.as_deref().unwrap_or("")).await?
         {
+            if keep {
+                // the relaunch did not have this message: say it to the new worker
+                drop(guard);
+                return say_again(ctx, r, text, keep, resent, may_relaunch).await;
+            }
             return Ok(res(
                 SayOutcome::Inboxed,
-                "worker relaunched meanwhile: message saved to inbox".into(),
+                "worker relaunched meanwhile with the inbox".into(),
             ));
+        }
+        if keep {
+            append(&dir.join("inbox.md"), &entry(ctx, text))?;
         }
         let latest = ctx.store.latest_launch(run.id).await?;
         let parked = park::is_parked(&*ctx.store, &run, latest.as_ref()).await;
@@ -356,8 +851,11 @@ async fn say_once(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result<
         };
         return match cause {
             Some(c) => {
+                // again at the moment of the launch
+                may_relaunch()?;
                 // the trust watcher runs detached
-                spawn::launch_locked(ctx, run.id, c, false, &SpawnOverrides::default()).await?;
+                let o = SpawnOverrides::default();
+                spawn::launch_locked(ctx, run.id, c, false, &o).await?;
                 let now = ctx.store.get_run(run.id).await?;
                 if now.state == RunState::Queued {
                     let why = now.waiting_reason.unwrap_or_default();
@@ -403,6 +901,36 @@ async fn say_once(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result<
     };
     if !(idle && (is_oc || prompt_is_empty(&screen))) {
         if keep {
+            let lock = ctx.run_locks.lock_for(run.id);
+            let guard = match lock.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => match keep_while_launching(ctx, run.id, text).await? {
+                    Some(said) => return Ok(said),
+                    None => lock.lock().await,
+                },
+            };
+            let run = ctx.store.get_run(run.id).await?;
+            if routed(&run).is_some() {
+                drop(guard);
+                return say_again(ctx, r, text, keep, resent, may_relaunch).await;
+            }
+            if let Some((session, l)) = target(ctx, &run).await?
+                && l.id != launch.id
+                && alive(ctx, &session, l.block_id.as_deref().unwrap_or("")).await?
+            {
+                // relaunched while this waited, without this message: say it to the new worker
+                drop(guard);
+                return say_again(ctx, r, text, keep, resent, may_relaunch).await;
+            }
+            // parked while this waited: nobody reads the inbox, so wake it. A mark whose worker
+            // lives on (the terminal gave no answer) does not count.
+            let latest = ctx.store.latest_launch(run.id).await?;
+            if park::is_parked(&*ctx.store, &run, latest.as_ref()).await
+                && !alive(ctx, &session, &block).await?
+            {
+                drop(guard);
+                return say_again(ctx, r, text, keep, resent, may_relaunch).await;
+            }
             append(&dir.join("inbox.md"), &entry(ctx, text))?;
         }
         let why = if idle && prompt_holds_text(&screen) {
@@ -446,19 +974,25 @@ async fn say_once(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result<
         // continue (same lock) never types into the tab between them. Released before the
         // resume below, which takes the lock again.
         let lock = ctx.run_locks.lock_for(run.id);
-        let _guard = lock.lock().await;
-        if is_oc {
-            // a continue may have started the next turn while this waited for the lock
+        let guard = lock.lock().await;
+        let (moved, now_idle) = {
             let now = ctx.store.get_run(run.id).await?;
-            if now.prog_state.as_deref() != Some("idle") {
-                if keep {
-                    append(&dir.join("inbox.md"), &entry(ctx, text))?;
-                }
-                return Ok(res(
-                    SayOutcome::Inboxed,
-                    "busy: message saved to inbox".into(),
-                ));
+            let idle = now.prog_state.as_deref() == Some("idle");
+            (routed(&now).is_some(), idle)
+        };
+        if moved {
+            drop(guard);
+            return say_again(ctx, r, text, keep, resent, may_relaunch).await;
+        }
+        // a continue may have started the next turn while this waited for the lock
+        if is_oc && !now_idle {
+            if keep {
+                append(&dir.join("inbox.md"), &entry(ctx, text))?;
             }
+            return Ok(res(
+                SayOutcome::Inboxed,
+                "busy: message saved to inbox".into(),
+            ));
         }
         ctx.term.paste(&session, &block, text).await.map_err(rex)?;
         end_idle(ctx, run.id).await?;
@@ -489,6 +1023,268 @@ async fn say_once(ctx: &SpawnCtx, r: &RunRef, text: &str, keep: bool) -> Result<
     Ok(res(SayOutcome::Typed, format!("sent to {}", run.ticket)))
 }
 
+/// Keep `text` for a worker on this machine whose opencode launch still waits for its first
+/// message; `None` when there is no such launch. For a caller that found the run's lock taken:
+/// the launch holds it for up to a minute. It took its share of the inbox before the tab opened,
+/// so nothing moves the file under this message.
+pub(crate) async fn keep_while_launching(
+    ctx: &SpawnCtx,
+    id: RunId,
+    text: &str,
+) -> Result<Option<SayResult>> {
+    let open =
+        |l: &LaunchRow| l.on_hub() && l.block_id.is_some() && crate::opencode::launch::unstarted(l);
+    if !ctx.store.latest_launch(id).await?.is_some_and(|l| open(&l)) {
+        return Ok(None);
+    }
+    // a failed launch leaves this state before it gives its messages back to the inbox
+    let run = ctx.store.get_run(id).await?;
+    if run.state != RunState::Spawning {
+        return Ok(None);
+    }
+    append(&Path::new(&run.run_dir).join("inbox.md"), &entry(ctx, text))?;
+    Ok(Some(SayResult {
+        outcome: SayOutcome::Inboxed,
+        message: "busy: message saved to inbox".into(),
+    }))
+}
+
+/// [`say`] for a placed run: the worker host types or keeps the text, and the hub inbox only
+/// holds what no worker can take yet. A retried message goes the same way.
+async fn say_placed(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    run: RunRow,
+    text: &str,
+    resent: bool,
+    may_relaunch: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<SayResult> {
+    let res = |outcome, message: String| SayResult { outcome, message };
+    let live = |s| matches!(s, RunState::Running | RunState::Blocked | RunState::Review);
+    let mut run = run;
+    if !live(run.state) && open_host_tab(ctx, &run).await?.is_none() {
+        // the launch reply reads the inbox under this lock: nothing falls between them
+        let lock = ctx.run_locks.lock_for(run.id);
+        let _guard = lock.lock().await;
+        run = ctx.store.get_run(run.id).await?;
+        let inbox = Path::new(&run.run_dir).join("inbox.md");
+        let opened = open_host_tab(ctx, &run).await?.is_some();
+        match run.state {
+            RunState::Closed => return Err(closed(&run.ticket)),
+            // it opened while this waited
+            _ if opened => {}
+            RunState::Failed => {
+                if let Some(host) = routed(&run) {
+                    ready(ctx, &run, host).await?;
+                }
+                let before = std::fs::read_to_string(&inbox).ok();
+                append(&inbox, &entry(ctx, text))?;
+                let o = SpawnOverrides::default();
+                if let Err(e) = spawn::launch_locked(ctx, run.id, Cause::Relaunch, false, &o).await
+                {
+                    // the link dropped since `ready`: then nothing is written
+                    if matches!(e, Error::HostAway(_)) {
+                        match before {
+                            Some(t) => std::fs::write(&inbox, t),
+                            None => std::fs::remove_file(&inbox),
+                        }
+                        .map_err(|e| io(&inbox, e))?;
+                    }
+                    return Err(e);
+                }
+                return Ok(res(
+                    SayOutcome::InboxedRelaunched,
+                    format!(
+                        "worker not running: relaunched {}, message saved to inbox",
+                        run.ticket
+                    ),
+                ));
+            }
+            s if !live(s) => {
+                append(&inbox, &entry(ctx, text))?;
+                return Ok(res(
+                    SayOutcome::Inboxed,
+                    "worker not running: message saved to inbox".into(),
+                ));
+            }
+            // it went live while this waited
+            _ => {}
+        }
+    }
+    let before = ctx.store.list_launches(run.id).await?;
+    let Some((host, launch)) = tab_of(&before) else {
+        return Err(err(format!("{} has no tab", run.ticket)));
+    };
+    let call = HostCall::Say {
+        at: launch_ref(&run, &launch),
+        text: text.to_owned(),
+    };
+    let retry = relaunch_retry_key(run.id);
+    let retried = ctx.store.meta_get(&retry).await?.is_some();
+    let reply = host_call(ctx, &run, &host, call).await;
+    // the check and the record are one step: the run cannot leave between them
+    let lock = ctx.run_locks.lock_for(run.id);
+    let guard = lock.lock().await;
+    let left = match left_host(ctx, &run, &before, &host, &launch).await {
+        Ok(left) => left,
+        Err(e) => {
+            // the host may have the message: a failure here must not get it sent again
+            tracing::warn!(ticket = %run.ticket, error = %e, "not known if the run moved during the say");
+            false
+        }
+    };
+    if left && !resent {
+        // whatever the old host did with the text, its worker is gone: twice is better than lost
+        drop(guard);
+        return say_again(ctx, r, text, true, true, may_relaunch).await;
+    }
+    if left && reply.is_ok() {
+        return Err(err(format!(
+            "{} moved twice while the message was sent, its worker may not have it: send it again",
+            run.ticket
+        )));
+    }
+    let HostReply::Said(said) = reply? else {
+        return Err(unreadable(&host));
+    };
+    let typed = matches!(
+        said.outcome,
+        SayOutcome::Typed | SayOutcome::InboxedRelaunched
+    );
+    if typed {
+        match replaced(ctx, &run, &before, &launch, &retry, retried).await {
+            // the worker that has it is gone: twice is better than lost
+            Ok(Replaced::Done) if !resent => {
+                drop(guard);
+                return say_again(ctx, r, text, true, true, may_relaunch).await;
+            }
+            // it is about to go: the next launch gets the text as well
+            Ok(Replaced::Soon) => {
+                append(&Path::new(&run.run_dir).join("inbox.md"), &entry(ctx, text))?;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(ticket = %run.ticket, error = %e, "not known if a relaunch waits");
+            }
+        }
+    }
+    // in the host's own inbox: nobody here can tell when it is read
+    if said.outcome == SayOutcome::Inboxed {
+        let carried = Path::new(&run.run_dir).join("inbox.carried.md");
+        if let Err(e) = append(&carried, &entry(ctx, text)) {
+            tracing::warn!(ticket = %run.ticket, error = %e, "the message was sent but not recorded");
+        }
+    }
+    if typed && let Err(e) = book_said(ctx, &run, &launch, text).await {
+        // the host has the message: a failure here must not get it sent again
+        tracing::warn!(ticket = %run.ticket, error = %e, "the message was sent but not recorded");
+    }
+    Ok(said)
+}
+
+enum Replaced {
+    No,
+    /// A relaunch waits for its next try.
+    Soon,
+    /// The one that waited when the message left replaced the worker meanwhile.
+    Done,
+}
+
+/// What a waiting relaunch does to the worker of `launch`, which just took a message. `before`
+/// are the launches and `retried` whether one waited when the message left. The caller holds
+/// the run's lock.
+async fn replaced(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    before: &[LaunchRow],
+    launch: &LaunchRow,
+    retry: &str,
+    retried: bool,
+) -> Result<Replaced> {
+    if ctx.store.meta_get(retry).await?.is_some() {
+        return Ok(Replaced::Soon);
+    }
+    let newer = |l: &LaunchRow| l.n > launch.n && before.iter().all(|b| b.id != l.id);
+    let launches = ctx.store.list_launches(run.id).await?;
+    Ok(if retried && launches.iter().any(newer) {
+        Replaced::Done
+    } else {
+        Replaced::No
+    })
+}
+
+/// Whether the run moved away from `launch` on `host` since `seen` and its launches `before`
+/// were read, also when it came back. What was so already is no move: asking again would only
+/// get the same answer. The caller holds the run's lock.
+async fn left_host(
+    ctx: &SpawnCtx,
+    seen: &RunRow,
+    before: &[LaunchRow],
+    host: &str,
+    launch: &LaunchRow,
+) -> Result<bool> {
+    let now = ctx.store.get_run(seen.id).await?;
+    let launches = ctx.store.list_launches(seen.id).await?;
+    let elsewhere = |l: &LaunchRow| {
+        l.n > launch.n && l.host.as_deref() != Some(host) && before.iter().all(|b| b.id != l.id)
+    };
+    if launches.iter().any(elsewhere) {
+        return Ok(true);
+    }
+    // a queued run may have no host while its worker is still open on one: then only the end a
+    // move writes tells, not a worker that exits
+    let retired = || {
+        launch.ended_at.is_none()
+            && launches
+                .iter()
+                .any(|l| l.id == launch.id && l.verdict == Some(Verdict::Relaunched))
+    };
+    Ok(routed(&now) != Some(host)
+        && (now.host != seen.host || now.state != RunState::Closed && retired()))
+}
+
+/// The hub's own record of a message a worker host took. The caller holds the run's lock.
+async fn book_said(ctx: &SpawnCtx, run: &RunRow, launch: &LaunchRow, text: &str) -> Result<()> {
+    let resume = match run.state {
+        RunState::Blocked => Some("blocked"),
+        RunState::Review => Some("review"),
+        _ => None,
+    };
+    let live = matches!(
+        run.state,
+        RunState::Running | RunState::Blocked | RunState::Review
+    );
+    // a signal of the worker may have moved the run already, and a `failed` or `queued` run
+    // whose worker is still open keeps its own status
+    if live && ctx.store.get_run(run.id).await?.state == run.state {
+        if run.state == RunState::Review {
+            resume_from_review(ctx, run).await?;
+        } else if run.state == RunState::Blocked {
+            ctx.store
+                .transition(run.id, RunState::Running, Cause::Answered, None)
+                .await?;
+        }
+        set_status_word(run, "working");
+    }
+    if let Some(reason) = resume {
+        clear_needs_owner(ctx.notifier.as_ref(), run, reason);
+    }
+    // the host marks its own run busy without a signal
+    ctx.store
+        .set_program_status(run.id, Some("working"), None, None)
+        .await?;
+    if let Some(mut row) = crate::placed::row(&*ctx.store, run).await? {
+        row.program_status = Some("working".into());
+        row.updated_at = ctx.clock.now().as_second();
+        ctx.store.upsert_placed(&row).await?;
+    }
+    append(
+        &Path::new(&run.run_dir).join("inbox.delivered.md"),
+        &entry(ctx, text),
+    )?;
+    ctx.store.bump_launch_messages(&launch.id, 1).await
+}
+
 /// A message about to be submitted ends the worker's idle turn: until it reports idle again it
 /// has not read it, and nothing that waits for an idle worker (an account switch) may act.
 pub(crate) async fn end_idle(ctx: &SpawnCtx, run: i64) -> Result<()> {
@@ -503,8 +1299,20 @@ pub(crate) async fn end_idle(ctx: &SpawnCtx, run: i64) -> Result<()> {
 /// Last `lines` lines of the tab, secrets masked.
 pub async fn peek(ctx: &SpawnCtx, r: &RunRef, lines: u32) -> Result<String> {
     let run = find(ctx, r).await?;
+    let no_tab = || err(format!("{} has no tab", run.ticket));
+    if routed(&run).is_some() {
+        let (host, l) = open_host_tab(ctx, &run).await?.ok_or_else(no_tab)?;
+        let call = HostCall::Peek {
+            at: launch_ref(&run, &l),
+            lines,
+        };
+        return match host_call(ctx, &run, &host, call).await? {
+            HostReply::Screen { text } => Ok(tail_redacted(&text, lines)),
+            _ => Err(unreadable(&host)),
+        };
+    }
     let Some((session, l)) = target(ctx, &run).await? else {
-        return Err(err(format!("{} has no tab", run.ticket)));
+        return Err(no_tab());
     };
     if park::is_parked(&*ctx.store, &run, Some(&l)).await {
         return Ok(park::PEEK.into());
@@ -625,35 +1433,116 @@ fn set_status_word(run: &RunRow, word: &str) {
     }
 }
 
+fn still_starting(run: &RunRow, host: &str) -> Error {
+    err(format!(
+        "{} is still starting on {host}, retry in a moment",
+        run.ticket
+    ))
+}
+
 /// One ctrl+c: Claude interrupts the turn; the run is booked `stopped` and closed, the tab stays.
-pub async fn stop(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
+///
+/// Boxed, see [`spawn::launch_locked`].
+pub fn stop<'a>(
+    ctx: &'a SpawnCtx,
+    r: &'a RunRef,
+) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(stop_inner(ctx, r))
+}
+
+async fn stop_inner(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
     let run = find(ctx, r).await?;
-    if !matches!(
+    // a worker may be left open on a host whatever the run's state
+    let hosted = open_on_hosts(ctx, &run).await?;
+    let running = matches!(
         run.state,
         RunState::Spawning
             | RunState::Running
             | RunState::Blocked
             | RunState::Review
             | RunState::Closing
-    ) {
+    );
+    if run.state == RunState::Closed || (!running && hosted.is_empty()) {
         return Err(err(format!(
             "{} is {}: nothing to stop",
             run.ticket,
             run.state.as_str()
         )));
     }
-    let final_state = run.state.as_str();
+    if run.state == RunState::Spawning
+        && let Some(host) = routed(&run)
+    {
+        for (_, l) in &hosted {
+            if is_unclear(ctx, l) {
+                return Err(err(format!(
+                    "{}: {host} did not say whether the worker started: use `{} close`",
+                    run.ticket,
+                    crate::BIN_NAME
+                )));
+            }
+        }
+        return Err(still_starting(&run, host));
+    }
     // no block yet (spawning) or a dead one: nothing to interrupt, the run still closes
-    let tab = target(ctx, &run).await?;
-    if let Some((session, launch)) = &tab {
-        let block = launch.block_id.clone().unwrap_or_default();
-        if alive(ctx, session, &block).await? {
-            ctx.term.key(session, &block, "ctrl+c").await.map_err(rex)?;
+    // the host first: a stop it did not make must not look done
+    let remote = !hosted.is_empty();
+    let asked: Vec<String> = hosted.iter().map(|(_, l)| l.id.clone()).collect();
+    for (host, l) in hosted {
+        if let Some(t) = host_stop(ctx, &run, &host, &l, None, None).await? {
+            ctx.store.raise_launch_tokens(&l.id, t).await?;
         }
     }
+    let tab = if routed(&run).is_some() {
+        None
+    } else {
+        let tab = target(ctx, &run).await?;
+        if let Some((session, launch)) = &tab {
+            let block = launch.block_id.clone().unwrap_or_default();
+            if alive(ctx, session, &block).await? {
+                ctx.term.key(session, &block, "ctrl+c").await.map_err(rex)?;
+            }
+        }
+        tab
+    };
+    // the run may have moved while a host was asked. A local stop never waits for the lock: a
+    // launch here holds it, and finds the run closed
+    let _guard = match remote {
+        true => Some(ctx.run_locks.lock_for(run.id).lock_owned().await),
+        false => None,
+    };
+    let run = match remote {
+        true => ctx.store.get_run(run.id).await?,
+        false => run,
+    };
+    if run.state == RunState::Closed {
+        return Ok(());
+    }
+    if remote {
+        if run.state == RunState::Spawning
+            && let Some(host) = routed(&run)
+        {
+            return Err(still_starting(&run, host));
+        }
+        // a relaunch that opened meanwhile was not asked: it must not be booked as stopped
+        let opened = open_on_hosts(ctx, &run).await?;
+        if let Some((host, _)) = opened.iter().find(|(_, l)| !asked.contains(&l.id)) {
+            return Err(still_starting(&run, host));
+        }
+    }
+    let final_state = run.state.as_str();
     book_all(ctx, &run, Verdict::Stopped, final_state, None).await?;
+    let cause = match run.state {
+        RunState::Queued => Cause::Cancel,
+        RunState::Failed => {
+            ctx.store
+                .transition(run.id, RunState::Closing, Cause::Close, None)
+                .await?;
+            Cause::Close
+        }
+        _ => Cause::Stop,
+    };
     ctx.store
-        .transition(run.id, RunState::Closed, Cause::Stop, None)
+        .transition(run.id, RunState::Closed, cause, None)
         .await?;
     ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
     park::clear(&*ctx.store, run.id).await?;
@@ -662,6 +1551,12 @@ pub async fn stop(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
         .await?;
     cancel_review(ctx, &run).await?;
     write_status(&run, "closed\nstopped\n");
+    // what an earlier stop of this run did not get through
+    for o in all_owed(ctx).await? {
+        if o.run == run.id && !ctx.run_locks.call_open(&o.launch) {
+            settle_and_tell(ctx, &run, &o).await;
+        }
+    }
     if let Some((session, launch)) = &tab
         && let Some(w) = &launch.window_id
         && let Err(e) = ctx
@@ -671,7 +1566,7 @@ pub async fn stop(ctx: &SpawnCtx, r: &RunRef) -> Result<()> {
     {
         tracing::warn!(error = %e, ticket = %run.ticket, "label update failed");
     }
-    Ok(())
+    spawn::close_left_tabs(ctx, &run).await
 }
 
 /// Backoff of the `attempt`th (1-based) deferred relaunch: 1, 2, 4 ... minutes, at most 30.
@@ -701,12 +1596,22 @@ pub fn parse_relaunch_retry(v: &str) -> Option<(u32, i64)> {
 /// by the liveness tick); the first one of a streak files the review item `failover_relaunch`
 /// once. A permanent refusal (config, unknown runtime or model, missing brief) ends the run
 /// `failed` and raises NEEDS_OWNER.
-pub async fn relaunch_or_fail(
+///
+/// Boxed, see [`spawn::launch_locked`].
+pub fn relaunch_or_fail<'a>(
+    ctx: &'a SpawnCtx,
+    r: &'a RunRef,
+    o: &'a SpawnOverrides,
+) -> Pin<Box<dyn Future<Output = Result<Option<TrustTask>>> + Send + 'a>> {
+    Box::pin(relaunch_or_fail_inner(ctx, r, o))
+}
+
+async fn relaunch_or_fail_inner(
     ctx: &SpawnCtx,
     r: &RunRef,
     o: &SpawnOverrides,
 ) -> Result<Option<TrustTask>> {
-    let e = match relaunch_inner(ctx, r, true, true, o, true).await {
+    let e = match relaunch_inner(ctx, r, true, true, o, true, None).await {
         Ok(v) => {
             if let Some(run) = ctx.store.find_run(&r.project, &r.ticket, r.kind).await? {
                 ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
@@ -744,16 +1649,22 @@ pub async fn relaunch_or_fail(
         }
         if attempt == 1 {
             let text = format!("relaunch failed, retrying with backoff: {e}");
-            if let Err(err) = crate::reviewq::daemon_item(
-                &ctx.hub,
-                Some(&run),
-                &run.project,
-                &run.ticket,
-                crate::reviewq::Reason::FailoverRelaunch.as_str(),
-                &text,
-                None,
-            )
-            .await
+            let reason = crate::reviewq::Reason::FailoverRelaunch.as_str();
+            // one notice per streak
+            let once = format!("{reason}/{next_at}");
+            if crate::link::worker::hub_notice(&*ctx.store, run.id, &once, reason, &text)
+                .await?
+                .is_none()
+                && let Err(err) = crate::reviewq::daemon_item(
+                    &ctx.hub,
+                    Some(&run),
+                    &run.project,
+                    &run.ticket,
+                    reason,
+                    &text,
+                    None,
+                )
+                .await
             {
                 tracing::warn!(error = %err, "filing the relaunch item failed");
             }
@@ -826,7 +1737,7 @@ pub async fn relaunch(
     if_open: bool,
     o: &SpawnOverrides,
 ) -> Result<Option<TrustTask>> {
-    relaunch_inner(ctx, r, replace, if_open, o, false).await
+    relaunch_inner(ctx, r, replace, if_open, o, false, None).await
 }
 
 /// A manual relaunch (the RPC): [`relaunch`], but refused with the battery no-spawn reason
@@ -842,24 +1753,70 @@ pub async fn relaunch_manual(
 ) -> Result<Option<TrustTask>> {
     if !force {
         let run = find(ctx, r).await?;
-        let will_launch = match run.state {
-            RunState::Queued | RunState::Failed => true,
-            RunState::Running | RunState::Blocked | RunState::Review => replace,
-            _ => false,
-        };
+        // the battery of this machine says nothing about a worker host
+        let will_launch = routed(&run).is_none()
+            && !queued_for_elsewhere(ctx, &run)
+            && match run.state {
+                RunState::Queued | RunState::Failed => true,
+                RunState::Running | RunState::Blocked | RunState::Review => replace,
+                _ => false,
+            };
         if will_launch && let Some(why) = crate::queue::no_spawn_reason_now(&*ctx.store).await? {
-            return Err(err(format!(
-                "{} not relaunched, spawns are paused: {why} (pass --force to launch anyway)",
-                run.ticket
-            )));
+            return Err(spawns_paused(&run, &why));
         }
     }
     relaunch(ctx, r, replace, if_open, o).await
 }
 
+/// What a relaunch that may move the run started and has to say.
+#[derive(Default)]
+pub struct Relaunched {
+    pub trust: Option<TrustTask>,
+    /// Lines for the operator, safe to print.
+    pub notes: Vec<String>,
+}
+
+/// `relaunch --host`: [`relaunch`] on `host` (`local` is the hub), moving the run there first
+/// when it is elsewhere. Moving needs no `replace` and works while the old host is down: the
+/// old launch ends here, and its host stops the worker when it hears of it. No `force` gets
+/// past the target's placement rules, only past the battery of this machine.
+pub async fn relaunch_to(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    host: &str,
+    replace: bool,
+    if_open: bool,
+    o: &SpawnOverrides,
+    force: bool,
+) -> Result<Relaunched> {
+    if !force {
+        let run = find(ctx, r).await?;
+        let cfg = (ctx.cfg_for)(&run.project);
+        let hub = host == "local" || Some(host) == cfg.machine.name.as_deref();
+        if hub
+            && run.state != RunState::Closed
+            && let Some(why) = crate::queue::no_spawn_reason_now(&*ctx.store).await?
+        {
+            return Err(spawns_paused(&run, &why));
+        }
+    }
+    let mut notes = Vec::new();
+    let to = Some((host, &mut notes));
+    let trust = relaunch_inner(ctx, r, replace, if_open, o, false, to).await?;
+    Ok(Relaunched { trust, notes })
+}
+
+fn spawns_paused(run: &RunRow, why: &str) -> Error {
+    err(format!(
+        "{} not relaunched, spawns are paused: {why} (pass --force to launch anyway)",
+        run.ticket
+    ))
+}
+
 /// [`relaunch`] under the run's lock for the whole retire-and-launch. Relaunches that raced for
 /// the lock do not stack: one that waited while another relaunch started a launch of the run
-/// is satisfied by it and does nothing. `defer` is `relaunch_or_fail`'s transient handling.
+/// is satisfied by it and does nothing. `defer` is `relaunch_or_fail`'s transient handling;
+/// `to` is the machine of [`relaunch_to`] and its notes.
 async fn relaunch_inner(
     ctx: &SpawnCtx,
     r: &RunRef,
@@ -867,13 +1824,14 @@ async fn relaunch_inner(
     if_open: bool,
     o: &SpawnOverrides,
     defer: bool,
+    to: Option<(&str, &mut Vec<String>)>,
 ) -> Result<Option<TrustTask>> {
     let run = find(ctx, r).await?;
-    let seen = ctx.store.latest_launch(run.id).await?.map(|l| l.id);
+    let seen = latest(ctx, &run).await?.map(|l| l.id);
     let lock = ctx.run_locks.lock_for(run.id);
     let _guard = lock.lock().await;
-    let now_latest = ctx.store.latest_launch(run.id).await?.map(|l| l.id);
-    if seen != now_latest {
+    let now_latest = latest(ctx, &run).await?.map(|l| l.id);
+    if seen != now_latest && to.is_none() {
         // another relaunch started a launch while this one waited: it satisfies a plain
         // relaunch, but never swallows overrides (model, runtime, persona, effort, exec,
         // account, session): those are applied by relaunching under the lock again
@@ -900,11 +1858,38 @@ async fn relaunch_inner(
         )));
     }
     let cfg = (ctx.cfg_for)(&run.project);
+    if to.is_some() && matches!(run.state, RunState::Spawning | RunState::Closing) {
+        return Err(err(format!(
+            "{} is {}: cannot relaunch",
+            run.ticket,
+            run.state.as_str()
+        )));
+    }
+    let (moving, stay, notes) = match to {
+        // boxed, as below: every relaunch would carry these futures on its stack
+        Some((host, notes)) => {
+            let plan = Box::pin(relocate::plan(ctx, &cfg, &run, host, o)).await?;
+            (plan.go, Some(plan.stay), Some(notes))
+        }
+        None => (None, None, None),
+    };
+    // the operator named the machine: that replaces the live worker
+    let replace = replace || moving.is_some();
     let will_launch = match run.state {
         RunState::Queued | RunState::Failed => true,
         RunState::Running | RunState::Blocked | RunState::Review => replace,
         _ => false,
     };
+    // the queue pass places it: it never starts here
+    let stays_queued = moving.is_none() && queued_for_elsewhere(ctx, &run);
+    // an away host is told to the caller before anything about the run changes
+    if will_launch
+        && moving.is_none()
+        && run.state != RunState::Queued
+        && let Some(host) = routed(&run)
+    {
+        ready(ctx, &run, host).await?;
+    }
     if will_launch && o.exec.is_none() {
         // the run keeps its level, but the project may have excluded its host since spawn
         spawn::resolve_exec(&cfg, &run.project, run.exec, run.exec_host.as_deref(), None)?;
@@ -914,6 +1899,7 @@ async fn relaunch_inner(
     // else would come back for them.
     if !defer
         && replace
+        && moving.is_none()
         && matches!(
             run.state,
             RunState::Running | RunState::Blocked | RunState::Review
@@ -936,10 +1922,7 @@ async fn relaunch_inner(
         RunState::Queued => Cause::Scheduler,
         RunState::Failed => Cause::Relaunch,
         RunState::Running | RunState::Blocked if replace => Cause::RelaunchReplace,
-        RunState::Review if replace => {
-            resume_from_review(ctx, &run).await?;
-            Cause::RelaunchReplace
-        }
+        RunState::Review if replace => Cause::RelaunchReplace,
         RunState::Running | RunState::Blocked | RunState::Review => {
             return Err(err(format!(
                 "{} is {}: pass --replace to close its tab and start a new launch",
@@ -1037,37 +2020,123 @@ async fn relaunch_inner(
     if let Some(spec) = &new_guard {
         crate::guard::write_run_files(Path::new(&run.run_dir), spec, &ctx.paths.fleet_bin)?;
     }
+    // only now: a refused override leaves the review as it was
+    if run.state == RunState::Review {
+        resume_from_review(ctx, &run).await?;
+    }
     // A manual relaunch retires a stale failure kind (`relaunch_cap`, `process_exited`).
     ctx.store.set_fail_kind(run.id, None).await?;
     ctx.store.set_limited_until(run.id, None).await?;
-    spawn::launch_locked(ctx, run.id, cause, defer, o).await
+    // a move writes it down when the run is there
+    if let Some(stay) = stay.as_ref().filter(|_| moving.is_none()) {
+        Box::pin(stay.save(ctx, &run)).await?;
+    }
+    if stays_queued {
+        if let Some(account) = &o.account
+            && !o.unpinned
+        {
+            ctx.store.set_run_account(run.id, Some(account)).await?;
+        }
+        ctx.store
+            .update_run_params(
+                run.id,
+                RunParams {
+                    priority: Some(run.priority.max(0).saturating_add(1)),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        return Ok(None);
+    }
+    // a placed run's reply may come late or after a restart: where the run came from is stored.
+    // A queued run keeps what the command that queued it said.
+    let origin = spawn::from_review_key(run.id);
+    let placed = run.host.is_some() && run.state != RunState::Queued;
+    if let (Some(m), Some(stay), Some(notes)) = (&moving, &stay, notes) {
+        // no worker is left on the new machine for a failed launch to go back to
+        ctx.store.meta_delete(&origin).await?;
+        if let Err(e) = Box::pin(relocate::apply(ctx, &cfg, &run, m, stay, notes)).await {
+            return Err(Box::pin(relocate::broken(ctx, run.id, notes, e)).await);
+        }
+        let launched = spawn::launch_locked(ctx, run.id, cause, defer, o).await;
+        return match launched {
+            Ok(trust) => Ok(trust),
+            Err(e) => Err(Box::pin(relocate::stranded(ctx, run.id, m, notes, e)).await),
+        };
+    }
+    if placed && run.state == RunState::Review {
+        ctx.store.meta_set(&origin, "1").await?;
+    } else if placed {
+        ctx.store.meta_delete(&origin).await?;
+    }
+    let launched = spawn::launch_locked(ctx, run.id, cause, defer, o).await;
+    // refused before the claim: nothing is left to settle
+    if launched.is_err() && placed {
+        ctx.store.meta_delete(&origin).await?;
+    }
+    launched
+}
+
+/// A queued run that only another machine may start: placed, or asked for one by `spawn --host`.
+fn queued_for_elsewhere(ctx: &SpawnCtx, run: &RunRow) -> bool {
+    let cfg = (ctx.cfg_for)(&run.project);
+    run.state == RunState::Queued
+        && (routed(run).is_some()
+            || crate::queue::asked_elsewhere(run, cfg.machine.name.as_deref()).is_some())
 }
 
 /// Close a run: the worker's `done` (closing) or any open state goes to closed through
 /// closing; a queued run is cancelled (nothing to book). Every unbooked launch gets its outcome
 /// once; `*.log` files in the run dir are redacted; the tab closes; `brief.md` and `report.md`
 /// stay. Returns the tab that could not be closed (id and why); the run is closed all the same.
-pub async fn close(
+///
+/// Boxed, see [`spawn::launch_locked`].
+pub fn close<'a>(
+    ctx: &'a SpawnCtx,
+    r: &'a RunRef,
+    verdict: Verdict,
+    note: Option<&'a str>,
+) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
+    Box::pin(close_inner(ctx, r, verdict, note))
+}
+
+async fn close_inner(
     ctx: &SpawnCtx,
     r: &RunRef,
     verdict: Verdict,
     note: Option<&str>,
 ) -> Result<Option<String>> {
-    let run = find(ctx, r).await?;
+    let mut run = find(ctx, r).await?;
+    // a run with business on a host is closed under its lock: no reply of a launch and no
+    // queue pass acts on it until every stop is booked
+    let remote = match run.state {
+        RunState::Spawning => routed(&run).is_some(),
+        RunState::Queued => {
+            !open_on_hosts(ctx, &run).await?.is_empty()
+                || all_owed(ctx).await?.iter().any(|o| o.run == run.id)
+        }
+        _ => false,
+    };
+    let _guard = match remote {
+        true => Some(ctx.run_locks.lock_for(run.id).lock_owned().await),
+        false => None,
+    };
+    if remote {
+        run = ctx.store.get_run(run.id).await?;
+    }
     let final_state = run.state.as_str();
+    // the launches whose stop was not confirmed, and why
+    let mut lost = Vec::new();
     match run.state {
         RunState::Closed => return Err(closed(&run.ticket)),
         RunState::Queued => {
             // Cancel first: a run the owner asked to close must never be launchable, even when
             // booking its launches fails below. A run that never ran has nothing to book.
-            let has_launches = ctx.store.latest_launch(run.id).await?.is_some();
+            let has_launches = !ctx.store.list_launches(run.id).await?.is_empty();
+            // a worker left open on a host is asked first: the transition says how it went
+            lost = stop_on_hosts(ctx, &run, resolve_verdict(verdict, &run), note, false).await?;
             ctx.store
-                .transition(
-                    run.id,
-                    RunState::Closed,
-                    Cause::Cancel,
-                    note.map(str::to_owned),
-                )
+                .transition(run.id, RunState::Closed, Cause::Cancel, joined(note, &lost))
                 .await?;
             write_status(&run, "closed\ncancelled\n");
             if !has_launches {
@@ -1077,10 +2146,27 @@ pub async fn close(
         }
         RunState::Closing => {}
         RunState::Spawning => {
-            // no worker yet: stop opening the tab (launch sees the closed state)
-            ctx.store
-                .transition(run.id, RunState::Closed, Cause::Stop, None)
-                .await?;
+            let owed = all_owed(ctx).await?;
+            let to_closed = async {
+                // recorded first: once the run is closed, nothing else knows of a worker on a host
+                owe_on_hosts(ctx, &run, resolve_verdict(verdict, &run)).await?;
+                // no worker yet: stop opening the tab (launch sees the closed state)
+                ctx.store
+                    .transition(run.id, RunState::Closed, Cause::Stop, None)
+                    .await
+            };
+            if let Err(e) = to_closed.await {
+                if ctx.store.get_run(run.id).await?.state == RunState::Closed {
+                    return Err(e);
+                }
+                // the run goes on: a later start must not stop its worker
+                for o in all_owed(ctx).await? {
+                    if o.run == run.id && !owed.iter().any(|x| x.launch == o.launch) {
+                        clear_owed_stop(ctx, &o.launch).await?;
+                    }
+                }
+                return Err(e);
+            }
         }
         _ => {
             ctx.store
@@ -1091,14 +2177,22 @@ pub async fn close(
     // a worker's `done` already stored its verdict; an explicit one given here wins
     let run = ctx.store.get_run(run.id).await?;
     let verdict = resolve_verdict(verdict, &run);
-    book_all(ctx, &run, verdict, final_state, note).await?;
+    // the hub window is picked before booking ends the launches
+    let tab = hub_tab(ctx, &run).await?;
+    // a first launch still in its call gets its stop from the task that waits for the reply
+    if final_state != "queued" {
+        let opened_only = final_state == "spawning";
+        lost = stop_on_hosts(ctx, &run, verdict, note, opened_only).await?;
+    }
+    let note = joined(note, &lost);
+    book_all(ctx, &run, verdict, final_state, note.as_deref()).await?;
     ctx.store.set_run_verdict(run.id, Some(verdict)).await?;
     ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
     park::clear(&*ctx.store, run.id).await?;
     cancel_review(ctx, &run).await?;
     redact_logs(Path::new(&run.run_dir));
     let mut tab_open = None;
-    if let Some((session, l)) = target(ctx, &run).await?
+    if let Some((session, l)) = tab
         && let Some(w) = &l.window_id
         && let Err(e) = ctx.term.close_window(&session, w).await
         // a tab that is already gone is closed
@@ -1114,12 +2208,7 @@ pub async fn close(
     let now = ctx.store.get_run(run.id).await?;
     if now.state == RunState::Closing {
         ctx.store
-            .transition(
-                run.id,
-                RunState::Closed,
-                Cause::Close,
-                note.map(str::to_owned),
-            )
+            .transition(run.id, RunState::Closed, Cause::Close, note)
             .await?;
     }
     let closed_run = ctx.store.get_run(run.id).await?;
@@ -1130,6 +2219,12 @@ pub async fn close(
     if let Err(e) = crate::reviewq::auto_fyi(&ctx.hub, &ctx.store.get_run(run.id).await?).await {
         tracing::warn!(error = %e, ticket = %run.ticket, "auto fyi failed");
     }
+    if !lost.is_empty() {
+        // after the unseen items are closed: this one must stay
+        let launches: Vec<&str> = lost.iter().map(|(l, _)| l.as_str()).collect();
+        let text = joined(None, &lost).unwrap_or_default();
+        tell_owner(ctx, &closed_run, &text, &launches).await;
+    }
     // a cancelled queued run keeps its `cancelled` status
     write_status(
         &run,
@@ -1139,7 +2234,82 @@ pub async fn close(
             "closed\n"
         },
     );
+    spawn::close_left_tabs(ctx, &closed_run).await?;
     Ok(tab_open)
+}
+
+/// The tab of this machine that a close takes down: of the latest launch or, for a run that
+/// also ran on a worker host, of the last launch here that is open or whose tab a relaunch
+/// could not close (ended as relaunched, not booked).
+async fn hub_tab(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<(String, LaunchRow)>> {
+    let launches = ctx.store.list_launches(run.id).await?;
+    if launches.iter().all(LaunchRow::on_hub) {
+        return target(ctx, run).await;
+    }
+    let cfg = (ctx.cfg_for)(&run.project);
+    let Some(session) = run.rex_session.clone().or(cfg.rex_session) else {
+        return Ok(None);
+    };
+    let booked = ctx.store.list_outcomes(run.id).await?;
+    let left = |l: &LaunchRow| {
+        l.verdict == Some(Verdict::Relaunched) && booked.iter().all(|o| o.launch_id != l.id)
+    };
+    Ok(launches
+        .into_iter()
+        .rev()
+        .find(|l| l.on_hub() && l.block_id.is_some() && (l.ended_at.is_none() || left(l)))
+        .map(|l| (session, l)))
+}
+
+/// Record a stop for every open launch of the run on a host. Returns those launches.
+async fn owe_on_hosts(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict) -> Result<Vec<LaunchRow>> {
+    let mut open = Vec::new();
+    for (host, l) in open_on_hosts(ctx, run).await? {
+        owe_stop(ctx, &OwedStop::new(&host, &launch_ref(run, &l), verdict)).await?;
+        open.push(l);
+    }
+    Ok(open)
+}
+
+/// Ask every host with an open launch of the run, or one still owed a stop, to close it, and
+/// keep the tokens it counted. All of them are owed before the first call, so a restart loses
+/// none. A close never waits for a host: what is returned names each launch whose stop could
+/// not be confirmed and says why, and that stop stays owed. `opened_only` leaves out a launch
+/// whose call is still open: its stop is sent by the task that waits for the reply.
+async fn stop_on_hosts(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    verdict: Verdict,
+    note: Option<&str>,
+    opened_only: bool,
+) -> Result<Vec<(String, String)>> {
+    let open = owe_on_hosts(ctx, run, verdict).await?;
+    let mut lost = Vec::new();
+    for owed in all_owed(ctx).await? {
+        if owed.run != run.id {
+            continue;
+        }
+        let listed = open.iter().find(|l| l.id == owed.launch);
+        let send = match listed {
+            Some(l) => !opened_only || l.block_id.is_some() || is_unclear(ctx, l),
+            None => !ctx.run_locks.call_open(&owed.launch),
+        };
+        if send && let Some(why) = settle_owed(ctx, run, &owed, listed.and(note)).await {
+            lost.push((owed.launch, why));
+        }
+    }
+    // told in the order of the launches
+    lost.reverse();
+    Ok(lost)
+}
+
+/// The note given to a close with what it could not confirm.
+pub(crate) fn joined(note: Option<&str>, lost: &[(String, String)]) -> Option<String> {
+    let all: Vec<&str> = note
+        .into_iter()
+        .chain(lost.iter().map(|(_, why)| why.as_str()))
+        .collect();
+    (!all.is_empty()).then(|| all.join("; "))
 }
 
 /// The tracker state a closed work run leaves behind: a pass with no PR, or with a merged one,
@@ -1204,7 +2374,16 @@ fn redact_logs(dir: &Path) {
     }
 }
 
-/// Save a daemon message in the run's `inbox.md` (read at the next launch).
+/// [`inbox_note`] under the run's lock, for a caller that does not hold it: a launch takes the
+/// inbox along under this lock, so no text falls between the two.
+pub(crate) async fn leave_note(ctx: &SpawnCtx, run: &RunRow, text: &str) -> Result<()> {
+    let lock = ctx.run_locks.lock_for(run.id);
+    let _guard = lock.lock().await;
+    inbox_note(ctx, Path::new(&run.run_dir), text)
+}
+
+/// Save a daemon message in the run's `inbox.md` (read at the next launch). The caller holds the
+/// run's lock.
 pub fn inbox_note(ctx: &SpawnCtx, run_dir: &Path, text: &str) -> Result<()> {
     append(&run_dir.join("inbox.md"), &entry(ctx, text))
 }

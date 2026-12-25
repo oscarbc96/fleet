@@ -31,6 +31,14 @@ Queued runs start by explicit priority, then reviews (a review run, or a run wit
 
 When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
 
+### Upgrading to 0.6.0
+
+- Standalone users change nothing. Without `[machine] mode = "hub"`, fleet opens no port and works as before, except for the `report.md` rule below.
+- New, experimental: hub mode places runs on other Macs over the tailnet ([docs/hub.md](docs/hub.md)). It is off by default. Automated tests cover it, but it has not yet been tried between two real Macs.
+- The state database moves to schema v9. Before migrating, fleet copies it to `<state dir>/fleet.db.v<old>.bak`, named after the schema it found: `fleet.db.v7.bak` from 0.5.0 (schema v7), `fleet.db.v8.bak` from 0.5.1 to 0.5.6 (schema v8). To go back to the version you upgraded from, follow this order. First close every run opened since the upgrade (`fleet close <ticket>`), or close its tab in Rex: the restored database does not know it, so its worker would go on with nothing managing it. In hub mode, also empty the worker hosts, because the restored database does not know their workers and gives their run numbers out again: on the hub, run `fleet hosts drain <host>` for every worker host and `fleet close <ticket>`, in the repository of each run's project, for every run that `fleet ls` shows with `@<host>`, then stop `fleetd` on the hub (command below). Then, on every worker host, stop `fleetd` and close any worker tab left in Rex; on a host that does not restore its own `.bak`, also move `~/Library/Application Support/fleet` to a name that does not exist yet. Do not log out or restart these Macs until you are done, because that can start `fleetd` again. After that, on each machine that goes back: first remove the `[machine]` and `[hub]` tables from the fleet config, and the `role`, `tailnet`, `key_ref`, `key_ref_next` and `accept` keys from `[[hosts]]` entries: older builds refuse all of them. Then stop `fleetd` (`launchctl bootout gui/$(id -u)/dev.mise.fleetd`), check that the `.bak` file named above exists (if it does not, stop and keep the database files), move `<state dir>/fleet.db`, `fleet.db-wal` and `fleet.db-shm` (those that exist) into a new directory, copy that `.bak` file to `<state dir>/fleet.db`, pin the old version, run `mise install`, then `mise bootstrap services apply`. Changes made since the upgrade are lost. `<state dir>` is `~/Library/Application Support/fleet`.
+- A `report.md` that is a symlink is now refused, also standalone: the worker must write a regular file.
+- In hub mode, upgrade the worker hosts first, then the hub.
+
 ### Upgrading to 0.5.6
 
 - No database migration. fleet now parks idle workers in review when queued work waits only for memory. This is on by default; set `park_idle_review = false` under `[capacity]` and restart `fleetd` to turn it off. See [docs/parking.md](docs/parking.md).
@@ -44,7 +52,7 @@ When queued work waits only for memory, fleet parks an idle worker in review: it
 ### Upgrading to 0.5.4
 
 - Bug fixes only: no database migration and no config change. `fleet lock` gives a free build slot to the oldest waiter and prints your place in the queue; callers on an older fleet still take a slot without queueing, so upgrade every install. Queued reviews start before other work of the same priority, and a run held by memory says when idle workers in review are holding it.
-- Known problem: opencode 2.3 and later has no `--agent` and `--model` flags in its TUI, so opencode workers do not start with it yet.
+- Known problem: opencode 2.3 and later has no `--agent` and `--model` flags in its TUI, so opencode workers do not start with it. Fixed in 0.5.5.
 
 ### Upgrading to 0.5.3
 
@@ -56,7 +64,7 @@ When queued work waits only for memory, fleet parks an idle worker in review: it
 
 ### Upgrading to 0.5.1
 
-- The state database moves to schema v8. Before migrating, fleet copies it to `<state dir>/fleet.db.v7.bak`; to downgrade to 0.5.0: stop `fleetd` (`launchctl bootout gui/$(id -u)/dev.mise.fleetd`), delete `<state dir>/fleet.db-wal` and `<state dir>/fleet.db-shm`, copy `<state dir>/fleet.db.v7.bak` over `<state dir>/fleet.db`, then install 0.5.0 and run `mise bootstrap services apply` to load `fleetd` again. `<state dir>` is `~/Library/Application Support/fleet`; without removing the `-wal` and `-shm` files the old build still sees schema v8.
+- The state database moves to schema v8. Before migrating, fleet copies it to `<state dir>/fleet.db.v7.bak`; to downgrade to 0.5.0: stop `fleetd` (`launchctl bootout gui/$(id -u)/dev.mise.fleetd`), check that `<state dir>/fleet.db.v7.bak` exists (if it does not, stop and keep the database files), move `<state dir>/fleet.db`, `fleet.db-wal` and `fleet.db-shm` (those that exist) into a new directory, copy `<state dir>/fleet.db.v7.bak` to `<state dir>/fleet.db`, then install 0.5.0 and run `mise bootstrap services apply` to load `fleetd` again. `<state dir>` is `~/Library/Application Support/fleet`; without moving the `-wal` and `-shm` files aside the old build still sees schema v8.
 - `FLEET_STORE_MODE=mvcc` is rejected and the store stays WAL.
 - If `defaults.persona` or `review.persona` names a custom persona, it now needs a `[persona.<name>]` table.
 - Run `fleet setup personas --adopt` once, and add the TOML it prints to the global config.
@@ -64,7 +72,7 @@ When queued work waits only for memory, fleet parks an idle worker in review: it
 
 ### Upgrading to 0.5.0
 
-An empty `secrets_allow` now denies every `op://` reference for new spawns and relaunches. Runs open at upgrade keep the guard they started with until they are relaunched. A relaunch closes an empty list; a run with a non-empty one keeps its old hook even then, unless you relaunch it with `--exec`, or close it and spawn it again. Run `fleet doctor`: it lists each project with an empty list. Give each one its prefixes, or set `secrets_allow = ["op://"]` under `[guards]` to allow all. To downgrade, stop `fleetd` (`launchctl bootout gui/$(id -u)/dev.mise.fleetd`), delete `<state dir>/fleet.db-wal` and `<state dir>/fleet.db-shm`, copy `<state dir>/fleet.db.v6.bak` over `<state dir>/fleet.db` and install the older version, then run `mise bootstrap services apply` to load `fleetd` again.
+An empty `secrets_allow` now denies every `op://` reference for new spawns and relaunches. Runs open at upgrade keep the guard they started with until they are relaunched. A relaunch closes an empty list; a run with a non-empty one keeps its old hook even then, unless you relaunch it with `--exec`, or close it and spawn it again. Run `fleet doctor`: it lists each project with an empty list. Give each one its prefixes, or set `secrets_allow = ["op://"]` under `[guards]` to allow all. To downgrade, stop `fleetd` (`launchctl bootout gui/$(id -u)/dev.mise.fleetd`), check that `<state dir>/fleet.db.v6.bak` exists, move `<state dir>/fleet.db`, `fleet.db-wal` and `fleet.db-shm` (those that exist) into a new directory, copy `<state dir>/fleet.db.v6.bak` to `<state dir>/fleet.db` and install the older version, then run `mise bootstrap services apply` to load `fleetd` again.
 
 ## Liveness and failover
 
@@ -77,6 +85,8 @@ When free disk drops below a threshold, fleetd removes what is safe to delete: w
 ## Remote hosts
 
 A project can set `exec = "remote:<host>"` to run its builds and tests on another machine reached through Rex, while the tab, git, signing and secrets stay on your Mac. An unreachable host keeps runs queued; nothing falls back to local. See [docs/hosts.md](docs/hosts.md).
+
+In hub mode (experimental), whole workers run on other Macs over the tailnet. See [docs/hub.md](docs/hub.md).
 
 ## Trackers and auto start
 

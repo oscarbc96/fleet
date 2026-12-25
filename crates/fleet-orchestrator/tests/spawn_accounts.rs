@@ -351,6 +351,7 @@ async fn account_override_is_not_swallowed_by_a_racing_relaunch() {
                 claude_home: None,
                 runtime: Some("claude".into()),
                 model: None,
+                host: None,
             })
             .await
             .unwrap();

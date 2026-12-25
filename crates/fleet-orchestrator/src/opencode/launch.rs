@@ -20,6 +20,8 @@ use crate::{Error, Result};
 /// The operator's `relaunch` waits 60 s for its answer: both limits together stay below that.
 const READY_MAX: Duration = Duration::from_secs(45);
 const STORED_MAX: Duration = Duration::from_secs(10);
+/// The hub waits for a launch on a host too (`link::exec`).
+pub(crate) const LONGEST_WAIT: Duration = READY_MAX.saturating_add(STORED_MAX);
 /// How long a new message may sit beside other values before they count as final.
 const SETTLE: Duration = Duration::from_secs(1);
 

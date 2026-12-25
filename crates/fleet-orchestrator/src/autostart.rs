@@ -9,16 +9,18 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::events::EventKind;
 use crate::paths::RunKind;
+use crate::placement::{self, Ask, LocalRoom, Place, WorkerHost};
 use crate::project::Project;
 use crate::protocol::{SpawnParams, WorktreeReq};
 use crate::queue::{self, RecentSpawns};
 use crate::spawn::{self, SpawnCtx};
-use crate::store::{MirrorTicket, ProjectRow, RunFilter};
+use crate::store::{MirrorTicket, ProjectRow, RunFilter, RunRow};
 use crate::tracker::TrackerOpener;
 
 const AUTO_BRIEF: &str = include_str!("../templates/auto-brief.md");
@@ -163,6 +165,46 @@ async fn meta_secs(ctx: &SpawnCtx, key: &str) -> Result<Option<i64>> {
         .and_then(|v| v.parse::<i64>().ok()))
 }
 
+/// Whether the queue pass would place a new work run of `project` on a worker host while
+/// this machine takes none.
+fn worker_takes(
+    ctx: &SpawnCtx,
+    cfg: &crate::config::Config,
+    project: &str,
+    open: &[RunRow],
+) -> bool {
+    let workers = ctx.link.get().map(|l| l.hosts()).unwrap_or_default();
+    if workers.is_empty() {
+        return false;
+    }
+    let runtime = cfg.defaults.runtime.as_str();
+    let light = queue::slot_class(cfg.exec.level) == queue::SlotClass::Light;
+    let ask = Ask {
+        project,
+        layers: vec![&cfg.requires],
+        runtime,
+        account: spawn::sticky_account(cfg, runtime, None),
+        needs_op: true,
+        light,
+        prefer: None,
+    };
+    let room = LocalRoom {
+        name: cfg.machine.name.as_deref(),
+        free: 0,
+    };
+    let live = open
+        .iter()
+        .filter(|r| r.project == project && queue::holds_slot(r))
+        .count() as u32;
+    let probes = crate::probe::all();
+    let zoned = ctx.clock.now().to_zoned_datetime(TimeZone::system());
+    let gate = |w: &WorkerHost| queue::placed_gate(&[], cfg, &probes, w, &zoned, live);
+    matches!(
+        placement::place_gated(&ask, &workers, &room, &cfg.capacity, &gate),
+        Place::On(_)
+    )
+}
+
 /// Whether [`pass`] would get past the enabled and due checks (the daemon samples the machine
 /// only then).
 pub async fn wants_pass(ctx: &SpawnCtx, project: &ProjectRow, opts: AutoOpts) -> Result<bool> {
@@ -221,17 +263,22 @@ pub async fn pass(
     {
         return Ok(AutoReport::skipped("project has a queued run"));
     }
-    if let Some(why) = queue::no_spawn_reason_now(&*ctx.store).await? {
-        return Ok(AutoReport::skipped(why));
-    }
+    let hub_held = queue::no_spawn_reason_now(&*ctx.store).await?;
     let class = queue::slot_class(cfg.exec.level);
     let recent_counts = recent.counts(
         ctx.clock.now(),
         Duration::from_secs(cfg.capacity.recent_spawn_secs),
     );
-    let free = queue::class_slots_free(sample, &cfg.capacity, &open, recent_counts, class) as usize;
-    if free == 0 {
-        return Ok(AutoReport::skipped("no free slot"));
+    let mut free =
+        queue::class_slots_free(sample, &cfg.capacity, &open, recent_counts, class) as usize;
+    let mut max = auto.max as usize;
+    let held = hub_held.or_else(|| (free == 0).then(|| "no free slot".to_string()));
+    if let Some(why) = held {
+        // a worker host may still take one
+        if !worker_takes(ctx, &cfg, &project.name, &open) {
+            return Ok(AutoReport::skipped(why));
+        }
+        (free, max) = (1, max.min(1));
     }
 
     let busy: BTreeSet<&str> = open
@@ -270,7 +317,7 @@ pub async fn pass(
         }
     }
     cands.sort_by(|a, b| a.first_seen.cmp(&b.first_seen).then(a.id.cmp(&b.id)));
-    cands.truncate(auto.max as usize);
+    cands.truncate(max);
 
     let mut rep = AutoReport::default();
     if opts.dry_run {
@@ -412,6 +459,7 @@ async fn start_one(
         source: e,
     })?;
     let params = SpawnParams {
+        host: None,
         account: None,
         requires: None,
         project_root: project.root.display().to_string(),

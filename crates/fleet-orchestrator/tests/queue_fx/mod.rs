@@ -135,6 +135,11 @@ pub fn vm_cfg(max_runs: Option<u32>) -> HostCfg {
         session: "fleet".into(),
         tmp: "/tmp".into(),
         run_gb: 4.0,
+        role: Default::default(),
+        key_ref: None,
+        key_ref_next: None,
+        tailnet: None,
+        accept: Vec::new(),
     }
 }
 

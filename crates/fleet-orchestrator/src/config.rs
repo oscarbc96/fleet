@@ -113,6 +113,72 @@ fn default_tmp() -> String {
     "/tmp".into()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MachineMode {
+    #[default]
+    Standalone,
+    Hub,
+    Federated,
+}
+
+/// `[machine]`: what this machine is in a multi-machine fleet.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MachineCfg {
+    pub name: Option<String>,
+    pub mode: MachineMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HubRole {
+    Coordinator,
+    Worker,
+}
+
+/// `[hub]`: the link between the coordinator and its worker hosts.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HubCfg {
+    pub role: Option<HubRole>,
+    pub bind: Option<String>,
+    pub port: u16,
+    pub addr: Option<String>,
+    /// Must be an `op://` reference.
+    pub key_ref: Option<String>,
+    /// Project globs a worker takes.
+    pub accept: Vec<String>,
+    pub root: Option<String>,
+    #[serde(deserialize_with = "duration")]
+    pub strand_after: Duration,
+}
+
+impl Default for HubCfg {
+    fn default() -> Self {
+        HubCfg {
+            role: None,
+            bind: None,
+            port: 7493,
+            addr: None,
+            key_ref: None,
+            accept: Vec::new(),
+            root: None,
+            strand_after: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostRole {
+    /// Runs commands for local workers over Rex.
+    #[default]
+    Exec,
+    /// Runs whole workers through its own fleetd.
+    Worker,
+}
+
 /// A remote machine reachable through Rex.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,6 +199,17 @@ pub struct HostCfg {
     /// Memory estimate per run placed on the host (GB), used until the next sample shows it.
     #[serde(default = "default_run_gb")]
     pub run_gb: f64,
+    #[serde(default)]
+    pub role: HostRole,
+    /// Link key of a worker host, an `op://` reference.
+    pub key_ref: Option<String>,
+    /// Next link key during a rotation, an `op://` reference.
+    pub key_ref_next: Option<String>,
+    /// Full tailnet name of the host.
+    pub tailnet: Option<String>,
+    /// Project globs the host takes.
+    #[serde(default)]
+    pub accept: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -1064,9 +1141,25 @@ pub struct Config {
     pub switch: SwitchCfg,
     #[serde(default)]
     pub cswap: CswapCfg,
+    #[serde(default)]
+    pub machine: MachineCfg,
+    #[serde(default)]
+    pub hub: HubCfg,
 }
 
 impl Config {
+    pub fn machine_name(&self) -> String {
+        self.machine.name.clone().unwrap_or_else(|| "local".into())
+    }
+
+    /// The side of the link this machine plays; `None` unless `machine.mode = "hub"`.
+    pub fn link_role(&self) -> Option<HubRole> {
+        match self.machine.mode {
+            MachineMode::Hub => self.hub.role,
+            _ => None,
+        }
+    }
+
     pub fn host(&self, name: &str) -> Option<&HostCfg> {
         self.hosts.iter().find(|h| h.name == name)
     }
@@ -1084,7 +1177,7 @@ fn merge_into(base: &mut toml::Table, over: toml::Table) {
 }
 
 /// `[janitor]`, `[[hosts]]`, `[orgs]`, `[power]`, `[accounts]`, `[persona]`, `[personas]`,
-/// `[switch]` and `[cswap]` belong to the machine, not a project.
+/// `[switch]`, `[cswap]`, `[machine]` and `[hub]` belong to the machine, not a project.
 fn drop_global_only(t: &mut toml::Table, file: &str, warnings: &mut Vec<String>) {
     for (key, shown) in [
         ("janitor", "[janitor]"),
@@ -1096,6 +1189,8 @@ fn drop_global_only(t: &mut toml::Table, file: &str, warnings: &mut Vec<String>)
         ("personas", "[personas]"),
         ("switch", "[switch]"),
         ("cswap", "[cswap]"),
+        ("machine", "[machine]"),
+        ("hub", "[hub]"),
     ] {
         if t.remove(key).is_some() {
             warnings.push(format!("{file}: {shown} is global only; ignored"));
@@ -1264,6 +1359,7 @@ fn validate(cfg: &Config, paths: &Paths) -> Result<()> {
     validate_m4(cfg)?;
     validate_m5a(cfg)?;
     validate_m5b(cfg, paths)?;
+    validate_m6a(cfg)?;
     if let Some(w) = &cfg.requires.window
         && parse_window(w).is_none()
     {
@@ -1414,6 +1510,110 @@ pub fn validate_m5b(cfg: &Config, paths: &Paths) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Hub mode. No message carries a `key_ref` value.
+fn validate_m6a(cfg: &Config) -> Result<()> {
+    let bad = |m: String| Err(Error::Other(format!("config: {m}")));
+    if cfg.machine.mode == MachineMode::Federated {
+        return bad("machine.mode: federated is not available yet".into());
+    }
+    let mut refs = vec![("hub.key_ref".to_string(), &cfg.hub.key_ref)];
+    let mut globs = vec![("hub.accept".to_string(), &cfg.hub.accept)];
+    for h in &cfg.hosts {
+        refs.push((format!("hosts.{}.key_ref", h.name), &h.key_ref));
+        refs.push((format!("hosts.{}.key_ref_next", h.name), &h.key_ref_next));
+        globs.push((format!("hosts.{}.accept", h.name), &h.accept));
+        if let Some(t) = &h.tailnet
+            && !full_tailnet_name(t)
+        {
+            return bad(format!(
+                "hosts.{}.tailnet {t:?} must be the full tailnet name, like vm.example.ts.net",
+                h.name
+            ));
+        }
+    }
+    for (key, v) in refs {
+        if v.as_deref().is_some_and(|v| !v.starts_with("op://")) {
+            return bad(format!("{key} must be an op:// reference"));
+        }
+    }
+    for (key, list) in globs {
+        for g in list {
+            if let Err(e) = globset::Glob::new(g) {
+                return bad(format!("{key}: bad glob {g:?}: {}", e.kind()));
+            }
+        }
+    }
+    if cfg.machine.mode != MachineMode::Hub {
+        return Ok(());
+    }
+    let Some(role) = cfg.hub.role else {
+        return bad("hub.role is required when machine.mode is hub".into());
+    };
+    let Some(name) = &cfg.machine.name else {
+        return bad("machine.name is required when machine.mode is hub".into());
+    };
+    const NAME_RULE: &str = "a name must match ^[a-z0-9][a-z0-9-]{0,62}$ and not be \"local\"";
+    if !link_host_name(name) {
+        return bad(format!("machine.name {name:?}: {NAME_RULE}"));
+    }
+    let workers = || cfg.hosts.iter().filter(|h| h.role == HostRole::Worker);
+    if let Some(h) = workers().find(|h| !link_host_name(&h.name)) {
+        return bad(format!("hosts.{:?}: {NAME_RULE}", h.name));
+    }
+    if workers().any(|h| &h.name == name) {
+        return bad(format!(
+            "hosts.{name}: a worker host must not use the name in machine.name"
+        ));
+    }
+    match role {
+        HubRole::Worker => {
+            for (key, v) in [
+                ("hub.addr", &cfg.hub.addr),
+                ("hub.key_ref", &cfg.hub.key_ref),
+            ] {
+                if v.is_none() {
+                    return bad(format!("{key} is required for hub.role worker"));
+                }
+            }
+        }
+        HubRole::Coordinator => {
+            for h in workers() {
+                for (key, v) in [("key_ref", &h.key_ref), ("tailnet", &h.tailnet)] {
+                    if v.is_none() {
+                        return bad(format!(
+                            "hosts.{}.{key} is required for a worker host",
+                            h.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `^[a-z0-9][a-z0-9-]{0,62}$`, and not `local`, which means this machine.
+pub(crate) fn link_host_name(name: &str) -> bool {
+    let lower_or_digit = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    name != "local"
+        && name.len() <= 63
+        && name.starts_with(lower_or_digit)
+        && name.chars().all(|c| lower_or_digit(c) || c == '-')
+}
+
+/// Two or more DNS labels, one trailing dot allowed; not a short name or an address.
+fn full_tailnet_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let labels: Vec<&str> = name.split('.').collect();
+    labels.len() > 1
+        && labels
+            .iter()
+            .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        && !labels
+            .last()
+            .is_some_and(|l| l.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn validate_m5a(cfg: &Config) -> Result<()> {

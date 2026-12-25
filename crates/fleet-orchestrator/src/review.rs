@@ -5,13 +5,15 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, ExecLevel};
+use crate::config::{Config, ExecLevel, HostRole};
 use crate::events::{EventKind, raise_needs_owner};
+use crate::link::wire::LaunchRef;
+use crate::ops::{self, OwedStop};
 use crate::paths::RunKind;
-use crate::protocol::SetParams;
+use crate::protocol::{SetParams, WorktreeReq};
 use crate::spawn::{SpawnCtx, SpawnFile, enqueue_run};
 use crate::state::{Cause, RunState, WorkerState};
-use crate::store::{NewRun, Outcome, RunId, RunRow, Verdict};
+use crate::store::{LaunchRow, NewRun, Outcome, RunGate, RunId, RunRow, Verdict};
 use crate::{Error, Result};
 
 const TEMPLATE: &str = include_str!("../templates/review-brief.md");
@@ -142,6 +144,10 @@ pub async fn try_carry_over(
     work: &RunRow,
     pushed: Option<bool>,
 ) -> Result<Carry> {
+    // a placed run's diff is on its host: it is always reviewed again
+    if work.host.is_some() {
+        return Ok(Carry::No);
+    }
     let pending = ctx.store.meta_get(&pending_key(work.id)).await?;
     if pending.is_none_or(|v| v.is_empty()) {
         return Ok(Carry::No);
@@ -185,6 +191,65 @@ pub async fn try_carry_over(
     Ok(Carry::Done(n))
 }
 
+/// Where the reviewer of a placed pair gets the work run's code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReviewSource {
+    /// The work run's worktree on the hub.
+    Cwd(String),
+    /// The work run's worktree on the same worker host.
+    Reuse(RunId),
+    /// A new worktree from the branch of the pull request.
+    Worktree(WorktreeReq),
+}
+
+pub(crate) async fn source(ctx: &SpawnCtx, run: &RunRow) -> Result<ReviewSource> {
+    let ticket = &run.ticket;
+    let gone = || err(format!("{ticket}: the work run of this review is gone"));
+    let parent = match run.parent_run {
+        Some(id) => ctx.store.get_run(id).await.map_err(|e| match e {
+            Error::NotFound(_) => gone(),
+            e => e,
+        })?,
+        None => return Err(gone()),
+    };
+    match (parent.host.as_deref(), run.host.as_deref()) {
+        (None, None) => {
+            return parent
+                .cwd
+                .map(ReviewSource::Cwd)
+                .ok_or_else(|| err(format!("{ticket}: the work run has no worktree")));
+        }
+        (Some(a), Some(b)) if a == b => return Ok(ReviewSource::Reuse(parent.id)),
+        _ => {}
+    }
+    let branch = match (&parent.host, &parent.cwd) {
+        (Some(_), _) => crate::placed::row(&*ctx.store, &parent)
+            .await?
+            .and_then(|p| p.branch),
+        (None, Some(cwd)) => git_out(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await,
+        (None, None) => None,
+    };
+    let unknown = || {
+        err(format!(
+            "{ticket}: the branch of its pull request is not known yet"
+        ))
+    };
+    let base = branch
+        .filter(|b| !matches!(b.as_str(), "" | "HEAD" | "main" | "master"))
+        .ok_or_else(unknown)?;
+    let sha: String = run
+        .review_sha
+        .as_deref()
+        .ok_or_else(|| err(format!("{ticket}: the review has no commit")))?
+        .chars()
+        .take(8)
+        .collect();
+    Ok(ReviewSource::Worktree(WorktreeReq {
+        branch: format!("review/{ticket}-{sha}"),
+        base: Some(base),
+    }))
+}
+
 /// A work run entered `review`: queue a reviewer run unless `review.auto` is off or a review
 /// run of the ticket is still open. Returns the new review run.
 pub async fn on_worker_review(
@@ -224,11 +289,28 @@ pub async fn on_worker_review(
     if prev.as_ref().is_some_and(|r| r.state != RunState::Closed) {
         return Ok(None);
     }
-    let cwd = work
-        .cwd
-        .clone()
-        .ok_or_else(|| err(format!("{} has no worktree to review", work.ticket)))?;
-    let sha = head_sha(&cwd).await?;
+    let (cwd, sha) = match work.host.as_deref() {
+        Some(host) => {
+            let head = crate::placed::row(&*ctx.store, &work)
+                .await?
+                .and_then(|p| p.head_sha)
+                .ok_or_else(|| {
+                    err(format!(
+                        "{}: the head of its branch on {host} is not known yet",
+                        work.ticket
+                    ))
+                })?;
+            (None, head)
+        }
+        None => {
+            let cwd = work
+                .cwd
+                .clone()
+                .ok_or_else(|| err(format!("{} has no worktree to review", work.ticket)))?;
+            let head = head_sha(&cwd).await?;
+            (Some(cwd), head)
+        }
+    };
     let attempt = prev.map_or(1, |r| r.attempt + 1);
     let work_dir = PathBuf::from(&work.run_dir);
     let sf_work: Option<SpawnFile> = std::fs::read_to_string(work_dir.join("spawn.json"))
@@ -239,6 +321,9 @@ pub async fn on_worker_review(
         .map(|s| s.title.clone())
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| work.ticket.clone());
+    // the session comes from the work run: none when that is on a host
+    let session_unresolved =
+        work.host.is_some() || sf_work.as_ref().is_some_and(|s| s.session_unresolved);
     let project_root = sf_work.map(|s| s.project_root).unwrap_or_default();
 
     let verdict_cmd = "$FLEET_BIN set done --verdict pass|fail \"<one line>\"";
@@ -288,9 +373,15 @@ pub async fn on_worker_review(
         )),
         project_root,
         worktree: None,
+        session_unresolved,
     };
+    let requires = match &cwd {
+        Some(cwd) => unpushed_gate(cfg, cwd, &sha).await,
+        None => Vec::new(),
+    };
+    let rex_session = work.rex_session.clone().filter(|_| work.host.is_none());
     let new = NewRun {
-        requires: Vec::new(),
+        requires,
         project: work.project.clone(),
         ticket: work.ticket.clone(),
         kind: RunKind::Review,
@@ -301,16 +392,38 @@ pub async fn on_worker_review(
         persona: Some(cfg.review.persona.clone()),
         model: Some(cfg.review.model.clone()),
         effort: None,
-        cwd: Some(PathBuf::from(&cwd)),
-        rex_session: work.rex_session.clone(),
+        cwd: cwd.map(PathBuf::from),
+        rex_session,
         run_dir,
         priority: 0,
         review_sha: Some(sha),
         rounds: None,
         oc_session: None,
     };
-    let run = enqueue_run(ctx, new, &brief, &spec, &sf).await?;
+    let run = enqueue_run(ctx, new, None, &brief, &spec, &sf).await?;
     Ok(Some(run.id))
+}
+
+/// A commit no worker host can fetch is reviewed on the hub.
+async fn unpushed_gate(cfg: &Config, cwd: &str, sha: &str) -> Vec<RunGate> {
+    if !cfg.hosts.iter().any(|h| h.role == HostRole::Worker) {
+        return Vec::new();
+    }
+    let origin = match git_out(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await {
+        Some(b) => git_out(cwd, &["rev-parse", &format!("refs/remotes/origin/{b}")]).await,
+        None => None,
+    };
+    if origin.as_deref() == Some(sha) {
+        return Vec::new();
+    }
+    let hub = cfg.machine.name.as_deref().unwrap_or("local");
+    match crate::placement::narrow_to(cfg, hub) {
+        Ok(requires) => vec![RunGate {
+            source: "review".into(),
+            requires,
+        }],
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Close a `failed` review run (`failed -> closing -> closed`, both `Close`).
@@ -328,18 +441,192 @@ async fn close_failed(ctx: &SpawnCtx, run: &RunRow) -> Result<RunRow> {
         .await
 }
 
-/// Close the run's open launch (booked with `verdict`) and its tab; best effort on the tab.
-async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Option<String>) {
-    let Ok(Some(l)) = ctx.store.latest_launch(run.id).await else {
+/// The stops of a reviewer that is being closed.
+struct Stops {
+    /// Launches of the run a stop was owed for before this close.
+    before: Vec<String>,
+    /// The stops of the open launches, and whether each is on record.
+    open: Vec<(OwedStop, bool)>,
+}
+
+/// What a closed reviewer leaves to do on its hosts.
+struct Closed {
+    run: RunRow,
+    /// The launches this close booked.
+    booked: Vec<String>,
+    /// The stops to send, newest launch first.
+    stops: Vec<OwedStop>,
+    /// Those of `stops` that are not on record: nothing else ever sends them.
+    unrecorded: Vec<String>,
+}
+
+/// Owe the stop of an open launch on a worker host, unless this close did so already. One that
+/// cannot be recorded is still sent, but does not outlive this process.
+async fn owe(ctx: &SpawnCtx, run: &RunRow, l: &LaunchRow, verdict: Verdict, stops: &mut Stops) {
+    let Some(host) = l.host.as_deref().filter(|_| l.ended_at.is_none()) else {
         return;
     };
-    if l.ended_at.is_some() {
+    if stops.open.iter().any(|(o, _)| o.launch == l.id) {
         return;
     }
-    let cfg = (ctx.cfg_for)(&run.project);
-    if let (Some(session), Some(w)) = (run.rex_session.clone().or(cfg.rex_session), &l.window_id) {
-        let _ = ctx.term.close_window(&session, w).await;
+    let at = LaunchRef {
+        run: run.id,
+        launch_id: l.id.clone(),
+        launch_n: l.n,
+    };
+    let owed = OwedStop::new(host, &at, verdict);
+    let recorded = ops::owe_stop(ctx, &owed).await.inspect_err(|e| {
+        tracing::warn!(error = %e, run = run.id, "could not record the reviewer's stop");
+    });
+    stops.open.push((owed, recorded.is_ok()));
+}
+
+/// Owe the stop of every open launch of the run on a worker host. Called before the run is
+/// closed, as `ops::close` does: once it is closed, nothing else knows of a worker on a host.
+async fn owe_stops(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict) -> Result<Stops> {
+    let mut before = ops::all_owed(ctx).await?;
+    before.retain(|o| o.run == run.id);
+    let mut stops = Stops {
+        before: before.into_iter().map(|o| o.launch).collect(),
+        open: Vec::new(),
+    };
+    for l in ctx.store.list_launches(run.id).await? {
+        owe(ctx, run, &l, verdict, &mut stops).await;
     }
+    Ok(stops)
+}
+
+/// The result of the close the stops were owed for. When it failed the reviewer goes on, and a
+/// later start must not stop it: what this close owed is taken back.
+async fn closed_or_undo(ctx: &SpawnCtx, stops: &Stops, closed: Result<RunRow>) -> Result<RunRow> {
+    let Err(e) = closed else {
+        return closed;
+    };
+    for (o, recorded) in &stops.open {
+        if !recorded || stops.before.contains(&o.launch) {
+            continue;
+        }
+        // closed by someone else meanwhile: the stop is still wanted
+        if let Ok(run) = ctx.store.get_run(o.run).await
+            && run.state == RunState::Closed
+        {
+            break;
+        }
+        if let Err(e) = ops::clear_owed_stop(ctx, &o.launch).await {
+            tracing::warn!(error = %e, run = o.run, "the reviewer's stop is still owed");
+        }
+    }
+    Err(e)
+}
+
+/// Book the open launches of the closed run with `verdict`, all of them before any stop is
+/// sent: the booking writes the tokens a host's reply then raises. A booking that failed does
+/// not hold the stops back. The tab of a launch on the hub is closed, best effort.
+async fn book_launches(
+    ctx: &SpawnCtx,
+    run: RunRow,
+    verdict: Verdict,
+    note: Option<&str>,
+    mut stops: Stops,
+) -> Closed {
+    let launches = ctx.store.list_launches(run.id).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, run = run.id, "could not read the review launches");
+        Vec::new()
+    });
+    let last = launches.iter().map(|l| l.n).max();
+    let (mut booked, mut opened) = (Vec::new(), Vec::new());
+    for l in &launches {
+        if l.ended_at.is_some() || (l.on_hub() && Some(l.n) != last) {
+            continue;
+        }
+        let cfg = (ctx.cfg_for)(&run.project);
+        if let (Some(session), Some(w)) =
+            (run.rex_session.clone().or(cfg.rex_session), &l.window_id)
+            && l.on_hub()
+        {
+            let _ = ctx.term.close_window(&session, w).await;
+        }
+        // one that was launched while the run was being closed
+        owe(ctx, &run, l, verdict, &mut stops).await;
+        record_launch(ctx, &run, l, verdict, note.map(str::to_owned)).await;
+        booked.push(l.id.clone());
+        if l.block_id.is_some() {
+            opened.push(l.id.clone());
+        }
+    }
+    let (recorded, unrecorded): (Vec<_>, Vec<_>) = stops.open.into_iter().partition(|(_, r)| *r);
+    // As `ops::close` does, also the stops still owed for launches that ended before. One that
+    // is gone was settled by the reply of its launch.
+    let mut stops = match ops::all_owed(ctx).await {
+        Ok(all) => all.into_iter().filter(|o| o.run == run.id).collect(),
+        Err(_) => recorded.into_iter().map(|(o, _)| o).collect::<Vec<_>>(),
+    };
+    let unrecorded: Vec<OwedStop> = unrecorded
+        .into_iter()
+        .map(|(o, _)| o)
+        .filter(|o| stops.iter().all(|s| s.launch != o.launch))
+        .collect();
+    let ids = unrecorded.iter().map(|o| o.launch.clone()).collect();
+    stops.extend(unrecorded);
+    // Without a tab on record the host may have opened one all the same. A call still open
+    // leaves the stop to the task that waits for the reply.
+    stops.retain(|o| opened.contains(&o.launch) || !ctx.run_locks.call_open(&o.launch));
+    stops.sort_by_key(|o| std::cmp::Reverse(o.n));
+    Closed {
+        run,
+        booked,
+        stops,
+        unrecorded: ids,
+    }
+}
+
+/// Send the stops of a booked reviewer in a task of its own: a hook never waits on the link.
+fn send_stops(ctx: &SpawnCtx, closed: Closed) {
+    if !closed.stops.is_empty() {
+        let ctx = ctx.clone();
+        tokio::spawn(async move { Box::pin(stop_launches(&ctx, &closed)).await });
+    }
+}
+
+/// One after the other, newest launch first: a host calls an older launch stale once a newer
+/// one opened, and that is final only when the newer one is settled. What is not confirmed goes
+/// on every outcome of this close and, in one event, to the owner, as `ops::close` does.
+async fn stop_launches(ctx: &SpawnCtx, closed: &Closed) {
+    let run = &closed.run;
+    let mut lost = Vec::new();
+    for owed in &closed.stops {
+        if let Some(why) = ops::settle_owed(ctx, run, owed, None).await {
+            lost.push((owed.launch.clone(), why));
+        }
+    }
+    // told in the order of the launches
+    lost.reverse();
+    let Some(text) = ops::joined(None, &lost) else {
+        return;
+    };
+    for l in &closed.booked {
+        if let Err(e) = ctx.store.append_outcome_note(l, &text).await {
+            tracing::warn!(ticket = %run.ticket, error = %e, "outcome note not written");
+        }
+    }
+    let launches: Vec<&str> = lost.iter().map(|(l, _)| l.as_str()).collect();
+    for l in &launches {
+        let told = ctx.store.was_notified(run.id, &ops::told_key(l)).await;
+        if !told.unwrap_or(false) {
+            ops::tell_owner(ctx, run, &text, &launches).await;
+            return;
+        }
+    }
+}
+
+/// End the reviewer's launch and record its outcome.
+async fn record_launch(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    l: &LaunchRow,
+    verdict: Verdict,
+    note: Option<String>,
+) {
     if let Err(e) = ctx.store.end_launch(&l.id, verdict, l.tokens).await {
         tracing::warn!(error = %e, run = run.id, "could not end the review launch");
         return;
@@ -352,9 +639,10 @@ async fn book_launch(ctx: &SpawnCtx, run: &RunRow, verdict: Verdict, note: Optio
         ts: now,
         project: run.project.clone(),
         ticket: run.ticket.clone(),
-        runtime: run.runtime.clone(),
+        // what this launch ran, not what the run holds now
+        runtime: l.runtime.clone().or_else(|| run.runtime.clone()),
         persona: run.persona.clone(),
-        model: run.model.clone(),
+        model: l.model.clone().or_else(|| run.model.clone()),
         effort: run.effort.clone(),
         started,
         closed: now,
@@ -382,6 +670,35 @@ pub async fn on_reviewer_done(
     verdict: Verdict,
     note: Option<&str>,
 ) -> Result<()> {
+    if let Some(closed) = close_reviewer(ctx, review_run, verdict, note).await? {
+        send_stops(ctx, closed);
+    }
+    Ok(())
+}
+
+/// [`on_reviewer_done`] for a run a fleetd before this one left `closing`. No host is connected
+/// yet: the stops stay owed, for [`ops::send_owed_stops`] to send after this.
+pub(crate) async fn finish_reviewer(
+    ctx: &SpawnCtx,
+    review_run: RunId,
+    verdict: Verdict,
+) -> Result<()> {
+    if let Some(mut closed) = close_reviewer(ctx, review_run, verdict, None).await? {
+        // one that could not be recorded would never be sent
+        let unrecorded = &closed.unrecorded;
+        closed.stops.retain(|o| unrecorded.contains(&o.launch));
+        send_stops(ctx, closed);
+    }
+    Ok(())
+}
+
+/// Close the reviewer's run with its verdict, and book it; `None` when it is closed already.
+async fn close_reviewer(
+    ctx: &SpawnCtx,
+    review_run: RunId,
+    verdict: Verdict,
+    note: Option<&str>,
+) -> Result<Option<Closed>> {
     if !matches!(verdict, Verdict::Pass | Verdict::Fail) {
         return Err(err("review runs must give --verdict pass|fail"));
     }
@@ -390,7 +707,7 @@ pub async fn on_reviewer_done(
         return Err(err(format!("run {review_run} is not a review run")));
     }
     if run.state == RunState::Closed {
-        return Ok(());
+        return Ok(None);
     }
     // Verdict and REVIEW_DONE first, the close last: a retry after a crash never loses the event.
     ctx.store.set_run_verdict(run.id, Some(verdict)).await?;
@@ -422,12 +739,13 @@ pub async fn on_reviewer_done(
     } else {
         Cause::Stop
     };
-    let run = ctx
+    let stops = owe_stops(ctx, &run, verdict).await?;
+    let closed = ctx
         .store
         .transition(run.id, RunState::Closed, cause, None)
-        .await?;
-    book_launch(ctx, &run, verdict, note.map(str::to_owned)).await;
-    Ok(())
+        .await;
+    let run = closed_or_undo(ctx, &stops, closed).await?;
+    Ok(Some(book_launches(ctx, run, verdict, note, stops).await))
 }
 
 /// The work run left `review` for work (changes asked): round N's verdict and pinned sha are
@@ -450,34 +768,31 @@ pub async fn on_worker_working(ctx: &SpawnCtx, work_run: RunId) -> Result<()> {
     else {
         return Ok(());
     };
-    let rv = match rv.state {
-        RunState::Closed => return Ok(()),
-        RunState::Failed => close_failed(ctx, &rv).await?,
-        RunState::Queued => {
+    if rv.state == RunState::Closed {
+        return Ok(());
+    }
+    // The reply of a launch still in its call settles its stop once the run is closed.
+    let stops = owe_stops(ctx, &rv, Verdict::Abandoned).await?;
+    let closed = match rv.state {
+        RunState::Failed => close_failed(ctx, &rv).await,
+        state => {
+            let cause = match state {
+                RunState::Queued => Cause::Cancel,
+                _ => Cause::Stop,
+            };
+            let note = Some("abandoned".into());
             ctx.store
-                .transition(
-                    rv.id,
-                    RunState::Closed,
-                    Cause::Cancel,
-                    Some("abandoned".into()),
-                )
-                .await?
-        }
-        _ => {
-            ctx.store
-                .transition(
-                    rv.id,
-                    RunState::Closed,
-                    Cause::Stop,
-                    Some("abandoned".into()),
-                )
-                .await?
+                .transition(rv.id, RunState::Closed, cause, note)
+                .await
         }
     };
+    let rv = closed_or_undo(ctx, &stops, closed).await?;
     ctx.store
         .set_run_verdict(rv.id, Some(Verdict::Abandoned))
         .await?;
-    book_launch(ctx, &rv, Verdict::Abandoned, Some("abandoned".into())).await;
+    let note = Some("abandoned");
+    let closed = book_launches(ctx, rv, Verdict::Abandoned, note, stops).await;
+    send_stops(ctx, closed);
     Ok(())
 }
 

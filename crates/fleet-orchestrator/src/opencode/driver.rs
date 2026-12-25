@@ -370,6 +370,9 @@ async fn idle_inner(ctx: &SpawnCtx, p: &HookStatusParams) -> Result<()> {
     let Some(run) = ctx.store.run_by_dir(&p.run_dir).await? else {
         return Ok(());
     };
+    if run.host.is_some() {
+        return Ok(());
+    }
     // never interleave with `say` (its live paste takes this lock), a relaunch or a close
     let lock = ctx.run_locks.lock_for(run.id);
     let _guard = lock.lock().await;

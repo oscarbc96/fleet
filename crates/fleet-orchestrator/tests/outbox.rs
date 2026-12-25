@@ -19,6 +19,7 @@ use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::{RunRef, SetParams, SpawnParams};
 use fleet_orchestrator::review;
 use fleet_orchestrator::rex::RexCli;
+use fleet_orchestrator::secrets::SecretError;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::state::WorkerState;
 use fleet_orchestrator::store::turso::TursoStore;
@@ -160,6 +161,7 @@ impl Fx {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            link: Default::default(),
         };
         let tracker = Arc::new(FakeTracker::with(vec![ticket("T-1")]));
         let opener = FixedOpener(tracker.clone());
@@ -187,6 +189,7 @@ impl Fx {
 
     fn params(&self) -> SpawnParams {
         SpawnParams {
+            host: None,
             account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),
@@ -553,6 +556,22 @@ async fn locked_stops_the_pass_without_an_attempt() {
     fx.push(OutboxOp::SetState(TicketState::Done)).await;
     fx.tracker.fail_next(TrackerError::Locked);
     assert_eq!(fx.drain().await, DrainReport::default());
+    let row = fx.rows().await.remove(0);
+    assert_eq!(row.attempts, 0);
+    assert!(fx.items().await.is_empty());
+    assert_eq!(fx.drain().await.done, 1);
+}
+
+#[tokio::test]
+async fn a_missing_op_keeps_the_row_past_write_retries() {
+    let fx = Fx::with(|c| c.tracker.write_retries = 2).await;
+    fx.push(OutboxOp::SetState(TicketState::Done)).await;
+    for _ in 0..4 {
+        fx.tracker
+            .fail_next(TrackerError::from(SecretError::OpMissing));
+        assert_eq!(fx.drain().await, DrainReport::default());
+        fx.clock.advance(Duration::from_secs(61));
+    }
     let row = fx.rows().await.remove(0);
     assert_eq!(row.attempts, 0);
     assert!(fx.items().await.is_empty());

@@ -1,11 +1,11 @@
 //! Health checks of a remote host: rex, mise, tools, gh and disk.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{RemoteHost, quote_path};
 use crate::config::HostCfg;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Check {
     pub name: String,
     pub ok: bool,
@@ -92,7 +92,12 @@ pub fn doctor(
         .replace("__CLONE__", &quote_path(&clone));
     let mut buf = Vec::new();
     if let Err(e) = host.run("~", &["sh".into(), "-c".into(), script], &mut buf) {
-        return vec![Check::new("rex", false, e.to_string())];
+        let why = if host.expired() {
+            "timeout: rex did not answer in time".into()
+        } else {
+            e.to_string()
+        };
+        return vec![Check::new("rex", false, why)];
     }
     let text = String::from_utf8_lossy(&buf);
     let get = |key: &str| {
@@ -151,4 +156,128 @@ pub fn doctor(
         get("clone").unwrap_or_else(|| "no".into()),
     ));
     out
+}
+
+/// What [`local_checks`] runs: a worker host looking at itself.
+#[derive(Debug, Clone)]
+pub struct LocalBins {
+    pub op: PathBuf,
+    pub gh: PathBuf,
+    pub git: PathBuf,
+    pub tailscale: PathBuf,
+    pub home: PathBuf,
+}
+
+impl LocalBins {
+    pub fn from_env() -> LocalBins {
+        let var = |key: &str, or: &str| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| PathBuf::from(or), PathBuf::from)
+        };
+        LocalBins {
+            op: var("FLEET_OP_BIN", "op"),
+            gh: var("FLEET_GH_BIN", "gh"),
+            git: "git".into(),
+            tailscale: crate::link::tailnet::binary(),
+            home: var("HOME", "/"),
+        }
+    }
+}
+
+/// Whether there is a file to start for `bin`, a path or a name to look up in `PATH`.
+fn on_path(bin: &Path) -> bool {
+    if bin.components().count() > 1 {
+        return bin.exists();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).any(|d| d.join(bin).is_file())
+}
+
+/// The answer to `host.doctor`: what fleetd itself can reach. The details are fixed texts, so
+/// no command output, path or account name leaves the host. Blocks while the commands run.
+pub fn local_checks(bins: &LocalBins, min_disk_gb: f64) -> Vec<Check> {
+    let env = |key: &str| std::env::var(key).ok();
+    let run = |bin: &Path, args: &[&str]| crate::doctor::run(bin, args, &env);
+    let check = |name: &str, ok: bool, good: &str, bad: &str| {
+        Check::new(name, ok, if ok { good } else { bad })
+    };
+    let passes = |bin: &Path, args: &[&str]| run(bin, args).is_some_and(|(ok, _)| ok);
+    // at the same time: the caller waits 15 s and each command alone may take 8 s
+    let disk = || {
+        let gb = run(Path::new("df"), &["-k", &bins.home.to_string_lossy()])
+            .filter(|(ok, _)| *ok)
+            .and_then(|(_, out)| {
+                let kb: f64 = out
+                    .lines()
+                    .nth(1)?
+                    .split_whitespace()
+                    .nth(3)?
+                    .parse()
+                    .ok()?;
+                Some(kb / 1_048_576.0)
+            });
+        check(
+            "disk",
+            gb.is_some_and(|gb| gb >= min_disk_gb),
+            "enough free space",
+            "low or unknown free space",
+        )
+    };
+    let op = || {
+        let found = on_path(&bins.op);
+        check(
+            "op",
+            found && passes(&bins.op, &["whoami"]),
+            "signed in",
+            if found {
+                "not signed in"
+            } else {
+                crate::secrets::OP_NOT_FOUND
+            },
+        )
+    };
+    let gh = || {
+        check(
+            "gh",
+            passes(&bins.gh, &["auth", "status"]),
+            "authenticated",
+            "not authenticated",
+        )
+    };
+    let git = || {
+        check(
+            "git",
+            passes(&bins.git, &["--version"]),
+            "installed",
+            "not working",
+        )
+    };
+    let signing = || {
+        let key = run(
+            &bins.git,
+            &["config", "--global", "--get", "user.signingkey"],
+        );
+        check(
+            "signing",
+            key.is_some_and(|(ok, key)| ok && !key.is_empty()),
+            "signing key configured",
+            "no signing key configured",
+        )
+    };
+    let tailscale = || {
+        check(
+            "tailscale",
+            passes(&bins.tailscale, &["ip"]),
+            "connected",
+            "not connected",
+        )
+    };
+    let all: [&(dyn Fn() -> Check + Sync); 6] = [&op, &gh, &git, &signing, &tailscale, &disk];
+    std::thread::scope(|s| {
+        all.map(|f| s.spawn(f))
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    })
 }

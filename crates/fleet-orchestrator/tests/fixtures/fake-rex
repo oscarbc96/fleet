@@ -14,14 +14,44 @@ if [ "${1:-}" = "-S" ]; then
   [ -e "$h/down" ] && { echo "Error: cannot reach $rex" >&2; exit 4; }
   hcmd="${1:-}"
   shift || true
+  # `stall` hangs every call, `stallrun` only the commands
+  [ -e "$h/stall" ] && exec sleep 20
+  [ "$hcmd" = run ] && [ -e "$h/stallrun" ] && exec sleep 20
   case "$hcmd" in
     ls)
+      # `lshold` leaves a helper behind that keeps stdout open
+      [ -e "$h/lshold" ] && { sleep 30 2>/dev/null & }
+      # `lsfail` fails as many listings as the number in it says; empty: every one
+      if [ -e "$h/lsfail" ]; then
+        n=$(cat "$h/lsfail")
+        if [ -z "$n" ] || [ "$n" -gt 0 ]; then
+          [ -n "$n" ] && echo $((n - 1)) > "$h/lsfail"
+          echo "Error: cannot list" >&2
+          exit 1
+        fi
+      fi
+      if [ "${1:-}" = --json ]; then
+        # `ls.json` is printed as it is, in place of the listing made from sessions/
+        [ -e "$h/ls.json" ] && { cat "$h/ls.json"; exit 0; }
+        out=""
+        for f in "$h"/sessions/*; do
+          [ -e "$f" ] || continue
+          l=$(basename "$f")
+          out="$out${out:+,}{\"label\":\"$l\",\"session_id\":\"session:$l\"}"
+        done
+        echo "{\"sessions\":[$out]}"
+        exit 0
+      fi
       echo "NAME WINDOWS"
       for f in "$h"/sessions/*; do [ -e "$f" ] && echo "$(basename "$f") 1"; done
       exit 0
       ;;
     new)
       touch "$h/sessions/$1"
+      # the next listing shows the new session
+      rm -f "$h/ls.json"
+      # `lsfail_new`: every listing fails once a session was opened
+      [ -e "$h/lsfail_new" ] && : > "$h/lsfail"
       exit 0
       ;;
     run)
@@ -33,7 +63,8 @@ if [ "${1:-}" = "-S" ]; then
           *) shift ;;
         esac
       done
-      [ -e "$h/sessions/$sess" ] || { echo "Error: no such session $sess" >&2; exit 3; }
+      # a session is named by its label or its id
+      [ -e "$h/sessions/$sess" ] || [ -e "$h/sessions/${sess#session:}" ] || { echo "Error: no such session $sess" >&2; exit 3; }
       [ -e "$h/norun" ] && exit 0
       # `bash -lc` sources /etc/profile, which on Linux resets PATH and would hide the test's fake
       # tools (gh, mise) behind the real ones; the host profile puts the caller's PATH back in front.
@@ -65,6 +96,16 @@ if [ -e "$d/fail" ]; then # content: 1 (bad_request) or 3 (not_found)
   esac
 fi
 
+# only opening a tab fails: `down_new` as unreachable, `fail_new` as a bad request. `lost_new`
+# (further down) opens the tab and loses the reply; with content `down` Rex is then gone, with
+# `fail_close` closing a tab then fails
+case "$*" in
+  *"window new"*)
+    [ -e "$d/down_new" ] && { echo "Error: connecting to Rex server: connection refused" >&2; exit 4; }
+    [ -e "$d/fail_new" ] && { echo 'Error: bad input (status=400 code=bad_request)' >&2; exit 1; }
+    ;;
+esac
+
 field() { # field NAME JSON -> string value of "NAME":"..."
   printf '%s' "$2" | sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p"
 }
@@ -77,6 +118,18 @@ if [ -e "$d/down" ]; then # the hook may take Rex away mid-call
 fi
 
 if [ -e "$d/hang" ]; then exec sleep 5; fi
+
+# `strict_ids`: 404 for a session Rex does not have
+need_session() {
+  [ -e "$d/strict_ids" ] || return 0
+  if [ -e "$d/sessions.json" ]; then
+    grep -qF "\"session_id\":\"$1\"" "$d/sessions.json" && return 0
+  elif [ "$1" = S-test ] || { [ "${1#S-}" != "$1" ] && [ -e "$d/sessions/${1#S-}" ]; }; then
+    return 0
+  fi
+  echo "Error: session $1 not found (status=404 code=not_found)" >&2
+  exit 3
+}
 
 hold() { # hold NAME: block while $d/hold.NAME exists
   [ -e "$d/hold.$1" ] && echo $$ >> "$d/held.$1"
@@ -162,6 +215,11 @@ oc_enter() { # oc_enter BLOCK: the composed message becomes a turn of the sessio
 cmd="${1:-}"
 shift || true
 case "$cmd" in
+  new)
+    mkdir -p "$d/sessions"
+    touch "$d/sessions/$1"
+    echo "S-$1"
+    ;;
   whoami)
     # a caller outside any pane gets an answer without a session
     [ -e "$d/no_pane" ] && { echo '{}'; exit 0; }
@@ -171,33 +229,56 @@ case "$cmd" in
     [ "${1:-}" = new ] || { echo "unsupported window cmd" >&2; exit 2; }
     [ -e "$d/window.refused" ] && { echo 'Error: stream response "control-1" failed: bad input (status=400 code=bad_request)' >&2; exit 1; }
     shift
-    label="" cwd=""
+    label="" sid="" cwd=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --) shift; break ;;
+        -s) sid="$2"; shift 2 ;;
         -c) cwd="$2"; shift 2 ;;
-        -s|--env) shift 2 ;;
+        --env) shift 2 ;;
         -*) shift ;;
         *) [ -z "$label" ] && label="$1"; shift ;;
       esac
     done
+    # `strict_ids`: a tab opens only in a session Rex has
+    [ -z "$sid" ] || need_session "$sid"
     n=$(( $(cat "$d/n" 2>/dev/null || echo 0) + 1 ))
     echo "$n" > "$d/n"
     printf '%s\n' "$*" > "$d/win.w$n"
     printf '%s' "$label" > "$d/labels/w$n"
     touch "$d/alive/b$n"
     oc_open "b$n" "$@"
+    # the tab is open, only the reply is lost
+    if [ -e "$d/lost_new" ]; then
+      [ "$(cat "$d/lost_new")" = down ] && touch "$d/down"
+      [ "$(cat "$d/lost_new")" = fail_close ] && touch "$d/fail_close"
+      echo "Error: connecting to Rex server timed out after 10s: context deadline exceeded" >&2
+      exit 4
+    fi
     echo "{\"window_id\":\"w$n\",\"block_ids\":[\"b$n\"]}"
     ;;
   api)
     [ "${1:-}" = call ] || { echo "unsupported api cmd" >&2; exit 2; }
     shift
+    sess=""
     while [ $# -gt 0 ]; do
-      case "$1" in -s) shift 2 ;; *) break ;; esac
+      case "$1" in -s) sess="$2"; shift 2 ;; *) break ;; esac
     done
     method="$1"
     args="${2:-{\}}"
+    # `strict_ids`: as Rex, a session is named by its id, never by its label
+    [ -e "$d/strict_ids" ] && for s in "$sess" "$(field session_id "$args")"; do
+      case "$s" in
+        ""|S-*|session:*) ;;
+        *) echo 'Error: invalid session_id (status=400 code=bad_request)' >&2; exit 1 ;;
+      esac
+    done
     hold "$method"
+    case "$method" in
+      session.close_window|session.list_blocks)
+        for s in "$sess" "$(field session_id "$args")"; do [ -z "$s" ] || need_session "$s"; done
+        ;;
+    esac
     case "$method" in
       session.set_window_label)
         w=$(field window_id "$args")
@@ -205,6 +286,7 @@ case "$cmd" in
         echo '{"revision":1}'
         ;;
       session.close_window)
+        [ -e "$d/fail_close" ] && { echo "Error: cannot reach the Rex server" >&2; exit 4; }
         w=$(field window_id "$args")
         if [ -e "$d/close.lost" ]; then # no answer came back; the tab may still close
           echo "Error: call to session.close_window timed out" >&2
@@ -240,7 +322,13 @@ case "$cmd" in
         ;;
       session.list)
         if [ -e "$d/sessions.json" ]; then cat "$d/sessions.json"; exit 0; fi
-        echo '{"sessions":[{"session_id":"S-test","label":"test"}]}'
+        out='{"session_id":"S-test","label":"test"}'
+        for f in "$d"/sessions/*; do
+          [ -e "$f" ] || continue
+          l=$(basename "$f")
+          out="$out,{\"session_id\":\"S-$l\",\"label\":\"$l\"}"
+        done
+        echo "{\"sessions\":[$out]}"
         ;;
       session.list_blocks)
         out=""
@@ -272,6 +360,7 @@ case "$cmd" in
             fi
             ;;
           program_resume_records)
+            [ -e "$d/fail_records" ] && { echo 'Error: bad input (status=400 code=bad_request)' >&2; exit 1; }
             cat "$d/resume/$b.json" 2>/dev/null || echo '{"records":[]}'
             ;;
           program_status)
@@ -290,6 +379,7 @@ case "$cmd" in
     esac
     ;;
   send-key)
+    [ -e "$d/fail_key" ] && { echo "Error: cannot reach the Rex server" >&2; exit 4; }
     echo "send-key $*" >> "$d/sent.log"
     b=""
     key="${*: -1}"

@@ -43,6 +43,8 @@ fn ticket(id: &str, state: TicketState) -> Ticket {
 struct Opener {
     trackers: Mutex<HashMap<String, Arc<FakeTracker>>>,
     locked: AtomicBool,
+    /// `op` is not on the PATH.
+    missing: AtomicBool,
     /// Only this project's root is locked (a local or cached project needs no `op`).
     lock_only: Mutex<Option<String>>,
     opens: AtomicUsize,
@@ -67,6 +69,9 @@ impl TrackerOpener for Opener {
         let name = root.file_name().unwrap().to_string_lossy().into_owned();
         if self.locked.load(SeqCst) || self.lock_only.lock().unwrap().as_deref() == Some(&name) {
             return Err(TrackerError::Locked);
+        }
+        if self.missing.load(SeqCst) {
+            return Err(TrackerError::OpMissing);
         }
         Ok(self.tracker(&name))
     }
@@ -143,6 +148,7 @@ impl Fx {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            link: Default::default(),
         };
         let alert = Arc::new(OpLockAlert::from_ctx(&ctx));
         Fx {
@@ -765,4 +771,79 @@ async fn sync_seeing_a_ticket_not_ready_clears_its_auto_start_stamp() {
         fx.store.meta_get("autostarted.demo.GH-1").await.unwrap(),
         None
     );
+}
+
+const MISSING: &str = "`op` is not on fleetd's PATH";
+
+async fn meta(fx: &Fx, key: &str) -> Option<String> {
+    fx.store.meta_get(key).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_missing_op_alerts_once_and_clears_when_op_answers() {
+    let fx = Fx::new(&["a", "b"]).await;
+    fx.opener.missing.store(true, SeqCst);
+    let rep = fx.pass().await;
+    assert_eq!(rep.skipped.len(), 2);
+    assert!(rep.skipped.iter().all(|(_, why)| why == MISSING), "{rep:?}");
+    assert_eq!(fx.opener.opens.load(SeqCst), 1, "later projects wait");
+    let row = fx.store.get_sync("a").await.unwrap().unwrap();
+    assert_eq!(row.last_err.as_deref(), Some(MISSING));
+    assert_eq!(row.next_at, None, "retried on the next tick");
+    fx.advance(61);
+    fx.pass().await;
+    let owner = fake_store::events(&fx.store).await;
+    assert_eq!(owner.len(), 1);
+    let detail = owner[0].payload.as_ref().unwrap()["detail"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        detail.starts_with(&format!("op_missing: {MISSING}")),
+        "{detail}"
+    );
+    assert!(!detail.contains("locked"), "{detail}");
+    assert_eq!(meta(&fx, "tracker.op_locked").await, None);
+    // `op` answered
+    fx.opener.missing.store(false, SeqCst);
+    let sink: Arc<dyn LockSink> = Arc::new(fx.alert.clone());
+    sink.op_unlocked();
+    fx.alert.flush().await;
+    assert_eq!(meta(&fx, "tracker.op_missing").await.as_deref(), Some(""));
+    assert!(!fx.store.was_notified(0, "op_missing").await.unwrap());
+    // the next time reaches the owner again
+    fx.opener.missing.store(true, SeqCst);
+    fx.advance(61);
+    fx.pass().await;
+    assert_eq!(fake_store::events(&fx.store).await.len(), 2);
+}
+
+#[tokio::test]
+async fn checks_polls_with_a_missing_op_alert_once() {
+    let fx = Fx::new(&[]).await;
+    // SAFETY: nextest runs each test in its own process, before any other thread reads it.
+    unsafe {
+        std::env::remove_var("FLEET_GITHUB_TOKEN");
+        std::env::set_var("FLEET_OP_BIN", "/nonexistent/op");
+    }
+    let runner = Runner::new().with_lock_sink(Arc::new(fx.alert.clone()));
+    let mut cfg = config::embedded_default().unwrap();
+    cfg.github.token = Some("op://vault/item/field".into());
+    for now in [0, 100, 200] {
+        let step = runner.token_step(&cfg, now).await;
+        assert!(matches!(step, TokenStep::OpMissing { .. }), "{step:?}");
+    }
+    fx.alert.flush().await;
+    assert_eq!(fake_store::events(&fx.store).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_lock_means_op_is_there_again() {
+    let fx = Fx::new(&[]).await;
+    let sink: Arc<dyn LockSink> = Arc::new(fx.alert.clone());
+    sink.op_missing();
+    sink.op_locked();
+    fx.alert.flush().await;
+    assert_eq!(meta(&fx, "tracker.op_missing").await.as_deref(), Some(""));
+    assert_eq!(meta(&fx, "tracker.op_locked").await.as_deref(), Some("1"));
 }

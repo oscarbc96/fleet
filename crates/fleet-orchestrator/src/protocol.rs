@@ -7,7 +7,7 @@ use crate::state::{RunState, WorkerState};
 use crate::store::{Uuid, Verdict};
 
 /// (major, minor). A major mismatch is refused by `hello`.
-pub const PROTOCOL_VERSION: (u32, u32) = (1, 5);
+pub const PROTOCOL_VERSION: (u32, u32) = (1, 6);
 
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
@@ -26,6 +26,14 @@ pub const ERR_TRACKER_TIMEOUT: i64 = 1007;
 pub const ERR_TRACKER_UNAVAILABLE: i64 = 1008;
 /// The tracker refused the credentials.
 pub const ERR_TRACKER_AUTH: i64 = 1009;
+/// A worker host was not reached, or says it did nothing: a later retry is fine.
+pub const ERR_HOST_AWAY: i64 = 1010;
+/// A worker host answered with an error.
+pub const ERR_HOST_REFUSED: i64 = 1011;
+/// Sent to a worker host, outcome unknown.
+pub const ERR_HOST_UNCLEAR: i64 = 1012;
+/// Said by a peer over the link: the call certainly did nothing.
+pub const ERR_HOST_NOT_DONE: i64 = 1013;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
@@ -117,7 +125,7 @@ pub struct ShutdownParams {
     pub restart: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeReq {
     pub branch: String,
     pub base: Option<String>,
@@ -148,6 +156,9 @@ pub struct SpawnParams {
     /// Account requested with `--account`.
     #[serde(default)]
     pub account: Option<String>,
+    /// `--host`: only run there (the project must already list it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +222,12 @@ pub struct SpawnOverrides {
     /// Claude session to resume.
     #[serde(default)]
     pub resume_session: Option<String>,
+    /// Rex session of the caller, for a run that comes to the hub without one of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex_session: Option<String>,
+    /// Launch id to use instead of a new one: a hub launch on a worker host.
+    #[serde(skip)]
+    pub launch_id: Option<crate::store::LaunchId>,
 }
 
 /// `switch`: move a run to another account.
@@ -340,6 +357,33 @@ pub struct NotifyTestParams {
     pub ntfy_only: bool,
 }
 
+/// Params of `focus`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FocusParams {
+    pub run: RunRef,
+}
+
+/// The `focus` reply. `host` is set for a run placed on a worker host, where `selected` only
+/// says the host answered: the person looks for the tab there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusReply {
+    pub selected: bool,
+    pub host: Option<String>,
+    pub session: String,
+    pub label: String,
+}
+
+impl FocusReply {
+    /// What to show for a placed run; `None` for a run of this machine.
+    pub fn line(&self) -> Option<String> {
+        let host = self.host.as_ref()?;
+        Some(format!(
+            "on {host}, session {}, tab {}",
+            self.session, self.label
+        ))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeekParams {
     pub run: RunRef,
@@ -358,6 +402,9 @@ pub struct RelaunchParams {
     /// Launch even while the battery no-spawn state holds.
     #[serde(default)]
     pub force: bool,
+    /// Move the run to this machine: a worker host, or `local` for the hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -476,6 +523,12 @@ pub struct RunView {
     /// The remote host of a `remote` run.
     #[serde(default)]
     pub host: Option<String>,
+    /// The worker host a hub placed the run on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed_on: Option<String>,
+    /// State of that host as the hub sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_state: Option<String>,
     /// `review.auto` of the run's project.
     #[serde(default = "yes")]
     pub review_auto: bool,

@@ -1,5 +1,5 @@
 //! fleetd main loop. Later tasks register handlers and timers here.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +13,7 @@ use crate::capacity;
 use crate::clock::{Clock, SystemClock};
 use crate::config::{self, Config};
 use crate::events::{self, Hub, IdleProbe};
+use crate::link::wire::{HostCall, HostReply, LaunchRef};
 use crate::notify::{Notifier, Osascript, Rex};
 use crate::ops;
 use crate::paths::Paths;
@@ -25,7 +26,7 @@ use crate::spawn::{self, SpawnCtx};
 use crate::state::RunState;
 use crate::store::EventKind;
 use crate::store::turso::TursoStore;
-use crate::store::{RunFilter, RunId, RunRow, Store};
+use crate::store::{LaunchRow, PlacedRow, RunFilter, RunId, RunRow, Store};
 
 /// Exit code that makes the mise user service restart fleetd.
 pub const EXIT_RESTART: i32 = 75;
@@ -78,14 +79,14 @@ struct DaemonHandler {
 struct Replayer {
     store: Arc<TursoStore>,
     paths: Paths,
-    hook: ReviewHook,
+    hook: Arc<ReviewHook>,
     gate: tokio::sync::Mutex<()>,
 }
 
 impl Replayer {
     async fn run(&self) {
         let _one = self.gate.lock().await;
-        match crate::spool::replay_with(&self.paths, &*self.store, Some(&self.hook)).await {
+        match crate::spool::replay_with(&self.paths, &*self.store, Some(&*self.hook)).await {
             Ok(r) if r.applied + r.refused > 0 => {
                 tracing::info!(
                     applied = r.applied,
@@ -101,21 +102,28 @@ impl Replayer {
 }
 
 /// Review flow after an applied worker `set` (live or replayed): queue the reviewer, record a
-/// verdict. Failures are logged; the set itself already applied.
-struct ReviewHook(Arc<SpawnCtx>);
+/// verdict. Failures are logged; the set itself already applied. A worker host runs no review
+/// flow: the hub does.
+pub(crate) struct ReviewHook {
+    pub(crate) ctx: Arc<SpawnCtx>,
+    pub(crate) worker: bool,
+}
 
 #[async_trait::async_trait]
 impl crate::spool::SetHook for ReviewHook {
     async fn after_status(&self, p: &crate::protocol::HookStatusParams) {
-        crate::failover::after_status(&self.0, p).await;
-        crate::park::after_status(&self.0, p).await;
+        crate::failover::after_status(&self.ctx, p).await;
+        crate::park::after_status(&self.ctx, p).await;
         if p.state == "idle" {
-            crate::opencode::driver::on_idle(&self.0, p).await;
+            crate::opencode::driver::on_idle(&self.ctx, p).await;
         }
     }
 
     async fn after_set(&self, p: &crate::protocol::SetParams, was: crate::state::RunState) -> bool {
-        let ctx = &self.0;
+        if self.worker {
+            return true;
+        }
+        let ctx = &self.ctx;
         let project = match ctx.store.run_by_dir(&p.run_dir).await {
             Ok(Some(r)) => r.project,
             Ok(None) => return true,
@@ -132,6 +140,375 @@ impl crate::spool::SetHook for ReviewHook {
         }
         true
     }
+}
+
+#[cfg(test)]
+mod hook_link_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::Result;
+    use crate::config::ExecLevel;
+    use crate::link::HostLink;
+    use crate::link::wire::{HostCall, HostReply};
+    use crate::paths::RunKind;
+    use crate::protocol::SetParams;
+    use crate::spool::SetHook;
+    use crate::state::{Cause, RunState, WorkerState};
+    use crate::store::{NewLaunch, NewRun, PlacedRow, RunRow};
+
+    struct Quiet;
+
+    impl crate::notify::Notifier for Quiet {
+        fn notify(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn needs_owner(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<crate::notify::Handoff> {
+            Ok(crate::notify::Handoff::Delivered)
+        }
+        fn clear(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A host that never answers.
+    struct Held;
+
+    #[async_trait::async_trait]
+    impl HostLink for Held {
+        async fn call(&self, _: &str, _: HostCall) -> Result<HostReply> {
+            std::future::pending().await
+        }
+        async fn ready(&self, _: &str) -> Result<()> {
+            std::future::pending().await
+        }
+        fn hosts(&self) -> Vec<crate::placement::WorkerHost> {
+            Vec::new()
+        }
+    }
+
+    async fn placed(ctx: &SpawnCtx, dir: &Path, kind: RunKind, parent: Option<i64>) -> RunRow {
+        let run_dir = dir.join(format!("{}-1", kind.as_str()));
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(run_dir.join("guard.json"), r#"{"exec":"local"}"#).unwrap();
+        let run = ctx
+            .store
+            .insert_run(NewRun {
+                requires: Vec::new(),
+                project: "demo".into(),
+                ticket: "T-1".into(),
+                kind,
+                parent_run: parent,
+                exec: ExecLevel::Local,
+                exec_host: None,
+                runtime: Some("claude".into()),
+                persona: None,
+                model: None,
+                effort: None,
+                cwd: None,
+                run_dir,
+                rex_session: None,
+                priority: 0,
+                review_sha: None,
+                rounds: None,
+                oc_session: None,
+            })
+            .await
+            .unwrap();
+        ctx.store.place_run(run.id, Some("vm")).await.unwrap();
+        ctx.store.claim_queued(run.id).await.unwrap();
+        let id = format!("l-{}", run.id);
+        ctx.store
+            .insert_launch(NewLaunch {
+                id: id.clone(),
+                run_id: run.id,
+                host: Some("vm".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        ctx.store
+            .set_launch_rex(&id, Some("w1"), "b1")
+            .await
+            .unwrap();
+        ctx.store
+            .upsert_placed(&PlacedRow {
+                run_id: run.id,
+                host: "vm".into(),
+                repo: Some("demo/side".into()),
+                branch: Some("fleet/T-1".into()),
+                head_sha: Some("0123456789abcdef".into()),
+                host_cwd: None,
+                rex_session: None,
+                label: None,
+                program_status: None,
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+        ctx.store
+            .transition(run.id, RunState::Running, Cause::SpawnOk, None)
+            .await
+            .unwrap()
+    }
+
+    async fn set(hook: &ReviewHook, run: &RunRow, state: WorkerState, was: RunState) {
+        let p = SetParams {
+            run_dir: run.run_dir.clone(),
+            launch_id: format!("l-{}", run.id),
+            state,
+            note: Some("x".into()),
+            verdict: (run.kind == RunKind::Review).then_some(crate::store::Verdict::Pass),
+            entry: uuid::Uuid::new_v4().to_string(),
+        };
+        let done = tokio::time::timeout(Duration::from_secs(1), hook.after_set(&p, was)).await;
+        assert!(done.expect("the hook waited on the link"));
+    }
+
+    async fn fx() -> (tempfile::TempDir, ReviewHook) {
+        fx_on(Arc::new(Held)).await
+    }
+
+    async fn fx_on(link: Arc<dyn HostLink>) -> (tempfile::TempDir, ReviewHook) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().to_path_buf();
+        let paths = Paths::from_lookup(|k| match k {
+            "HOME" => Some(t.join("home").display().to_string()),
+            "FLEET_STATE_DIR" => Some(t.join("state").display().to_string()),
+            _ => None,
+        });
+        let clock: Arc<dyn crate::clock::Clock> = Arc::new(SystemClock);
+        let store: Arc<TursoStore> = Arc::new(
+            TursoStore::open(&t.join("fleet.db"), clock.clone())
+                .await
+                .unwrap(),
+        );
+        let cfg = config::embedded_default().unwrap();
+        let ctx = SpawnCtx {
+            store: store.clone(),
+            term: Arc::new(crate::rex::RexCli::new(t.join("no-rex"))),
+            notifier: Arc::new(Quiet),
+            clock: clock.clone(),
+            paths,
+            cfg_for: Arc::new(move |_| cfg.clone()),
+            hub: crate::events::Hub::new(store.clone(), clock),
+            trust_poll: Duration::from_millis(1),
+            tracker_opener: Default::default(),
+            run_locks: Default::default(),
+            cswap: Default::default(),
+            link: Default::default(),
+        };
+        assert!(ctx.link.set(link).is_ok());
+        let hook = ReviewHook {
+            ctx: Arc::new(ctx),
+            worker: false,
+        };
+        (dir, hook)
+    }
+
+    /// A placed work run in `review` with its placed reviewer running.
+    async fn pair(dir: &Path, hook: &ReviewHook) -> (RunRow, RunRow) {
+        let ctx = &hook.ctx;
+        let work = placed(ctx, dir, RunKind::Work, None).await;
+        let work = ctx
+            .store
+            .transition(work.id, RunState::Review, Cause::Worker, None)
+            .await
+            .unwrap();
+        let rv = placed(ctx, dir, RunKind::Review, Some(work.id)).await;
+        (work, rv)
+    }
+
+    /// A host that is away until `up`, and then stops what it is asked to.
+    #[derive(Default)]
+    struct Late {
+        up: std::sync::atomic::AtomicBool,
+        stops: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HostLink for Late {
+        async fn call(&self, host: &str, call: HostCall) -> Result<HostReply> {
+            self.ready(host).await?;
+            let HostCall::Stop { at, .. } = call else {
+                panic!("{call:?}");
+            };
+            self.stops.lock().unwrap().push(at.launch_id);
+            Ok(HostReply::Stopped { tokens: None })
+        }
+        async fn ready(&self, _: &str) -> Result<()> {
+            match self.up.load(std::sync::atomic::Ordering::SeqCst) {
+                true => Ok(()),
+                false => Err(crate::Error::HostAway("host vm not connected".into())),
+            }
+        }
+        fn hosts(&self) -> Vec<crate::placement::WorkerHost> {
+            Vec::new()
+        }
+    }
+
+    /// fleetd died after a placed reviewer's `done` was stored and before its hook ran.
+    async fn done_without_hook(link: Arc<Late>) -> (tempfile::TempDir, Arc<SpawnCtx>, RunRow) {
+        let (dir, hook) = fx_on(link).await;
+        let (_, rv) = pair(dir.path(), &hook).await;
+        let store = &hook.ctx.store;
+        store
+            .set_run_verdict(rv.id, Some(crate::store::Verdict::Pass))
+            .await
+            .unwrap();
+        store
+            .transition(rv.id, RunState::Closing, Cause::Worker, None)
+            .await
+            .unwrap();
+        (dir, hook.ctx, rv)
+    }
+
+    async fn events(ctx: &SpawnCtx, kind: EventKind) -> usize {
+        let all = ctx
+            .store
+            .events_after(0, Default::default(), 1000)
+            .await
+            .unwrap();
+        all.iter().filter(|e| e.kind == kind.wire()).count()
+    }
+
+    async fn owed(ctx: &SpawnCtx) -> usize {
+        ops::owed_stops(ctx, "vm").await.unwrap().len()
+    }
+
+    /// The start itself never waits for the host.
+    async fn start(ctx: &Arc<SpawnCtx>, wait: Duration) {
+        tokio::time::timeout(Duration::from_secs(5), settle_left_over(ctx, wait))
+            .await
+            .expect("the start waited for the host");
+    }
+
+    #[tokio::test]
+    async fn a_verdict_left_by_a_restart_waits_for_the_host_with_its_stop() {
+        let link = Arc::new(Late::default());
+        let (_dir, ctx, rv) = done_without_hook(link.clone()).await;
+        start(&ctx, Duration::from_secs(60)).await;
+        // the verdict does not wait
+        let run = ctx.store.get_run(rv.id).await.unwrap();
+        assert_eq!(run.state, RunState::Closed);
+        assert_eq!(events(&ctx, EventKind::ReviewDone).await, 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(events(&ctx, EventKind::NeedsOwner).await, 0);
+        assert_eq!(owed(&ctx).await, 1);
+        link.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..1000 {
+            if owed(&ctx).await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(owed(&ctx).await, 0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*link.stops.lock().unwrap(), [format!("l-{}", rv.id)]);
+        assert_eq!(events(&ctx, EventKind::NeedsOwner).await, 0);
+        let out = ctx.store.list_outcomes(rv.id).await.unwrap();
+        assert_eq!(out[0].note, None);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_stays_away_after_a_restart_is_told_once() {
+        let link = Arc::new(Late::default());
+        let (_dir, ctx, rv) = done_without_hook(link).await;
+        start(&ctx, Duration::from_millis(600)).await;
+        for _ in 0..1000 {
+            if events(&ctx, EventKind::NeedsOwner).await > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(events(&ctx, EventKind::NeedsOwner).await, 1);
+        assert_eq!(owed(&ctx).await, 1);
+        let out = ctx.store.list_outcomes(rv.id).await.unwrap();
+        let note = out[0].note.as_deref().unwrap_or_default();
+        assert_eq!(note.matches("not confirmed stopped").count(), 1, "{note}");
+    }
+
+    #[tokio::test]
+    async fn review_hook_never_waits_on_the_link_for_a_review() {
+        let (dir, hook) = fx().await;
+        let ctx = hook.ctx.clone();
+        let work = placed(&ctx, dir.path(), RunKind::Work, None).await;
+        let work = ctx
+            .store
+            .transition(work.id, RunState::Review, Cause::Worker, None)
+            .await
+            .unwrap();
+        set(&hook, &work, WorkerState::Review, RunState::Running).await;
+        let rv = ctx
+            .store
+            .find_run("demo", "T-1", RunKind::Review)
+            .await
+            .unwrap();
+        assert!(rv.is_some(), "no reviewer queued");
+    }
+
+    #[tokio::test]
+    async fn review_hook_never_waits_on_the_link_when_work_resumes() {
+        let (dir, hook) = fx().await;
+        let (work, rv) = pair(dir.path(), &hook).await;
+        hook.ctx
+            .store
+            .transition(work.id, RunState::Running, Cause::Worker, None)
+            .await
+            .unwrap();
+        set(&hook, &work, WorkerState::Working, RunState::Review).await;
+        let rv = hook.ctx.store.get_run(rv.id).await.unwrap();
+        assert_eq!(rv.state, RunState::Closed);
+    }
+
+    #[tokio::test]
+    async fn review_hook_never_waits_on_the_link_for_a_verdict() {
+        for verdict in [crate::store::Verdict::Pass, crate::store::Verdict::Fail] {
+            let (dir, hook) = fx().await;
+            let (work, rv) = pair(dir.path(), &hook).await;
+            let p = SetParams {
+                run_dir: rv.run_dir.clone(),
+                launch_id: format!("l-{}", rv.id),
+                state: WorkerState::Done,
+                note: Some("x".into()),
+                verdict: Some(verdict),
+                entry: uuid::Uuid::new_v4().to_string(),
+            };
+            let done = tokio::time::timeout(
+                Duration::from_secs(1),
+                hook.after_set(&p, RunState::Running),
+            )
+            .await;
+            assert!(done.expect("the hook waited on the link"));
+            let work = hook.ctx.store.get_run(work.id).await.unwrap();
+            assert_eq!(work.verdict.as_deref(), Some(verdict.as_str()));
+        }
+    }
+}
+
+/// Whether this machine only runs what a hub sends it.
+fn is_worker(cfg: &Config) -> bool {
+    cfg.link_role() == Some(config::HubRole::Worker)
+}
+
+/// On start: what a fleetd before this one left half done. It does not wait for a host: the
+/// stops still owed are sent by a task of their own, and a host gets `wait` to connect.
+async fn settle_left_over(ctx: &Arc<SpawnCtx>, wait: Duration) {
+    // first: the stop of a reviewer closed here is one of those owed
+    finish_closing_reviews(ctx).await;
+    let owing = ctx.clone();
+    tokio::spawn(async move {
+        if let Err(e) = crate::ops::send_owed_stops(&owing, wait).await {
+            tracing::warn!(error = %e, "owed stops not sent");
+        }
+    });
 }
 
 /// On start: review runs left in `closing` (a crash mid-close) are finished. One with a
@@ -166,7 +543,7 @@ async fn finish_closing_reviews(ctx: &SpawnCtx) {
             }
             continue;
         };
-        if let Err(e) = crate::review::on_reviewer_done(ctx, run.id, v, None).await {
+        if let Err(e) = crate::review::finish_reviewer(ctx, run.id, v).await {
             tracing::warn!(error = %e, run = run.id, "could not finish a closing review");
         }
     }
@@ -203,6 +580,9 @@ fn op_err(e: crate::Error) -> RpcError {
     match e {
         crate::Error::NotFound(m) => RpcError::new(ERR_NOT_FOUND, m),
         crate::Error::Transition(t) => RpcError::new(ERR_REFUSED_TRANSITION, t.to_string()),
+        crate::Error::HostAway(m) => RpcError::new(ERR_HOST_AWAY, m),
+        crate::Error::HostRefused(m) => RpcError::new(ERR_HOST_REFUSED, m),
+        crate::Error::HostUnclear(m) => RpcError::new(ERR_HOST_UNCLEAR, m),
         e @ (crate::Error::Io { .. }
         | crate::Error::Db(_)
         | crate::Error::Busy(_)
@@ -253,6 +633,8 @@ pub fn run_view(r: RunRow, launch: Option<crate::store::LaunchRow>) -> RunView {
         stalled: r.stalled_at.is_some(),
         parked: false,
         host: r.exec_host,
+        placed_on: r.host,
+        host_state: None,
         review_auto: true,
         badge: badge_name(r.prog_state.as_deref(), r.prog_kind.as_deref()),
         fail_kind: r.fail_kind,
@@ -321,6 +703,9 @@ impl Handler for DaemonHandler {
     }
 
     async fn handle(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if matches!(method, "spawn" | "adopt" | "auto_start.run") && is_worker(&self.sched.global) {
+            return Err(bad("this machine is a worker host: spawn on the hub"));
+        }
         match method {
             "shutdown" => {
                 let p: ShutdownParams = serde_json::from_value(params).map_err(bad)?;
@@ -361,12 +746,14 @@ impl Handler for DaemonHandler {
             }
             "ls" => {
                 let p: ListParams = serde_json::from_value(params).map_err(bad)?;
-                let out = ops::ls(&self.spawn, &p).await.map_err(op_err)?;
+                let mut out = ops::ls(&self.spawn, &p).await.map_err(op_err)?;
+                self.fill_host_state(&mut out);
                 serde_json::to_value(out).map_err(internal)
             }
             "get" => {
                 let r: RunRef = serde_json::from_value(params).map_err(bad)?;
-                let v = ops::get(&self.spawn, &r).await.map_err(op_err)?;
+                let mut v = ops::get(&self.spawn, &r).await.map_err(op_err)?;
+                self.fill_host_state(std::slice::from_mut(&mut v));
                 serde_json::to_value(v).map_err(internal)
             }
             "say" => {
@@ -400,9 +787,15 @@ impl Handler for DaemonHandler {
                     .map_err(op_err)?;
                 Ok(json!({ "text": text }))
             }
+            "focus" => {
+                let p: FocusParams = serde_json::from_value(params).map_err(bad)?;
+                let reply = self.focus(&p.run).await?;
+                serde_json::to_value(reply).map_err(internal)
+            }
             "stop" => {
                 let r: RunRef = serde_json::from_value(params).map_err(bad)?;
                 ops::stop(&self.spawn, &r).await.map_err(op_err)?;
+                self.tell_hub_closed(&r, "stopped").await;
                 Ok(json!({}))
             }
             "relaunch" => {
@@ -411,6 +804,23 @@ impl Handler for DaemonHandler {
                     .await
                     .ok()
                     .and_then(|r| ops::relaunch_secrets_warning(&r.run_dir));
+                if let Some(host) = &p.host {
+                    let moved = Box::pin(ops::relaunch_to(
+                        &self.spawn,
+                        &p.run,
+                        host,
+                        p.replace,
+                        p.if_open,
+                        &p.overrides,
+                        p.force,
+                    ));
+                    let notes = moved.await.map_err(op_err)?.notes;
+                    let mut out = json!({ "notes": notes });
+                    if let Some(w) = warning {
+                        out["warning"] = w.into();
+                    }
+                    return Ok(out);
+                }
                 // the trust watcher keeps running detached
                 ops::relaunch_manual(
                     &self.spawn,
@@ -438,6 +848,7 @@ impl Handler for DaemonHandler {
                 let left = ops::close(&self.spawn, &p.run, p.verdict, p.note.as_deref())
                     .await
                     .map_err(op_err)?;
+                self.tell_hub_closed(&p.run, "closed").await;
                 Ok(match left {
                     Some(tab) => json!({ "tab_open": tab }),
                     None => json!({}),
@@ -548,7 +959,10 @@ impl Handler for DaemonHandler {
                 Ok(view)
             }
             "set" | "ask" | "report" | "hook_status" | "opencode.event" => {
-                let hook = ReviewHook(self.spawn.clone());
+                let hook = ReviewHook {
+                    ctx: self.spawn.clone(),
+                    worker: is_worker(&self.sched.global),
+                };
                 crate::worker::handle_rpc_gated(
                     &*self.store,
                     method,
@@ -700,6 +1114,53 @@ impl Handler for DaemonHandler {
                     .map_err(internal)?;
                 serde_json::to_value(crate::protocol::LinesReply { lines }).map_err(internal)
             }
+            "hosts.ls" => {
+                let rows = self.store.list_hosts().await.map_err(internal)?;
+                let open = self.store.list_runs(open_runs()).await.map_err(internal)?;
+                let views = crate::hosts::views(
+                    worker_cfgs(&self.sched.global),
+                    &rows,
+                    &open,
+                    self.spawn.clock.now().as_second(),
+                );
+                serde_json::to_value(views).map_err(internal)
+            }
+            "hosts.drain" | "hosts.undrain" => {
+                let p: crate::hosts::HostName = serde_json::from_value(params).map_err(bad)?;
+                let worker = worker_cfgs(&self.sched.global)
+                    .iter()
+                    .any(|h| h.name == p.name && h.role == config::HostRole::Worker);
+                if !worker {
+                    return Err(RpcError::new(
+                        ERR_NOT_FOUND,
+                        format!("{} is not a worker host", p.name),
+                    ));
+                }
+                self.store
+                    .set_host_drain(&p.name, method == "hosts.drain")
+                    .await
+                    .map_err(internal)?;
+                Ok(json!({}))
+            }
+            "hosts.doctor" => {
+                let p: crate::hosts::HostName = serde_json::from_value(params).map_err(bad)?;
+                let link = self.spawn.link.get().ok_or_else(|| {
+                    RpcError::new(ERR_NOT_FOUND, "this machine has no link to worker hosts")
+                })?;
+                match link.call(&p.name, HostCall::Doctor).await {
+                    Ok(HostReply::Checks(checks)) => serde_json::to_value(checks).map_err(internal),
+                    Ok(_) => Err(RpcError::new(
+                        ERR_NOT_FOUND,
+                        "unexpected reply from the host",
+                    )),
+                    Err(
+                        e @ (crate::Error::HostAway(_)
+                        | crate::Error::HostRefused(_)
+                        | crate::Error::HostUnclear(_)),
+                    ) => Err(op_err(e)),
+                    Err(e) => Err(internal(e)),
+                }
+            }
             "capacity" => {
                 let mut reply = capacity_now(&self.store, &self.paths)
                     .await
@@ -752,7 +1213,88 @@ impl Handler for DaemonHandler {
     }
 }
 
+/// The launch whose tab `fleet focus` selects.
+pub fn focus_target<'a>(run: &RunRow, launches: &'a [LaunchRow]) -> Option<&'a LaunchRow> {
+    match &run.host {
+        // a refused launch opened nothing: the one before it is still there
+        Some(_) => crate::link::apply::current_launch(launches),
+        None => launches.iter().rfind(|l| l.on_hub()),
+    }
+}
+
 impl DaemonHandler {
+    fn fill_host_state(&self, views: &mut [RunView]) {
+        if views.iter().any(|v| v.placed_on.is_some()) {
+            let hosts = self.spawn.link.get().map(|l| l.hosts());
+            crate::hosts::fill_host_state(views, &hosts.unwrap_or_default());
+        }
+    }
+
+    /// The owner ended a run of the hub on this worker host: the hub hears it from here, as
+    /// `ops` also ends runs on the hub's own word. The run is closed already, so a failure is
+    /// only logged.
+    async fn tell_hub_closed(&self, r: &RunRef, how: &str) {
+        if !is_worker(&self.sched.global) {
+            return;
+        }
+        let told = async {
+            let run = ops::find(&self.spawn, r).await?;
+            crate::link::worker::hub_closed(&*self.store, &run, how).await
+        };
+        if let Err(e) = told.await {
+            tracing::warn!(ticket = %r.ticket, error = %e, "the hub was not told of the closed run");
+        }
+    }
+
+    /// Select the run's tab: here, or best effort on its worker host. Run state is only read.
+    async fn focus(&self, r: &RunRef) -> Result<FocusReply, RpcError> {
+        let run = ops::find(&self.spawn, r).await.map_err(op_err)?;
+        let launches = self.store.list_launches(run.id).await.map_err(internal)?;
+        let launch = focus_target(&run, &launches).cloned();
+        if let Some(host) = &run.host {
+            let placed = self.store.placed(run.id).await.map_err(internal)?;
+            let at = launch.map(|l| LaunchRef {
+                run: run.id,
+                launch_id: l.id,
+                launch_n: l.n,
+            });
+            return Ok(focus_placed(
+                self.spawn.link.get().map(AsRef::as_ref),
+                host,
+                at,
+                placed.as_ref(),
+                crate::hosts::scaled(FOCUS_TIMEOUT),
+            )
+            .await);
+        }
+        let Some(window) = launch.and_then(|l| l.window_id) else {
+            return Err(bad(format!("{} has no open tab", run.ticket)));
+        };
+        let blocks = self.spawn.term.list_blocks(None).await;
+        let block = blocks
+            .iter()
+            .flatten()
+            .find(|b| b.window_id.as_deref() == Some(window.as_str()));
+        let Some(session) = run
+            .rex_session
+            .clone()
+            .or_else(|| block.map(|b| b.session.clone()))
+        else {
+            return Err(bad(format!("no Rex session for {}", run.ticket)));
+        };
+        self.spawn
+            .term
+            .focus(&session, &window)
+            .await
+            .map_err(internal)?;
+        Ok(FocusReply {
+            selected: true,
+            host: None,
+            session,
+            label: block.map_or_else(|| run.ticket.clone(), |b| b.label.clone()),
+        })
+    }
+
     /// Track who holds a build slot and log it as a non-judgment `lock` event. A `release`
     /// that arrives before its `acquire` (the daemon restarted in between) is accepted.
     async fn lock_event(&self, p: LockParams) -> Result<Value, RpcError> {
@@ -808,6 +1350,54 @@ impl DaemonHandler {
     }
 }
 
+/// How long `focus` waits for a worker host.
+const FOCUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ask `host` to select the tab of launch `at` (`None`: never launched), waiting at most
+/// `wait`. Whatever happens the reply names the tab to look for: the host's answer, else the
+/// stored one.
+pub async fn focus_placed(
+    link: Option<&dyn crate::link::HostLink>,
+    host: &str,
+    at: Option<LaunchRef>,
+    placed: Option<&PlacedRow>,
+    wait: Duration,
+) -> FocusReply {
+    let answer = match (link, at) {
+        (Some(link), Some(at)) => {
+            tokio::time::timeout(wait, link.call(host, HostCall::Focus { at }))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }
+        _ => None,
+    };
+    let (selected, session, label) = match answer {
+        Some(HostReply::Focused { session, label }) => (true, Some(session), Some(label)),
+        _ => (false, None, None),
+    };
+    // the host's text is data: it reaches a terminal
+    let text = |answered: Option<String>, stored: Option<&String>| {
+        answered
+            .into_iter()
+            .chain(stored.cloned())
+            .map(|s| {
+                s.chars()
+                    .filter(|c| !c.is_control())
+                    .take(200)
+                    .collect::<String>()
+            })
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".into())
+    };
+    FocusReply {
+        selected,
+        host: Some(host.to_owned()),
+        session: text(session, placed.and_then(|p| p.rex_session.as_ref())),
+        label: text(label, placed.and_then(|p| p.label.as_ref())),
+    }
+}
+
 async fn capacity_now(store: &TursoStore, paths: &Paths) -> crate::Result<CapacityReply> {
     let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
     let open = store
@@ -829,6 +1419,21 @@ async fn capacity_now(store: &TursoStore, paths: &Paths) -> crate::Result<Capaci
         free_gb: sample.free_gb,
         hosts: Vec::new(),
     })
+}
+
+/// The hosts a coordinator places runs on; none on any other machine.
+fn worker_cfgs(cfg: &Config) -> &[config::HostCfg] {
+    match cfg.link_role() {
+        Some(config::HubRole::Coordinator) => &cfg.hosts,
+        _ => &[],
+    }
+}
+
+fn open_runs() -> RunFilter {
+    RunFilter {
+        open_only: true,
+        ..Default::default()
+    }
 }
 
 /// Remote hosts for the `capacity` reply, from the cached samples only: a host the sampler task
@@ -915,6 +1520,10 @@ struct StartSpawner(Arc<SpawnCtx>);
 
 #[async_trait]
 impl Spawner for StartSpawner {
+    async fn live_here(&self, runs: &[RunRow]) -> crate::Result<HashSet<RunId>> {
+        self.0.live_here(runs).await
+    }
+
     async fn start(&self, run: RunId) -> crate::Result<()> {
         // the trust watcher runs detached
         spawn::start(&self.0, run).await.map(|_| ())
@@ -1048,6 +1657,12 @@ impl Sched {
 
     async fn pass_report(&self) -> crate::Result<queue::PassReport> {
         let _one_at_a_time = self.gate.lock().await;
+        // the hub places work on a worker host: nothing queued here is started
+        if is_worker(&self.global) {
+            self.sync_caffeinate().await;
+            crate::link::leftover::explain_queued(&*self.store).await?;
+            return Ok(queue::PassReport::default());
+        }
         let mut per_project: HashMap<String, Config> = HashMap::new();
         match self.store.list_projects().await {
             Ok(projects) => {
@@ -1064,7 +1679,8 @@ impl Sched {
             Err(e) => tracing::warn!(error = %e, "list projects failed"),
         }
         let cfg_for = |name: &str| per_project.get(name).unwrap_or(&self.global).clone();
-        let outcome = queue::pass_with(
+        let workers = self.worker_hosts().await;
+        let outcome = queue::pass_placed(
             &*self.store,
             &MacSampler,
             &cfg_for,
@@ -1074,6 +1690,7 @@ impl Sched {
             &self.recent,
             &*self.hosts,
             &|name| self.global.host(name).cloned(),
+            &workers,
         )
         .await;
         match &outcome {
@@ -1090,6 +1707,16 @@ impl Sched {
         }
         self.sync_caffeinate().await;
         outcome
+    }
+
+    /// The worker hosts with their load by now; none unless this machine is a coordinator.
+    async fn worker_hosts(&self) -> Vec<crate::placement::WorkerHost> {
+        let workers = match self.spawner.0.link.get() {
+            Some(link) => link.hosts(),
+            // the coordinator did not start: what needs a worker host waits
+            None => crate::hosts::unlinked(worker_cfgs(&self.global)),
+        };
+        crate::hosts::loaded(&*self.store, workers).await
     }
 
     /// The once-per-tick battery reading: advances the no-spawn state with the global `[power]`
@@ -1192,6 +1819,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     let tick = global.timers.tick;
     let hub = Hub::new(store.clone(), clock.clone());
     hub.set_state_dir(paths.state_dir.clone());
+    hub.set_claude_home(paths.claude_home.clone());
     let notifier: Arc<dyn Notifier> = match global.notifications.backend {
         config::NotifyBackend::Rex => Arc::new(Rex::new(
             hub.dashes.clone(),
@@ -1211,6 +1839,9 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let roots: Roots = Arc::default();
     let cfg_roots = roots.clone();
+    let worker = is_worker(&global);
+    // a worker adopts nothing and runs no queue pass to learn roots: a project is under `hub.root`
+    let hub_root = worker.then(|| crate::link::exec::hub_root(&global.hub, &paths.home));
     let cfg_cache = Arc::new(crate::cfgcache::ProjectCfgCache::new(
         paths.clone(),
         global.clone(),
@@ -1225,12 +1856,21 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         paths: paths.clone(),
         cfg_for: Arc::new(move |name| {
             let root = cfg_roots.lock().expect("roots lock").get(name).cloned();
+            let root = root.or_else(|| {
+                let plain = !name.is_empty() && !name.starts_with('.') && !name.contains('/');
+                hub_root
+                    .as_ref()
+                    .filter(|_| plain)
+                    .map(|r| r.join(name))
+                    .filter(|dir| dir.is_dir())
+            });
             cfg_cache.get(name, root)
         }),
         trust_poll: Duration::from_secs(1),
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        link: Default::default(),
     });
     let cswap = Arc::new(crate::cswap::CommandSource::new(clock.clone()));
     let _ = spawn_ctx.cswap.set(cswap.clone());
@@ -1266,12 +1906,20 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
             .with_github_ref(global.github.token.clone()),
     );
     let _ = spawn_ctx.tracker_opener.set(tracker_opener.clone());
+    let review_hook = Arc::new(ReviewHook {
+        ctx: spawn_ctx.clone(),
+        worker,
+    });
     let replayer = Arc::new(Replayer {
         store: store.clone(),
         paths: paths.clone(),
-        hook: ReviewHook(spawn_ctx.clone()),
+        hook: review_hook.clone(),
         gate: tokio::sync::Mutex::new(()),
     });
+    // Before reconcile, which sees only the tabs of this machine.
+    if !worker && let Err(e) = crate::ops::repair_moves(&spawn_ctx).await {
+        tracing::warn!(error = %e, "moves cut short not repaired");
+    }
     // Reconcile with Rex once, then follow its events (which reconcile again on reconnect).
     // The scheduler waits for the first reconcile: it must not requeue a run the scheduler is
     // spawning right now, nor spawn over a tab it has not matched yet.
@@ -1353,6 +2001,12 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     // served from its own task and the periodic work from two more. Each of those loops runs
     // its passes one at a time, and a pass that overruns delays its next tick (never bursts).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    if let Err(e) = crate::spawn::settle_inboxes(&spawn_ctx).await {
+        tracing::warn!(error = %e, "placed inboxes not settled");
+    }
+    if let Err(e) = crate::link::start(&spawn_ctx, review_hook, stop_rx.clone()).await {
+        tracing::warn!(error = %e, "link start failed");
+    }
     let mut server_task = {
         let paths = paths.clone();
         tokio::spawn(async move { server::serve_bound(&paths, bound, handler).await })
@@ -1378,7 +2032,10 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     let replay_task = {
         let (ctx, replayer, mut stop) = (spawn_ctx.clone(), replayer.clone(), stop_rx.clone());
         tokio::spawn(async move {
-            finish_closing_reviews(&ctx).await;
+            if !worker {
+                // a host takes some seconds to connect to a new fleetd
+                settle_left_over(&ctx, Duration::from_secs(60)).await;
+            }
             replayer.run().await;
             let mut tick = tokio::time::interval(replay_every);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1419,6 +2076,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                 _ = stop.changed() => return,
             }
             let prune_gate = Arc::new(tokio::sync::Mutex::new(()));
+            let sweep_gate = Arc::new(tokio::sync::Mutex::new(()));
             let mut interval = tokio::time::interval(tick_every);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -1454,43 +2112,59 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                 }
                 sched.power_tick().await;
                 sched.pass().await;
-                {
-                    let (r, c) = (checks_runner.clone(), ctx.clone());
-                    tokio::spawn(async move { r.run_once(&c).await });
-                }
-                {
-                    let (r, c, o) = (sync_runner.clone(), ctx.clone(), tracker_opener.clone());
-                    tokio::spawn(async move {
-                        let net = tokio::task::spawn_blocking(|| {
-                            crate::power::network_up(&crate::power::route_bin())
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                        r.tick(&c, &*o, net).await;
-                        if let Err(e) = crate::tracker::outbox::tick(&c, &*o, net, 50).await {
-                            tracing::warn!(error = %e, "tracker outbox drain failed");
-                        }
-                    });
-                }
-                {
-                    // auto start reads the mirror the sync keeps; its own task, never the tick
-                    let s = sched.clone();
-                    tokio::spawn(async move { s.auto_start_tick().await });
-                }
-                {
-                    // reads the store and may open a tab: its own task, never the tick
-                    let c = ctx.clone();
-                    let gate = manage_gate.clone();
-                    tokio::spawn(async move {
-                        // one pass at a time: a slow Rex must not stack passes
-                        let Ok(_one) = gate.try_lock_owned() else {
-                            return;
-                        };
-                        if let Err(e) = crate::automanage::pass(&c).await {
-                            tracing::warn!(error = %e, "auto manage pass failed");
-                        }
-                    });
+                // checks, tracker sync and automation belong to the hub
+                if !worker {
+                    {
+                        // signals stored for a run that could not take them; the hook may open a
+                        // tab: its own task, never the tick
+                        let (c, gate) = (ctx.clone(), sweep_gate.clone());
+                        tokio::spawn(async move {
+                            let Ok(_one) = gate.try_lock_owned() else {
+                                return;
+                            };
+                            if let Err(e) = crate::link::apply::periodic_sweep(&c).await {
+                                tracing::warn!(error = %e, "stored signal pass failed");
+                            }
+                        });
+                    }
+                    {
+                        let (r, c) = (checks_runner.clone(), ctx.clone());
+                        tokio::spawn(async move { r.run_once(&c).await });
+                    }
+                    {
+                        let (r, c, o) = (sync_runner.clone(), ctx.clone(), tracker_opener.clone());
+                        tokio::spawn(async move {
+                            let net = tokio::task::spawn_blocking(|| {
+                                crate::power::network_up(&crate::power::route_bin())
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            r.tick(&c, &*o, net).await;
+                            if let Err(e) = crate::tracker::outbox::tick(&c, &*o, net, 50).await {
+                                tracing::warn!(error = %e, "tracker outbox drain failed");
+                            }
+                        });
+                    }
+                    {
+                        // auto start reads the mirror the sync keeps; its own task, never the tick
+                        let s = sched.clone();
+                        tokio::spawn(async move { s.auto_start_tick().await });
+                    }
+                    {
+                        // reads the store and may open a tab: its own task, never the tick
+                        let c = ctx.clone();
+                        let gate = manage_gate.clone();
+                        tokio::spawn(async move {
+                            // one pass at a time: a slow Rex must not stack passes
+                            let Ok(_one) = gate.try_lock_owned() else {
+                                return;
+                            };
+                            if let Err(e) = crate::automanage::pass(&c).await {
+                                tracing::warn!(error = %e, "auto manage pass failed");
+                            }
+                        });
+                    }
                 }
                 {
                     // once a day: archive old closed runs, trim drain logs
@@ -1686,5 +2360,23 @@ mod hook_migration_tests {
 
         let now = std::fs::read_to_string(run_dir.join("settings.json")).unwrap();
         assert_eq!(now, text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_errors_have_their_own_codes() {
+        let text = || "host vm: x".to_string();
+        for (e, code) in [
+            (crate::Error::HostAway(text()), ERR_HOST_AWAY),
+            (crate::Error::HostRefused(text()), ERR_HOST_REFUSED),
+            (crate::Error::HostUnclear(text()), ERR_HOST_UNCLEAR),
+        ] {
+            let got = op_err(e);
+            assert_eq!((got.code, got.message), (code, text()));
+        }
     }
 }

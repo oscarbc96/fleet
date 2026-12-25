@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{TicketState, Tracker, TrackerError, TrackerOpener};
 use crate::clock::Clock;
+use crate::paths::RunKind;
 use crate::spawn::SpawnCtx;
 use crate::store::{NewOutbox, OutboxRow, Store};
 use crate::{Error, Result};
@@ -113,6 +114,12 @@ pub async fn enqueue_logged(
     ticket: &str,
     op: OutboxOp,
 ) {
+    // A linked run's ticket is the hub's to write: rows queued on a worker never drain.
+    if let Ok(Some(run)) = store.find_run(project, ticket, RunKind::Work).await
+        && let Ok(Some(_)) = crate::link::worker::linked_launch(store, run.id).await
+    {
+        return;
+    }
     if let Err(e) = enqueue(store, clock, project, ticket, op).await {
         tracing::warn!(project, ticket, error = %e, "queueing a tracker write failed");
     }
@@ -219,7 +226,7 @@ enum Step {
     Retry,
     Failed,
     Dropped,
-    /// 1Password is locked: stop this pass (the sync's alert already covers it).
+    /// 1Password is locked or `op` is missing: stop this pass (the sync's alert covers it).
     Stop,
 }
 
@@ -339,7 +346,7 @@ async fn deliver(
         Err(e) => e,
     };
     match e {
-        TrackerError::Locked => Ok(Step::Stop),
+        TrackerError::Locked | TrackerError::OpMissing => Ok(Step::Stop),
         TrackerError::NotFound(_) => {
             finish_row(ctx, row, now, Some("ticket not in tracker")).await?;
             Ok(Step::Dropped)

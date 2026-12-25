@@ -10,6 +10,7 @@ use crate::Result;
 use crate::accounts;
 use crate::config::{Config, FailoverStep, OnLimit};
 use crate::events::{EventKind, raise_needs_owner};
+use crate::link::worker;
 use crate::ops;
 use crate::protocol::{HookStatusParams, RunRef, SpawnOverrides};
 use crate::spawn::SpawnCtx;
@@ -230,7 +231,8 @@ pub async fn on_status(
     state: &str,
     kind: Option<&str>,
 ) -> Result<()> {
-    if state != "error" {
+    // the account and limits of a placed run are its host's business
+    if state != "error" || run.host.is_some() {
         return Ok(());
     }
     let kind = kind.unwrap_or("");
@@ -457,14 +459,20 @@ async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
         .await?
         .map(|l| l.id)
         .unwrap_or_default();
-    if !ctx
-        .store
-        .notify_once(run.id, &format!("refusal:{launch}"))
-        .await?
-    {
+    let text = format!("{}: request refused by model safeguards", run.ticket);
+    let key = format!("refusal/{launch}");
+    let linked = worker::hub_notice(&*ctx.store, run.id, &key, &key, &text).await?;
+    let fresh = match linked {
+        Some(queued) => queued,
+        None => {
+            ctx.store
+                .notify_once(run.id, &format!("refusal:{launch}"))
+                .await?
+        }
+    };
+    if !fresh {
         return Ok(());
     }
-    let text = format!("{}: request refused by model safeguards", run.ticket);
     ctx.hub
         .emit(EventKind::Refusal.new_event(
             Some(&run.project),
@@ -473,6 +481,9 @@ async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
             &text,
         ))
         .await?;
+    if linked.is_some() {
+        return Ok(());
+    }
     if let Err(e) = ctx.notifier.notify("fleet", &text) {
         tracing::warn!(error = %e, "refusal notification failed");
     }
@@ -496,21 +507,37 @@ async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
 /// on this machine, besides the failover.
 async fn claude_login(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, why: &str) -> Result<()> {
     let now = ctx.clock.now().as_second();
-    let account = ctx
-        .store
-        .latest_launch(run.id)
-        .await?
-        .and_then(|l| l.account);
-    let key = match &account {
+    let latest = ctx.store.latest_launch(run.id).await?;
+    let launch = latest.as_ref().map(|l| l.id.clone()).unwrap_or_default();
+    let account = latest.and_then(|l| l.account);
+    let linked = ctx.store.link_launch_of_run(run.id).await?.is_some();
+    let mut key = match &account {
         Some(name) => format!("claude_login.last:{name}"),
         None => "claude_login.last".to_owned(),
     };
+    // a notice sent to the hub and one shown here do not silence each other
+    if linked {
+        key.push_str(":link");
+    }
     let last = ctx
         .store
         .meta_get(&key)
         .await?
         .and_then(|v| v.parse::<i64>().ok());
     if last.is_some_and(|l| now - l < CLAUDE_LOGIN_EVERY_S) {
+        return Ok(());
+    }
+    if linked {
+        // the account goes by name: its selector can be an address
+        let host = cfg.machine_name();
+        let fix = match &account {
+            Some(name) => format!("account {name} needs a login on host {host}"),
+            None => format!("run /login in a Claude tab on host {host}"),
+        };
+        let text = format!("Claude account problem ({why}): {fix}");
+        let once = format!("claude-login/{launch}");
+        worker::hub_notice(&*ctx.store, run.id, &once, &once, &text).await?;
+        ctx.store.meta_set(&key, &now.to_string()).await?;
         return Ok(());
     }
     ctx.store.meta_set(&key, &now.to_string()).await?;
@@ -643,6 +670,9 @@ pub async fn after_status(ctx: &SpawnCtx, p: &HookStatusParams) {
         let Some(run) = ctx.store.run_by_dir(&p.run_dir).await? else {
             return Ok(());
         };
+        if run.host.is_some() {
+            return Ok(());
+        }
         let current = ctx.store.latest_launch(run.id).await?;
         if current.is_none_or(|l| l.id != p.launch_id) {
             return Ok(());

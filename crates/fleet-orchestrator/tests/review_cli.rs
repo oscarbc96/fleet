@@ -85,12 +85,8 @@ async fn add_pr_title_from_forge() {
         .env("FLEET_GITHUB_TOKEN", "test-token");
     let child = cmd.spawn().expect("spawn fleetd");
     let socket = env.socket_path();
-    let d = Fleetd { child, socket };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while std::os::unix::net::UnixStream::connect(&d.socket).is_err() {
-        assert!(std::time::Instant::now() < deadline, "fleetd did not start");
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    let mut d = Fleetd { child, socket };
+    support::wait_ready(&mut d.child, &d.socket, std::time::Duration::from_secs(10));
     let (e, r) = (&env, &repo);
     tokio::task::block_in_place(|| {
         stdout(review(e, r, &["add", "T-1", "--url", URL]));
@@ -420,15 +416,11 @@ async fn adds_without_title_read_the_token_once() {
     let mut cmd = env.fleetd_command();
     cmd.env("FLEET_GITHUB_API", gh.uri());
     let child = cmd.spawn().expect("spawn fleetd");
-    let d = Fleetd {
+    let mut d = Fleetd {
         child,
         socket: env.socket_path(),
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while std::os::unix::net::UnixStream::connect(&d.socket).is_err() {
-        assert!(std::time::Instant::now() < deadline, "fleetd did not start");
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    support::wait_ready(&mut d.child, &d.socket, std::time::Duration::from_secs(10));
     let (e, r) = (&env, &repo);
     tokio::task::block_in_place(|| {
         for n in [7, 8] {

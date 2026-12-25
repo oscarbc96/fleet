@@ -150,12 +150,21 @@ impl Checker {
 }
 
 /// Repo and branch of the run's worktree, `None` when it is not watchable.
-async fn locate(run: &RunRow) -> Option<(RepoRef, String, String)> {
+///
+/// A placed run's come from what its host reported (`placed_runs`).
+async fn locate(ctx: &SpawnCtx, run: &RunRow) -> Option<(RepoRef, String, String)> {
+    let watchable = |b: &str| !matches!(b, "main" | "master" | "HEAD" | "");
+    if run.host.is_some() {
+        let row = crate::placed::row(&*ctx.store, run).await.ok()??;
+        let repo = crate::placed::repo(&row)?;
+        let branch = row.branch.filter(|b| watchable(b))?;
+        return Some((repo, branch, row.head_sha?));
+    }
     let cwd = run.cwd.as_deref()?;
     let url = git(cwd, &["remote", "get-url", "origin"]).await?;
     let repo = RepoRef::from_remote(&url)?;
     let branch = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
-    if matches!(branch.as_str(), "main" | "master" | "HEAD" | "") {
+    if !watchable(&branch) {
         return None;
     }
     let head = git(cwd, &["rev-parse", "HEAD"]).await?;
@@ -169,7 +178,7 @@ async fn watch(
     run: &RunRow,
     rep: &mut TickReport,
 ) -> Result<()> {
-    let Some((repo, branch, local_head)) = locate(run).await else {
+    let Some((repo, branch, local_head)) = locate(ctx, run).await else {
         return Ok(());
     };
     rep.watched += 1;
@@ -337,7 +346,7 @@ async fn watch_closed(
             }
             g.insert(run.id, now);
         }
-        let Some((repo, branch, _)) = locate(&run).await else {
+        let Some((repo, branch, _)) = locate(ctx, &run).await else {
             continue;
         };
         let merged = forge
@@ -362,6 +371,10 @@ async fn update_label(ctx: &SpawnCtx, run: &RunRow, state: CheckState) {
     let Ok(Some(l)) = ctx.store.latest_launch(run.id).await else {
         return;
     };
+    // a host's window id names nothing here
+    if !l.on_hub() {
+        return;
+    }
     let Some(window) = l.window_id else {
         return;
     };
@@ -439,6 +452,7 @@ async fn red(
         // this sha already had its fix round: only a say that found the worker busy retries
         if ctx.store.meta_get(&say_key).await?.as_deref() == Some(&pr.head_sha)
             && run.state == RunState::Running
+            && run.host.is_none()
         {
             let r = ops::say(ctx, &run_ref(run), &text).await?;
             if r.outcome != ops::SayOutcome::Inboxed {
@@ -466,6 +480,11 @@ async fn red(
         }
         return Ok(());
     }
+    let placed = run.host.is_some();
+    // before anything is written: a host away costs nothing and the next poll retries
+    if run.state == RunState::Review && host_away(ctx, run).await.is_some() {
+        return Ok(());
+    }
     // logs first: a forge error here changes nothing
     let mut doc = String::new();
     for c in &failing {
@@ -480,19 +499,48 @@ async fn red(
     }
     let dir = Path::new(&run.run_dir);
     let file = dir.join("ci-failure.md");
+    // the worker of a placed run cannot read the hub's file: the message carries it
+    let message = match placed {
+        true => with_content(&text, &doc),
+        false => text,
+    };
     std::fs::write(&file, doc).map_err(|e| crate::Error::Io {
         path: file.clone(),
         source: e,
     })?;
-    ops::inbox_note(
-        ctx,
-        dir,
-        &format!(
-            "CI is red on {}: see {}",
-            sha7(&pr.head_sha),
-            file.display()
-        ),
-    )?;
+    // the pending relaunch replaces the worker: the text waits in the inbox for it
+    let relaunching = placed
+        && run.state == RunState::Running
+        && ctx
+            .store
+            .meta_get(&ops::relaunch_retry_key(run.id))
+            .await?
+            .is_some();
+    // said before the round is counted: a host away costs nothing and the next poll retries
+    let mut undelivered = None;
+    if placed && run.state == RunState::Running && !relaunching {
+        match ops::say(ctx, &run_ref(run), &message).await {
+            Ok(_) => {}
+            Err(crate::Error::HostAway(_)) => return Ok(()),
+            Err(e) if e.is_transient() => return Err(e),
+            Err(e) => undelivered = Some(e),
+        }
+    }
+    if relaunching {
+        ops::leave_note(ctx, run, &message).await?;
+    }
+    if !placed {
+        ops::leave_note(
+            ctx,
+            run,
+            &format!(
+                "CI is red on {}: see {}",
+                sha7(&pr.head_sha),
+                file.display()
+            ),
+        )
+        .await?;
+    }
     ctx.store.bump_fix_round(run.id).await?;
     ctx.store.meta_set(&sha_key, &pr.head_sha).await?;
     review::mark_ci_fix(ctx, run.id).await?;
@@ -505,10 +553,21 @@ async fn red(
             &format!("fix round {} on {}", run.fix_rounds + 1, names.join(", ")),
         ))
         .await?;
+    // the host may have done part of it: never sent again on our own
+    if let Some(e) = undelivered {
+        raise_needs_owner(
+            &ctx.hub,
+            ctx.notifier.as_ref(),
+            run,
+            &format!("ci_say_refused/{}", sha7(&pr.head_sha)),
+            &undelivered_text(&run.ticket, "CI fix", &e),
+        )
+        .await?;
+    }
     match run.state {
-        RunState::Running => {
+        RunState::Running if !placed => {
             // the sha is already marked handled: a failed say must stay retryable
-            let r = match ops::say(ctx, &run_ref(run), &text).await {
+            let r = match ops::say(ctx, &run_ref(run), &message).await {
                 Ok(r) => r,
                 Err(e) => {
                     ctx.store.meta_set(&say_key, &pr.head_sha).await?;
@@ -524,7 +583,7 @@ async fn red(
                 .transition(run.id, RunState::Running, Cause::ChangesAsked, None)
                 .await?;
             review::on_changes_asked(ctx, run.id).await?;
-            ops::inbox_note(ctx, dir, &text)?;
+            ops::leave_note(ctx, run, &message).await?;
             ops::relaunch_or_fail(
                 ctx,
                 &run_ref(run),
@@ -535,6 +594,44 @@ async fn red(
         _ => {}
     }
     Ok(())
+}
+
+/// The error of a placed run whose host nothing can be sent to now.
+pub(crate) async fn host_away(ctx: &SpawnCtx, run: &RunRow) -> Option<crate::Error> {
+    let (host, link) = (run.host.as_deref()?, ctx.link.get()?);
+    link.ready(host)
+        .await
+        .err()
+        .filter(|e| matches!(e, crate::Error::HostAway(_)))
+}
+
+/// The owner's text for a message to a worker host that is not sent again.
+pub(crate) fn undelivered_text(ticket: &str, what: &str, e: &crate::Error) -> String {
+    match e {
+        crate::Error::HostUnclear(_) => {
+            format!("{ticket} {what} may have arrived, look at the tab first: {e}")
+        }
+        crate::Error::HostRefused(_) => format!("{ticket} {what} not sent: {e}"),
+        _ => format!("{ticket} {what} could not be sent, a retry cannot help: {e}"),
+    }
+}
+
+/// The most of a file sent in a message to a worker host.
+const HOST_TEXT_MAX: usize = 8 * 1024;
+const CUT: &str = "(cut, read the rest on the pull request)";
+
+/// `head`, a blank line and `content`, cut at a line end to [`HOST_TEXT_MAX`] bytes.
+pub(crate) fn with_content(head: &str, content: &str) -> String {
+    let content = content.trim_end();
+    if content.len() <= HOST_TEXT_MAX {
+        return format!("{head}\n\n{content}");
+    }
+    let mut end = HOST_TEXT_MAX - CUT.len() - 1;
+    while !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    let end = content[..end].rfind('\n').filter(|i| *i > 0).unwrap_or(end);
+    format!("{head}\n\n{}\n{CUT}", &content[..end])
 }
 
 fn sha7(sha: &str) -> String {
@@ -575,6 +672,14 @@ async fn green(
                 .await?
             {
                 let text = format!("ready to merge: PR #{}", pr.number);
+                let reason = crate::reviewq::Reason::ReadyToMerge.as_str();
+                let key = format!("ready:{}", pr.head_sha);
+                if crate::link::worker::hub_notice(&*ctx.store, run.id, &key, reason, &text)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(());
+                }
                 crate::reviewq::daemon_item(
                     &ctx.hub,
                     Some(run),
@@ -657,8 +762,12 @@ enum ForgeState {
 #[derive(Debug, PartialEq, Eq)]
 pub enum TokenStep {
     Found(String),
-    /// 1Password is locked (or `op` is missing): ask again at `retry_at`.
+    /// 1Password is locked: ask again at `retry_at`.
     Locked {
+        retry_at: i64,
+    },
+    /// There is no `op` to run: ask again at `retry_at`.
+    OpMissing {
         retry_at: i64,
     },
     /// A transient failure: ask again at `retry_at`.
@@ -755,6 +864,12 @@ impl Runner {
                     sink.op_locked();
                 }
                 TokenStep::Locked { retry_at }
+            }
+            Ok(Err(SecretError::OpMissing)) => {
+                if let Some(sink) = &self.lock_sink {
+                    sink.op_missing();
+                }
+                TokenStep::OpMissing { retry_at }
             }
             Ok(Err(e @ (SecretError::NotARef(_) | SecretError::Missing(_)))) => {
                 if configured {
@@ -913,6 +1028,28 @@ impl Runner {
                     .await
                 {
                     tracing::warn!(error = %e, "could not raise the 1Password alert");
+                }
+                None
+            }
+            TokenStep::OpMissing { retry_at } => {
+                *g = ForgeState::Unresolved { retry_at };
+                if self.lock_sink.is_none()
+                    && let Some(first) = first
+                    && !ctx
+                        .store
+                        .was_notified(first.id, "op_missing")
+                        .await
+                        .unwrap_or(true)
+                    && let Err(e) = raise_needs_owner(
+                        &ctx.hub,
+                        ctx.notifier.as_ref(),
+                        first,
+                        "op_missing",
+                        secrets::OP_NOT_FOUND,
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %e, "could not raise the missing `op` alert");
                 }
                 None
             }

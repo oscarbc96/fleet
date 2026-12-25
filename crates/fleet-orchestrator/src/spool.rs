@@ -10,6 +10,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::link::worker;
 use crate::paths::Paths;
 use crate::store::Store;
 use crate::{Error, Result};
@@ -189,6 +190,39 @@ pub async fn apply_op_at(
 #[async_trait::async_trait]
 pub trait ApplyGate: Send + Sync {
     async fn enter(&self, run_dir: &str) -> Option<tokio::sync::OwnedMutexGuard<()>>;
+    /// [`ApplyGate::enter`] that reports a failed lookup instead of going on ungated.
+    async fn try_enter(&self, run_dir: &str) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+        Ok(self.enter(run_dir).await)
+    }
+}
+
+/// The meta key the hook of this op must leave behind; `None` when no hook run is tracked.
+pub(crate) fn hook_mark(uuid: &str, op: &SpoolOp) -> Option<String> {
+    matches!(op, SpoolOp::Set(p) if hook_tracked(p)).then(|| hook_done_key(uuid))
+}
+
+/// [`apply_op_gated`] for a signal of a worker host: a failed gate lookup is an error, and no
+/// clock staleness check, since the hub
+/// cannot compare another machine's clock with its own. Outbox order and launch fencing keep a
+/// host's ops from rewinding a run.
+pub async fn apply_op_ordered(
+    store: &dyn Store,
+    uuid: &str,
+    op: SpoolOp,
+    hook: Option<&dyn SetHook>,
+    gate: Option<&dyn ApplyGate>,
+) -> Result<ApplyResult> {
+    apply(store, uuid, op, None, hook, gate, true).await
+}
+
+fn launch_of(op: &SpoolOp) -> &str {
+    match op {
+        SpoolOp::Set(p) => &p.launch_id,
+        SpoolOp::Ask(p) => &p.launch_id,
+        SpoolOp::Report(p) => &p.launch_id,
+        SpoolOp::Status(p) => &p.launch_id,
+        SpoolOp::OpencodeEvent(p) => &p.launch_id,
+    }
 }
 
 /// [`apply_op_at`] with the store apply of a `set` or `ask` held under `gate`.
@@ -199,6 +233,19 @@ pub async fn apply_op_gated(
     ts: Option<Timestamp>,
     hook: Option<&dyn SetHook>,
     gate: Option<&dyn ApplyGate>,
+) -> Result<ApplyResult> {
+    apply(store, uuid, op, ts, hook, gate, false).await
+}
+
+/// `strict`: fail when the gate cannot be taken, instead of going on without it.
+async fn apply(
+    store: &dyn Store,
+    uuid: &str,
+    op: SpoolOp,
+    ts: Option<Timestamp>,
+    hook: Option<&dyn SetHook>,
+    gate: Option<&dyn ApplyGate>,
+    strict: bool,
 ) -> Result<ApplyResult> {
     let gated_dir = match (&op, gate) {
         (SpoolOp::Set(crate::protocol::SetParams { run_dir, .. }), Some(_))
@@ -222,14 +269,34 @@ pub async fn apply_op_gated(
         (SpoolOp::Set(p), Some(_)) if hook_tracked(p) => Some(p.clone()),
         _ => None,
     };
+    // on a worker host a launch of the hub also queues what the hub must hear
+    let link = store.link_launch(launch_of(&op)).await?;
+    let git = match (&link, &op) {
+        (Some(l), SpoolOp::Set(_)) => worker::git_facts(store, l).await?,
+        _ => None,
+    };
     let res = {
         let _held = match (&gated_dir, gate) {
+            (Some(d), Some(g)) if strict => g.try_enter(d).await?,
             (Some(d), Some(g)) => g.enter(d).await,
             _ => None,
         };
-        store
-            .apply_spool_at(uuid, op, ts.map(|t| t.as_millisecond()))
-            .await?
+        match &link {
+            None => {
+                store
+                    .apply_spool_at(uuid, op, ts.map(|t| t.as_millisecond()))
+                    .await?
+            }
+            Some(link) => {
+                let sent = ts.unwrap_or_else(Timestamp::now).as_millisecond();
+                let out = worker::entries(link, uuid, &op, sent, git)?;
+                // a live op has no time of its own: the store clamps this to its clock
+                let ts = ts.map_or(i64::MAX, |t| t.as_millisecond());
+                store
+                    .apply_spool_linked(uuid.to_string(), &op, ts, &out)
+                    .await?
+            }
+        }
     };
     match (&res, hook) {
         (ApplyResult::Applied, Some(h)) => {

@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use crate::clock::Clock;
 use crate::config::{NtfyCfg, NtfyWhen};
+use crate::hosts::{OWN_RUNS_REASON, SKEWED_REASON, STRANDED_REASON, UNLISTED_REASON};
 use crate::redact::redact;
+use crate::reviewq::Reason;
 use crate::secrets::SecretSource;
 use crate::store::{EventFilter, EventRow, RunId, Store};
 
@@ -104,7 +106,9 @@ pub struct Push {
     pub text: String,
     pub url: Option<String>,
     pub high: bool,
-    /// Dedupe key: the NEEDS_OWNER reason (the rex slot key) so one slot clears both channels;
+    /// Dedupe key: the NEEDS_OWNER reason (the rex slot key) so one slot clears both channels
+    /// (a host's notice adds the host and the event id, a manager crash loop the project and
+    /// the event id);
     /// `BLOCKED:<reason>`; `review:#<n>`.
     pub dedupe: String,
 }
@@ -142,7 +146,21 @@ pub fn push_for(e: &EventRow) -> Option<Push> {
         "NEEDS_OWNER" => {
             let key = detail.split(": ").next().unwrap_or("").to_owned();
             text = key.clone();
-            ("NEEDS_OWNER", true, key, None)
+            // These notices have no run: each host or project and each period is its own
+            // alert, and the event id tells the periods apart.
+            let subject = match key.as_str() {
+                _ if e.run_id.is_some() => None,
+                STRANDED_REASON | SKEWED_REASON | UNLISTED_REASON | OWN_RUNS_REASON => {
+                    Some(&e.ticket)
+                }
+                k if k == Reason::ManagerCrashLoop.as_str() => Some(&e.project),
+                _ => None,
+            };
+            let slot = match subject {
+                Some(s) => format!("{key}:{}:{}", s.as_deref().unwrap_or("-"), e.id),
+                None => key,
+            };
+            ("NEEDS_OWNER", true, slot, None)
         }
         "BLOCKED" => {
             let key = format!("BLOCKED:{}", detail.split(": ").next().unwrap_or(""));
@@ -489,6 +507,10 @@ pub async fn run_listener(
             rows.into_iter().partition(|e| e.kind == REVIEW_ADDED);
         for e in rest.into_iter().chain(reviews) {
             let Some(p) = push_for(&e) else { continue };
+            // a run of the hub is the hub's to push
+            if p.run_id != 0 && matches!(store.link_launch_of_run(p.run_id).await, Ok(Some(_))) {
+                continue;
+            }
             if pairing.skip(&e, clock.now().as_second()) {
                 continue;
             }

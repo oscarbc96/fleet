@@ -7,10 +7,13 @@ use serde_json::json;
 
 use crate::clock::Clock;
 use crate::events::{EventKind, Hub, raise_needs_owner};
-use crate::notify::Notifier;
+use crate::link::wire::SignalBody;
+use crate::link::worker;
+use crate::notify::{Notifier, Quiet};
 use crate::rex::{BlockInfo, ProcState, ProgStatus, ResumeRecord, RexError, RexEvent, Terminal};
+use crate::spawn;
 use crate::state::{Cause, RunState};
-use crate::store::{LaunchRow, NewEvent, RunFilter, RunId, RunRow};
+use crate::store::{LaunchRow, NewEvent, RunFilter, RunId, RunRow, Verdict};
 use crate::{Error, Result};
 
 #[derive(Debug, Default)]
@@ -42,11 +45,11 @@ fn first_word(label: &str) -> &str {
     label.split_whitespace().next().unwrap_or("")
 }
 
-fn matches_record(r: &ResumeRecord, run: &RunRow, launch: &LaunchRow) -> bool {
+pub(crate) fn matches_record(r: &ResumeRecord, run: &RunRow, launch_id: &str) -> bool {
     r.trusted
         && r.chosen
         && r.env.get("FLEET_RUN").map(String::as_str) == Some(run.run_dir.as_str())
-        && r.env.get("FLEET_LAUNCH").map(String::as_str) == Some(launch.id.as_str())
+        && r.env.get("FLEET_LAUNCH").map(String::as_str) == Some(launch_id)
 }
 
 enum Decision {
@@ -85,11 +88,23 @@ pub async fn resolve_sessions(ctx: &crate::spawn::SpawnCtx) -> Result<bool> {
         ..Default::default()
     };
     for run in ctx.store.list_runs(open).await? {
-        let Some(given) = run
-            .rex_session
-            .clone()
-            .or_else(|| (ctx.cfg_for)(&run.project).rex_session)
-        else {
+        // a placed run's session is on its host: the local Rex knows nothing of it
+        if run.host.is_some() {
+            continue;
+        }
+        let cfg = (ctx.cfg_for)(&run.project);
+        // one queued that may still go to a worker host keeps its label until it is placed
+        if run.state == RunState::Queued
+            && crate::placement::may_leave(&cfg, &run.requires)
+            && !ctx
+                .store
+                .latest_launch(run.id)
+                .await?
+                .is_some_and(|l| l.on_hub())
+        {
+            continue;
+        }
+        let Some(given) = run.rex_session.clone().or_else(|| cfg.rex_session.clone()) else {
             continue;
         };
         match crate::rex::resolve_session(&*ctx.term, &given).await {
@@ -188,6 +203,11 @@ async fn plan(hub: &Hub, term: &dyn Terminal, reconnect: bool) -> Result<Option<
             && run.state == RunState::Spawning
             && (launch.block_id.is_none() || crate::opencode::launch::unstarted(&launch))
         {
+            continue;
+        }
+        // a host's window and block ids name nothing here, and a placed run whose launch is not
+        // recorded yet is not run by the hub tab it had before
+        if !launch.on_hub() || (run.host.is_some() && run.state == RunState::Spawning) {
             continue;
         }
         live.push((run.clone(), launch));
@@ -311,7 +331,7 @@ fn candidates<'a>(
                 && first_word(&b.label) == run.ticket
                 && records
                     .get(&b.block_id)
-                    .is_some_and(|rs| rs.iter().any(|r| matches_record(r, run, launch)))
+                    .is_some_and(|rs| rs.iter().any(|r| matches_record(r, run, &launch.id)))
         })
         .collect()
 }
@@ -329,10 +349,29 @@ async fn apply(
             && crate::opencode::launch::unstarted(launch)
         {
             // the tab is left for a relaunch to close
-            let text = format!("spawn failed: {}", crate::opencode::launch::UNSTARTED);
+            let mut text = format!("spawn failed: {}", crate::opencode::launch::UNSTARTED);
+            let linked = worker::linked_launch(&**hub.store(), run.id)
+                .await?
+                .is_some();
+            if linked && let Decision::Adopt(b) = d {
+                hub.store()
+                    .set_launch_rex(&launch.id, b.window_id.as_deref(), &b.block_id)
+                    .await?;
+            }
             if try_transition(hub, run, RunState::Failed, Cause::SpawnFailed, &text).await {
                 if let Err(e) = crate::spawn::redeliver_inbox(Path::new(&run.run_dir)) {
                     tracing::warn!(ticket = %run.ticket, error = %e, "messages not put back in the inbox");
+                }
+                let mut notifier = notifier;
+                if linked {
+                    // As a launch that fails here: the hub is not to take the idle tab for a
+                    // worker, a stop or the next open closes it, and only the hub is told.
+                    hub.store()
+                        .end_launch(&launch.id, Verdict::Abandoned, None)
+                        .await?;
+                    tracing::warn!(ticket = %run.ticket, %text, "launch failed");
+                    notifier = &Quiet;
+                    text = spawn::LINKED_FAILED.into();
                 }
                 raise_needs_owner(hub, notifier, run, "spawn_failed", &text).await?;
             }
@@ -351,6 +390,7 @@ async fn apply(
                 spawn_confirmed(hub, run).await;
             }
             Decision::Lose { own_block_exited } => {
+                link_exited(hub, run).await?;
                 let text = if *own_block_exited {
                     "worker process exited"
                 } else {
@@ -480,6 +520,7 @@ async fn spawn_confirmed(hub: &Hub, run: &RunRow) {
 
 /// A live run's worker is gone while fleetd was watching.
 async fn worker_gone(hub: &Hub, notifier: &dyn Notifier, run: &RunRow, text: &str) -> Result<()> {
+    link_exited(hub, run).await?;
     let (to, cause) = match run.state {
         RunState::Spawning => (RunState::Failed, Cause::SpawnFailed),
         RunState::Running | RunState::Blocked => (RunState::Failed, Cause::Daemon),
@@ -513,6 +554,26 @@ async fn worker_gone(hub: &Hub, notifier: &dyn Notifier, run: &RunRow, text: &st
     Ok(())
 }
 
+/// Tell the hub, once, that the tab of a linked launch is gone without the hub asking for it.
+async fn link_exited(hub: &Hub, run: &RunRow) -> Result<()> {
+    let store = &**hub.store();
+    let Some(link) = worker::linked_launch(store, run.id).await? else {
+        return Ok(());
+    };
+    let latest = store.latest_launch(run.id).await?;
+    let Some(launch) = latest.filter(|l| l.id == link.launch_id) else {
+        return Ok(());
+    };
+    let once = format!("link_exited/{}", launch.id);
+    if link.stopped_at.is_none() {
+        let body = SignalBody::Exited {
+            tokens: spawn::launch_tokens_in(hub.claude_home(), run, &launch).await,
+        };
+        worker::push_signal_once(store, &link, &once, body).await?;
+    }
+    Ok(())
+}
+
 async fn find_run(
     hub: &Hub,
     session: Option<&str>,
@@ -530,6 +591,7 @@ async fn find_run(
         // An ended launch (relaunched, abandoned) no longer owns its window or block.
         if let Some(l) = hub.store().latest_launch(run.id).await?
             && l.ended_at.is_none()
+            && l.on_hub()
             && by(&l)
         {
             return Ok(Some((run, l)));
@@ -613,6 +675,14 @@ pub async fn on_event(
             {
                 let name = prog_name(state);
                 let msg = msg.map(|m| crate::redact::redact(&m));
+                if run.prog_state.as_deref() != Some(name)
+                    && let Some(link) = worker::linked_launch(&**hub.store(), run.id).await?
+                {
+                    let body = SignalBody::Program {
+                        status: name.into(),
+                    };
+                    worker::push_signal(&**hub.store(), &link, body).await?;
+                }
                 hub.store()
                     .set_program_status(run.id, Some(name), kind.as_deref(), msg.as_deref())
                     .await?;
@@ -655,6 +725,15 @@ pub async fn on_event(
             })
             .await?
             {
+                // an empty status means none
+                if run.prog_state.is_some()
+                    && let Some(link) = worker::linked_launch(&**hub.store(), run.id).await?
+                {
+                    let body = SignalBody::Program {
+                        status: String::new(),
+                    };
+                    worker::push_signal(&**hub.store(), &link, body).await?;
+                }
                 hub.store()
                     .set_program_status(run.id, None, None, None)
                     .await?;

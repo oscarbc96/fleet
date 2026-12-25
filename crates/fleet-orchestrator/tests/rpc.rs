@@ -120,7 +120,7 @@ fn nc_style_line() {
         &d.socket,
         r#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"client_version":"nc","protocol":[1,0]}}"#,
     );
-    assert_eq!(v["result"]["protocol"], json!([1, 5]));
+    assert_eq!(v["result"]["protocol"], json!([1, 6]));
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn wire_shapes_are_pinned() {
     let mut keys: Vec<_> = r.keys().cloned().collect();
     keys.sort();
     assert_eq!(keys, ["daemon_version", "pid", "protocol", "socket"]);
-    assert_eq!(r["protocol"], json!([1, 5]));
+    assert_eq!(r["protocol"], json!([1, 6]));
     assert_eq!(
         serde_json::to_value(ShutdownParams { restart: true }).unwrap(),
         json!({"restart": true})
@@ -466,6 +466,7 @@ fn seed_running(env: &TestEnv) -> String {
             account: None,
             runtime: None,
             model: None,
+            host: None,
         })
         .await
         .unwrap();
@@ -655,4 +656,20 @@ fn a_daemon_that_never_answers_is_not_left_running() {
         unsafe { libc::kill(pid, libc::SIGKILL) };
     }
     assert!(!alive, "pid {pid} outlived the failed start");
+}
+
+#[test]
+fn a_bound_socket_without_an_answered_hello_is_not_started() {
+    // fleetd binds before it opens the store: a connect alone says nothing
+    let env = TestEnv::new();
+    let socket = env.temp.path().join("mute.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut cmd = std::process::Command::new("/bin/sleep");
+    cmd.arg("30");
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        support::start_daemon(cmd, socket, std::time::Duration::from_secs(1));
+    }));
+    let panic = failed.expect_err("a socket nobody answers on counted as started");
+    let text = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(text.contains("no hello answer"), "{text}");
 }

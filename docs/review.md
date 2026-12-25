@@ -36,7 +36,7 @@ view.
 ## Items fleetd adds
 
 Decisions: `ready_to_merge`, `relaunch_cap`, `failover_end`, `worker_failed`,
-`tracker_write_failed`, `op_locked`, `disk_low`, `no_manager`, `stalled`, `nudge_cap`,
+`tracker_write_failed`, `op_locked`, `op_missing`, `disk_low`, `no_manager`, `stalled`, `nudge_cap`,
 `holder_stalled`, `failover_relaunch`, `manager_crash_loop`. Other items: `opencode_plugin`
 (the plugin sent no event). Reasons use one snake_case spelling everywhere, and a decision that
 also raises NEEDS_OWNER sends one ntfy push.

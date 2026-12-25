@@ -175,3 +175,11 @@ description = "Runs mechanical, fully specified errands."
 
 [switch]
 claude = "handoff"
+
+# Hub mode: "standalone" (default) or "hub" (needs `name` and `[hub] role`).
+[machine]
+mode = "standalone"
+
+[hub]
+port = 7493
+strand_after = "30m"

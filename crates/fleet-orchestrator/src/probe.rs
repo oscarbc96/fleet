@@ -3,14 +3,14 @@
 use std::path::Path;
 use std::process::Command;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{MaxWorkers, Requires};
 use crate::{Error, Result};
 
 pub use crate::config::{MemoryPressure as Pressure, Thermal};
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SystemSample {
     pub free_gb: f64,
     pub load1: f64,

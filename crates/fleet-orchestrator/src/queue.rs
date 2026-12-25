@@ -1,6 +1,6 @@
 //! Queue drain: start queued runs by fair share while the machine and the project allow it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -12,7 +12,9 @@ use crate::Result;
 use crate::capacity::{self, Capacity};
 use crate::clock::Clock;
 use crate::config::{CapacityCfg, Config, ExecLevel, HostCfg};
+use crate::link::apply::{current_launch, unanswered};
 use crate::paths::RunKind;
+use crate::placement::{self, Ask, HostState as WorkerState, LocalRoom, Place, WorkerHost};
 use crate::probe::{self, Sampler};
 use crate::remote::hostcache::{HostProbe, HostState};
 use crate::state::RunState;
@@ -36,6 +38,12 @@ pub fn slot_class(exec: ExecLevel) -> SlotClass {
 #[async_trait]
 pub trait Spawner: Send + Sync {
     async fn start(&self, run: RunId) -> Result<()>;
+
+    /// Which of these queued runs still have a live tab of their last launch on this machine;
+    /// asked once per pass, with worker hosts. An error: the tabs cannot be checked.
+    async fn live_here(&self, _runs: &[RunRow]) -> Result<HashSet<RunId>> {
+        Ok(HashSet::new())
+    }
 
     /// Why the accounts hold some of these queued runs; asked once per pass.
     async fn account_holds(&self, _runs: &[RunRow]) -> Result<HashMap<RunId, String>> {
@@ -264,7 +272,7 @@ pub fn class_slot_free(
 }
 
 /// Live runs hold a worker; used for machine and per-project counts.
-fn is_live(state: RunState) -> bool {
+pub(crate) fn is_live(state: RunState) -> bool {
     matches!(
         state,
         RunState::Spawning
@@ -297,12 +305,12 @@ pub fn holds_slot(r: &crate::store::RunRow) -> bool {
         || (is_live(r.state) && !(r.kind == RunKind::Work && r.state == RunState::Review))
 }
 
-/// `(local, light)` live worker counts of the open runs; the one definition the queue, the
+/// `(local, light)` live worker counts of the open runs on this machine; the one definition the queue, the
 /// daemon's capacity reply and the `capacity` command share.
 pub fn live_counts(open: &[crate::store::RunRow]) -> (u32, u32) {
     let count = |class| {
         open.iter()
-            .filter(|r| holds_slot(r) && slot_class(r.exec) == class)
+            .filter(|r| r.host.is_none() && holds_slot(r) && slot_class(r.exec) == class)
             .count() as u32
     };
     (count(SlotClass::Local), count(SlotClass::Light))
@@ -368,6 +376,79 @@ fn host_gate(
     }
 }
 
+/// The machine of the run's newest launch that opened (`hub` for one of this machine).
+async fn opened_on(store: &dyn Store, run: RunId, hub: &str) -> Result<Option<String>> {
+    Ok(store
+        .list_launches(run)
+        .await?
+        .into_iter()
+        .rfind(|l| l.window_id.is_some() || l.block_id.is_some())
+        .map(|l| l.host.unwrap_or_else(|| hub.to_owned())))
+}
+
+/// The machine to prefer for `run`: where it last opened, else (a review) where its work run
+/// opened or is bound, else its own `host`. `run.host` alone never means it ran there.
+async fn preferred_host(
+    store: &dyn Store,
+    run: &crate::store::RunRow,
+    hub: &str,
+) -> Result<Option<String>> {
+    if let Some(host) = opened_on(store, run.id, hub).await? {
+        return Ok(Some(host));
+    }
+    if run.kind == RunKind::Review
+        && let Some(parent) = run.parent_run
+    {
+        if let Some(host) = opened_on(store, parent, hub).await? {
+            return Ok(Some(host));
+        }
+        if let Some(host) = store.get_run(parent).await?.host {
+            return Ok(Some(host));
+        }
+    }
+    Ok(run.host.clone())
+}
+
+/// Why a run placed on `host` must still wait: the project's and the run's `requires`,
+/// judged on the host's own sample. The project cap counts runs on every machine.
+pub(crate) fn placed_gate(
+    gates: &[crate::store::RunGate],
+    cfg: &Config,
+    probes: &[Box<dyn probe::Probe>],
+    host: &WorkerHost,
+    zoned: &jiff::ZonedDateTime,
+    live_in_project: u32,
+) -> Option<String> {
+    let sample = &host.beat.as_ref()?.sample;
+    let name = &host.cfg.name;
+    for p in probes {
+        if let Err(r) = p.check(sample, &cfg.requires, zoned.clone(), live_in_project) {
+            return Some(if p.name() == "max_workers" {
+                r
+            } else {
+                format!("waiting: {name} {r}")
+            });
+        }
+    }
+    probe::check_gates(probes, sample, gates, zoned.clone(), live_in_project)
+        .err()
+        .map(|r| format!("waiting: {name} {r}"))
+}
+
+/// `spawn --host` asked for a machine other than this one, and no candidate is that machine:
+/// the run waits, it never runs here instead.
+pub(crate) fn asked_elsewhere(
+    run: &crate::store::RunRow,
+    machine_name: Option<&str>,
+) -> Option<String> {
+    let list = run
+        .requires
+        .iter()
+        .filter_map(|g| g.requires.hosts.as_ref())
+        .find(|l| !placement::lists_hub(l, machine_name))?;
+    Some(format!("waiting: {} is not available", list.join(", ")))
+}
+
 /// How long one idle review count is reused.
 const IDLE_REVIEWS_TTL: Duration = Duration::from_secs(60);
 /// All of the counting: it runs when the machine is loaded and Rex slow.
@@ -402,7 +483,7 @@ pub async fn idle_reviews_hint(
     n.unwrap_or(0)
 }
 
-/// One drain pass. `machine` is the global capacity config; `recent` is owned by the daemon.
+/// [`pass_placed`] without worker hosts.
 #[allow(clippy::too_many_arguments)]
 pub async fn pass_with(
     store: &dyn Store,
@@ -415,6 +496,39 @@ pub async fn pass_with(
     hosts: &dyn HostProbe,
     host_cfg: &(dyn Fn(&str) -> Option<HostCfg> + Sync),
 ) -> Result<PassReport> {
+    pass_placed(
+        store,
+        sampler,
+        cfg_for,
+        clock,
+        spawner,
+        machine,
+        recent,
+        hosts,
+        host_cfg,
+        &[],
+    )
+    .await
+}
+
+/// One drain pass. `machine` is the global capacity config; `recent` is owned by the daemon.
+/// `workers` are the worker hosts of a coordinator; a run placed on one holds none of this
+/// machine's slots.
+#[allow(clippy::too_many_arguments)]
+pub async fn pass_placed(
+    store: &dyn Store,
+    sampler: &dyn Sampler,
+    cfg_for: &(dyn Fn(&str) -> Config + Sync),
+    clock: &dyn Clock,
+    spawner: &dyn Spawner,
+    machine: &CapacityCfg,
+    recent: &RecentSpawns,
+    hosts: &dyn HostProbe,
+    host_cfg: &(dyn Fn(&str) -> Option<HostCfg> + Sync),
+    workers: &[WorkerHost],
+) -> Result<PassReport> {
+    // placements of this pass are added to the hosts' counts
+    let mut workers = workers.to_vec();
     let mut report = PassReport::default();
     let queued = store
         .list_runs(RunFilter {
@@ -435,11 +549,11 @@ pub async fn pass_with(
     let live_runs: Vec<_> = open.iter().filter(|r| holds_slot(r)).collect();
     let mut live = live_runs
         .iter()
-        .filter(|r| slot_class(r.exec) == SlotClass::Local)
+        .filter(|r| r.host.is_none() && slot_class(r.exec) == SlotClass::Local)
         .count() as u32;
     let mut light_live = live_runs
         .iter()
-        .filter(|r| slot_class(r.exec) == SlotClass::Light)
+        .filter(|r| r.host.is_none() && slot_class(r.exec) == SlotClass::Light)
         .count() as u32;
     let mut live_hosts: HashMap<String, u32> = HashMap::new();
     for r in &live_runs {
@@ -496,6 +610,30 @@ pub async fn pass_with(
             .or_insert_with(|| cfg_for(&r.project).weight);
     }
     let holds = spawner.account_holds(&queued).await?;
+    // a run whose tab still runs here is adopted here, never placed on a worker
+    let mut tabbed = Vec::new();
+    if !workers.is_empty() {
+        for r in queued.iter().filter(|r| r.host.is_none()) {
+            let launches = store.list_launches(r.id).await?;
+            if launches
+                .last()
+                .is_some_and(|l| l.on_hub() && l.ended_at.is_none() && l.window_id.is_some())
+            {
+                tabbed.push(r.clone());
+            }
+        }
+    }
+    let live_here = if tabbed.is_empty() {
+        Some(HashSet::new())
+    } else {
+        match spawner.live_here(&tabbed).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                tracing::warn!(error = %e, "tabs of queued runs not checked");
+                None
+            }
+        }
+    };
     let mut remaining = queued;
     // a run that would start if there were more free memory
     let mut wants_memory = false;
@@ -529,9 +667,9 @@ pub async fn pass_with(
             };
             limit.as_deref() == Some("memory")
         };
+        let cfg = cfg_for(&run.project);
         // what holds the run besides the slots: its project, its host, its account
         let other_gate = || -> Option<String> {
-            let cfg = cfg_for(&run.project);
             let live_in_project = per_project.get(&run.project).copied().unwrap_or(0);
             for p in &probes {
                 if let Err(r) = p.check(&sample, &cfg.requires, zoned.clone(), live_in_project) {
@@ -558,7 +696,7 @@ pub async fn pass_with(
             }
             holds.get(&run.id).cloned()
         };
-        let reason = 'decide: {
+        let local_reason = 'decide: {
             if free_local == 0 && free_light == 0 {
                 memory_held = memory_limit(class, &cap);
                 break 'decide Some(slot_reason(class, &cap));
@@ -573,14 +711,117 @@ pub async fn pass_with(
             None
         };
 
-        if let Some(mut reason) = reason {
-            if memory_held {
-                wants_memory |= other_gate().is_none();
-                let n = idle_reviews_hint(spawner, &open, recent, now).await;
-                if n > 0 {
-                    reason = format!("{reason}, {}", idle_reviews_note(n));
+        let adopt = live_here.as_ref().is_some_and(|l| l.contains(&run.id));
+        // a run with a launch open on a host goes only there: its worktree and unpushed work
+        // live there, and its worker may still run
+        let mut parked_here = false;
+        let open_on = if run.host.is_none() && workers.is_empty() {
+            None
+        } else {
+            let launches = store.list_launches(run.id).await?;
+            // a parked session is on this machine: its wake waits here for whatever holds it,
+            // unless the owner asked for another machine
+            parked_here = run.host.is_none()
+                && asked_elsewhere(&run, cfg.machine.name.as_deref()).is_none()
+                && crate::park::holds_last(store, run.id, &launches).await?;
+            current_launch(&launches)
+                .filter(|l| l.ended_at.is_none())
+                .and_then(|l| l.host.clone().map(|h| (h, unanswered(l))))
+        };
+        let held = open_on.as_ref().and_then(|(host, silent)| {
+            if *silent {
+                return Some(crate::spawn::unanswered_text(host));
+            }
+            match workers
+                .iter()
+                .find(|w| w.cfg.name == *host)
+                .map(|w| w.state)
+            {
+                Some(WorkerState::Up | WorkerState::Locked) => None,
+                Some(WorkerState::Skewed) => Some(format!("waiting: host {host} skewed")),
+                _ => Some(format!("waiting: host {host} down")),
+            }
+        });
+        let target = if let Some(why) = held {
+            Place::Wait(why)
+        } else if live_here.is_none() && tabbed.iter().any(|r| r.id == run.id) {
+            Place::Wait("waiting: the tab of the last launch cannot be checked".into())
+        } else if open_on.is_none() && (workers.is_empty() || adopt || parked_here) {
+            Place::Local
+        } else {
+            let mut layers = vec![&cfg.requires];
+            layers.extend(run.requires.iter().map(|g| &g.requires));
+            let runtime = run.runtime.as_deref().unwrap_or(&cfg.defaults.runtime);
+            let hub = cfg.machine.name.as_deref().unwrap_or("local");
+            let prefer = preferred_host(store, &run, hub).await?;
+            let ask = Ask {
+                project: &run.project,
+                layers,
+                runtime,
+                account: crate::spawn::sticky_account(&cfg, runtime, run.account.as_deref()),
+                needs_op: run.kind == RunKind::Work || !cfg.guards.secrets_allow.is_empty(),
+                light: run.kind == RunKind::Review || class == SlotClass::Light,
+                prefer: prefer.as_deref(),
+            };
+            let room = LocalRoom {
+                name: cfg.machine.name.as_deref(),
+                free: if local_reason.is_none() && open_on.is_none() {
+                    free(class, free_local, free_light)
+                } else {
+                    0
+                },
+            };
+            let live_in_project = per_project.get(&run.project).copied().unwrap_or(0);
+            let gate = |w: &WorkerHost| {
+                placed_gate(&run.requires, &cfg, &probes, w, &zoned, live_in_project)
+            };
+            match &open_on {
+                None => placement::place_gated(&ask, &workers, &room, machine, &gate),
+                Some((host, _)) => {
+                    let only: Vec<WorkerHost> = workers
+                        .iter()
+                        .filter(|w| w.cfg.name == *host)
+                        .cloned()
+                        .collect();
+                    match placement::place_gated(&ask, &only, &room, machine, &gate) {
+                        Place::Local => Place::Wait(format!("waiting: {host} is not available")),
+                        other => other,
+                    }
                 }
             }
+        };
+        let (on, reason) = match target {
+            // its worker is already running: no slot or gate applies
+            Place::Local if adopt => (None, None),
+            Place::Local => (
+                None,
+                match (
+                    asked_elsewhere(&run, cfg.machine.name.as_deref()),
+                    local_reason,
+                ) {
+                    (Some(r), _) => Some(r),
+                    (None, Some(r)) if memory_held => {
+                        wants_memory |= other_gate().is_none();
+                        match idle_reviews_hint(spawner, &open, recent, now).await {
+                            0 => Some(r),
+                            n => Some(format!("{r}, {}", idle_reviews_note(n))),
+                        }
+                    }
+                    (None, r) => r,
+                },
+            ),
+            Place::Wait(r) => (None, Some(r)),
+            Place::On(name) => {
+                let at = workers.iter().position(|w| w.cfg.name == name);
+                // the build host of a `remote:` run is still this machine's to judge
+                let why = (run.exec == ExecLevel::Remote)
+                    .then(|| host_gate(&run, hosts, host_cfg, machine, &live_hosts, recent, now))
+                    .flatten();
+                (at.map(|i| (i, name)), why)
+            }
+        };
+
+        if let Some(reason) = reason {
             if run.waiting_reason.as_deref() != Some(reason.as_str()) {
                 report.decisions.push(Decision {
                     project: run.project.clone(),
@@ -596,6 +837,11 @@ pub async fn pass_with(
             continue;
         }
 
+        // placed before the claim: a `spawning` run is never re-placed
+        let host = on.as_ref().map(|(_, name)| name.as_str());
+        if run.host.as_deref() != host && !store.place_run(run.id, host).await? {
+            continue;
+        }
         if !store.claim_queued(run.id).await? {
             continue;
         }
@@ -607,20 +853,33 @@ pub async fn pass_with(
             *live_hosts.entry(h.clone()).or_default() += 1;
             recent.record_host(now, h);
         }
-        match class {
-            SlotClass::Local => {
-                live += 1;
-                recent_local += 1;
+        match &on {
+            Some((i, _)) => {
+                let w = &mut workers[*i];
+                if run.kind == RunKind::Review || class == SlotClass::Light {
+                    w.light_live += 1;
+                } else {
+                    w.live += 1;
+                }
+                w.placed_since_beat += 1;
             }
-            SlotClass::Light => {
-                light_live += 1;
-                recent_light += 1;
+            None => {
+                match class {
+                    SlotClass::Local => {
+                        live += 1;
+                        recent_local += 1;
+                    }
+                    SlotClass::Light => {
+                        light_live += 1;
+                        recent_light += 1;
+                    }
+                }
+                cap = recompute(live, light_live, recent_local, recent_light);
+                (free_local, free_light) = (cap.slots, cap.light_slots);
+                recent.record(now, class);
             }
         }
-        cap = recompute(live, light_live, recent_local, recent_light);
-        (free_local, free_light) = (cap.slots, cap.light_slots);
         *per_project.entry(run.project.clone()).or_default() += 1;
-        recent.record(now, class);
         let decision = |kind: &str, detail: String| Decision {
             project: run.project.clone(),
             ticket: run.ticket.clone(),
@@ -629,9 +888,13 @@ pub async fn pass_with(
         };
         match spawner.start(run.id).await {
             Ok(()) => {
-                report
-                    .decisions
-                    .push(decision("STARTED", format!("run {}", run.id)));
+                report.decisions.push(decision(
+                    "STARTED",
+                    match &on {
+                        Some((_, h)) => format!("run {} on {h}", run.id),
+                        None => format!("run {}", run.id),
+                    },
+                ));
                 report.started.push(run.id);
             }
             Err(e) => {

@@ -112,6 +112,7 @@ impl AccFx {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            link: Default::default(),
         };
         AccFx {
             dir,
@@ -175,6 +176,7 @@ impl AccFx {
 
     pub fn params(&self, account: Option<&str>) -> SpawnParams {
         SpawnParams {
+            host: None,
             account: account.map(str::to_owned),
             requires: None,
             project_root: self.project.root.display().to_string(),

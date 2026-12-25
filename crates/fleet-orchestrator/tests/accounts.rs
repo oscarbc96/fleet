@@ -363,6 +363,7 @@ async fn launch(s: &TursoStore, run_id: i64, id: &str, account: &str, home: Opti
         runtime: Some("claude".into()),
         model: None,
         claude_home: home.map(|h| h.display().to_string()),
+        host: None,
     })
     .await
     .unwrap();
@@ -510,6 +511,7 @@ async fn rpc_bodies_pin_pause_and_resume() {
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        link: Default::default(),
     };
     let named = |n: &str| AccountNameParams { name: n.into() };
     let pin = |n: Option<&str>, p: Option<&str>| AccountUseParams {
@@ -604,6 +606,7 @@ async fn open_opencode_launch_counts_once() {
             runtime: Some("opencode".into()),
             model: None,
             claude_home: None,
+            host: None,
         })
         .await
         .unwrap();

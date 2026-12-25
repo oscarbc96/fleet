@@ -97,6 +97,7 @@ impl Fx {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            link: Default::default(),
         };
         let tracker = Arc::new(FakeTracker::with(vec![]).with_backend(backend));
         Fx {

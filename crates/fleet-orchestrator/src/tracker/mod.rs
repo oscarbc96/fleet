@@ -109,6 +109,8 @@ pub enum TrackerError {
     Auth(String),
     #[error("1Password is locked")]
     Locked,
+    #[error("`op` is not on fleetd's PATH")]
+    OpMissing,
     #[error("rate limited until {retry_at}")]
     RateLimited { retry_at: i64 },
     #[error("not found: {0}")]
@@ -130,6 +132,7 @@ impl From<SecretError> for TrackerError {
     fn from(e: SecretError) -> TrackerError {
         match e {
             SecretError::Locked => TrackerError::Locked,
+            SecretError::OpMissing => TrackerError::OpMissing,
             SecretError::Missing(r) => TrackerError::Auth(format!("secret not found: {r}")),
             other => TrackerError::Other(other.to_string()),
         }

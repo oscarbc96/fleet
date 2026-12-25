@@ -1,3 +1,8 @@
+// A future is copied into the poll frame of every caller (about ten times its size in a debug
+// build), so a chain of large ones overflows the 2 MB stack of a Tokio worker. Box the callee as
+// `spawn::launch_locked` does.
+#![warn(clippy::large_futures)]
+
 pub mod accounts;
 pub mod adopt;
 pub mod automanage;
@@ -20,9 +25,11 @@ pub mod forge;
 pub mod guard;
 pub mod health;
 pub mod hooks;
+pub mod hosts;
 pub mod import;
 pub mod init;
 pub mod janitor;
+pub mod link;
 pub mod liveness;
 pub mod manage;
 pub mod notify;
@@ -30,6 +37,7 @@ pub mod ntfy;
 pub mod opencode;
 pub mod ops;
 pub mod paths;
+mod placed;
 pub mod power;
 pub mod probe;
 pub mod project;
@@ -73,6 +81,7 @@ pub mod hints;
 pub mod palette;
 pub mod park;
 pub mod persona;
+pub mod placement;
 pub mod prloop;
 pub mod protocol;
 pub mod rex;
