@@ -68,8 +68,8 @@ A remote run takes no local slot: it is not counted as a light worker, and `ligh
 `hard_max` and the local slots do not hold it. The host's `max_runs` is its limit. Starting one
 still needs `light_min_free_gb` of free memory and `min_disk_gb` of free disk on your Mac, and
 the memory of its agent is taken into account for local slots. When the host refuses a run, its
-waiting reason names the host. `fleet capacity` shows each host's runs, free memory, disk, load
-and, when it takes no further run, why. A run placed on a worker host takes a light slot on that host.
+waiting reason names the host. `fleet capacity` shows each host's runs, free memory, disk and load
+and, for a host used by `remote:` runs that takes no further one, why. A run placed on a worker host takes a light slot on that host.
 
 Keep a project off a host with `requires.not_hosts`, or allow only some hosts with
 `requires.hosts`. Entries match a host name or any of its tags. A refused spawn fails with

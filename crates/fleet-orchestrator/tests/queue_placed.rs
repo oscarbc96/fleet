@@ -707,3 +707,23 @@ async fn a_hub_parks_only_for_its_own_memory() {
     let asked = cfg_with(|c| c.requires.max_workers = Some(MaxWorkers::Count(0)));
     assert_eq!(parks(&asked, 64.0).await.0, 0, "the project holds it too");
 }
+
+#[tokio::test]
+async fn hub_disk_holds_only_a_run_the_hub_can_take() {
+    for (hosts, held) in [(&["vm"][..], false), (&["vm", "local"][..], true)] {
+        let store = MemStore::new().await;
+        let id = queued(&store, "side-app", "T-1").await;
+        let sp = FakeSpawner::default();
+        let f = cfg_with(move |c| {
+            c.requires.hosts = Some(hosts.iter().map(|h| h.to_string()).collect());
+            c.requires.disk_min_gb = Some(200.0);
+            c.machine.name = Some("mac".into());
+        });
+        let mut full = vm();
+        full.live = 2;
+        let rep = placed(&store, roomy(), &sp, &f, &[full]).await;
+        assert!(sp.started().is_empty(), "{hosts:?}");
+        assert!(store.get(id).await.waiting_reason.is_some(), "{hosts:?}");
+        assert_eq!(rep.disk_held, held, "{hosts:?}");
+    }
+}

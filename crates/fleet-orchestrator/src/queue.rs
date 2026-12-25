@@ -879,7 +879,19 @@ pub async fn pass_placed(
                 .chain([&cfg.requires])
                 .filter_map(|r| r.disk_min_gb)
                 .fold(machine.min_disk_gb, f64::max);
-            report.disk_held |= sample.disk_free_gb < disk_min;
+            // the janitor frees this machine's disk: no use for a run it cannot take
+            let name = cfg.machine.name.as_deref();
+            let layers: Vec<_> = [&cfg.requires]
+                .into_iter()
+                .chain(run.requires.iter().map(|g| &g.requires))
+                .collect();
+            let here = open_on.is_none()
+                && asked_elsewhere(&run, name).is_none()
+                && (workers.is_empty()
+                    || adopt
+                    || parked_here
+                    || placement::hub_may_take(&layers, &workers, name));
+            report.disk_held |= here && sample.disk_free_gb < disk_min;
             if run.waiting_reason.as_deref() != Some(reason.as_str()) {
                 report.decisions.push(Decision {
                     project: run.project.clone(),
