@@ -2560,9 +2560,10 @@ async fn a_start_leaves_other_runs_alone() {
 /// failed and its owner knows.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hub_that_dies_at_any_step_of_a_move_leaves_no_stuck_run() {
-    /// The hub dies after `steps` polls of the move, or, with `None`, as soon as the store
-    /// shows the gap: the old launch ended and no new one open. Whether the move ended first,
-    /// and whether the next start failed the run.
+    /// The hub dies after `steps` polls of the move, or, with `None`, at the first poll boundary
+    /// where the store shows no open launch: the old one ended and no new one yet. The move may
+    /// have written more by then, as several writes can happen in one poll. Whether the move
+    /// ended first, and whether the next start failed the run.
     async fn dies(steps: Option<usize>, to: &str) -> (bool, bool) {
         let fx = Moves::new().await;
         let run = fx.on_vm().await;
@@ -2581,8 +2582,7 @@ async fn a_hub_that_dies_at_any_step_of_a_move_leaves_no_stuck_run() {
                 })
                 .await
             } else {
-                // looked at before every poll of the move; a look that has to wait for the
-                // store gets it before the move's next write, as the store's lock is fair
+                // looked at before every poll of the move
                 let gap = async {
                     while fx
                         .launches(run.id)
@@ -2622,9 +2622,12 @@ async fn a_hub_that_dies_at_any_step_of_a_move_leaves_no_stuck_run() {
         );
         (ended, repaired)
     }
-    // sampled steps can jump over the gap, so it is aimed at too
-    let (a, b) = tokio::join!(dies(None, "vm2"), dies(None, "local"));
-    assert!(a.1 || b.1, "no crash hit the gap");
+    // sampled steps can jump over the gap, so it is aimed at too. Only the move to `vm2` is
+    // sure to stop in it: a move to `local` ends the old launch, places the run and reaches
+    // Spawning within one poll. `a_move_cut_short_fails_at_the_next_start` covers a move to
+    // the hub cut short there.
+    let (a, _) = tokio::join!(dies(None, "vm2"), dies(None, "local"));
+    assert!(a.1, "no crash hit the gap");
     let mut steps = 1;
     loop {
         let (a, b) = tokio::join!(dies(Some(steps), "vm2"), dies(Some(steps), "local"));
