@@ -3342,6 +3342,81 @@ async fn a_launch_sent_again_after_its_host_run_closed_can_be_stopped() {
     assert!(p.tabs().is_empty(), "the worker outlived its run");
 }
 
+/// The host's worker died, its own relaunch waits for a passing error, and the answer to the
+/// hub's relaunch is lost. The hello stops the host's own one, which closes the host run, and the
+/// resend is refused: the hub must not go on with the dead worker. Found by
+/// `no_worker_outlives_its_run_unnoticed`, seed 15.
+#[tokio::test]
+async fn a_hello_that_stops_a_waiting_host_relaunch_leaves_no_silent_run() {
+    let p = Pair::new().await;
+    p.launch(Opens::Yes, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    let host_run = p.host.store.list_runs(Default::default()).await.unwrap()[0].clone();
+    let inbox = Path::new(&host_run.run_dir).join("inbox.md");
+    let _ = fs::remove_file(&inbox);
+    fs::create_dir(&inbox).unwrap();
+    assert!(p.host_relaunches().await);
+    fs::remove_dir(&inbox).unwrap();
+    let there = p.host.run(host_run.id).await.state;
+    assert_eq!(there, RunState::Queued, "{}", p.both().await);
+    assert!(p.tabs().is_empty());
+    p.launch(Opens::Never, Answer::Lost).await;
+    *p.link.plan.lock().unwrap() = (Opens::Never, Answer::Now);
+    p.hello().await;
+    // past every backoff of the host's own relaunch
+    for _ in 0..5 {
+        p.host.clock.advance(Duration::from_secs(3600));
+        supervise(&p.host.ctx, p.host.dir.path()).await;
+        p.quiet().await;
+        p.signals().await;
+    }
+    assert!(p.has_worker().await, "no live worker\n{}", p.both().await);
+    // the hub asks again for the stops: nothing more is said
+    let told = p.fx.needs_owner().await;
+    for l in p.host.store.link_launches().await.unwrap() {
+        if l.stopped_at.is_some() {
+            let at = LaunchRef {
+                run: l.hub_run,
+                launch_id: l.launch_id,
+                launch_n: l.hub_n,
+            };
+            let (close, note) = (None, None);
+            let _ = p.link.exec.handle(HostCall::Stop { at, close, note }).await;
+        }
+    }
+    p.signals().await;
+    assert_eq!(p.fx.needs_owner().await, told);
+}
+
+/// The same waiting relaunch, stopped as a launch the hub saw refused: the run it closes on the
+/// host had a dead worker, which the hub must hear of.
+#[tokio::test]
+async fn an_abandoned_stop_of_a_waiting_host_relaunch_leaves_no_silent_run() {
+    let p = Pair::new().await;
+    p.launch(Opens::Yes, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    let host_run = p.host.store.list_runs(Default::default()).await.unwrap()[0].clone();
+    let inbox = Path::new(&host_run.run_dir).join("inbox.md");
+    let _ = fs::remove_file(&inbox);
+    fs::create_dir(&inbox).unwrap();
+    assert!(p.host_relaunches().await);
+    fs::remove_dir(&inbox).unwrap();
+    let there = p.host.run(host_run.id).await.state;
+    assert_eq!(there, RunState::Queued, "{}", p.both().await);
+    let links = p.host.store.link_launches().await.unwrap();
+    let own = links.into_iter().find(|l| l.hub_n == 2).unwrap();
+    let at = LaunchRef {
+        run: own.hub_run,
+        launch_id: own.launch_id,
+        launch_n: own.hub_n,
+    };
+    let (close, note) = (Some(Verdict::Abandoned), None);
+    let stop = HostCall::Stop { at, close, note };
+    p.link.exec.handle(stop).await.unwrap();
+    p.signals().await;
+    assert!(p.has_worker().await, "no live worker\n{}", p.both().await);
+}
+
 /// Random launches, host relaunches, hellos, lost replies, lost stops, resends and restarts of one run on one host, then
 /// a close. A tab that outlives the close is told to the owner, and once the owed stops get
 /// through no tab is left.

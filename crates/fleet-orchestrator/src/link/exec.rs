@@ -391,10 +391,18 @@ impl Executor {
                     }
                 }
                 // a tab left open is this host's own: `close` has logged it
-                (Some(v), _) => {
+                (Some(v), state) => {
+                    // a refused launch leaves the hub's run open: it may go on with an older
+                    // worker, which this close ends
+                    if v == Verdict::Abandoned
+                        && matches!(state, RunState::Queued | RunState::Failed)
+                    {
+                        self.retired(&link).await?;
+                    }
                     ops::close(&self.ctx, &r, v, note).await?;
                 }
                 (None, RunState::Queued | RunState::Failed) => {
+                    self.retired(&link).await?;
                     ops::close(&self.ctx, &r, Verdict::Stopped, note).await?;
                 }
                 (None, RunState::Closed) => {}
