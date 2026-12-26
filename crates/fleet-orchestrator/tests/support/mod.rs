@@ -375,6 +375,7 @@ if [ "$1" = install ]; then
     for f in "$conf" "$HOME/.config/fleet/config.toml"; do echo '# mine' >> "$f"; done
   fi
   bad && { echo 'mise ERROR cannot install' >&2; exit 1; }
+  [ -f "$HOME/install-fails" ] && { echo 'mise ERROR cannot install' >&2; exit 1; }
   echo "$v" >> "$HOME/installed"
   [ -f "$HOME/install-then-fail" ] && { echo 'mise ERROR hook' >&2; exit 1; }
   [ -f "$HOME/down-for" ] && cp "$HOME/down-for" "$HOME/down-left"

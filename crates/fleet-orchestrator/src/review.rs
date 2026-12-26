@@ -282,7 +282,13 @@ pub async fn on_worker_review(
     let prev = match prev {
         Some(r) if r.state == RunState::Failed => {
             // a failed reviewer holds no slot: close it so a fresh one can be queued
-            Some(close_failed(ctx, &r).await?)
+            let stops = owe_stops(ctx, &r, Verdict::Abandoned).await?;
+            let closed = close_failed(ctx, &r).await;
+            let r = closed_or_undo(ctx, &stops, closed).await?;
+            let note = Some("abandoned");
+            let closed = book_launches(ctx, r.clone(), Verdict::Abandoned, note, stops).await;
+            send_stops(ctx, closed);
+            Some(r)
         }
         other => other,
     };
@@ -627,7 +633,8 @@ async fn record_launch(
     verdict: Verdict,
     note: Option<String>,
 ) {
-    if let Err(e) = ctx.store.end_launch(&l.id, verdict, l.tokens).await {
+    let tokens = crate::spawn::launch_tokens(ctx, run, l).await;
+    if let Err(e) = ctx.store.end_launch(&l.id, verdict, tokens).await {
         tracing::warn!(error = %e, run = run.id, "could not end the review launch");
         return;
     }
@@ -652,7 +659,7 @@ async fn record_launch(
         launches: i64::from(l.n),
         messages: l.messages,
         note,
-        tokens: l.tokens,
+        tokens,
         source: None,
         account: l.account.clone(),
     };
@@ -852,4 +859,47 @@ pub async fn after_set(ctx: &SpawnCtx, cfg: &Config, p: &SetParams, was: RunStat
         },
         _ => Ok(()),
     }
+}
+
+/// Set after one whole pass of [`backfill_tokens`]: a transcript that is gone stays gone, so
+/// the old reviews are not read again on every start.
+const BACKFILLED_KEY: &str = "backfill:review_tokens";
+
+/// Book the transcript tokens of the hub's closed reviews that have none, once. A `stop` ends
+/// the pass between two launches, and the next start does it again.
+pub async fn backfill_tokens(
+    ctx: &SpawnCtx,
+    stop: &tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    if ctx.store.meta_get(BACKFILLED_KEY).await?.is_some() {
+        return Ok(());
+    }
+    let filter = crate::store::RunFilter {
+        kind: Some(RunKind::Review),
+        state: Some(RunState::Closed),
+        ..Default::default()
+    };
+    let (mut booked, mut unread) = (0_u32, 0_u32);
+    for run in ctx.store.list_runs(filter).await? {
+        for l in ctx.store.list_launches(run.id).await? {
+            if l.tokens.is_some() || !l.on_hub() {
+                continue;
+            }
+            if *stop.borrow() {
+                return Ok(());
+            }
+            match crate::spawn::launch_tokens(ctx, &run, &l).await {
+                Some(t) => {
+                    ctx.store.raise_launch_tokens(&l.id, t).await?;
+                    booked += 1;
+                }
+                None => unread += 1,
+            }
+            // a transcript is read without yielding: let the daemon's other tasks in
+            tokio::task::yield_now().await;
+        }
+    }
+    ctx.store.meta_set(BACKFILLED_KEY, "1").await?;
+    tracing::info!(booked, unread, "review token backfill done");
+    Ok(())
 }

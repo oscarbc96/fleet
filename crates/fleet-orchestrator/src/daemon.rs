@@ -2092,6 +2092,15 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
             }
         })
     };
+    // Own task: reading old transcripts delays neither the start nor a request.
+    let backfill_task = {
+        let (ctx, stop) = (spawn_ctx.clone(), stop_rx.clone());
+        tokio::spawn(async move {
+            if let Err(e) = crate::review::backfill_tokens(&ctx, &stop).await {
+                tracing::warn!(error = %e, "review token backfill failed");
+            }
+        })
+    };
     // Own task: the Rex/osascript path never waits on ntfy.
     let ntfy_task = global.ntfy.enabled.then(|| {
         tokio::spawn(crate::ntfy::run_listener(
@@ -2289,7 +2298,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     let _ = stop_tx.send(true);
     // Let a pass that is mid-spawn finish (a tab opened but not recorded is what startup then
     // has to untangle); a pass stuck beyond the grace is dropped.
-    for t in [replay_task, tick_task] {
+    for t in [replay_task, tick_task, backfill_task] {
         let abort = t.abort_handle();
         if tokio::time::timeout(Duration::from_secs(10), t)
             .await

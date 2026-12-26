@@ -638,3 +638,27 @@ fn sync_slug_is_stable_and_separates_same_tail_branches() {
     // pinned: the hash must not change with the toolchain
     assert_eq!(sync_slug("m2/t1"), "t1-37533bb2");
 }
+
+#[test]
+fn vm_run_with_a_closed_stdout_keeps_the_exit_code_and_frees_the_slot() {
+    let fx = Fx::new();
+    fx.write_config(&[("vm", REX)]);
+    let slot = fx.env.temp.path().join("buildlock/hosts/vm/slot.0");
+    for code in [0, 7] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let script = format!("echo out; exit {code}");
+        let out = fx
+            .cmd(
+                &["vm", "run", "-C", "/tmp", "--", "sh", "-c", &script],
+                fx.work.path(),
+            )
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{}", text(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        assert!(!slot.exists(), "slot released");
+    }
+}

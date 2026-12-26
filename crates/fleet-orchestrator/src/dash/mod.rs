@@ -1535,6 +1535,9 @@ const LIST_BLOCKS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Run the dashboard until `q`. Alerts go to stdout (the dash's own terminal).
 pub fn run(paths: &Paths, term: Arc<dyn Terminal>, scope: Scope) -> anyhow::Result<()> {
+    // ratatui panics on a closed stdout: meet it first, with a sequence that changes nothing
+    let mut out = crate::stdout_pipe::Stdout;
+    out.write_all(b"\x1b[0m").and_then(|()| out.flush())?;
     block_on_then_leave(async {
         let (keys, key_rx) = mpsc::unbounded_channel::<KeyCode>();
         std::thread::spawn(move || {

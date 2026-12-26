@@ -506,3 +506,106 @@ async fn the_fake_does_not_reopen_a_closed_ticket_on_a_run_write() {
         .unwrap();
     assert_eq!(f.get("GH-1").await.unwrap().state, TicketState::Todo);
 }
+
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_skipped_file_is_logged_once_per_file_and_reason() {
+    let log = Log::default();
+    let sink = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish(),
+    );
+    let d = TempDir::new().unwrap();
+    let t = local(&d);
+    let put = |name: &str, text: &str, secs: u64| {
+        write(&d, name, text);
+        fs::File::options()
+            .write(true)
+            .open(d.path().join(format!("{name}.md")))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    };
+    let count = |needle: &str| {
+        String::from_utf8(log.0.lock().unwrap().clone())
+            .unwrap()
+            .matches(needle)
+            .count()
+    };
+    let poll = async || {
+        for _ in 0..3 {
+            t.list(None).await.unwrap();
+        }
+    };
+
+    put("T-1", "no front matter\n", 1);
+    put("T-2", "---\nstate: nonsense\n---\n", 1);
+    put("bad name", "x\n", 1);
+    poll().await;
+    assert_eq!(count("skipping unreadable ticket"), 2);
+    assert_eq!(count("bad file name"), 1);
+
+    // the reason changes while the file's size and time stay the same
+    put("T-2", "---\nstate: whatever\n---\n", 1);
+    poll().await;
+    assert_eq!(count("skipping unreadable ticket"), 3);
+
+    // the file changes, the reason stays
+    put("T-1", "still no front matter\n", 2);
+    poll().await;
+    assert_eq!(count("skipping unreadable ticket"), 4);
+
+    // readable again, then broken again exactly as before
+    put("T-1", "---\ntitle: ok\n---\n", 2);
+    poll().await;
+    put("T-1", "still no front matter\n", 2);
+    poll().await;
+    assert_eq!(count("skipping unreadable ticket"), 5);
+
+    // removed, then put back exactly as before
+    fs::remove_file(d.path().join("T-1.md")).unwrap();
+    poll().await;
+    put("T-1", "still no front matter\n", 2);
+    poll().await;
+    assert_eq!(count("skipping unreadable ticket"), 6);
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_utf8_is_logged_once() {
+    let log = Log::default();
+    let sink = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish(),
+    );
+    let d = TempDir::new().unwrap();
+    fs::write(d.path().join("T-1.md"), b"---\ntitle: \xff\n---\n").unwrap();
+    let t = local(&d);
+    for _ in 0..3 {
+        assert!(t.list(None).await.unwrap().is_empty());
+    }
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        text.matches("skipping unreadable ticket").count(),
+        1,
+        "{text}"
+    );
+}
