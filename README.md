@@ -31,6 +31,12 @@ Queued runs start by explicit priority, then reviews (a review run, or a run wit
 
 When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
 
+### Upgrading to 0.6.5
+
+- From 0.6.4: no database migration and no config change, and nothing to do beyond the upgrade and the daemon restart. From an older version, read the notes below first.
+- An opencode launch that waits for its screen no longer holds up the queue or the daemon's tick: once its tab is open, other work starts meanwhile. The launch keeps its slot, and an error after the tab opened shows on the run, not in that queue pass.
+- `pmset`, `route` and `osascript` are now killed when they hang for 5 s. `pmset` and `route` then keep their last answer and are left alone for 30 s. A needs-you alert whose `osascript` timed out counts as delivered, so it is not repeated.
+
 ### Upgrading to 0.6.4
 
 - From 0.6.3: no database migration and no config change. From an older version, read the notes below first.
