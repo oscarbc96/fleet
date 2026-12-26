@@ -237,9 +237,12 @@ async fn set_ready_adds_ready_label_and_todo_keeps_it() {
         .await;
     Mock::given(method("PATCH"))
         .and(path(issue_path(3)))
-        .and(body_partial_json(
-            json!({"state": "open", "labels": ["fleet"]}),
-        ))
+        .and(body_partial_json(json!({"labels": ["fleet"]})))
+        .and(|r: &wiremock::Request| {
+            serde_json::from_slice::<serde_json::Value>(&r.body)
+                .map(|v| v.get("state").is_none())
+                .unwrap_or(false)
+        })
         .respond_with(json_resp(fixture("issue_todo.json")))
         .expect(1)
         .mount(&s)
@@ -579,4 +582,50 @@ async fn run_state_write_leaves_a_closed_issue_alone() {
             .collect();
         assert!(writes.is_empty(), "{state:?} wrote {writes:?}");
     }
+}
+
+#[tokio::test]
+async fn explicit_todo_reopens_a_closed_issue() {
+    let s = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(issue_path(4)))
+        .respond_with(json_resp(fixture("issue_done.json")))
+        .mount(&s)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(issue_path(4)))
+        .and(body_partial_json(json!({"state": "open"})))
+        .respond_with(json_resp(fixture("issue_todo.json")))
+        .expect(1)
+        .mount(&s)
+        .await;
+    tracker(&s)
+        .set_state_explicit("GH-4", TicketState::Todo)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn done_on_a_closed_issue_clears_the_old_status_label() {
+    let s = MockServer::start().await;
+    let mut closed = fixture("issue_done.json");
+    closed["labels"] = json!([{"name": "status:review"}, {"name": "bug"}]);
+    Mock::given(method("GET"))
+        .and(path(issue_path(4)))
+        .respond_with(json_resp(closed))
+        .mount(&s)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(issue_path(4)))
+        .and(body_partial_json(
+            json!({"labels": ["bug"], "state": "closed"}),
+        ))
+        .respond_with(json_resp(fixture("issue_done.json")))
+        .expect(1)
+        .mount(&s)
+        .await;
+    tracker(&s)
+        .set_state("GH-4", TicketState::Done)
+        .await
+        .unwrap();
 }

@@ -179,17 +179,17 @@ pub async fn set_state_explicit(
             Ok(Err(e)) => return Err(e),
         };
         let other = |e: Error| TrackerError::Other(e.to_string());
-        if outcome == Explicit::Written {
-            readable_again(&store, &hub, &project, &ticket)
-                .await
-                .map_err(other)?;
-        }
         let now = clock.now().as_second();
         for op in ["set_state", "set_state_explicit"] {
             store
                 .outbox_supersede(&project, &ticket, op, now, "superseded by ticket status")
                 .await
                 .map_err(other)?;
+        }
+        if outcome == Explicit::Written
+            && let Err(e) = readable_again(&store, &hub, &project, &ticket).await
+        {
+            tracing::warn!(project, ticket, error = %e, "updating the unreadable item failed");
         }
         if outcome == Explicit::Queued {
             enqueue(
@@ -368,6 +368,7 @@ async fn deliver(
         TrackerError::Locked | TrackerError::OpMissing => Ok(Step::Stop),
         TrackerError::NotFound(_) => {
             finish_row(ctx, row, now, Some("ticket not in tracker")).await?;
+            readable_again(&ctx.store, &ctx.hub, &row.project, &row.ticket).await?;
             Ok(Step::Dropped)
         }
         // a transport error says nothing about the write: wait, never give up
@@ -442,10 +443,19 @@ async fn give_up(ctx: &SpawnCtx, row: &OutboxRow, op: &OutboxOp, msg: &str) -> R
 }
 
 /// One review item per project for all the tickets it cannot read, raised when a ticket joins
-/// them.
+/// them. Without a pending item the recorded tickets are stale (the owner resolved it, or fleet
+/// stopped before filing it), so the list starts again.
 async fn unreadable(ctx: &SpawnCtx, row: &OutboxRow, msg: &str) -> Result<()> {
     let key = format!("{UNREADABLE_PREFIX}{}/{}", row.project, row.ticket);
-    if ctx.store.meta_get(&key).await?.is_some() {
+    if pending_unreadable(&*ctx.store, &row.project)
+        .await?
+        .is_empty()
+    {
+        let prefix = format!("{UNREADABLE_PREFIX}{}/", row.project);
+        for stale in ctx.store.meta_keys(&prefix).await? {
+            ctx.store.meta_delete(&stale).await?;
+        }
+    } else if ctx.store.meta_get(&key).await?.is_some() {
         return Ok(());
     }
     ctx.store.meta_set(&key, msg).await?;
@@ -477,6 +487,14 @@ async fn readable_again(
         return Ok(());
     }
     store.meta_delete(&key).await?;
+    for id in pending_unreadable(&**store, project).await? {
+        set_unreadable_item(store, hub, project, id).await?;
+    }
+    Ok(())
+}
+
+/// Ids of the project's pending unreadable items.
+async fn pending_unreadable(store: &dyn Store, project: &str) -> Result<Vec<i64>> {
     let pending = store
         .list_review_items(ReviewFilter {
             project: Some(project.to_owned()),
@@ -485,10 +503,11 @@ async fn readable_again(
             ..Default::default()
         })
         .await?;
-    for item in pending.iter().filter(|i| i.reason == WRITE_FAILED) {
-        set_unreadable_item(store, hub, project, item.id).await?;
-    }
-    Ok(())
+    Ok(pending
+        .iter()
+        .filter(|i| i.reason == WRITE_FAILED)
+        .map(|i| i.id)
+        .collect())
 }
 
 /// Bring a pending item up to date with the tickets still unreadable.

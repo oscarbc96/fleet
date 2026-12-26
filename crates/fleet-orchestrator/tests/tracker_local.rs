@@ -484,3 +484,25 @@ async fn front_matter_fleet_keys_become_labels() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_file_that_is_not_utf8_is_unreadable() {
+    let d = TempDir::new().unwrap();
+    fs::write(d.path().join("T-1.md"), b"---\ntitle: \xff\n---\n").unwrap();
+    let e = local(&d)
+        .set_state("T-1", TicketState::Review)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, TrackerError::Unreadable(_)), "{e:?}");
+}
+
+#[tokio::test]
+async fn the_fake_does_not_reopen_a_closed_ticket_on_a_run_write() {
+    let f = FakeTracker::with(vec![tk("GH-1", TicketState::Done, &[])]);
+    f.set_state("GH-1", TicketState::Todo).await.unwrap();
+    assert_eq!(f.get("GH-1").await.unwrap().state, TicketState::Done);
+    f.set_state_explicit("GH-1", TicketState::Todo)
+        .await
+        .unwrap();
+    assert_eq!(f.get("GH-1").await.unwrap().state, TicketState::Todo);
+}

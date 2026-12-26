@@ -102,6 +102,9 @@ impl LocalTracker {
         let p = self.find(id)?;
         match std::fs::read_to_string(&p) {
             Ok(s) => Ok((p, s)),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                Err(unreadable(format!("ticket {id}: not valid UTF-8")))
+            }
             Err(e) => Err(io(&p, e)),
         }
     }

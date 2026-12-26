@@ -18,6 +18,7 @@ use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::{RunRef, SetParams, SpawnParams};
 use fleet_orchestrator::review;
+use fleet_orchestrator::reviewq::{self, ItemRef, SetOp};
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::secrets::SecretError;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
@@ -287,6 +288,12 @@ impl Fx {
         outbox::enqueue(&*self.store, &*self.clock, "demo", "T-1", op)
             .await
             .unwrap()
+    }
+
+    async fn push_for(&self, ticket: &str, op: OutboxOp) {
+        outbox::enqueue(&*self.store, &*self.clock, "demo", ticket, op)
+            .await
+            .unwrap();
     }
 
     async fn items(&self) -> Vec<fleet_orchestrator::store::ReviewItem> {
@@ -1064,4 +1071,96 @@ async fn the_unreadable_item_lists_a_bounded_number_of_tickets() {
     assert_eq!(notes.len(), 1, "{notes:#?}");
     assert!(notes[0].1.contains("and 5 more"), "{notes:#?}");
     assert!(!notes[0].1.contains("T-34,"), "{notes:#?}");
+}
+
+/// The owner resolves the project's unreadable item by hand.
+async fn resolve_item(fx: &Fx) {
+    let item = fx
+        .items()
+        .await
+        .into_iter()
+        .find(|i| i.state == ReviewState::Pending)
+        .unwrap();
+    reviewq::set(
+        &fx.ctx.hub,
+        Some(&ItemRef::Id(item.id)),
+        SetOp::Done("seen".into()),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_ticket_broken_again_after_the_item_was_resolved_raises_a_new_one() {
+    let fx = Fx::new().await;
+    let local = queue_local(&fx, &["T-11"], BROKEN).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    queue_local(&fx, &["T-11"], FIXED).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    // resolving an already closed item is the owner's call too
+    let id = fx.items().await[0].id;
+    reviewq::set(
+        &fx.ctx.hub,
+        Some(&ItemRef::Id(id)),
+        SetOp::Done("ok".into()),
+    )
+    .await
+    .unwrap();
+    queue_local(&fx, &["T-11"], BROKEN).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    let states: Vec<ReviewState> = item_notes(&fx).await.into_iter().map(|n| n.0).collect();
+    assert_eq!(states, [ReviewState::Reviewed, ReviewState::Pending]);
+}
+
+#[tokio::test]
+async fn a_write_lost_after_the_item_was_resolved_is_raised_again() {
+    let fx = Fx::new().await;
+    let local = queue_local(&fx, &["T-11"], BROKEN).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    resolve_item(&fx).await;
+    queue_local(&fx, &["T-11"], BROKEN).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    let states: Vec<ReviewState> = item_notes(&fx).await.into_iter().map(|n| n.0).collect();
+    assert_eq!(states, [ReviewState::Reviewed, ReviewState::Pending]);
+}
+
+#[tokio::test]
+async fn a_deleted_ticket_does_not_come_back_after_the_item_was_resolved() {
+    let fx = Fx::new().await;
+    let local = queue_local(&fx, &["T-11"], BROKEN).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    fs::remove_file(fx.project.root.join(".fleet/tickets/T-11.md")).unwrap();
+    resolve_item(&fx).await;
+    queue_local(&fx, &["T-12"], BROKEN).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    let notes = item_notes(&fx).await;
+    assert!(notes[1].1.contains("T-12"), "{notes:#?}");
+    assert!(!notes[1].1.contains("T-11"), "{notes:#?}");
+    queue_local(&fx, &["T-12"], FIXED).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    assert_eq!(item_notes(&fx).await[1].0, ReviewState::Closed);
+}
+
+/// A crash after the ticket was recorded and before its item was filed.
+#[tokio::test]
+async fn a_recorded_ticket_without_an_item_is_raised() {
+    let fx = Fx::new().await;
+    fx.store
+        .meta_set("tracker_unreadable:demo/T-11", "half done")
+        .await
+        .unwrap();
+    let local = queue_local(&fx, &["T-11"], BROKEN).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    assert_eq!(item_notes(&fx).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_ticket_found_deleted_leaves_the_unreadable_item() {
+    let fx = Fx::new().await;
+    let local = queue_local(&fx, &["T-11"], BROKEN).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    fs::remove_file(fx.project.root.join(".fleet/tickets/T-11.md")).unwrap();
+    fx.push_for("T-11", OutboxOp::Comment("late".into())).await;
+    assert_eq!(outbox::drain(&fx.ctx, &local, 50).await.unwrap().dropped, 1);
+    assert_eq!(item_notes(&fx).await[0].0, ReviewState::Closed);
 }

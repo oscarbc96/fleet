@@ -394,10 +394,8 @@ impl GithubTracker {
         }
         let mut body = json!({"labels": labels});
         match s {
-            TicketState::Todo => {
-                body["state"] = json!("open");
-            }
-            TicketState::Ready
+            TicketState::Todo
+            | TicketState::Ready
             | TicketState::InProgress
             | TicketState::Blocked
             | TicketState::Review

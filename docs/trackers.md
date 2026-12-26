@@ -101,8 +101,9 @@ order per ticket, so a tracker outage never blocks a run. Failed writes back off
 raised. A network error waits and never gives up. While `op` is locked the outbox pauses.
 
 A local ticket file that cannot be parsed is not retried. The project gets one
-`tracker_write_failed` item listing the affected tickets; a later state write that succeeds takes
-its ticket off the list, and the item closes when the list is empty.
+`tracker_write_failed` item listing the affected tickets; a later state write that succeeds, or a
+write that finds the ticket deleted, takes its ticket off the list, and the item closes when the
+list is empty. Once you resolve the item, the next lost write raises a new one.
 
 ## Auto start
 
