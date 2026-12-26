@@ -65,6 +65,7 @@ fn network_probe_uses_route_exit_status() {
     let t = tempfile::tempdir().unwrap();
     let up = script(t.path(), "route-up", "exit 0");
     let down = script(t.path(), "route-down", "exit 1");
+    fleet_orchestrator::power::set_probe_limit(support::WAIT);
     assert_eq!(network_up(&up), Some(true));
     assert_eq!(network_up(&down), Some(false));
     assert_eq!(network_up(&t.path().join("missing")), None);
@@ -260,6 +261,7 @@ async fn no_spawn_wakes_followers_as_a_judgment_event() {
         manager: None,
     });
     // a live subscription starts at the newest event: a sentinel tells us it is positioned
+    let t0 = Instant::now();
     loop {
         hub.emit(fleet_orchestrator::events::EventKind::NeedsOwner.new_event(
             Some("demo"),
@@ -269,6 +271,7 @@ async fn no_spawn_wakes_followers_as_a_judgment_event() {
         ))
         .await
         .unwrap();
+        assert!(t0.elapsed() < support::WAIT, "no sentinel event");
         if let Ok(Some(v)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
             && v.to_string().contains("sentinel")
         {

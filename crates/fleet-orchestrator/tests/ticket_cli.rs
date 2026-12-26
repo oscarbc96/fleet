@@ -581,6 +581,43 @@ fn ticket_locked_op_raises_the_shared_alert() {
     }
 }
 
+/// A sync asked while the first tick's `route` is still running takes that run's answer.
+#[test]
+fn tracker_sync_during_the_first_route_read_is_still_offline() {
+    let t = tempfile::tempdir().unwrap();
+    let (gate, asked) = (t.path().join("gate"), t.path().join("gate.asked"));
+    // the first call, the first tick's, answers only once the gate is open (or the temp dir is
+    // gone); later calls answer at once. Down every time.
+    let route = t.path().join("route-fake");
+    let script = format!(
+        "#!/bin/sh\nmkdir '{gate}.first' 2>/dev/null || exit 1\ntouch '{asked}'\n\
+         while [ ! -e '{gate}' ] && [ -e '{asked}' ]; do sleep 0.02; done\nexit 1\n",
+        gate = gate.display(),
+        asked = asked.display(),
+    );
+    std::fs::write(&route, script).unwrap();
+    std::fs::set_permissions(&route, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let s = setup(Seed {
+        daemon_env: vec![("FLEET_ROUTE_BIN".into(), route.display().to_string())],
+        ..Default::default()
+    });
+    let deadline = Instant::now() + support::WAIT;
+    while !asked.exists() {
+        assert!(Instant::now() < deadline, "the first tick never ran route");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = &s;
+        scope.spawn(move || tx.send(s.out(&["tracker", "sync"], None)).unwrap());
+        // time for a sync that does not wait to show it, well inside the probe limit
+        let early = rx.recv_timeout(Duration::from_secs(1));
+        std::fs::write(&gate, "").unwrap();
+        early.unwrap_or_else(|_| rx.recv_timeout(support::WAIT).unwrap())
+    });
+    assert_eq!(out, format!("skipped {}: offline\n", s.name));
+}
+
 /// I4: a manual sync while offline skips, counts no failure and leaves `next_at` alone.
 #[test]
 fn tracker_sync_offline_skips_without_failure() {

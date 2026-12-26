@@ -1,12 +1,14 @@
 //! Owner notifications. Backend `rex`: attached dash consumers first, else osascript.
 //! notify-rust is not used (no banner seen in the 12-19 spike).
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::events::Dashes;
+use crate::power::{PROBE_LIMIT, run_limited};
 use crate::{Error, Result};
 
 /// Result of handing a NEEDS_OWNER alert to a backend.
@@ -54,11 +56,21 @@ pub trait Notifier: Send + Sync {
 /// `osascript -e 'display notification ...'`. The binary comes from `FLEET_OSASCRIPT`.
 pub struct Osascript {
     bin: PathBuf,
+    limit: Duration,
 }
 
 impl Osascript {
     pub fn new(bin: impl Into<PathBuf>) -> Self {
-        Self { bin: bin.into() }
+        Self {
+            bin: bin.into(),
+            limit: PROBE_LIMIT,
+        }
+    }
+
+    /// Change how long `osascript` may run (default [`PROBE_LIMIT`]).
+    pub fn with_limit(mut self, limit: Duration) -> Self {
+        self.limit = limit;
+        self
     }
 
     pub fn from_env() -> Self {
@@ -79,22 +91,41 @@ impl Osascript {
 }
 
 impl Notifier for Osascript {
+    /// A timeout counts as handed off: the banner may be on screen, and a retry would repeat it
+    /// on every pass.
+    fn needs_owner(
+        &self,
+        _ticket: &str,
+        _reason: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<Handoff> {
+        match self.notify(title, body) {
+            Err(e @ Error::NotifyTimedOut(_)) => {
+                tracing::warn!(error = %e, "taking the notification as delivered");
+                Ok(Handoff::Delivered)
+            }
+            r => r.map(|()| Handoff::Delivered),
+        }
+    }
+
     fn notify(&self, title: &str, body: &str) -> Result<()> {
-        let out = Command::new(&self.bin)
-            .arg("-e")
-            .arg(Self::script(title, body))
-            .output()
-            .map_err(|source| Error::Io {
-                path: self.bin.clone(),
-                source,
-            })?;
-        if out.status.success() {
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("-e").arg(Self::script(title, body));
+        let (status, _) = run_limited(cmd, self.limit).map_err(|source| {
+            if source.kind() == ErrorKind::TimedOut {
+                Error::NotifyTimedOut(self.limit)
+            } else {
+                Error::Io {
+                    path: self.bin.clone(),
+                    source,
+                }
+            }
+        })?;
+        if status.success() {
             Ok(())
         } else {
-            Err(Error::Other(format!(
-                "osascript exited with {}",
-                out.status
-            )))
+            Err(Error::Other(format!("osascript exited with {status}")))
         }
     }
 }
@@ -144,9 +175,7 @@ impl Notifier for Rex {
         if !self.macos {
             return Ok(Handoff::Undelivered);
         }
-        self.fallback
-            .notify(title, body)
-            .map(|()| Handoff::Delivered)
+        self.fallback.needs_owner(ticket, reason, title, body)
     }
 
     /// The dash shows the host from its own list, so the screen is told as well.
@@ -155,10 +184,7 @@ impl Notifier for Rex {
             .dashes
             .send(&Self::dash_notify(host, reason, "blocked"));
         if self.macos {
-            return self
-                .fallback
-                .notify(title, body)
-                .map(|()| Handoff::Delivered);
+            return self.fallback.host_notice(host, reason, title, body);
         }
         Ok(if dashes > 0 {
             Handoff::Delivered
