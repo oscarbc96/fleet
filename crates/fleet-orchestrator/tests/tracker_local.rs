@@ -485,6 +485,28 @@ async fn front_matter_fleet_keys_become_labels() {
     );
 }
 
+#[tokio::test]
+async fn a_file_that_is_not_utf8_is_unreadable() {
+    let d = TempDir::new().unwrap();
+    fs::write(d.path().join("T-1.md"), b"---\ntitle: \xff\n---\n").unwrap();
+    let e = local(&d)
+        .set_state("T-1", TicketState::Review)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, TrackerError::Unreadable(_)), "{e:?}");
+}
+
+#[tokio::test]
+async fn the_fake_does_not_reopen_a_closed_ticket_on_a_run_write() {
+    let f = FakeTracker::with(vec![tk("GH-1", TicketState::Done, &[])]);
+    f.set_state("GH-1", TicketState::Todo).await.unwrap();
+    assert_eq!(f.get("GH-1").await.unwrap().state, TicketState::Done);
+    f.set_state_explicit("GH-1", TicketState::Todo)
+        .await
+        .unwrap();
+    assert_eq!(f.get("GH-1").await.unwrap().state, TicketState::Todo);
+}
+
 #[derive(Clone, Default)]
 struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -562,4 +584,28 @@ async fn a_skipped_file_is_logged_once_per_file_and_reason() {
     put("T-1", "still no front matter\n", 2);
     poll().await;
     assert_eq!(count("skipping unreadable ticket"), 6);
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_utf8_is_logged_once() {
+    let log = Log::default();
+    let sink = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish(),
+    );
+    let d = TempDir::new().unwrap();
+    fs::write(d.path().join("T-1.md"), b"---\ntitle: \xff\n---\n").unwrap();
+    let t = local(&d);
+    for _ in 0..3 {
+        assert!(t.list(None).await.unwrap().is_empty());
+    }
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        text.matches("skipping unreadable ticket").count(),
+        1,
+        "{text}"
+    );
 }
