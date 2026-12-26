@@ -6,7 +6,9 @@ mod opencode_fx;
 mod queue_fx;
 mod support;
 
+use std::fmt::Debug;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -58,6 +60,27 @@ async fn open(ctx: &SpawnCtx) -> Vec<RunRow> {
         ..Default::default()
     };
     ctx.store.list_runs(f).await.unwrap()
+}
+
+/// Drives `run` until `seen` holds. Fails when `run` ends first, or after [`support::WAIT`].
+async fn until_seen<F>(run: &mut F, what: &str, seen: impl Fn() -> bool)
+where
+    F: Future + Unpin,
+    F::Output: Debug,
+{
+    let wait = async {
+        for _ in 0..support::polls(5) {
+            if seen() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no {what} in {:?}", support::WAIT);
+    };
+    tokio::select! {
+        out = run => panic!("ended with {out:?} before {what}"),
+        () = wait => {}
+    }
 }
 
 async fn try_park(ctx: &SpawnCtx, dir: &Path, ps: &str) -> bool {
@@ -338,19 +361,8 @@ async fn a_worker_that_leaves_review_at_the_last_moment_is_not_parked() {
     fs::write(&hold, "").unwrap();
     let park = try_park(&fx.ctx, fx.dir.path(), PS_IDLE);
     tokio::pin!(park);
-    let captured = async {
-        for _ in 0..support::polls(5) {
-            if fx.path("rex/held.capture").exists() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("no capture in {:?}, try_park still runs", support::WAIT);
-    };
-    tokio::select! {
-        parked = &mut park => panic!("try_park answered {parked} before any capture was held"),
-        () = captured => {}
-    }
+    let held = fx.path("rex/held.capture");
+    until_seen(&mut park, "held capture", || held.exists()).await;
     fx.store
         .transition(run.id, RunState::Running, Cause::ChangesAsked, None)
         .await
@@ -391,10 +403,10 @@ async fn a_message_that_meets_the_parking_arrives_once() {
     fs::write(&hold, "").unwrap();
     let r = work();
     let say = ops::say(&fx.ctx, &r, "rename the flag");
+    tokio::pin!(say);
+    let held = fx.path("rex/held.block.event");
+    until_seen(&mut say, "held block event", || held.exists()).await;
     let parks = async {
-        while !fx.path("rex/held.block.event").exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
         park_it(&fx).await;
         fs::remove_file(&hold).unwrap();
     };
@@ -668,11 +680,13 @@ async fn a_message_for_a_busy_worker_that_was_parked_meanwhile_wakes_it() {
     let parking = lock.lock().await;
     let r = work();
     let say = ops::say(&fx.ctx, &r, "rename the flag");
+    tokio::pin!(say);
+    // `say` saw the draft and waits for the lock
+    until_seen(&mut say, "screen capture", || {
+        fx.calls().contains("capture")
+    })
+    .await;
     let parks = async {
-        // `say` saw the draft and waits for the lock
-        while !fx.calls().contains("capture") {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
         tokio::time::sleep(Duration::from_millis(300)).await;
         let mark = format!(r#"{{"launch":"{}"}}"#, launch.id);
         let key = format!("parked:{}", run.id);
