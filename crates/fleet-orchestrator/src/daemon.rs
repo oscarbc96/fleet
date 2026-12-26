@@ -2266,14 +2266,16 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
             }
         })
     };
+    // biased, the RPC first: a deliberate stop wins over a signal that is ready with it.
     let (code, cause) = tokio::select! {
+        biased;
+        Some(code) = rx.recv() => {
+            (code, if code == EXIT_RESTART { "restart" } else { "rpc shutdown" })
+        }
         r = &mut server_task => {
             // serve only returns on a bind failure or accept error.
             r??;
             (0, "other")
-        }
-        Some(code) = rx.recv() => {
-            (code, if code == EXIT_RESTART { "restart" } else { "rpc shutdown" })
         }
         _ = term.recv() => (EXIT_SIGTERM, "SIGTERM"),
         _ = int.recv() => (0, "SIGINT"),

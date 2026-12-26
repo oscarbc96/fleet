@@ -123,11 +123,15 @@ fn nc_style_line() {
     assert_eq!(v["result"]["protocol"], json!([1, 7]));
 }
 
-/// The last line fleetd logs says what stopped it. It is written before the process exits.
+/// The last exit line says what stopped fleetd. It is written before the process exits, and
+/// detached tasks may still log after it.
 fn assert_exit_logged(env: &TestEnv, line: &str) {
     let log = std::fs::read_to_string(env.temp.path().join("state/fleetd.log")).unwrap();
-    let last = log.lines().last().unwrap_or_default();
-    assert!(last.ends_with(line), "last line: {last}");
+    let last = log.lines().rfind(|l| l.contains("fleetd exiting"));
+    assert!(
+        last.is_some_and(|l| l.ends_with(line)),
+        "exit line: {last:?}"
+    );
 }
 
 #[test]

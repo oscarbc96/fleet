@@ -27,7 +27,7 @@ mise bootstrap services apply
 mise bootstrap services status
 ```
 
-The service manager restarts `fleetd` after any exit that is not clean. A SIGTERM that did not come from the service manager exits 143, so `fleetd` comes back. SIGINT (Ctrl-C on a `fleetd` run by hand) and a shutdown asked over its socket exit 0 and it stays down; a restart exits 75. To stop it on purpose, use the service manager: `launchctl bootout gui/$(id -u)/dev.mise.fleetd` on macOS (`systemctl --user stop` on Linux, which may then list the unit as failed because of the 143). The last line of `<state dir>/fleetd.log` names the cause.
+The service manager restarts `fleetd` after any exit that is not clean. Every SIGTERM that `fleetd` handles exits 143. One that did not come from the service manager is therefore followed by a restart; `launchctl bootout gui/$(id -u)/dev.mise.fleetd` on macOS and `systemctl --user stop dev.mise.fleetd.service` on Linux stop it without one (Linux may then list the unit as failed because of the 143). SIGINT (Ctrl-C on a `fleetd` run by hand) and a shutdown asked over its socket exit 0 and it stays down; a restart exits 75. The last `fleetd exiting` line in `<state dir>/fleetd.log` names the cause of a graceful exit; a crash, SIGKILL or startup error writes none.
 
 The `postinstall` hook keeps a `fleet-next` link next to `fleet` (hooks that v0.3.0 wrote into live runs call that name; the link goes away one release later), reshims and restarts fleetd after every `mise install` or `mise upgrade` of fleet, so the daemon runs the new version. `|| true` keeps the install green when fleetd is not running.
 
