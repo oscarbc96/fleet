@@ -1569,8 +1569,11 @@ impl Spawner for StartSpawner {
     }
 
     async fn start(&self, run: RunId) -> crate::Result<()> {
-        // the trust watcher runs detached
-        spawn::start(&self.0, run).await.map(|_| ())
+        spawn::start_detached(&self.0, run).await
+    }
+
+    fn stopping(&self) -> bool {
+        self.0.stopping()
     }
 
     async fn account_holds(&self, runs: &[RunRow]) -> crate::Result<HashMap<RunId, String>> {
@@ -2297,18 +2300,20 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     if let Some(t) = &ntfy_task {
         t.abort();
     }
+    // no pass starts another launch from here on
+    spawn_ctx.run_locks.stop_launches();
     let _ = stop_tx.send(true);
     // Let a pass that is mid-spawn finish (a tab opened but not recorded is what startup then
-    // has to untangle); a pass stuck beyond the grace is dropped.
+    // has to untangle), and the launches a pass left waiting for opencode. One grace for all:
+    // whatever is stuck beyond it is dropped.
+    let grace = tokio::time::Instant::now() + Duration::from_secs(10);
     for t in [replay_task, tick_task, backfill_task] {
         let abort = t.abort_handle();
-        if tokio::time::timeout(Duration::from_secs(10), t)
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout_at(grace, t).await.is_err() {
             abort.abort();
         }
     }
+    let _ = tokio::time::timeout_at(grace, spawn_ctx.run_locks.launches.wait()).await;
     server_task.abort();
     let _ = std::fs::remove_file(&paths.socket_path);
     tracing::info!(code, cause = %cause, "fleetd exiting");

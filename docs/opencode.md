@@ -111,6 +111,11 @@ Anything else fails the launch with `spawn failed: <reason>` and closes the tab,
 | `opencode did not record the first message within Ns` | The message did not arrive. |
 | `opencode exited while starting` | The process ended before the composer was ready. |
 
+The wait holds the run's slot and lock, not the queue: once the tab is open, the other queued runs
+start. So `STARTED` from `fleet drain` (and in `drain.log`) means the tab is open, not that opencode
+has its message; a launch that fails later shows on the run. A fleetd that shuts down starts no new
+launch and gives the waiting ones 10 s to finish.
+
 When fleetd stops before the message is confirmed, the next start fails that launch with `fleet
 stopped before opencode got its first message`: relaunch the run.
 

@@ -3,12 +3,14 @@
 //! `Cause::Scheduler`, relaunch uses the other causes).
 
 use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::{self, Bound, Pick};
@@ -96,9 +98,16 @@ impl SpawnCtx {
 pub struct RunLocks {
     map: Arc<std::sync::Mutex<std::collections::HashMap<RunId, Arc<tokio::sync::Mutex<()>>>>>,
     calls: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// The launches [`start_detached`] left behind; closed once the daemon shuts down.
+    pub(crate) launches: tokio_util::task::TaskTracker,
 }
 
 impl RunLocks {
+    /// Shutdown has begun: the queue starts nothing more.
+    pub fn stop_launches(&self) {
+        self.launches.close();
+    }
+
     /// The run's lock (created on first use). Unused locks of other runs are dropped here.
     pub fn lock_for(&self, run: RunId) -> Arc<tokio::sync::Mutex<()>> {
         let mut m = self.map.lock().expect("run locks map");
@@ -846,6 +855,40 @@ pub async fn start(ctx: &SpawnCtx, id: RunId) -> Result<Option<TrustTask>> {
     launch(ctx, id, Cause::Scheduler).await
 }
 
+/// [`start`] for the queue pass: returns when the launch ended, or already when its tab is open
+/// and only the wait for opencode's first message is left. That wait goes on in a task of its
+/// own, with the run's lock held and the run `spawning`, so it keeps its slot. A daemon that
+/// shuts down waits for these tasks ([`RunLocks::launches`]).
+pub async fn start_detached(ctx: &SpawnCtx, id: RunId) -> Result<()> {
+    let guard = ctx.run_locks.lock_for(id).lock_owned().await;
+    let (opened, on_open) = tokio::sync::oneshot::channel();
+    let owned = ctx.clone();
+    let mut task = ctx.run_locks.launches.spawn(async move {
+        let _guard = guard;
+        let o = SpawnOverrides::default();
+        let res = Box::pin(launch_locked_inner(
+            &owned,
+            id,
+            Cause::Scheduler,
+            false,
+            &o,
+            Some(opened),
+        ))
+        .await
+        .map(drop);
+        // nobody reads the result once the pass went on
+        if let Err(e) = &res {
+            tracing::warn!(run = id, error = %e, "queued launch failed");
+        }
+        res
+    });
+    tokio::select! {
+        biased;
+        Ok(()) = on_open => Ok(()),
+        res = &mut task => res.map_err(|e| err(format!("launch task: {e}")))?,
+    }
+}
+
 /// The detached folder-trust watcher of a launch (tests join it; the daemon drops it).
 pub type TrustTask = tokio::task::JoinHandle<()>;
 
@@ -863,6 +906,8 @@ struct Progress {
     /// Rex refused the connection for `window new`: no tab was opened.
     refused: bool,
     trust: Option<TrustTask>,
+    /// Told once the tab is open and only opencode's first message is left to wait for.
+    opened: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// The launch of this run that is still alive: its tab has a running process.
@@ -1022,7 +1067,7 @@ pub(crate) fn launch_locked<'a>(
     defer: bool,
     o: &'a SpawnOverrides,
 ) -> Pin<Box<dyn Future<Output = Result<Option<TrustTask>>> + Send + 'a>> {
-    Box::pin(launch_locked_inner(ctx, id, cause, defer, o))
+    Box::pin(launch_locked_inner(ctx, id, cause, defer, o, None))
 }
 
 async fn launch_locked_inner(
@@ -1031,6 +1076,7 @@ async fn launch_locked_inner(
     cause: Cause,
     defer: bool,
     o: &SpawnOverrides,
+    opened: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<Option<TrustTask>> {
     // checked before anything touches the run: it never launches here instead
     let run = ctx.store.get_run(id).await?;
@@ -1089,7 +1135,12 @@ async fn launch_locked_inner(
             .transition(id, RunState::Spawning, cause, None)
             .await?
     };
-    let mut progress = Progress::default();
+    // a detached launch has no caller to take a panic: it fails the launch instead
+    let detached = opened.is_some();
+    let mut progress = Progress {
+        opened,
+        ..Default::default()
+    };
     // The run is claimed: from here every error must fail the launch, never just return.
     let prepared = async {
         if cause != Cause::Scheduler {
@@ -1120,7 +1171,17 @@ async fn launch_locked_inner(
             return Ok(None);
         }
     };
-    match launch_inner(ctx, &run, cause, o, &unbooked, &mut progress).await {
+    let launched = {
+        let launch = launch_inner(ctx, &run, cause, o, &unbooked, &mut progress);
+        match detached {
+            false => launch.await,
+            true => AssertUnwindSafe(launch)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(err("the launch panicked".to_owned()))),
+        }
+    };
+    match launched {
         Ok(Some(reason)) => {
             hold_launch(ctx, &run, reason).await?;
             Ok(None)
@@ -1996,6 +2057,9 @@ async fn launch_inner(
         .await?;
     if let Some(first) = first {
         let tab = (session.as_str(), w.block_id.as_str());
+        if let Some(opened) = progress.opened.take() {
+            let _ = opened.send(());
+        }
         crate::opencode::launch::send(ctx, &cfg, run, &launch, first, tab).await?;
         // the session holds the messages now: a late failure must not hand them out again
         progress.delivered = false;
@@ -3324,8 +3388,11 @@ const SAY_TRIES: u32 = 40;
 #[async_trait]
 impl Spawner for SpawnCtx {
     async fn start(&self, run: RunId) -> Result<()> {
-        // the trust watcher keeps running detached; the queue pass does not wait for it
-        start(self, run).await.map(drop)
+        start_detached(self, run).await
+    }
+
+    fn stopping(&self) -> bool {
+        self.run_locks.launches.is_closed()
     }
 
     async fn live_here(&self, runs: &[RunRow]) -> Result<HashSet<RunId>> {
