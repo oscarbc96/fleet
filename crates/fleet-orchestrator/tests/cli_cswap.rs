@@ -165,7 +165,7 @@ fn ls_shows_cswap_usage() {
     {
         let _d = env.start_fleetd();
         // fleetd reads cswap in the background
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + support::WAIT;
         loop {
             let out = ok(&env, &["account", "ls"]);
             if row(&out, "cswap-1").contains(want.as_str()) {
@@ -235,7 +235,7 @@ fn stats_by_account_shows_cswap_pct() {
     };
     check(&ok(&env, &args));
     let _d = env.start_fleetd();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + support::WAIT;
     while !ok(&env, &args).contains("41%") {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(100));

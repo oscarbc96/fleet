@@ -82,7 +82,7 @@ async fn acked_line(env: &TestEnv, store: &MemStore, want: i64) -> String {
 }
 
 async fn wait_cursor(store: &MemStore, consumer: &str, want: i64) {
-    for _ in 0..100 {
+    for _ in 0..support::polls(50) {
         if store.cursor(consumer).await.unwrap() == want {
             return;
         }
@@ -181,7 +181,7 @@ async fn dash_consumer_stores_no_cursor() {
             .emit(EventKind::Blocked.new_event(Some("demo"), None, Some("T-1"), "x"))
             .await
             .unwrap();
-        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        let msg = tokio::time::timeout(support::WAIT, rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -512,7 +512,7 @@ fn follow_exits_when_its_parent_dies() {
         &env,
         r#""$1" events --follow --all >/dev/null 2>&1 </dev/null & echo $!; sleep 1"#,
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + support::WAIT;
     while support::pid_alive(r.0) {
         assert!(
             std::time::Instant::now() < deadline,
@@ -615,7 +615,7 @@ async fn worker_ask_wakes_subscribers_without_another_emit() {
         )
         .await
         .unwrap();
-    let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let msg = tokio::time::timeout(support::WAIT, rx.recv())
         .await
         .expect("no wake for BLOCKED")
         .unwrap();
@@ -1115,8 +1115,7 @@ fn client_prints_older_ids() {
         .stdout(Stdio::piped());
     let mut child = ChildGuard(cmd.spawn().unwrap());
     let mut conn = support::accept_timeout(&listener, Duration::from_secs(20)).expect("no client");
-    conn.set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    conn.set_read_timeout(Some(support::WAIT)).unwrap();
     let mut lines = BufReader::new(conn.try_clone().unwrap()).lines();
     let mut read = || -> serde_json::Value {
         serde_json::from_str(&lines.next().expect("client left").unwrap()).unwrap()

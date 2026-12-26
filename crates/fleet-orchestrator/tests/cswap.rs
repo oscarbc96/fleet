@@ -1,6 +1,7 @@
 //! cswap-backed claude accounts: the launch prefix and the spawns that use it.
 mod accounts_fx;
 mod fake_store;
+mod support;
 
 use std::fs;
 use std::path::PathBuf;
@@ -359,7 +360,7 @@ fn source() -> (Arc<FakeClock>, CommandSource) {
     let as_clock: Arc<dyn Clock> = clock.clone();
     (
         clock,
-        CommandSource::new(as_clock).with_timeout(Duration::from_secs(2)),
+        CommandSource::new(as_clock).with_timeout(support::WAIT),
     )
 }
 
@@ -375,6 +376,8 @@ async fn command_source_times_out_keeps_last() {
         "list --json\n"
     );
 
+    // short only now: the read above had to answer
+    let src = src.with_timeout(Duration::from_secs(2));
     fs::write(dir.join("hang"), "").unwrap();
     src.refresh(&bin).await;
     assert_eq!(src.snapshot(), CswapState::Ok(good.clone()));
@@ -440,7 +443,7 @@ async fn slow_list_is_left_running_and_not_doubled() {
     assert!(!dir.join("marker").exists());
     src.refresh(&bin).await;
     let good = CswapState::Ok(cswap::parse_list(LIST).unwrap());
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + support::WAIT;
     while src.snapshot() != good {
         assert!(std::time::Instant::now() < deadline, "{:?}", src.snapshot());
         tokio::time::sleep(Duration::from_millis(20)).await;

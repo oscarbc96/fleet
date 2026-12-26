@@ -279,7 +279,7 @@ impl Fx {
 
     /// Wait for the background task that sends a launch.
     async fn state(&self, id: RunId, want: RunState) -> RunRow {
-        for _ in 0..500 {
+        for _ in 0..support::polls(10) {
             let run = self.run(id).await;
             if run.state == want {
                 return run;
@@ -290,7 +290,7 @@ impl Fx {
     }
 
     async fn calls(&self, n: usize) -> Vec<(String, HostCall)> {
-        for _ in 0..500 {
+        for _ in 0..support::polls(10) {
             if self.link.calls().len() >= n {
                 break;
             }
@@ -1653,7 +1653,7 @@ impl Fx {
     /// The note of the outcome of launch `n`, once it says `want`.
     async fn noted(&self, run: &RunRow, n: u32, want: &str) {
         let mut note = None;
-        for _ in 0..200 {
+        for _ in 0..support::polls(10) {
             let out = self.store.list_outcomes(run.id).await.unwrap();
             note = out
                 .into_iter()
@@ -1972,7 +1972,7 @@ impl Fx {
     }
 
     async fn no_owed(&self) {
-        for _ in 0..500 {
+        for _ in 0..support::polls(10) {
             if self.owed().await.is_empty() {
                 return;
             }
@@ -2754,7 +2754,7 @@ impl Pair {
     /// A running run has its tab, or stops running: the reply of a launch may be on its way, and
     /// takes its time on a busy machine.
     async fn settles(&self) -> bool {
-        for _ in 0..50 {
+        for _ in 0..support::polls(100) {
             tokio::time::sleep(Duration::from_millis(100)).await;
             // a relaunch that a late stop got in the way of is the next pass's work
             supervise(&self.host.ctx, self.host.dir.path()).await;
@@ -2811,7 +2811,7 @@ async fn a_resent_stop_of_a_refused_relaunch_keeps_the_live_worker() {
     p.fx.state(p.run.id, RunState::Running).await;
     assert_eq!(p.tabs(), ["b1"]);
     p.launch(Opens::Never, Answer::Now).await;
-    for _ in 0..500 {
+    for _ in 0..support::polls(10) {
         if p.link.stops.load(Ordering::SeqCst) == 1 {
             break;
         }
@@ -3189,7 +3189,7 @@ impl Pair {
         let guard = lock.lock().await;
         let free = Arc::strong_count(&lock);
         let waiting = async |n: usize| {
-            for _ in 0..1000 {
+            for _ in 0..support::polls(10) {
                 if Arc::strong_count(&lock) == free + n {
                     return;
                 }
@@ -3228,7 +3228,7 @@ impl Pair {
                 .unwrap();
         })
         .await;
-        for _ in 0..1000 {
+        for _ in 0..support::polls(10) {
             if p.link.holds() {
                 break;
             }
@@ -3905,7 +3905,7 @@ async fn an_old_failure_never_fails_the_launch_sent_again() {
     // its signals, the notice among them, arrive while the call is open
     let hello = p.hello();
     let answer = async {
-        for _ in 0..1000 {
+        for _ in 0..support::polls(10) {
             if p.link.holds() {
                 break;
             }

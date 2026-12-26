@@ -633,11 +633,7 @@ fn relaunch_to_the_hub_takes_the_callers_session() {
     let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-rex");
     let mut daemon = env.fleetd_command();
     daemon.env("FLEET_REX_BIN", fake).env("FAKE_REX_DIR", &rex);
-    let _d = support::start_daemon(
-        daemon,
-        env.socket_path(),
-        std::time::Duration::from_secs(10),
-    );
+    let _d = support::start_daemon(daemon, env.socket_path(), support::WAIT);
     let fleet = |args: &[&str]| {
         let mut c = env.fleet(args);
         c.current_dir(&repo)

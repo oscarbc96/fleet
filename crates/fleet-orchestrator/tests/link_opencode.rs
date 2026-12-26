@@ -327,6 +327,7 @@ async fn a_say_during_an_own_relaunch_does_not_wait_for_it() {
             _ = &mut own => panic!("the relaunch ended before the say was answered"),
         }
     };
+    // below the hub's 15 s `CALL_TIMEOUT` for a say
     let said = tokio::time::timeout(Duration::from_secs(10), said).await;
     let said = said.expect("the say waits for the launch").unwrap();
     assert!(

@@ -1,3 +1,5 @@
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -257,7 +259,7 @@ async fn next_matching(
     rx: &mut tokio::sync::mpsc::Receiver<RexEvent>,
     f: impl Fn(&RexEvent) -> bool,
 ) -> RexEvent {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(support::WAIT, async {
         loop {
             let e = rx.recv().await.expect("stream closed");
             if f(&e) {

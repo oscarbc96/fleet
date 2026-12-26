@@ -41,7 +41,7 @@ pub fn alive(pid: i32) -> bool {
 }
 
 pub fn wait_for(f: impl Fn() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = Instant::now() + crate::support::WAIT;
     while Instant::now() < end {
         if f() {
             return true;

@@ -1786,7 +1786,7 @@ async fn say_behind_a_move_reaches_the_new_host_once() {
                 })
                 .count()
         };
-        for _ in 0..500 {
+        for _ in 0..support::polls(10) {
             if says() > 0 {
                 break;
             }
@@ -2225,7 +2225,7 @@ fn refuses_say() -> fleet_orchestrator::Result<HostReply> {
 
 /// One message to `run`. A resend without end fails here instead of hanging.
 async fn say_once(fx: &Moves, run: &RunRow) -> fleet_orchestrator::Result<ops::SayResult> {
-    let limit = std::time::Duration::from_secs(5);
+    let limit = support::WAIT;
     let r = run_ref(run);
     tokio::time::timeout(limit, ops::say(&fx.ctx, &r, LATE))
         .await

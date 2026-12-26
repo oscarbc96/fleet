@@ -201,7 +201,7 @@ async fn fleetd_watches_pr_and_says_on_red() {
         .env("FLEET_GITHUB_API", gh.uri())
         .env("FLEET_GITHUB_TOKEN", "test-token");
     let daemon = support::ChildGuard(cmd.spawn().expect("spawn fleetd"));
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + support::WAIT;
     let sent = rexdir.join("sent.log");
     loop {
         if fs::read_to_string(&sent).is_ok_and(|s| s.contains("ci-failure.md")) {
@@ -209,7 +209,8 @@ async fn fleetd_watches_pr_and_says_on_red() {
         }
         assert!(
             Instant::now() <= deadline,
-            "no paste naming ci-failure.md within 10 s"
+            "no paste naming ci-failure.md within {:?}",
+            support::WAIT
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

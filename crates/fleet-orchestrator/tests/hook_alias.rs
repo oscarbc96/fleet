@@ -129,7 +129,7 @@ fn fleetd_startup_rewrites_open_runs_and_skips_bad_files() {
     // fleetd resolves the CLI next to itself
     let cli = Path::new(env!("CARGO_BIN_EXE_fleetd")).with_file_name("fleet");
     let want = settings(&good, &cli.display().to_string());
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + support::WAIT;
     while read(&good) != want {
         assert!(Instant::now() < deadline, "not rewritten: {}", read(&good));
         std::thread::sleep(Duration::from_millis(25));

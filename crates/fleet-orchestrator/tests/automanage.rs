@@ -1,5 +1,6 @@
 //! No live manager alert and auto manage: real store in a temp dir, fake clock, fake-rex.
 mod fake_store;
+mod support;
 
 use std::fs;
 use std::path::Path;
@@ -782,7 +783,7 @@ async fn no_spawn_reaches_project_managers_but_is_not_waiting_judgment() {
         tail: None,
         manager: None,
     });
-    let v = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    let v = tokio::time::timeout(support::WAIT, rx.recv())
         .await
         .expect("manager receives NO_SPAWN")
         .unwrap();

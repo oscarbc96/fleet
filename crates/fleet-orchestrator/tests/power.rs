@@ -279,7 +279,7 @@ async fn no_spawn_wakes_followers_as_a_judgment_event() {
         .await
         .unwrap();
     loop {
-        let v = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let v = tokio::time::timeout(support::WAIT, rx.recv())
             .await
             .expect("a judgment follower sees NO_SPAWN without waiting for a poll")
             .unwrap();

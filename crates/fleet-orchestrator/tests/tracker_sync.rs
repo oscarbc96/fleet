@@ -1,6 +1,7 @@
 //! Tracker sync in fleetd: mirror, NEW_ISSUE, TICKET_CLOSED, backoff and the shared
 //! 1Password alert. Real store in a temp dir, fake clock, fake trackers, no network.
 mod fake_store;
+mod support;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -536,7 +537,7 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    for _ in 0..200 {
+    for _ in 0..support::polls(10) {
         if f().await {
             return;
         }

@@ -27,7 +27,7 @@ fn git(repo: &Path, home: &Path, args: &[&str]) {
 fn hello(socket: &Path) -> Duration {
     let t0 = Instant::now();
     let mut s = UnixStream::connect(socket).expect("connect");
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(support::WAIT)).unwrap();
     s.write_all(
         br#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"client_version":"x","protocol":[1,0]}}
 "#,

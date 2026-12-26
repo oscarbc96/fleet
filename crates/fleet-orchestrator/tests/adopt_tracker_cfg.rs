@@ -56,7 +56,7 @@ fn adopt_registers_the_project_root_for_its_config() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + support::WAIT;
     loop {
         let o = env
             .fleet(&["tracker", "status", "--project", "demo"])

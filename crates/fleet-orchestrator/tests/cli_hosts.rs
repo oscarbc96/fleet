@@ -112,7 +112,7 @@ impl Fx {
         let child = c.spawn().unwrap();
         let socket = self.env.socket_path();
         let mut daemon = support::Fleetd { child, socket };
-        let wait = std::time::Duration::from_secs(10);
+        let wait = support::WAIT;
         support::wait_ready(&mut daemon.child, &daemon.socket, wait);
         daemon
     }

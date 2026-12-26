@@ -236,7 +236,7 @@ fn p17_top_json_managers() {
             .spawn()
             .unwrap(),
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + support::WAIT;
     let v = loop {
         let v = json_out(env.fleet(&["top", "--json"]));
         if manager(&v, "demo")["state"] == "up" {
@@ -1288,7 +1288,7 @@ fn p29_live_upgrade_across_rename() {
         &UpgradeOpts {
             client_version: "0.3.0".into(),
             enabled: true,
-            wait: std::time::Duration::from_secs(5),
+            wait: support::WAIT,
         },
     )
     .expect("older client connects");

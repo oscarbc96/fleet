@@ -217,7 +217,7 @@ impl Fx {
 
     /// Wait for the background task that sends a launch.
     async fn state(&self, id: RunId, want: RunState) -> RunRow {
-        for _ in 0..500 {
+        for _ in 0..support::polls(10) {
             let run = self.run(id).await;
             if run.state == want {
                 return run;
@@ -228,7 +228,7 @@ impl Fx {
     }
 
     async fn calls(&self, n: usize) -> Vec<(String, HostCall)> {
-        for _ in 0..500 {
+        for _ in 0..support::polls(10) {
             if self.link.calls().len() >= n {
                 break;
             }
@@ -706,7 +706,7 @@ impl Fx {
 
     /// Wait until the stored signal of a launch is applied or dropped.
     async fn settled(&self, at: &LaunchRef) {
-        for _ in 0..500 {
+        for _ in 0..support::polls(10) {
             if !self.kept(at).await {
                 return;
             }
@@ -1075,7 +1075,7 @@ impl Fx {
 
     /// Wait for a file of the run to read `want`.
     async fn reads(&self, run: &RunRow, name: &str, want: &str) {
-        for _ in 0..500 {
+        for _ in 0..support::polls(10) {
             if self.text(run, name) == want {
                 break;
             }

@@ -1,4 +1,6 @@
 //! `fleet health` fixes: shared output signal, project column, scan budget; stats MODEL width.
+mod support;
+
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -264,7 +266,7 @@ async fn runs_past_the_cap_wait_for_a_slot_and_are_scanned() {
         stamp + 3600,
         0,
         None,
-        Duration::from_secs(5),
+        support::WAIT,
         fast,
     )
     .await

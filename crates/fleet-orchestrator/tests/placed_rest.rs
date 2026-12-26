@@ -58,7 +58,7 @@ fn heard(m: &Moves) -> Vec<String> {
 }
 
 async fn calls(m: &Moves, n: usize) {
-    for _ in 0..500 {
+    for _ in 0..support::polls(10) {
         if m.link.calls().len() >= n {
             return;
         }

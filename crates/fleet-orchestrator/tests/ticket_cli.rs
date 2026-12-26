@@ -567,7 +567,7 @@ fn ticket_locked_op_raises_the_shared_alert() {
         .enable_all()
         .build()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + support::WAIT;
     loop {
         let v = rt.block_on(async {
             let st = TursoStore::open_read_only(&db).await.unwrap();

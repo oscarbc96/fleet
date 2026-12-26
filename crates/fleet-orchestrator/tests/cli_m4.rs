@@ -614,7 +614,7 @@ mod cli_gaps {
             .build()
             .unwrap();
         let run = rt.block_on(async {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + support::WAIT;
             loop {
                 let s = TursoStore::open(
                     &env.temp.path().join("state/fleet.db"),

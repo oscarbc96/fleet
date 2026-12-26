@@ -217,7 +217,7 @@ async fn placed_relaunch_retry_still_runs() {
             .count()
     };
     // the call may go out from a task of its own
-    for _ in 0..200 {
+    for _ in 0..support::polls(5) {
         if launches() > 0 {
             break;
         }
