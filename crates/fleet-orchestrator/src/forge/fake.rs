@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use super::{CheckRun, Forge, NoteKind, PrInfo, PrNote, PrState, RepoRef, Review};
+use super::{CheckRun, Forge, NoteKind, PrInfo, PrNote, PrState, RepoRef, Rerun, Review};
 use crate::{Error, Result};
 
 #[derive(Default)]
@@ -16,6 +16,7 @@ struct Inner {
     required: Option<Vec<String>>,
     logs: HashMap<u64, String>,
     fail: bool,
+    rerun_running: bool,
     unauthorized: bool,
     titles: HashMap<u64, String>,
     states: HashMap<u64, PrState>,
@@ -53,6 +54,11 @@ impl FakeForge {
         self.with(|i| {
             i.branch_prs.insert(branch.into(), pr);
         });
+    }
+
+    /// Refuse reruns because the workflow run is still going.
+    pub fn set_rerun_running(&self, running: bool) {
+        self.with(|i| i.rerun_running = running);
     }
 
     pub fn set_checks(&self, checks: Vec<CheckRun>) {
@@ -239,8 +245,12 @@ impl Forge for FakeForge {
         Ok(self.with(|i| i.logs.get(&job_id).cloned().unwrap_or_default()))
     }
 
-    async fn rerun_failed(&self, repo: &RepoRef, workflow_run_id: u64) -> Result<()> {
-        self.record(format!("rerun_failed {repo} {workflow_run_id}"))
+    async fn rerun_failed(&self, repo: &RepoRef, workflow_run_id: u64) -> Result<Rerun> {
+        self.record(format!("rerun_failed {repo} {workflow_run_id}"))?;
+        Ok(match self.with(|i| i.rerun_running) {
+            true => Rerun::StillRunning,
+            false => Rerun::Started,
+        })
     }
 
     async fn merge(&self, repo: &RepoRef, pr: u64, sha: &str) -> Result<()> {

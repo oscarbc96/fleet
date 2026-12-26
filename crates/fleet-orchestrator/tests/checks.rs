@@ -1138,6 +1138,199 @@ async fn merge_of_a_branch_deleted_here_is_still_seen() {
     assert!(fx.run(work.id).await.merged_at.is_some());
 }
 
+fn open_pr(sha: &str) -> PrInfo {
+    PrInfo {
+        number: 7,
+        head_sha: sha.into(),
+        base: "main".into(),
+        merged: false,
+        open: true,
+    }
+}
+
+/// T-1 in its own worktree on `feat/1-first`, its PR 7 red with a failing `test` job.
+async fn red_on_own_branch(fx: &Fx) -> (RunRow, PathBuf) {
+    let work = fx.work_in(Some("feat/1-first")).await;
+    let wt = PathBuf::from(work.cwd.as_deref().unwrap());
+    let sha = git(&wt, &["rev-parse", "HEAD"]);
+    fx.forge.set_branch_pr("feat/1-first", open_pr(&sha));
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_log(12, "boom");
+    (work, wt)
+}
+
+fn new_head(fx: &Fx, wt: &Path) {
+    git(wt, &["commit", "-q", "--allow-empty", "-m", "again"]);
+    fx.forge
+        .set_branch_pr("feat/1-first", open_pr(&git(wt, &["rev-parse", "HEAD"])));
+}
+
+async fn spend_fix_rounds(fx: &Fx, run: RunId) {
+    for _ in 0..fx.cfg.checks.fix_max {
+        fx.store.bump_fix_round(run).await.unwrap();
+    }
+}
+
+/// Telling the owner about a detour does not use up the fix cap alert, and a second detour is
+/// told again once the branch was back.
+#[tokio::test]
+async fn a_detour_alert_leaves_the_other_alerts_alone() {
+    let fx = Fx::new().await;
+    let (work, wt) = red_on_own_branch(&fx).await;
+    fx.set(&work, WorkerState::Review).await;
+    git(&wt, &["checkout", "-q", "--detach"]);
+    fx.tick().await;
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    git(&wt, &["checkout", "-q", "feat/1-first"]);
+    spend_fix_rounds(&fx, work.id).await;
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 2, "cap alert lost");
+    new_head(&fx, &wt);
+    git(&wt, &["checkout", "-q", "--detach"]);
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 3, "second detour");
+}
+
+/// An earlier cap alert does not silence a later detour.
+#[tokio::test]
+async fn an_earlier_cap_alert_does_not_silence_a_detour() {
+    let fx = Fx::new().await;
+    let (work, wt) = red_on_own_branch(&fx).await;
+    fx.set(&work, WorkerState::Review).await;
+    spend_fix_rounds(&fx, work.id).await;
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    new_head(&fx, &wt);
+    git(&wt, &["checkout", "-q", "--detach"]);
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 2);
+}
+
+/// Stops `git rebase` of `branch` on a conflict, leaving a detached HEAD.
+fn stop_in_rebase(wt: &Path, branch: &str, apply: bool) {
+    git(wt, &["checkout", "-q", branch]);
+    fs::write(wt.join("f.txt"), "mine\n").unwrap();
+    git(wt, &["commit", "-qam", "mine"]);
+    git(wt, &["checkout", "-q", "-b", "up", "main"]);
+    fs::write(wt.join("f.txt"), "theirs\n").unwrap();
+    git(wt, &["commit", "-qam", "theirs"]);
+    git(wt, &["checkout", "-q", branch]);
+    let how = if apply { "--apply" } else { "--merge" };
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["rebase", how, "up"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(git(wt, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+}
+
+async fn rebase_of_the_runs_branch(apply: bool) {
+    let fx = Fx::new().await;
+    let (work, wt) = red_on_own_branch(&fx).await;
+    stop_in_rebase(&wt, "feat/1-first", apply);
+    // the branch is where the PR's head was: the fix round goes to its worker
+    fx.forge.set_branch_pr(
+        "feat/1-first",
+        open_pr(&git(&wt, &["rev-parse", "feat/1-first"])),
+    );
+    assert_eq!(fx.tick().await.fixes, 1);
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 0);
+    assert_eq!(fx.run(work.id).await.pr, Some(7));
+}
+
+/// A worker stopped on a conflict in its own rebase is still on its branch.
+#[tokio::test]
+async fn mid_rebase_is_still_the_runs_branch() {
+    rebase_of_the_runs_branch(false).await;
+}
+
+#[tokio::test]
+async fn mid_apply_rebase_is_still_the_runs_branch() {
+    rebase_of_the_runs_branch(true).await;
+}
+
+#[tokio::test]
+async fn rebase_of_another_branch_is_elsewhere() {
+    let fx = Fx::new().await;
+    let (_, wt) = red_on_own_branch(&fx).await;
+    git(&wt, &["branch", "feat/2-second"]);
+    stop_in_rebase(&wt, "feat/2-second", false);
+    assert_eq!(fx.tick().await.fixes, 0);
+    let owner = fx.events("NEEDS_OWNER").await;
+    assert_eq!(owner.len(), 1);
+    assert!(owner[0].contains("is on feat/2-second"), "{owner:?}");
+}
+
+#[tokio::test]
+async fn no_detour_alert_once_the_sha_had_its_fix_round() {
+    let fx = Fx::new().await;
+    let (_, wt) = red_on_own_branch(&fx).await;
+    assert_eq!(fx.tick().await.fixes, 1);
+    git(&wt, &["checkout", "-q", "--detach"]);
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 0);
+}
+
+/// The PR was opened from a renamed branch: it is not followed, the owner is told once.
+#[tokio::test]
+async fn a_pr_on_another_branch_of_the_worktree_is_told_once() {
+    let fx = Fx::new().await;
+    let work = fx.work_in(Some("feat/1-first")).await;
+    fx.set(&work, WorkerState::Review).await;
+    let wt = PathBuf::from(work.cwd.as_deref().unwrap());
+    git(&wt, &["branch", "-m", "feat/1-renamed"]);
+    fx.forge
+        .set_branch_pr("feat/1-renamed", open_pr(&git(&wt, &["rev-parse", "HEAD"])));
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    for _ in 0..2 {
+        assert_eq!(fx.tick().await.fixes, 0);
+    }
+    let owner = fx.events("NEEDS_OWNER").await;
+    assert_eq!(owner.len(), 1);
+    assert!(owner[0].contains("feat/1-renamed"), "{owner:?}");
+    assert_eq!(fx.run(work.id).await.pr, None);
+    // told: nothing more is asked about the other branch
+    let asked = |c: &String| c.starts_with("pr_for_branch") && c.contains("renamed");
+    assert_eq!(fx.forge.calls().iter().filter(|c| asked(c)).count(), 1);
+}
+
+#[tokio::test]
+async fn another_branch_without_a_pr_is_not_told() {
+    let fx = Fx::new().await;
+    let work = fx.work_in(Some("feat/1-first")).await;
+    let wt = PathBuf::from(work.cwd.as_deref().unwrap());
+    git(&wt, &["checkout", "-q", "-b", "scratch"]);
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 0);
+}
+
+/// GitHub refuses a rerun while another job of the workflow run is going: nothing is spent.
+#[tokio::test]
+async fn a_rerun_refused_while_running_is_tried_again() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("timed_out"))]);
+    fx.forge.set_rerun_running(true);
+    for _ in 0..3 {
+        let rep = fx.tick().await;
+        assert_eq!((rep.reruns, rep.fixes), (0, 0));
+    }
+    assert_eq!(fx.events("CI_RERUN").await.len(), 0);
+    assert_eq!(fx.run(work.id).await.ci_reruns, 0);
+    fx.forge.set_rerun_running(false);
+    assert_eq!(fx.tick().await.reruns, 1);
+    assert_eq!(fx.events("CI_RERUN").await.len(), 1);
+    assert_eq!(fx.run(work.id).await.ci_reruns, 1);
+}
+
 /// A spawn.json that is missing, or from a version without the field: the checked out branch.
 #[tokio::test]
 async fn without_a_recorded_branch_the_checked_out_one_is_watched() {

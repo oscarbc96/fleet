@@ -572,7 +572,7 @@ impl Forge for GithubForge {
         Ok(all[from..].join("\n"))
     }
 
-    async fn rerun_failed(&self, repo: &RepoRef, workflow_run_id: u64) -> Result<()> {
+    async fn rerun_failed(&self, repo: &RepoRef, workflow_run_id: u64) -> Result<super::Rerun> {
         let r = self
             .send(
                 Verb::Post,
@@ -584,13 +584,15 @@ impl Forge for GithubForge {
                 None,
             )
             .await?;
-        // somebody else's rerun of the same run does the job
+        // GitHub reruns nothing while any job of the workflow run is still going
         let running = r.status == 403
             && message_of(&r.body)
                 .to_lowercase()
                 .contains("already running");
-        if (200..300).contains(&r.status) || running {
-            Ok(())
+        if running {
+            Ok(super::Rerun::StillRunning)
+        } else if (200..300).contains(&r.status) {
+            Ok(super::Rerun::Started)
         } else {
             Err(status_error("rerun", r.status, &r.body))
         }

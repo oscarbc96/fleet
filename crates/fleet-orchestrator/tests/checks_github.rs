@@ -285,8 +285,8 @@ async fn unreadable_branch_protection_counts_every_check() {
 }
 
 #[tokio::test]
-async fn rerun_of_a_running_workflow_counts_as_done() {
-    use fleet_orchestrator::forge::{Forge, GithubForge};
+async fn rerun_of_a_running_workflow_is_told_apart() {
+    use fleet_orchestrator::forge::{Forge, GithubForge, Rerun};
     let gh = MockServer::start().await;
     for (run, message) in [
         (1, "The workflow run containing this job is already running"),
@@ -301,7 +301,8 @@ async fn rerun_of_a_running_workflow_counts_as_done() {
             .await;
     }
     let forge = GithubForge::new(Some(&gh.uri()), "t").unwrap();
-    forge.rerun_failed(&side(), 1).await.unwrap();
+    let got = forge.rerun_failed(&side(), 1).await.unwrap();
+    assert_eq!(got, Rerun::StillRunning);
     assert!(forge.rerun_failed(&side(), 2).await.is_err());
 }
 

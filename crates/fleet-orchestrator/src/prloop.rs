@@ -481,7 +481,7 @@ pub async fn watch(
         && (unhandled || blocked)
         && !matches!(run.state, RunState::Closing | RunState::Closed)
     {
-        checks::tell_elsewhere(ctx, run, pr, at, "pr_blocked").await?;
+        checks::tell_elsewhere(ctx, run, pr, at).await?;
     }
     Ok(gate)
 }
@@ -1274,6 +1274,13 @@ async fn follow_one(ctx: &SpawnCtx, run: &RunRow, c: PrComment) -> Result<()> {
     let fresh = ctx.store.get_run(run.id).await?;
     if matches!(fresh.state, RunState::Closing | RunState::Closed) {
         return Err(Error::Other(format!("{} is closed", fresh.ticket)));
+    }
+    // the worktree is somebody else's for now: nothing is sent there or recorded
+    if let Some(at) = checks::elsewhere(ctx, &fresh).await {
+        return Err(Error::Other(format!(
+            "the worktree {at}: check out the branch of {} and follow again",
+            fresh.ticket
+        )));
     }
     // nothing is recorded for a host that cannot take it: the owner asks again
     if fresh.state == RunState::Review
