@@ -157,6 +157,13 @@ pub async fn try_carry_over(
     else {
         return Ok(Carry::No);
     };
+    // a detached HEAD (a stopped rebase) is not the commit to review: ask again later
+    if git_out(cwd, &["symbolic-ref", "-q", "HEAD"])
+        .await
+        .is_none()
+    {
+        return Ok(Carry::Wait);
+    }
     let Some(n) = changed_lines(cwd, old).await else {
         return Ok(Carry::No);
     };

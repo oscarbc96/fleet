@@ -356,6 +356,60 @@ async fn change_request_waits_while_the_worktree_is_on_another_branch() {
     assert_eq!(fx.run(work.id).await.pr_rounds, 1);
 }
 
+/// A run in review stopped in a rebase: the feedback waits, no relaunch is tried.
+#[tokio::test]
+async fn change_request_in_review_waits_out_a_stopped_rebase() {
+    use fleet_orchestrator::state::{Cause, RunState};
+    let fx = Fx::pr_fx(|_| {}).await;
+    let work = fx.work().await;
+    let file = PathBuf::from(&work.run_dir).join("spawn.json");
+    let mut sf: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    sf["worktree"] = serde_json::json!({"branch": "fleet/T-1", "base": "main"});
+    fs::write(&file, sf.to_string()).unwrap();
+    fx.store
+        .transition(work.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    // a rebase stopped on a conflict
+    let root = fx.project.root.clone();
+    fs::write(root.join("f.txt"), "mine\n").unwrap();
+    git(&root, &["commit", "-qam", "mine"]);
+    git(&root, &["checkout", "-q", "-b", "up", "main"]);
+    fs::write(root.join("f.txt"), "theirs\n").unwrap();
+    git(&root, &["commit", "-qam", "theirs"]);
+    git(&root, &["checkout", "-q", "fleet/T-1"]);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["rebase", "up"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    fx.forge.set_reviews(
+        &repo(),
+        7,
+        vec![rev(
+            1,
+            "alice",
+            ReviewState::ChangesRequested,
+            "please rename the helper",
+        )],
+    );
+    fx.tick().await;
+    fx.tick().await;
+    let run = fx.run(work.id).await;
+    assert_eq!((run.state, run.pr_rounds), (RunState::Review, 0));
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    let e = prloop::follow(&fx.ctx, &cp("review:1")).await.unwrap_err();
+    assert!(e.to_string().contains("stopped rebase"), "{e}");
+    assert_eq!(
+        fx.comment_state(work.id, "review:1").await,
+        "trusted/pending"
+    );
+}
+
 #[tokio::test]
 async fn team_member_is_trusted() {
     let fx = Fx::pr_fx(|_| {}).await;

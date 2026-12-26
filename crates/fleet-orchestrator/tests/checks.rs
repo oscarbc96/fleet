@@ -1266,6 +1266,70 @@ async fn rebase_of_another_branch_is_elsewhere() {
     assert!(owner[0].contains("is on feat/2-second"), "{owner:?}");
 }
 
+/// A run in review relaunches for a fix round, which a stopped rebase refuses: it is elsewhere.
+#[tokio::test]
+async fn mid_rebase_in_review_starts_nothing() {
+    let fx = Fx::new().await;
+    let (work, wt) = red_on_own_branch(&fx).await;
+    fx.set(&work, WorkerState::Review).await;
+    stop_in_rebase(&wt, "feat/1-first", false);
+    fx.forge.set_branch_pr(
+        "feat/1-first",
+        open_pr(&git(&wt, &["rev-parse", "feat/1-first"])),
+    );
+    for _ in 0..2 {
+        assert_eq!(fx.tick().await.fixes, 0);
+    }
+    assert_eq!(fx.run(work.id).await.state, RunState::Review);
+    let owner = fx.events("NEEDS_OWNER").await;
+    assert_eq!(owner.len(), 1);
+    assert!(owner[0].contains("stopped rebase"), "{owner:?}");
+}
+
+/// The detached commit of a stopped rebase is nobody's reviewed code.
+#[tokio::test]
+async fn carry_over_waits_out_a_stopped_rebase() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.passed(&work).await;
+    let reviewed = fx.head();
+    review::mark_ci_fix(&fx.ctx, work.id).await.unwrap();
+    commit_lines(&fx, 4);
+    let root = fx.project.root.clone();
+    stop_in_rebase(&root, "fleet/T-1", false);
+    git(&root, &["update-ref", "refs/remotes/origin/HEAD", "HEAD"]);
+    fx.set(&work, WorkerState::Review).await;
+    assert!(fx.review_runs().await.is_empty());
+    assert!(fx.events("REVIEW_DONE").await.is_empty());
+    let run = fx.run(work.id).await;
+    assert_eq!(run.review_sha.as_deref(), Some(reviewed.as_str()));
+    // the rebase is over and the branch pushed: the carry over finishes
+    git(&root, &["rebase", "--abort"]);
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(1, "build", "in_progress", None)]);
+    fx.tick().await;
+    let run = fx.run(work.id).await;
+    assert_eq!(run.review_sha.as_deref(), Some(fx.head().as_str()));
+}
+
+/// A real failure is fixed while the rerun of an infrastructure one is still refused.
+#[tokio::test]
+async fn a_refused_rerun_does_not_hold_back_a_real_failure() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.pr(&fx.head());
+    fx.forge.set_checks(vec![
+        cr(11, "test", "completed", Some("failure")),
+        cr(12, "lint", "completed", Some("timed_out")),
+    ]);
+    fx.forge.set_log(11, "boom");
+    fx.forge.set_rerun_running(true);
+    let rep = fx.tick().await;
+    assert_eq!((rep.reruns, rep.fixes), (0, 1));
+    assert_eq!(fx.run(work.id).await.ci_reruns, 0);
+}
+
 #[tokio::test]
 async fn no_detour_alert_once_the_sha_had_its_fix_round() {
     let fx = Fx::new().await;

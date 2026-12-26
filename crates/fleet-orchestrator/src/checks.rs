@@ -227,10 +227,12 @@ async fn locate(ctx: &SpawnCtx, run: &RunRow) -> Option<Located> {
     let repo = RepoRef::from_remote(&url)?;
     let mut checked_out = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
     // a worker stopped on a conflict in its own rebase is still on its branch
+    let mut stopped = false;
     if checked_out == "HEAD"
         && let Some(b) = rebasing(cwd).await
     {
         checked_out = b;
+        stopped = true;
     }
     let own = spawn_file(run).and_then(|s| s.worktree).map(|w| w.branch);
     let branch = own.unwrap_or_else(|| checked_out.clone());
@@ -242,6 +244,10 @@ async fn locate(ctx: &SpawnCtx, run: &RunRow) -> Option<Located> {
     let elsewhere = (checked_out != branch).then(|| match checked_out.as_str() {
         "HEAD" => "has a detached HEAD".to_string(),
         other => format!("is on {other}"),
+    });
+    // outside `running` a fix round relaunches, and the relaunch refuses a detached HEAD
+    let elsewhere = elsewhere.or_else(|| {
+        (stopped && run.state != RunState::Running).then(|| "has a stopped rebase".into())
     });
     let other = Some(checked_out).filter(|b| *b != branch && watchable(b));
     Some(Located {
@@ -590,22 +596,30 @@ async fn red(
             for id in &ids {
                 started |= forge.rerun_failed(repo, *id).await? == Rerun::Started;
             }
-            // refused while a job is still going: nothing was spent, the next poll asks again
-            if !started {
+            if started {
+                ctx.store.bump_ci_rerun(run.id, &pr.head_sha).await?;
+                rep.reruns += 1;
+                let names: Vec<&str> = infra.iter().map(|c| c.name.as_str()).collect();
+                ctx.hub
+                    .emit(EventKind::CiRerun.new_event(
+                        Some(&run.project),
+                        Some(run.id),
+                        Some(&run.ticket),
+                        &format!("rerun failed jobs of {}", names.join(", ")),
+                    ))
+                    .await?;
                 return Ok(());
             }
-            ctx.store.bump_ci_rerun(run.id, &pr.head_sha).await?;
-            rep.reruns += 1;
-            let names: Vec<&str> = infra.iter().map(|c| c.name.as_str()).collect();
-            ctx.hub
-                .emit(EventKind::CiRerun.new_event(
-                    Some(&run.project),
-                    Some(run.id),
-                    Some(&run.ticket),
-                    &format!("rerun failed jobs of {}", names.join(", ")),
-                ))
-                .await?;
-            return Ok(());
+            // refused while a job is still going: nothing was spent, the next poll asks again.
+            // A real failure does not wait for it.
+            if failing.iter().all(|c| c.is_infra()) {
+                let key = format!("ci_rerun_wait:{}", run.id);
+                if ctx.store.meta_get(&key).await?.as_ref() != Some(&pr.head_sha) {
+                    tracing::info!(ticket = %run.ticket, "rerun waits for the running jobs");
+                    ctx.store.meta_set(&key, &pr.head_sha).await?;
+                }
+                return Ok(());
+            }
         }
     }
     let sha_key = format!("ci_fix_sha:{}", run.id);

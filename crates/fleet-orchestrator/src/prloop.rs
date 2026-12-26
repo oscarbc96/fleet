@@ -1278,7 +1278,7 @@ async fn follow_one(ctx: &SpawnCtx, run: &RunRow, c: PrComment) -> Result<()> {
     // the worktree is somebody else's for now: nothing is sent there or recorded
     if let Some(at) = checks::elsewhere(ctx, &fresh).await {
         return Err(Error::Other(format!(
-            "the worktree {at}: check out the branch of {} and follow again",
+            "the worktree {at}: put it back on the branch of {} and follow again",
             fresh.ticket
         )));
     }
