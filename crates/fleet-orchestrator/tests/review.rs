@@ -817,3 +817,77 @@ async fn review_refused_without_work_guard() {
         "{ev:?}"
     );
 }
+
+/// The Claude transcript of a launch: one message, `used` = input, output, cache read, cache write.
+fn write_transcript(fx: &Fx, session: &str, used: [u64; 4]) {
+    let dir = fx.ctx.paths.claude_home.join("projects/-demo");
+    assert!(dir.starts_with(fx.dir.path()), "never the real home");
+    fs::create_dir_all(&dir).unwrap();
+    let [i, o, r, w] = used;
+    let line = serde_json::json!({"message": {"id": "m1", "usage": {
+        "input_tokens": i, "output_tokens": o,
+        "cache_read_input_tokens": r, "cache_creation_input_tokens": w,
+    }}});
+    fs::write(dir.join(format!("{session}.jsonl")), line.to_string()).unwrap();
+}
+
+/// T-1 in review with its reviewer running, whose transcript holds `USED`.
+async fn reviewer_with_transcript(fx: &Fx) -> (RunRow, RunRow) {
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review, None, "ready").await;
+    let rv = fx.review_runs().await[0].clone();
+    let rv = fx.start(rv.id).await;
+    let launch = fx.store.latest_launch(rv.id).await.unwrap().unwrap();
+    assert!(launch.tokens.is_none(), "a Claude launch stores no usage");
+    write_transcript(fx, &launch.id, USED);
+    (work, rv)
+}
+
+const USED: [u64; 4] = [7, 11, 1, 2];
+
+/// The one outcome and the launch of the reviewer hold `verdict` and the transcript's usage.
+async fn assert_booked(fx: &Fx, rv: &RunRow, verdict: Verdict) {
+    let outs = fx.store.list_outcomes(rv.id).await.unwrap();
+    assert_eq!(outs.len(), 1, "one outcome per launch");
+    assert_eq!(outs[0].verdict, Some(verdict));
+    let used = |t: Option<fleet_orchestrator::store::Tokens>| {
+        t.map(|t| [t.input, t.output, t.cache_read, t.cache_write])
+    };
+    assert_eq!(used(outs[0].tokens), Some(USED), "outcome tokens");
+    let l = fx.store.latest_launch(rv.id).await.unwrap().unwrap();
+    assert_eq!(used(l.tokens), Some(USED), "launch tokens");
+}
+
+#[tokio::test]
+async fn reviewer_verdict_books_transcript_tokens() {
+    for verdict in [Verdict::Pass, Verdict::Fail] {
+        let fx = Fx::new().await;
+        let (_, rv) = reviewer_with_transcript(&fx).await;
+        fx.set(&rv, WorkerState::Done, Some(verdict), "read it")
+            .await;
+        assert_booked(&fx, &rv, verdict).await;
+    }
+}
+
+#[tokio::test]
+async fn abandoned_reviewer_books_transcript_tokens() {
+    let fx = Fx::new().await;
+    let (work, rv) = reviewer_with_transcript(&fx).await;
+    fx.set(&work, WorkerState::Working, None, "fixing").await;
+    assert_booked(&fx, &rv, Verdict::Abandoned).await;
+}
+
+#[tokio::test]
+async fn replaced_failed_reviewer_is_booked() {
+    let fx = Fx::new().await;
+    let (work, rv) = reviewer_with_transcript(&fx).await;
+    fx.store
+        .transition(rv.id, RunState::Failed, Cause::Daemon, Some("boom".into()))
+        .await
+        .unwrap();
+    review::on_worker_review(&fx.ctx, &fx.cfg, work.id)
+        .await
+        .unwrap()
+        .expect("a fresh reviewer");
+    assert_booked(&fx, &rv, Verdict::Abandoned).await;
+}
