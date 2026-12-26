@@ -920,6 +920,11 @@ async fn a_stop_ends_with_the_daemon() {
     fx.set(WorkerState::Working, 1).await;
     fx.wait_tries(1).await;
     stop.send(true).unwrap();
+    // a try that already runs is finished, and would succeed once the tab takes keys: wait for
+    // every task of the daemon to end. One that keeps trying never does.
+    tokio::time::timeout(Duration::from_secs(30), stop.closed())
+        .await
+        .expect("the daemon's tasks did not end");
     fx.is_left_alone().await;
 }
 

@@ -2560,7 +2560,11 @@ async fn a_start_leaves_other_runs_alone() {
 /// failed and its owner knows.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hub_that_dies_at_any_step_of_a_move_leaves_no_stuck_run() {
-    async fn dies(steps: usize, to: &str) -> (bool, bool) {
+    /// The hub dies after `steps` polls of the move, or, with `None`, at the first poll boundary
+    /// where the store shows no open launch: the old one ended and no new one yet. The move may
+    /// have written more by then, as several writes can happen in one poll. Whether the move
+    /// ended first, and whether the next start failed the run.
+    async fn dies(steps: Option<usize>, to: &str) -> (bool, bool) {
         let fx = Moves::new().await;
         let run = fx.on_vm().await;
         fx.push("feature-x", "pushed.txt");
@@ -2568,15 +2572,33 @@ async fn a_hub_that_dies_at_any_step_of_a_move_leaves_no_stuck_run() {
         let _reply = fx.link.hold("spawn");
         let ended = {
             let mut f = Box::pin(fx.relaunch_to(&run, to));
-            let mut left = steps;
-            std::future::poll_fn(|cx| {
-                if left == 0 {
-                    return std::task::Poll::Ready(false);
+            if let Some(mut left) = steps {
+                std::future::poll_fn(|cx| {
+                    if left == 0 {
+                        return std::task::Poll::Ready(false);
+                    }
+                    left -= 1;
+                    f.as_mut().poll(cx).map(|r| r.is_ok())
+                })
+                .await
+            } else {
+                // looked at before every poll of the move
+                let gap = async {
+                    while fx
+                        .launches(run.id)
+                        .await
+                        .iter()
+                        .any(|l| l.ended_at.is_none())
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = gap => false,
+                    r = &mut f => r.is_ok(),
                 }
-                left -= 1;
-                f.as_mut().poll(cx).map(|r| r.is_ok())
-            })
-            .await
+            }
         };
         hub_starts(&fx).await;
         let now = fx.run(run.id).await;
@@ -2589,20 +2611,31 @@ async fn a_hub_that_dies_at_any_step_of_a_move_leaves_no_stuck_run() {
         let repaired = now.state == RunState::Failed;
         // liveness or reconcile puts a run that was about to start back in the queue
         let starts = matches!(now.state, RunState::Spawning | RunState::Queued);
-        assert!(open || repaired || starts, "{steps} steps to {to}: {now:?}");
-        assert_eq!(told.len(), usize::from(repaired), "{steps} steps: {told:?}");
+        assert!(
+            open || repaired || starts,
+            "{steps:?} steps to {to}: {now:?}"
+        );
+        assert_eq!(
+            told.len(),
+            usize::from(repaired),
+            "{steps:?} steps: {told:?}"
+        );
         (ended, repaired)
     }
-    let (mut steps, mut repaired) = (1, 0);
+    // sampled steps can jump over the gap, so it is aimed at too. Only the move to `vm2` is
+    // sure to stop in it: a move to `local` ends the old launch, places the run and reaches
+    // Spawning within one poll. `a_move_cut_short_fails_at_the_next_start` covers a move to
+    // the hub cut short there.
+    let (a, _) = tokio::join!(dies(None, "vm2"), dies(None, "local"));
+    assert!(a.1, "no crash hit the gap");
+    let mut steps = 1;
     loop {
-        let (a, b) = tokio::join!(dies(steps, "vm2"), dies(steps, "local"));
-        repaired += usize::from(a.1) + usize::from(b.1);
+        let (a, b) = tokio::join!(dies(Some(steps), "vm2"), dies(Some(steps), "local"));
         if a.0 && b.0 {
             break;
         }
         steps += 1 + steps / 12;
     }
-    assert!(repaired > 0, "no crash hit the gap");
 }
 
 /// A remote run takes a light slot on a worker host: cpu load, which gates local slots only,
