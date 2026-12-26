@@ -2,7 +2,7 @@
 # Fake Tailscale CLI. `ip` prints $FAKE_TAILSCALE_DIR/ip, `whois --json <addr>` prints
 # $FAKE_TAILSCALE_DIR/whois.json. $FAKE_TAILSCALE_DIR/fail = exits 1 (its text, if any, on stderr); hang = never answers.
 # Every call is logged to $FAKE_TAILSCALE_DIR/calls.log.
-echo "$*" >> "$FAKE_TAILSCALE_DIR/calls.log"
+/usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$@" >> "$FAKE_TAILSCALE_DIR/calls.log"
 if [ -e "$FAKE_TAILSCALE_DIR/hang" ]; then exec sleep 600; fi
 if [ -e "$FAKE_TAILSCALE_DIR/fail" ]; then
   if [ -s "$FAKE_TAILSCALE_DIR/fail" ]; then cat "$FAKE_TAILSCALE_DIR/fail" >&2

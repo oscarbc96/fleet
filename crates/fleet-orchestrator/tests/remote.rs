@@ -45,7 +45,7 @@ impl Fx {
             let mise = bin.join("mise");
             fs::write(
                 &mise,
-                "#!/bin/sh\necho \"mise $*\" >> \"$FAKE_REX_DIR/mise.log\"\nshift\n[ \"$1\" = -- ] && shift\nexec \"$@\"\n",
+                "#!/bin/sh\n/usr/bin/perl -e 'syswrite STDOUT, \"@ARGV\\n\"' -- mise \"$*\" >> \"$FAKE_REX_DIR/mise.log\"\nshift\n[ \"$1\" = -- ] && shift\nexec \"$@\"\n",
             )
             .unwrap();
             use std::os::unix::fs::PermissionsExt;

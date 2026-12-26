@@ -8,7 +8,7 @@
 # `auth switch` logs the same way, writes the environment to <kit>/auth-env.log and exits with
 # $FAKE_OC_AUTH_EXIT (else the content of $XDG_DATA_HOME/../fake-auth-exit, else 0).
 kit="$XDG_DATA_HOME/../.."
-echo "opencode $* XDG_DATA_HOME=$XDG_DATA_HOME DISABLE_AUTOUPDATE=$OPENCODE_DISABLE_AUTOUPDATE" >> "${FLEET_TEST_HOST_LOG:-$kit/host.log}"
+/usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- opencode "$*" "XDG_DATA_HOME=$XDG_DATA_HOME" "DISABLE_AUTOUPDATE=$OPENCODE_DISABLE_AUTOUPDATE" >> "${FLEET_TEST_HOST_LOG:-$kit/host.log}"
 if [ "$1 $2" = "auth switch" ]; then
   env | sort > "$kit/auth-env.log"
   code="${FAKE_OC_AUTH_EXIT:-$(cat "$XDG_DATA_HOME/../fake-auth-exit" 2>/dev/null || echo 0)}"

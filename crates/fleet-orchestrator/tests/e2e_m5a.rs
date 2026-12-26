@@ -195,7 +195,7 @@ impl Rig {
             fs::write(
                 &p,
                 format!(
-                    "#!/bin/sh\necho \"{tool} $*\" >> '{}'\nexit 1\n",
+                    "#!/bin/sh\n/usr/bin/perl -e 'syswrite STDOUT, \"@ARGV\\n\"' -- {tool} \"$*\" >> '{}'\nexit 1\n",
                     t.join("trapped.log").display()
                 ),
             )

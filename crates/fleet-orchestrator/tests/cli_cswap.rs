@@ -23,10 +23,10 @@ const LIST: &str = r#"{"schemaVersion":1,"activeAccountNumber":1,"accounts":[
 const FAKE: &str = r#"#!/bin/sh
 dir=${0%/*}
 if [ "$*" != "list --json" ]; then
-  echo "$*" >>"$dir/forbidden"
+  /usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$@" >>"$dir/forbidden"
   exit 2
 fi
-echo "$*" >>"$dir/calls"
+/usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$@" >>"$dir/calls"
 [ -f "$dir/fail" ] && exit 1
 /bin/cat "$dir/list.json"
 "#;

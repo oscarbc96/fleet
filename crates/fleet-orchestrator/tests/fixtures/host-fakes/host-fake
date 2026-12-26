@@ -4,7 +4,7 @@
 # vets it once, not once per test (a fresh script's first exec is slow under load). Calls go to
 # $FLEET_TEST_HOST_LOG.
 name=${0##*/}
-echo "$name $*" >> "$FLEET_TEST_HOST_LOG"
+/usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$name" "$*" >> "$FLEET_TEST_HOST_LOG"
 case "$name" in
 mise | osascript | open) ;;
 lsof)

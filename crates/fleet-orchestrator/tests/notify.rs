@@ -116,7 +116,10 @@ fn fake_osascript(dir: &std::path::Path) -> (std::path::PathBuf, std::path::Path
     let bin = dir.join("osascript");
     std::fs::write(
         &bin,
-        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
+        format!(
+            "#!/bin/sh\n/usr/bin/perl -e 'syswrite STDOUT, \"@ARGV\\n\"' -- \"$@\" >> '{}'\n",
+            log.display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
