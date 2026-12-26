@@ -1,8 +1,11 @@
 //! Power and network state: `pmset` and `route` parsing, and the caffeinate holder.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 fn bin_from_env(var: &str, system: &str) -> PathBuf {
     std::env::var_os(var).map_or_else(|| PathBuf::from(system), PathBuf::from)
@@ -44,17 +47,74 @@ pub fn parse_pmset(text: &str) -> (Option<bool>, Option<f64>) {
     (ac, pct)
 }
 
+/// Longest an external tool (`pmset`, `route`, `osascript`) may run before it is killed.
+pub const PROBE_LIMIT: Duration = Duration::from_secs(5);
+
+/// Runs `cmd` and returns its stdout. A child still running after [`PROBE_LIMIT`] is killed and
+/// reaped, and the error is `TimedOut`.
+pub(crate) fn run_limited(mut cmd: Command) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    crate::doctor::wait_reading(&mut child, Some(Instant::now() + PROBE_LIMIT))
+}
+
+/// Logs a hung probe once, until it answers again.
+struct HangLog {
+    tool: &'static str,
+    hung: AtomicBool,
+}
+
+impl HangLog {
+    const fn new(tool: &'static str) -> Self {
+        Self {
+            tool,
+            hung: AtomicBool::new(false),
+        }
+    }
+
+    fn timed_out(&self) {
+        if !self.hung.swap(true, Ordering::Relaxed) {
+            tracing::warn!("{} timed out, keeping the last known state", self.tool);
+        }
+    }
+
+    fn answered(&self) {
+        if self.hung.swap(false, Ordering::Relaxed) {
+            tracing::info!("{} answers again", self.tool);
+        }
+    }
+}
+
+static PMSET_HANG: HangLog = HangLog::new("pmset");
+static ROUTE_HANG: HangLog = HangLog::new("route");
+
+/// One `pmset -g batt`; `None` when it hung and was killed.
+fn probe_power(pmset: &Path) -> Option<PowerReading> {
+    let mut cmd = Command::new(pmset);
+    cmd.args(["-g", "batt"]);
+    match run_limited(cmd) {
+        Err(e) if e.kind() == ErrorKind::TimedOut => {
+            PMSET_HANG.timed_out();
+            None
+        }
+        r => {
+            PMSET_HANG.answered();
+            Some(match r {
+                Ok((status, out)) if status.success() => {
+                    parse_pmset(&String::from_utf8_lossy(&out))
+                }
+                _ => (None, None),
+            })
+        }
+    }
+}
+
 /// Runs `pmset -g batt`; `(None, None)` when it cannot be read.
 pub fn read_power(pmset: &Path) -> (Option<bool>, Option<f64>) {
-    Command::new(pmset)
-        .args(["-g", "batt"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map_or((None, None), |o| {
-            parse_pmset(&String::from_utf8_lossy(&o.stdout))
-        })
+    probe_power(pmset).unwrap_or((None, None))
 }
 
 /// How long a `pmset` reading stays good: power state changes rarely, ticks run every few seconds.
@@ -122,6 +182,16 @@ impl PowerCache {
         now: std::time::Instant,
         read: impl FnOnce() -> (Option<bool>, Option<f64>),
     ) -> (Option<bool>, Option<f64>) {
+        self.refresh_at(now, || Some(read()))
+    }
+
+    /// [`Self::get_at`] with a read that may give no answer (`None`): the last reading is then
+    /// returned and stays expired, so the next call reads again.
+    fn refresh_at(
+        &self,
+        now: std::time::Instant,
+        read: impl FnOnce() -> Option<PowerReading>,
+    ) -> PowerReading {
         {
             let mut g = self.state.lock().expect("power cache lock");
             if let Some((at, v)) = g.last
@@ -139,9 +209,11 @@ impl PowerCache {
         }
         let guard = FlightGuard(&self.state);
         let v = read();
-        self.state.lock().expect("power cache lock").last = Some((now, v));
+        if let Some(v) = v {
+            self.state.lock().expect("power cache lock").last = Some((now, v));
+        }
         drop(guard);
-        v
+        v.unwrap_or_else(|| self.peek())
     }
 }
 
@@ -154,15 +226,15 @@ pub fn set_power_ttl(ttl: std::time::Duration) {
 
 /// `read_power` through a process-wide cache (default [`POWER_TTL`]).
 pub fn read_power_cached(pmset: &Path) -> (Option<bool>, Option<f64>) {
-    POWER.get_at(std::time::Instant::now(), || read_power(pmset))
+    POWER.refresh_at(Instant::now(), || probe_power(pmset))
 }
 
 /// Longest a tick waits for one `pmset` reading before it keeps the last known state.
-pub const POWER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const POWER_READ_TIMEOUT: Duration = PROBE_LIMIT;
 
 /// `read_power_cached` off the runtime: the blocking read runs on the blocking pool and the
-/// caller waits at most `timeout`. On a timeout the last known reading is returned (the hung read
-/// keeps the cache's in-flight mark, so nothing else waits on it either).
+/// caller waits at most `timeout`. On a timeout the last known reading is returned; until the
+/// hung child is killed the cache's in-flight mark keeps others from waiting on it.
 pub async fn read_power_bounded(
     pmset: PathBuf,
     timeout: std::time::Duration,
@@ -175,25 +247,36 @@ pub async fn read_power_bounded(
             POWER.peek()
         }
         Err(_) => {
-            tracing::warn!(
-                ?timeout,
-                "pmset read timed out, keeping the last power state"
-            );
+            PMSET_HANG.timed_out();
             POWER.peek()
         }
     }
 }
 
+/// What `route` last answered, kept for when it hangs.
+static NET_LAST: Mutex<Option<bool>> = Mutex::new(None);
+
 /// `route -n get default` exit 0 means a default route exists. `None` when `route` cannot run.
+/// A hung `route` is killed and the last answer stands, so it is not seen as a network change.
 pub fn network_up(route_bin: &Path) -> Option<bool> {
-    Command::new(route_bin)
-        .args(["-n", "get", "default"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()
-        .map(|s| s.success())
+    let mut cmd = Command::new(route_bin);
+    cmd.args(["-n", "get", "default"]);
+    let r = run_limited(cmd);
+    let mut last = NET_LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match r {
+        Err(e) if e.kind() == ErrorKind::TimedOut => {
+            ROUTE_HANG.timed_out();
+            *last
+        }
+        r => {
+            ROUTE_HANG.answered();
+            let up = r.ok().map(|(status, _)| status.success());
+            *last = up.or(*last);
+            up
+        }
+    }
 }
 
 /// Keeps the machine awake (`caffeinate -i -w <fleetd pid>`) while workers run on AC power.

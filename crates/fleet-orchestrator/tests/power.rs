@@ -260,6 +260,7 @@ async fn no_spawn_wakes_followers_as_a_judgment_event() {
         manager: None,
     });
     // a live subscription starts at the newest event: a sentinel tells us it is positioned
+    let t0 = Instant::now();
     loop {
         hub.emit(fleet_orchestrator::events::EventKind::NeedsOwner.new_event(
             Some("demo"),
@@ -269,6 +270,7 @@ async fn no_spawn_wakes_followers_as_a_judgment_event() {
         ))
         .await
         .unwrap();
+        assert!(t0.elapsed() < support::WAIT, "no sentinel event");
         if let Ok(Some(v)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
             && v.to_string().contains("sentinel")
         {

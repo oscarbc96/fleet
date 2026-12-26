@@ -1,12 +1,13 @@
 //! Owner notifications. Backend `rex`: attached dash consumers first, else osascript.
 //! notify-rust is not used (no banner seen in the 12-19 spike).
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
 use crate::events::Dashes;
+use crate::power::{PROBE_LIMIT, run_limited};
 use crate::{Error, Result};
 
 /// Result of handing a NEEDS_OWNER alert to a backend.
@@ -80,21 +81,24 @@ impl Osascript {
 
 impl Notifier for Osascript {
     fn notify(&self, title: &str, body: &str) -> Result<()> {
-        let out = Command::new(&self.bin)
-            .arg("-e")
-            .arg(Self::script(title, body))
-            .output()
-            .map_err(|source| Error::Io {
-                path: self.bin.clone(),
-                source,
-            })?;
-        if out.status.success() {
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("-e").arg(Self::script(title, body));
+        let (status, _) = run_limited(cmd).map_err(|source| {
+            if source.kind() == ErrorKind::TimedOut {
+                Error::Other(format!(
+                    "osascript did not finish within {PROBE_LIMIT:?}, killed"
+                ))
+            } else {
+                Error::Io {
+                    path: self.bin.clone(),
+                    source,
+                }
+            }
+        })?;
+        if status.success() {
             Ok(())
         } else {
-            Err(Error::Other(format!(
-                "osascript exited with {}",
-                out.status
-            )))
+            Err(Error::Other(format!("osascript exited with {status}")))
         }
     }
 }
