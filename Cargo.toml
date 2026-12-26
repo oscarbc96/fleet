@@ -4,7 +4,7 @@ members = ["crates/fleet-orchestrator"]
 
 [workspace.package]
 repository = "https://github.com/oscarbc96/fleet"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 license = "MIT"
 authors = ["Oscar Blanco Castan"]

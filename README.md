@@ -31,6 +31,12 @@ Queued runs start by explicit priority, then reviews (a review run, or a run wit
 
 When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
 
+### Upgrading to 0.6.3
+
+- From 0.6.2: no database migration and no config change. From an older version, read the notes below first.
+- `fleetd` now exits 143 on SIGTERM instead of 0, so launchd (or systemd) starts it again after a stray one. To stop it, use the service manager ([docs/install.md](docs/install.md)). SIGINT still exits 0. The last `fleetd exiting` line in `fleetd.log` names the cause.
+- The `NO_SPAWN_CLEARED` event now says why the battery hold ended: on AC, the battery level, or turned off in config.
+
 ### Upgrading to 0.6.2
 
 - From 0.6.1: no database migration and no config change. From an older version the state database is migrated, so read the 0.6.1 and 0.6.0 notes below first.
