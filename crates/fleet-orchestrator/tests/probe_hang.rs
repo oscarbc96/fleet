@@ -157,25 +157,91 @@ fn hung_route_backs_off_and_keeps_the_last_answer() {
     assert_eq!(logs.count("route answers again"), 1);
 }
 
-/// While one caller waits on a hung `route`, the others get the last answer without spawning.
+/// A fake `route` that, while `<dir>/hold` exists, waits for it to go, then answers: up only
+/// while `<dir>/up` exists.
+fn held_route(dir: &Path) -> PathBuf {
+    let d = dir.display();
+    fake(
+        dir,
+        &format!("while [ -f '{d}/hold' ]; do sleep 0.02; done\n[ -f '{d}/up' ]"),
+    )
+}
+
+/// Starts a `route` read that stays held, then a second caller, and opens the gate once the
+/// second has had time to return on its own. Both answers.
+fn join_a_held_route(dir: &Path, route: &Path) -> (Option<bool>, Option<bool>) {
+    let asked = calls_or_none(dir) + 1;
+    std::fs::write(dir.join("hold"), "").unwrap();
+    std::thread::scope(|s| {
+        let first = s.spawn(|| network_up(route));
+        let t0 = Instant::now();
+        while calls_or_none(dir) < asked {
+            assert!(t0.elapsed() < BOUND, "the held probe never started");
+            std::thread::yield_now();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.spawn(move || tx.send(network_up(route)).unwrap());
+        let early = rx.recv_timeout(Duration::from_secs(1));
+        std::fs::remove_file(dir.join("hold")).unwrap();
+        let second = early.unwrap_or_else(|_| rx.recv_timeout(BOUND).unwrap());
+        (first.join().unwrap(), second)
+    })
+}
+
+fn calls_or_none(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("calls")).map_or(0, |c| c.lines().count())
+}
+
 #[test]
-fn concurrent_route_callers_share_one_probe() {
+fn a_second_first_caller_joins_the_route_read_in_flight() {
+    let t = tempfile::tempdir().unwrap();
+    let route = held_route(t.path());
+    set_probe_limit(support::WAIT);
+    assert_eq!(
+        join_a_held_route(t.path(), &route),
+        (Some(false), Some(false))
+    );
+    assert_eq!(calls(t.path()), 1);
+}
+
+#[test]
+fn a_joining_caller_gets_the_new_answer_not_the_old_one() {
+    let t = tempfile::tempdir().unwrap();
+    let route = held_route(t.path());
+    set_probe_limit(support::WAIT);
+    std::fs::write(t.path().join("up"), "").unwrap();
+    assert_eq!(network_up(&route), Some(true));
+    std::fs::remove_file(t.path().join("up")).unwrap();
+    assert_eq!(
+        join_a_held_route(t.path(), &route),
+        (Some(false), Some(false))
+    );
+    assert_eq!(calls(t.path()), 2);
+}
+
+/// Callers of a hung `route` wait for the one read and return together.
+#[test]
+fn concurrent_route_callers_share_one_hung_probe() {
     let t = tempfile::tempdir().unwrap();
     let route = fake(t.path(), "exit 1");
     set_probe_limit(support::WAIT);
     set_probe_backoff(LONG);
     assert_eq!(network_up(&route), Some(false));
     set_hang(t.path(), true);
+    let t0 = Instant::now();
     std::thread::scope(|s| {
         let first = s.spawn(|| network_up(&route));
-        let t0 = Instant::now();
         while !t.path().join("pid").exists() {
             assert!(t0.elapsed() < BOUND, "the hung probe never started");
             std::thread::yield_now();
         }
-        assert_eq!(network_up(&route), Some(false));
-        assert_eq!(first.join().unwrap(), Some(false));
+        let others: Vec<_> = (0..5).map(|_| s.spawn(|| network_up(&route))).collect();
+        for h in others.into_iter().chain([first]) {
+            assert_eq!(h.join().unwrap(), Some(false));
+        }
     });
+    // one limit and some slack, far from one limit per caller
+    assert!(t0.elapsed() < SHORT * 3, "{:?}", t0.elapsed());
     assert_eq!(calls(t.path()), 2);
 }
 

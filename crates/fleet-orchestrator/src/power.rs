@@ -3,8 +3,8 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 fn bin_from_env(var: &str, system: &str) -> PathBuf {
@@ -155,13 +155,19 @@ pub const POWER_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 type PowerReading = (Option<bool>, Option<f64>);
 
-/// A time-limited cache of one probe's answer. The lock is never held while a read runs: one
-/// caller reads, the others get the cached (stale) value at once, so a hung tool cannot stall
-/// anything but the caller that started the read. A read that gave no answer (the tool hung)
-/// is not tried again until the back off ([`PROBE_BACKOFF`]) is over.
+/// A time-limited cache of one probe's answer. The lock is never held while a read runs, and only
+/// one caller reads at a time. What the others do meanwhile depends on the cache: they get the
+/// cached (stale) value at once ([`Self::new`]), so a hung tool cannot stall anything but the
+/// caller that started the read; or they wait for that read and take its answer
+/// ([`Self::joining`]), for at most the probe limit plus a margin. A read that gave no answer
+/// (the tool hung) is not tried again until the back off ([`PROBE_BACKOFF`]) is over.
 pub struct ProbeCache<T> {
     ttl_ms: AtomicU64,
+    /// Whether callers wait for the read in flight.
+    join: bool,
     state: Mutex<CacheState<T>>,
+    /// Signalled when a read ends.
+    read_over: Condvar,
 }
 
 /// The cache of the power reading.
@@ -170,29 +176,48 @@ pub type PowerCache = ProbeCache<PowerReading>;
 struct CacheState<T> {
     last: Option<(Instant, T)>,
     in_flight: bool,
+    /// Reads that ended, so a waiter can tell its read from the next one.
+    ended: u64,
     hung_at: Option<Instant>,
 }
 
-/// Clears `in_flight` when the read ends, also on a panic.
-struct FlightGuard<'a, T>(&'a Mutex<CacheState<T>>);
+/// Clears `in_flight` and wakes the waiters when the read ends, also on a panic.
+struct FlightGuard<'a, T>(&'a ProbeCache<T>);
 
 impl<T> Drop for FlightGuard<'_, T> {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.0.lock() {
+        if let Ok(mut g) = self.0.state.lock() {
             g.in_flight = false;
+            g.ended = g.ended.wrapping_add(1);
         }
+        self.0.read_over.notify_all();
     }
 }
 
+/// How much longer than the probe limit a caller waits for another's read.
+const JOIN_MARGIN: Duration = Duration::from_secs(1);
+
 impl<T: Copy + Default> ProbeCache<T> {
     pub const fn new(ttl: Duration) -> Self {
+        Self::with_join(ttl, false)
+    }
+
+    /// A cache whose callers wait for the read in flight instead of taking the cached value.
+    pub const fn joining(ttl: Duration) -> Self {
+        Self::with_join(ttl, true)
+    }
+
+    const fn with_join(ttl: Duration, join: bool) -> Self {
         Self {
             ttl_ms: AtomicU64::new(ttl.as_millis() as u64),
+            join,
             state: Mutex::new(CacheState {
                 last: None,
                 in_flight: false,
+                ended: 0,
                 hung_at: None,
             }),
+            read_over: Condvar::new(),
         }
     }
 
@@ -211,7 +236,8 @@ impl<T: Copy + Default> ProbeCache<T> {
     }
 
     /// The cached reading, or `read()` when there is none or it is older than the ttl. While
-    /// another caller's read is in flight the last reading is returned without waiting.
+    /// another caller's read is in flight this one returns the last reading, at once or after
+    /// joining that read.
     pub fn get_at(&self, now: Instant, read: impl FnOnce() -> T) -> T {
         self.refresh_at(now, || Some(read()))
     }
@@ -226,12 +252,21 @@ impl<T: Copy + Default> ProbeCache<T> {
                 .last
                 .is_some_and(|(at, _)| now.saturating_duration_since(at) < ttl);
             let backing_off = g.hung_at.is_some_and(|at| at.elapsed() < probe_backoff());
+            if !fresh && !backing_off && g.in_flight && self.join {
+                let joined = g.ended;
+                g = self
+                    .read_over
+                    .wait_timeout_while(g, probe_limit() + JOIN_MARGIN, |s| s.ended == joined)
+                    .expect("probe cache lock")
+                    .0;
+                return g.last.map_or_else(T::default, |(_, v)| v);
+            }
             if fresh || backing_off || g.in_flight {
                 return g.last.map_or_else(T::default, |(_, v)| v);
             }
             g.in_flight = true;
         }
-        let guard = FlightGuard(&self.state);
+        let guard = FlightGuard(self);
         let v = read();
         {
             let mut g = self.state.lock().expect("probe cache lock");
@@ -282,8 +317,9 @@ pub async fn read_power_bounded(
     }
 }
 
-/// `route` answers, never cached between calls: only shared while one runs and kept when it hangs.
-static ROUTE: ProbeCache<Option<bool>> = ProbeCache::new(Duration::ZERO);
+/// `route` answers, never cached between calls: callers during a run wait for its answer, and the
+/// last one is kept when it hangs.
+static ROUTE: ProbeCache<Option<bool>> = ProbeCache::joining(Duration::ZERO);
 
 /// One `route -n get default`; `None` when it hung and was killed.
 fn probe_route(route_bin: &Path) -> Option<Option<bool>> {
@@ -302,8 +338,8 @@ fn probe_route(route_bin: &Path) -> Option<Option<bool>> {
 }
 
 /// `route -n get default` exit 0 means a default route exists. `None` when `route` cannot run.
-/// While `route` runs or after it hung the last answer stands, so a hang is not seen as a
-/// network change.
+/// A call made while `route` runs waits for that run. After a hang the last answer stands, so it
+/// is not seen as a network change.
 pub fn network_up(route_bin: &Path) -> Option<bool> {
     ROUTE.refresh_at(Instant::now(), || probe_route(route_bin))
 }
@@ -369,4 +405,41 @@ impl Drop for Caffeinate {
 /// Whether the holder is wanted: enabled, on AC for sure, and at least one live worker.
 pub fn caffeinate_wanted(enabled: bool, on_ac: Option<bool>, live_workers: usize) -> bool {
     enabled && on_ac == Some(true) && live_workers > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn a_joined_read_that_panics_wakes_the_waiter() {
+        // wide: only the wake up, not the bound, may end the wait in time
+        set_probe_limit(Duration::from_secs(600));
+        let cache: ProbeCache<Option<bool>> = ProbeCache::joining(Duration::ZERO);
+        let now = Instant::now();
+        let (started, has_started) = channel();
+        let (release, released) = channel::<()>();
+        std::thread::scope(|s| {
+            let shared = &cache;
+            let reader = s.spawn(move || {
+                shared.get_at(now, || {
+                    started.send(()).unwrap();
+                    released.recv().unwrap();
+                    panic!("boom")
+                })
+            });
+            has_started.recv().unwrap();
+            let (tx, rx) = channel();
+            let cache = &cache;
+            s.spawn(move || tx.send(cache.get_at(now, || Some(true))).unwrap());
+            // time for the second caller to start waiting
+            let early = rx.recv_timeout(Duration::from_millis(500));
+            assert!(early.is_err(), "did not wait: {early:?}");
+            release.send(()).unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(30)), Ok(None));
+            assert!(reader.join().is_err());
+        });
+        assert_eq!(cache.get_at(now, || Some(true)), Some(true));
+    }
 }
