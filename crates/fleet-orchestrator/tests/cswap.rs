@@ -1,6 +1,7 @@
 //! cswap-backed claude accounts: the launch prefix and the spawns that use it.
 mod accounts_fx;
 mod fake_store;
+mod support;
 
 use std::fs;
 use std::path::PathBuf;
@@ -440,7 +441,7 @@ async fn slow_list_is_left_running_and_not_doubled() {
     assert!(!dir.join("marker").exists());
     src.refresh(&bin).await;
     let good = CswapState::Ok(cswap::parse_list(LIST).unwrap());
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + support::WAIT;
     while src.snapshot() != good {
         assert!(std::time::Instant::now() < deadline, "{:?}", src.snapshot());
         tokio::time::sleep(Duration::from_millis(20)).await;

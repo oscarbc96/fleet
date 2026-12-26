@@ -410,7 +410,7 @@ fn inject_with_in_file_does_not_read_stdin() {
             if let Some(s) = child.try_wait().unwrap() {
                 break Some(s);
             }
-            if start.elapsed() > std::time::Duration::from_secs(10) {
+            if start.elapsed() > support::WAIT {
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -434,7 +434,7 @@ fn relative_real_op_is_refused() {
     let mut child = c.spawn().unwrap();
     let start = std::time::Instant::now();
     while child.try_wait().unwrap().is_none() {
-        if start.elapsed() > std::time::Duration::from_secs(10) {
+        if start.elapsed() > support::WAIT {
             let _ = child.kill();
             panic!("shim did not return for a relative FLEET_REAL_OP");
         }
@@ -480,7 +480,7 @@ fn run_bounded(mut c: Command, stdin: &[u8]) -> Output {
     child.stdin.take().unwrap().write_all(stdin).unwrap();
     let start = std::time::Instant::now();
     while child.try_wait().unwrap().is_none() {
-        if start.elapsed() > std::time::Duration::from_secs(10) {
+        if start.elapsed() > support::WAIT {
             let _ = child.kill();
             panic!("shim hung");
         }

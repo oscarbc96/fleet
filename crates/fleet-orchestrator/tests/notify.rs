@@ -1,4 +1,5 @@
 mod events_support;
+mod support;
 
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
@@ -188,7 +189,7 @@ async fn handled_item_sends_clear() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let n = Rex::new(h.dashes.clone(), Osascript::new(bin), true);
     clear_needs_owner(&n, &run(), "process_exited");
-    let m = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let m = tokio::time::timeout(support::WAIT, rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -280,7 +281,7 @@ async fn host_notice_reaches_the_screen_with_a_dash_attached() {
     assert!(lines(&log).is_empty());
     assert_eq!(send(&macos_on).unwrap(), Handoff::Delivered);
     assert_eq!(lines(&log).len(), 1, "{:?}", lines(&log));
-    let m = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let m = tokio::time::timeout(support::WAIT, rx.recv())
         .await
         .unwrap()
         .unwrap();

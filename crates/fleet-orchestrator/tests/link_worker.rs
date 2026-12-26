@@ -683,7 +683,7 @@ async fn hello_waits_while_rex_does_not_answer() {
     let _stop = start_service(Arc::new(ctx), addr);
     // several retries of the listing have passed, and nothing was said
     let tries = || fs::read_to_string(&calls).map_or(0, |t| t.lines().count());
-    for _ in 0..500 {
+    for _ in 0..support::polls(20) {
         if tries() >= 4 {
             break;
         }
@@ -703,7 +703,7 @@ async fn a_batch_reply_stops_launches() {
     })
     .await;
     let _stop = fx.start(addr);
-    for _ in 0..500 {
+    for _ in 0..support::polls(20) {
         let l = fx.store.link_launch(LAUNCH).await.unwrap().unwrap();
         if l.stopped_at.is_some() {
             return;
@@ -1489,7 +1489,7 @@ async fn doctor_through_a_linked_worker() {
     tokio::spawn(coordinator.clone().serve(listener));
 
     let mut reply = None;
-    for _ in 0..500 {
+    for _ in 0..support::polls(20) {
         match coordinator.call("vm", HostCall::Doctor).await {
             Err(e) if e.to_string().contains("host vm ") => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1546,7 +1546,7 @@ async fn a_slow_doctor_does_not_delay_a_beat_or_a_peek() {
         }
     };
     let doctor = tokio::spawn(ask(HostCall::Doctor));
-    for _ in 0..500 {
+    for _ in 0..support::polls(10) {
         if started.exists() || doctor.is_finished() {
             break;
         }

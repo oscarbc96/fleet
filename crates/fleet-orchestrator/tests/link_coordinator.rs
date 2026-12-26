@@ -631,7 +631,7 @@ async fn second_connection_replaces_first() {
     let second = r.connect().await;
     ask(&second, "host.beat", beat_json()).await.unwrap();
     let mut closed = first.closed();
-    tokio::time::timeout(Duration::from_secs(5), closed.wait_for(|c| *c))
+    tokio::time::timeout(support::WAIT, closed.wait_for(|c| *c))
         .await
         .expect("the first connection was not closed")
         .unwrap();
@@ -1000,11 +1000,7 @@ struct Slow {
 impl Notifier for Slow {
     fn notify(&self, _title: &str, _body: &str) -> Result<()> {
         self.entered.send(()).unwrap();
-        let _ = self
-            .release
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(20));
+        let _ = self.release.lock().unwrap().recv_timeout(support::WAIT * 2);
         Ok(())
     }
 }
@@ -1020,15 +1016,12 @@ async fn a_slow_notice_holds_up_no_host() {
     .await;
     let vm = r.coord.open("vm");
     let slow = tokio::spawn(async move { vm.on("vm", "host.hello", hello((0, 9))).await });
-    was_entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    was_entered.recv_timeout(support::WAIT).unwrap();
     let vm2 = r.coord.open("vm2");
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        vm2.on("vm2", "host.beat", beat_json()),
-    )
-    .await
-    .expect("the other host waited for the notification")
-    .unwrap();
+    tokio::time::timeout(support::WAIT, vm2.on("vm2", "host.beat", beat_json()))
+        .await
+        .expect("the other host waited for the notification")
+        .unwrap();
     release.send(()).unwrap();
     slow.await.unwrap().unwrap();
 }
@@ -1064,7 +1057,7 @@ mod daemon {
         let env = env();
         let mut d = env.start_fleetd();
         let log = env.temp.path().join("state/fleetd.log");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + super::support::WAIT;
         while !std::fs::read_to_string(&log)
             .unwrap_or_default()
             .contains("link cannot listen")

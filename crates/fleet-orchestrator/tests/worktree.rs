@@ -1,3 +1,5 @@
+mod support;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -246,7 +248,7 @@ fn a_hung_fetch_is_killed_at_its_limit() {
     let c = clone(t.path(), &o, "proj");
     let (ssh, pid) = (t.path().join("ssh"), t.path().join("pid"));
     let script = format!(
-        "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\necho $$ > '{}'\nexec sleep 30\n",
+        "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\necho $$ > '{}'\nexec sleep 600\n",
         pid.display()
     );
     fs::write(&ssh, script).unwrap();
@@ -276,7 +278,7 @@ fn a_hung_fetch_is_killed_at_its_limit() {
             .unwrap()
             .success()
     };
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + support::WAIT;
     while alive() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(20));
     }

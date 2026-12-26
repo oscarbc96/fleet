@@ -267,7 +267,7 @@ impl Moves {
     }
 
     pub async fn state(&self, id: RunId, want: RunState) -> RunRow {
-        for _ in 0..500 {
+        for _ in 0..crate::support::polls(10) {
             let run = self.run(id).await;
             if run.state == want {
                 return run;

@@ -427,7 +427,7 @@ async fn guard_block_only_grows() {
 
 fn rpc(socket: &Path, method: &str, params: serde_json::Value) -> serde_json::Value {
     let mut s = std::os::unix::net::UnixStream::connect(socket).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(support::WAIT)).unwrap();
     let mut lines = BufReader::new(s.try_clone().unwrap());
     let mut call = |method: &str, params: serde_json::Value| -> serde_json::Value {
         let req =
@@ -497,7 +497,7 @@ fn worker_daemon(env: &support::TestEnv) -> support::Fleetd {
         child,
         socket: socket.clone(),
     };
-    support::wait_ready(&mut daemon.child, &socket, Duration::from_secs(10));
+    support::wait_ready(&mut daemon.child, &socket, support::WAIT);
     daemon
 }
 
@@ -871,7 +871,7 @@ async fn hung_or_failed_clone_is_killed_and_cleared() {
     fs::write(
         &gh,
         format!(
-            "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\nt='{t}'\nif [ ! -e $t/one ]; then mkdir -p \"$4/.git\"; echo $$ > $t/one; exec sleep 60; fi\n\
+            "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\nt='{t}'\nif [ ! -e $t/one ]; then mkdir -p \"$4/.git\"; echo $$ > $t/one; exec sleep 600; fi\n\
              if [ ! -e $t/two ]; then mkdir -p \"$4/.git\"; touch $t/two; exit 1; fi\nexec '{good}' \"$@\"\n",
             t = fx.t().display(),
             good = good.display(),
@@ -899,7 +899,7 @@ async fn hung_or_failed_clone_is_killed_and_cleared() {
             .unwrap()
             .success()
     };
-    for _ in 0..100 {
+    for _ in 0..support::polls(20) {
         if !alive() {
             break;
         }

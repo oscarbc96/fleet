@@ -1114,7 +1114,7 @@ async fn strand_notice_clears_when_back() {
     let gone = ("vm".to_owned(), "host_stranded".to_owned());
     assert!(!rig.notes.cleared.lock().unwrap().contains(&gone));
     rig.beat().await;
-    for _ in 0..200 {
+    for _ in 0..support::polls(10) {
         if rig.notes.cleared.lock().unwrap().contains(&gone) {
             break;
         }
@@ -1236,7 +1236,7 @@ impl Hello {
     }
 
     async fn becomes(&self, id: RunId, want: RunState) -> RunRow {
-        for _ in 0..500 {
+        for _ in 0..support::polls(10) {
             let run = self.fx.run(id).await;
             if run.state == want {
                 return run;
@@ -1247,7 +1247,7 @@ impl Hello {
     }
 
     async fn calls(&self, n: usize) -> Vec<HostCall> {
-        for _ in 0..500 {
+        for _ in 0..support::polls(10) {
             if self.fx.link.calls().len() >= n {
                 break;
             }
@@ -1832,7 +1832,7 @@ impl Two {
     }
 
     async fn calls(&self, n: usize) -> Vec<(String, HostCall)> {
-        for _ in 0..500 {
+        for _ in 0..support::polls(10) {
             if self.fx.link.calls().len() >= n {
                 break;
             }

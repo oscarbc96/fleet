@@ -304,7 +304,7 @@ fn vm_run_takes_host_slot() {
     let slot = fx.env.temp.path().join("buildlock/hosts/vm/slot.0");
     let t = Instant::now();
     while !slot.exists() {
-        assert!(t.elapsed() < Duration::from_secs(10), "slot never taken");
+        assert!(t.elapsed() < support::WAIT, "slot never taken");
         std::thread::sleep(Duration::from_millis(20));
     }
     let b = spawn();
@@ -330,7 +330,7 @@ fn vm_run_beats_while_waiting() {
     fx.write_config(&[("vm", REX)]);
     let slot = fx.env.temp.path().join("buildlock/hosts/vm/slot.0");
     fs::create_dir_all(&slot).unwrap();
-    let mut holder = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut holder = Command::new("sleep").arg("600").spawn().unwrap();
     fs::write(slot.join("pid"), holder.id().to_string()).unwrap();
     fs::write(slot.join("cmd"), "other").unwrap();
     let run = fx.env.temp.path().join("run");
@@ -344,10 +344,7 @@ fn vm_run_beats_while_waiting() {
         .unwrap();
     let t = Instant::now();
     while !run.join("beat").exists() {
-        assert!(
-            t.elapsed() < Duration::from_secs(10),
-            "no beat while waiting"
-        );
+        assert!(t.elapsed() < support::WAIT, "no beat while waiting");
         std::thread::sleep(Duration::from_millis(20));
     }
     holder.kill().unwrap();

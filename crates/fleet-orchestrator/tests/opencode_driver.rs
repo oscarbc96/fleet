@@ -1,6 +1,7 @@
 mod fake_store;
 mod opencode_db;
 mod opencode_fx;
+mod support;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -183,7 +184,7 @@ async fn persona_starts_when_the_project_defines_it_as_a_subagent() {
 
 /// `fut` driven until `done` says so; a launch that ends before that is a failure of the test.
 async fn drive_until<F: std::future::Future + Unpin>(fut: &mut F, done: impl Fn() -> bool) {
-    for _ in 0..1000 {
+    for _ in 0..support::polls(10) {
         assert!(
             tokio::time::timeout(Duration::from_millis(10), &mut *fut)
                 .await

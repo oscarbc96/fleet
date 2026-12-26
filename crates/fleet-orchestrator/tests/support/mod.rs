@@ -11,6 +11,15 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
+/// How long a test waits for something that will happen. A passing test never waits it out, so
+/// it is far above what a loaded machine needs. Stays well under the nextest slow-timeout.
+pub const WAIT: Duration = Duration::from_secs(60);
+
+/// How many polls, `every_ms` apart, add up to at least [`WAIT`].
+pub const fn polls(every_ms: u64) -> u64 {
+    WAIT.as_millis() as u64 / every_ms
+}
+
 pub struct TestEnv {
     pub temp: TempDir,
 }
@@ -141,11 +150,7 @@ impl TestEnv {
 
     /// Spawn fleetd and wait until it answers `hello`.
     pub fn start_fleetd(&self) -> Fleetd {
-        start_daemon(
-            self.fleetd_command(),
-            self.socket_path(),
-            Duration::from_secs(10),
-        )
+        start_daemon(self.fleetd_command(), self.socket_path(), WAIT)
     }
 }
 
@@ -221,7 +226,7 @@ impl Fleetd {
     }
 
     pub fn wait_exit(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + WAIT;
         loop {
             if let Some(s) = self.child.try_wait().expect("try_wait") {
                 return s;

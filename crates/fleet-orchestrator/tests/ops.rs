@@ -1018,7 +1018,7 @@ fn start_fleetd(env: &TestEnv, rexdir: &Path) -> Fleetd {
         )
         .env("FAKE_REX_DIR", rexdir)
         .stderr(Stdio::null());
-    support::start_daemon(cmd, env.socket_path(), Duration::from_secs(10))
+    support::start_daemon(cmd, env.socket_path(), support::WAIT)
 }
 
 fn git_project(env: &TestEnv) -> PathBuf {
@@ -1212,7 +1212,7 @@ fn listed_session(env: &TestEnv) -> Option<String> {
 }
 
 fn wait_for_session(env: &TestEnv, want: &str) {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + support::WAIT;
     while listed_session(env).as_deref() != Some(want) {
         assert!(Instant::now() < end, "session: {:?}", listed_session(env));
         std::thread::sleep(Duration::from_millis(50));
@@ -1292,7 +1292,7 @@ fn cli_close_says_when_the_tab_stays_open() {
     fleet(&["spawn", "T-1", "--session", "test"])
         .assert()
         .success();
-    let wait = Instant::now() + Duration::from_secs(10);
+    let wait = Instant::now() + support::WAIT;
     while fleet(&["state", "T-1"]).output().unwrap().stdout != b"running\n" {
         assert!(Instant::now() < wait, "not running");
         std::thread::sleep(Duration::from_millis(50));

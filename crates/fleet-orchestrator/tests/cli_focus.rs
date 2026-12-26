@@ -312,7 +312,7 @@ fn focus_rpc_selects_a_local_tab() {
         .spawn()
         .map(support::ChildGuard)
         .unwrap();
-    support::wait_ready(&mut child, &env.socket_path(), Duration::from_secs(10));
+    support::wait_ready(&mut child, &env.socket_path(), support::WAIT);
     let mut client = Client::connect(&env.paths()).unwrap();
     let focus =
         |ticket: &str| json!({"run": {"project": "demo", "ticket": ticket, "kind": "work"}});

@@ -747,7 +747,7 @@ async fn a_held_wake_of_a_parked_run_stays_on_the_hub() {
 
     fx.clock.advance(Duration::from_secs(3700));
     hub_pass(&fx).await;
-    for _ in 0..500 {
+    for _ in 0..support::polls(10) {
         if fx.run(run.id).await.state == RunState::Running {
             break;
         }

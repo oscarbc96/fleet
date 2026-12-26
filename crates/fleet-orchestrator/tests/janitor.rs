@@ -1407,7 +1407,7 @@ mod daemon_side {
         // store work from other tasks still goes through meanwhile
         rx.store.meta_set("x", "1").await.unwrap();
         assert!(d.exists() || running.load(std::sync::atomic::Ordering::SeqCst));
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + support::WAIT;
         while running.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(std::time::Instant::now() < deadline, "run never finished");
             tokio::time::sleep(Duration::from_millis(20)).await;

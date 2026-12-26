@@ -541,7 +541,9 @@ fn m4_end_to_end() {
     ];
     let (ok, out) = rig.run_as(&worker1, &["set", "review", "ready"]);
     assert!(ok, "{out}");
-    rig.wait_for("T-1 review", 10, || rig.state("T-1") == "review");
+    rig.wait_for("T-1 review", support::WAIT.as_secs(), || {
+        rig.state("T-1") == "review"
+    });
 
     // 3. an opencode run: isolated env, seed copied, plugin events drive running then review
     //    after round 2, and `say` lands in the inbox
@@ -600,7 +602,9 @@ fn m4_end_to_end() {
             .is_file()
     );
     assert!(run3.join("guardbin").is_dir());
-    rig.wait_for("T-3 running", 10, || rig.state("T-3") == "running");
+    rig.wait_for("T-3 running", support::WAIT.as_secs(), || {
+        rig.state("T-3") == "running"
+    });
 
     let run3_s = run3.display().to_string();
     let ev = |kind: &str, data: Value| json!({"type": kind, "data": data});
@@ -624,7 +628,9 @@ fn m4_end_to_end() {
         &run3_s,
         ev("session.execution.succeeded", session.clone()),
     );
-    rig.wait_for("round 2 typed", 10, || rig.sent().contains("round 2 of 3"));
+    rig.wait_for("round 2 typed", support::WAIT.as_secs(), || {
+        rig.sent().contains("round 2 of 3")
+    });
     // round 2: the agent finishes and asks for review; its turn then ends with nothing typed
     rig.oc_event(
         &w3,
@@ -634,7 +640,9 @@ fn m4_end_to_end() {
     fs::write(run3.join("report.md"), REPORT).unwrap();
     let (ok, out) = rig.run_as(&w3, &["set", "review", "ready"]);
     assert!(ok, "{out}");
-    rig.wait_for("T-3 review", 10, || rig.state("T-3") == "review");
+    rig.wait_for("T-3 review", support::WAIT.as_secs(), || {
+        rig.state("T-3") == "review"
+    });
     // a message while the agent is mid turn waits in the inbox for round 3
     let said = rig.ok(&["say", "T-3", "hi"]);
     assert!(
@@ -741,7 +749,7 @@ fn m4_end_to_end() {
     // 6. battery 19 % blocks a spawn (it queues), 25 % releases it; `power.cache_ttl` is 1 s, so
     //    a pmset change is seen within a second and a tick
     fs::write(t.join("pmset.out"), power(false, 19)).unwrap();
-    rig.wait_for("spawns paused", 10, || {
+    rig.wait_for("spawns paused", support::WAIT.as_secs(), || {
         rig.events()
             .lines()
             .any(|l| l.contains("NO_SPAWN") && !l.contains("CLEARED"))
@@ -751,7 +759,9 @@ fn m4_end_to_end() {
     assert_eq!(rig.state("T-6"), "queued", "{}", rig.diag());
     assert!(rig.windows_of("T-6").is_empty());
     fs::write(t.join("pmset.out"), power(false, 25)).unwrap();
-    rig.wait_for("T-6 released", 10, || rig.state("T-6") == "running");
+    rig.wait_for("T-6 released", support::WAIT.as_secs(), || {
+        rig.state("T-6") == "running"
+    });
     assert_eq!(
         rig.windows_of("T-6").len(),
         1,

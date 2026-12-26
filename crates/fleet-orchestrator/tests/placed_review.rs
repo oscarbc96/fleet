@@ -202,7 +202,7 @@ async fn reviewer_done_on_host_books_stored_tokens() {
     review::on_reviewer_done(&fx.ctx, rv.id, Verdict::Pass, Some("ok"))
         .await
         .unwrap();
-    for _ in 0..200 {
+    for _ in 0..support::polls(5) {
         if !fx.link.calls().is_empty() {
             break;
         }
@@ -1054,7 +1054,7 @@ async fn a_failed_booking_still_stops_the_reviewer_on_its_host() {
     review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, Some("ok"))
         .await
         .unwrap();
-    for _ in 0..200 {
+    for _ in 0..support::polls(5) {
         if !fx.link.calls().is_empty() {
             break;
         }
@@ -1522,7 +1522,7 @@ async fn relaunch(fx: &Fx, run: &RunRow) {
 
 /// The reply of a launch is applied by a detached task.
 async fn left_spawning(fx: &Fx, run: &RunRow) -> RunState {
-    for _ in 0..500 {
+    for _ in 0..support::polls(10) {
         let state = fx.run(run.id).await.state;
         if state != RunState::Spawning {
             return state;
@@ -1533,7 +1533,7 @@ async fn left_spawning(fx: &Fx, run: &RunRow) -> RunState {
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {
-    for _ in 0..500 {
+    for _ in 0..support::polls(10) {
         if done() {
             return;
         }

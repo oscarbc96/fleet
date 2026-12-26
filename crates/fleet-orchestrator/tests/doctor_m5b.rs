@@ -490,7 +490,7 @@ fn doctor_leaves_a_slow_cswap_list_running() {
         details(&got),
         [(Status::Warn, "cswap", "cswap list is slow (still running)")]
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + support::WAIT;
     while !marker.exists() {
         assert!(
             std::time::Instant::now() < deadline,

@@ -318,7 +318,7 @@ fn writes_fleetd_log() {
     let env = TestEnv::new();
     let _d = env.start_fleetd();
     let path = env.temp.path().join("state/fleetd.log");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + support::WAIT;
     loop {
         let log = std::fs::read_to_string(&path).unwrap_or_default();
         if log.contains("fleetd started") {
@@ -421,8 +421,7 @@ fn subscribe_is_served_by_the_hub() {
     let env = TestEnv::new();
     let d = env.start_fleetd();
     let mut s = UnixStream::connect(&d.socket).unwrap();
-    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
+    s.set_read_timeout(Some(support::WAIT)).unwrap();
     let hello = r#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"client_version":"x","protocol":[1,0]}}"#;
     let sub = r#"{"jsonrpc":"2.0","id":2,"method":"subscribe","params":{"consumer":"manager:p","since":null}}"#;
     s.write_all(format!("{hello}\n{sub}\n").as_bytes()).unwrap();

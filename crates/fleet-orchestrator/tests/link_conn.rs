@@ -1,5 +1,7 @@
 //! The authenticated link over loopback, with a fake tailnet and fake host keys.
 
+mod support;
+
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -179,7 +181,7 @@ const T: Duration = Duration::from_secs(10);
 
 async fn wait_closed(peer: &Peer) {
     let mut closed = peer.closed();
-    tokio::time::timeout(T, closed.wait_for(|c| *c))
+    tokio::time::timeout(support::WAIT, closed.wait_for(|c| *c))
         .await
         .expect("connection did not close")
         .ok();
@@ -526,7 +528,10 @@ async fn fake_hub(second: String) -> (Result<Framed>, Vec<u8>) {
         rest
     });
     let dialled = connect(addr, "vm", KEY).await;
-    let rest = tokio::time::timeout(T, task).await.unwrap().unwrap();
+    let rest = tokio::time::timeout(support::WAIT, task)
+        .await
+        .unwrap()
+        .unwrap();
     (dialled, rest)
 }
 

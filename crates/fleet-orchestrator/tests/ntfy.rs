@@ -556,7 +556,7 @@ async fn ntfy_failure_does_not_block_rex() {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(std::fs::read_to_string(&log).unwrap().contains("T-1"));
     // the listener picked the event up and is stuck on the slow server, apart from the rex path
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + support::WAIT;
     while server.received_requests().await.unwrap().is_empty() {
         assert!(
             std::time::Instant::now() < deadline,
