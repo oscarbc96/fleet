@@ -2,8 +2,9 @@
 //! between `---` lines. Reads both the bash form (`status: in-progress`) and the M1 form
 //! (`state: in_progress`) and writes back the key and spelling it found.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
@@ -16,7 +17,12 @@ pub struct LocalTracker {
     dir: PathBuf,
     prefix: String,
     clock: Arc<dyn Clock>,
+    /// The files already warned about, with their (mtime, length) and the reason: the daemon
+    /// polls, so a skipped file is logged again only when one of those changes.
+    skipped: Mutex<HashMap<PathBuf, Skip>>,
 }
+
+type Skip = (Option<(u128, u64)>, String);
 
 type R<T> = Result<T, TrackerError>;
 
@@ -42,6 +48,7 @@ impl LocalTracker {
             dir,
             prefix: "T".into(),
             clock,
+            skipped: Mutex::default(),
         }
     }
 
@@ -102,17 +109,36 @@ impl LocalTracker {
         }
     }
 
+    /// True the first time `p` is skipped for `reason` as it is now.
+    fn newly_skipped(&self, p: &Path, reason: &str) -> bool {
+        let stamp = std::fs::metadata(p)
+            .ok()
+            .and_then(|m| Some((mtime_nanos(p)?, m.len())));
+        let now = (stamp, reason.to_string());
+        let mut skipped = self.skipped.lock().expect("skipped tickets lock");
+        skipped.insert(p.to_path_buf(), now.clone()) != Some(now)
+    }
+
     /// Every readable ticket with its mtime in nanoseconds, one per id (a slug file wins over
-    /// `<id>.md`). Bad names, empty files and files without front matter are logged and skipped.
+    /// `<id>.md`). Bad names, empty files and files without front matter are skipped, and
+    /// logged once until they change.
     fn load_all(&self) -> R<Vec<(Ticket, u128)>> {
         let mut by_id: std::collections::BTreeMap<String, PathBuf> = Default::default();
-        for p in self.md_files()? {
+        let files = self.md_files()?;
+        // a file that went away is forgotten: put back, it is news again
+        self.skipped
+            .lock()
+            .expect("skipped tickets lock")
+            .retain(|p, _| files.binary_search(p).is_ok());
+        for p in files {
             let stem = p
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
             if let Err(e) = validate_ticket(&stem) {
-                tracing::warn!(file = %p.display(), error = %e, "skipping ticket with a bad file name");
+                if self.newly_skipped(&p, &e.to_string()) {
+                    tracing::warn!(file = %p.display(), error = %e, "skipping ticket with a bad file name");
+                }
                 continue;
             }
             let id = id_of(&stem);
@@ -128,9 +154,17 @@ impl LocalTracker {
                 .map_err(|e| io(&p, e))
                 .and_then(|text| parse(&id, &p, &text, true))
             {
-                Ok(t) => out.push((t, mtime_nanos(&p).unwrap_or(0))),
+                Ok(t) => {
+                    self.skipped
+                        .lock()
+                        .expect("skipped tickets lock")
+                        .remove(&p);
+                    out.push((t, mtime_nanos(&p).unwrap_or(0)));
+                }
                 Err(e) => {
-                    tracing::warn!(file = %p.display(), error = %e, "skipping unreadable ticket");
+                    if self.newly_skipped(&p, &e.to_string()) {
+                        tracing::warn!(file = %p.display(), error = %e, "skipping unreadable ticket");
+                    }
                 }
             }
         }

@@ -15,6 +15,7 @@ use fleet_orchestrator::protocol::{
 };
 use fleet_orchestrator::rpc::client::{Client, ClientError, ConnectError, connect_upgrading};
 use fleet_orchestrator::state::WorkerState;
+use fleet_orchestrator::stdout_pipe;
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{RunFilter, Store, Verdict};
 use fleet_orchestrator::worker::{self, Sent, WorkerEnv};
@@ -909,6 +910,10 @@ fn paths_from_env() -> Paths {
 }
 
 fn main() -> anyhow::Result<()> {
+    stdout_pipe::guard(run)
+}
+
+fn run() -> anyhow::Result<()> {
     // The `op` guard shim: reached as argv0 `op` or through the guardbin script's `op-shim`.
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let argv0 = raw
@@ -1026,7 +1031,7 @@ fn main() -> anyhow::Result<()> {
                 shell,
                 &mut Cli::command(),
                 fleet_orchestrator::BIN_NAME,
-                &mut std::io::stdout(),
+                &mut stdout_pipe::Stdout,
             );
         }
         Some(Cmd::State { ticket }) => {
@@ -1348,7 +1353,7 @@ fn main() -> anyhow::Result<()> {
                 last,
             };
             if let Err(e) =
-                fleet_orchestrator::events::run_events(&paths, &opts, &mut std::io::stdout())
+                fleet_orchestrator::events::run_events(&paths, &opts, &mut stdout_pipe::Stdout)
             {
                 eprintln!("{e}");
                 let mismatch = e.is::<fleet_orchestrator::events::MajorMismatch>();
@@ -1678,12 +1683,19 @@ fn account_add(
     new: &fleet_orchestrator::accounts::NewAccount,
     no_login: bool,
 ) -> anyhow::Result<()> {
+    use std::io::Write as _;
     let (account, written) = fleet_orchestrator::accounts::add_to_config(paths, name, new)?;
     let file = paths.config_dir.join("config.toml");
+    // the home and the login are still to come: these lines must not stop the command
+    let mut out = stdout_pipe::Discard(std::io::stdout());
     if written {
-        println!("added account {name} to {}", file.display());
+        writeln!(out, "added account {name} to {}", file.display())?;
     } else {
-        println!("account {name} exists: {} left as it is", file.display());
+        writeln!(
+            out,
+            "account {name} exists: {} left as it is",
+            file.display()
+        )?;
     }
     if account.runtime == "opencode" {
         println!(
@@ -1693,7 +1705,7 @@ fn account_add(
         return Ok(());
     }
     if written {
-        note_default_login(paths)?;
+        note_default_login(paths, &mut out)?;
     }
     let own = account.claude_home(paths);
     if let Some(dir) = &own {
@@ -1791,7 +1803,7 @@ fn account_import_cswap(paths: &Paths) -> anyhow::Result<()> {
 }
 
 /// Once a Claude account is configured, launches leave the default login unless one uses it.
-fn note_default_login(paths: &Paths) -> anyhow::Result<()> {
+fn note_default_login(paths: &Paths, out: &mut dyn std::io::Write) -> anyhow::Result<()> {
     let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
     let kept = cfg
         .accounts
@@ -1803,10 +1815,11 @@ fn note_default_login(paths: &Paths) -> anyhow::Result<()> {
         } else {
             paths.claude_home.display().to_string()
         };
-        println!(
+        writeln!(
+            out,
             "note: claude launches now pick among configured accounts; to keep the default login \
              in rotation: fleet account add <name> --runtime claude --config-dir {dir} --no-login"
-        );
+        )?;
     }
     Ok(())
 }
@@ -2156,7 +2169,9 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
                 if !yes && !confirmed(&name)? {
                     fail("nothing done");
                 }
-                bootstrap::apply(&host, &plan, &limits, &mut std::io::stdout()).await?;
+                // a closed stdout must not stop it half way, or skip the rollback
+                let mut out = stdout_pipe::Discard(std::io::stdout());
+                bootstrap::apply(&host, &plan, &limits, &mut out).await?;
                 anyhow::Ok(())
             })?;
             println!(
@@ -2190,7 +2205,7 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
                 allow_downgrade,
                 &bootstrap::Limits::current(),
                 view,
-                &mut std::io::stdout(),
+                &mut stdout_pipe::Discard(std::io::stdout()),
             ))?;
         }
     }
@@ -2214,7 +2229,7 @@ fn confirmed(name: &str) -> anyhow::Result<bool> {
         fail("not a terminal: nothing done; pass --yes to go ahead");
     }
     print!("go ahead on {name}? [y/N] ");
-    std::io::stdout().flush()?;
+    stdout_pipe::Stdout.flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(matches!(line.trim(), "y" | "Y" | "yes"))
@@ -2458,6 +2473,7 @@ fn init_cmd(
     kvs: Vec<String>,
     dry_run: bool,
 ) -> anyhow::Result<()> {
+    use std::io::Write as _;
     if !kvs.is_empty() {
         return init_keys_cmd(paths, backend, kvs, dry_run);
     }
@@ -2505,8 +2521,11 @@ fn init_cmd(
             .map(|f| f as &dyn fleet_orchestrator::forge::Forge);
         Ok(init::resolve(&cfg, &project.root, f).await?)
     })?;
+    // the write is still to come: these lines must not stop the command
+    let mut out = stdout_pipe::Discard(std::io::stdout());
     let rule = plan.rule.as_deref().unwrap_or("default");
-    println!(
+    writeln!(
+        out,
         "tracker {} (rule {rule}) -> {}",
         plan.backend.as_str(),
         if in_repo.exists() {
@@ -2515,17 +2534,18 @@ fn init_cmd(
             &personal
         }
         .display()
-    );
-    println!("{}", plan.reason);
+    )?;
+    writeln!(out, "{}", plan.reason)?;
     if in_repo.exists() {
         // the personal layer is ignored when .fleet.toml exists, and init never writes the repo
         let mut wrap = toml::Table::new();
         wrap.insert("tracker".into(), toml::Value::Table(plan.keys.clone()));
-        println!(
+        writeln!(
+            out,
             "add this to {}:\n{}",
             in_repo.display(),
             toml::to_string(&wrap)?
-        );
+        )?;
         if dry_run {
             return Ok(());
         }

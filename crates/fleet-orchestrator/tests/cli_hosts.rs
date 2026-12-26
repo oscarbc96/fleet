@@ -598,3 +598,62 @@ fn doctor_ends_when_a_helper_of_rex_ls_keeps_stdout_open() {
         "{t}"
     );
 }
+
+/// Run `args` with a reader that takes stdout up to the line holding `until` and leaves.
+fn leave_after(fx: &Fx, args: &[&str], until: &str) -> Output {
+    use std::io::{BufRead, BufReader};
+    let mut c = Command::new(env!("CARGO_BIN_EXE_fleet"));
+    c.env_clear()
+        .args(args)
+        .current_dir(fx.env.temp.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    c.envs(fx.env.env_vars()).envs(fx.rex_env());
+    let mut child = c.spawn().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.contains(until) {
+        line.clear();
+        assert!(
+            reader.read_line(&mut line).unwrap() > 0,
+            "no {until:?} line"
+        );
+    }
+    drop(reader);
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn upgrade_with_a_reader_that_leaves_still_puts_the_pin_back() {
+    let fx = Fx::new();
+    fx.hub();
+    let _d = fx.fleetd();
+    let current = "[tools]\n\"github:oscarbc96/fleet\" = \"0.0.1\"\n";
+    fs::create_dir_all(fx.home().join(".config/mise")).unwrap();
+    fs::write(fx.home().join(MISE), current).unwrap();
+    let args = ["hosts", "upgrade", "vm", "--to", "9.9.9"];
+    let out = leave_after(&fx, &args, "upgrading to 9.9.9");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(fx.read_home(MISE), current, "{err}");
+    assert!(err.contains("put back"), "{err}");
+    assert_eq!(out.status.code(), Some(1), "{err}");
+}
+
+#[test]
+fn bootstrap_with_a_reader_that_leaves_still_puts_the_files_back() {
+    let fx = Fx::new();
+    fx.hub();
+    fs::create_dir_all(fx.home()).unwrap();
+    fs::write(fx.home().join("install-fails"), "").unwrap();
+    let args = ["hosts", "bootstrap", "vm", "--yes"];
+    let out = leave_after(&fx, &args, "restart fleetd");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        (fx.read_home(MISE), fx.read_home(FLEET)),
+        Default::default(),
+        "{err}"
+    );
+    assert!(err.contains("put back"), "{err}");
+    assert_eq!(out.status.code(), Some(1), "{err}");
+}
