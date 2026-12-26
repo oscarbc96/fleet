@@ -241,7 +241,6 @@ fn late_first_tick_files_nothing() {
     wait_for("the first tick", || asked.exists());
     spawn(&rig, "T-1", None);
     let ticket = rig.repo.join(".fleet/tickets/T-1.md");
-    let brief = std::fs::read_to_string(&ticket).unwrap();
     as_worker(&rig, "T-1", &["set", "blocked", "why"]);
     wait_for("blocked", || state_of(&rig, "T-1") == "blocked");
     std::fs::write(&gate, "").unwrap();
@@ -251,7 +250,9 @@ fn late_first_tick_files_nothing() {
     wait_for("the tracker drain", || {
         top = ok(&rig, &[], &["top"]);
         !top.contains("review queue: 0 pending")
-            || std::fs::read_to_string(&ticket).unwrap() != brief
+            || std::fs::read_to_string(&ticket)
+                .unwrap()
+                .contains("state: in_progress")
     });
     let top = ok(&rig, &[], &["top"]);
     assert!(top.contains("review queue: 0 pending"), "{top}");

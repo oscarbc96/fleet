@@ -4,13 +4,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fleet_orchestrator::clock::{Clock, FakeClock};
+use fleet_orchestrator::clock::{Clock, FakeClock, SystemClock};
 use fleet_orchestrator::config::ExecLevel;
 use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::project::Project;
 use fleet_orchestrator::state::Cause;
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{NewRun, Store};
+use fleet_orchestrator::store::{NewRun, Store, SyncRow};
 
 use crate::support::{self, TestEnv};
 
@@ -72,7 +72,31 @@ impl Rig {
         ]
     }
 
+    /// The tick's tracker sync of `demo` is never due. The first tick has no fixed time: a sync
+    /// that meets a ticket while its spawn is under way raises NEW_ISSUE and TRACKER_SYNC.
+    /// `fleet tracker sync` still runs one.
+    pub fn no_tick_sync(&self) {
+        std::fs::create_dir_all(self.state()).unwrap();
+        let seed = || {
+            rt().block_on(async {
+                let s = TursoStore::open(&self.state().join("fleet.db"), Arc::new(SystemClock))
+                    .await
+                    .unwrap();
+                s.put_sync(SyncRow {
+                    project: "demo".into(),
+                    next_at: Some(i64::MAX),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            });
+        };
+        // its own thread: some callers are already inside a runtime
+        std::thread::scope(|t| t.spawn(seed).join().unwrap());
+    }
+
     pub fn start(&self) -> support::Fleetd {
+        self.no_tick_sync();
         let mut cmd = self.env.fleetd_command();
         for (k, v) in self.extra() {
             cmd.env(k, v);

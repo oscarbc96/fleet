@@ -354,6 +354,7 @@ fn scenario(rig: &Rig) -> String {
 #[test]
 fn standalone_parity() {
     let rig = Rig::new("");
+    rig.no_tick_sync();
     let mut d = start(&rig);
 
     // positive control: the probe does see a listener of the process it is asked about
