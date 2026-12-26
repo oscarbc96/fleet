@@ -31,6 +31,15 @@ Queued runs start by explicit priority, then reviews (a review run, or a run wit
 
 When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
 
+### Upgrading to 0.6.4
+
+- From 0.6.3: no database migration and no config change. From an older version, read the notes below first.
+- Reviews now record their token counts. At its first start after the upgrade, `fleetd` also fills them in for older closed reviews, in the background; you run nothing. A review whose transcript is gone, or that ran on a remote host, stays without a count.
+- A closed GitHub issue is left alone: run state changes no longer touch its labels, and only an explicit `fleet ticket status` reopens it, `todo` included. A state write to a local ticket that cannot be parsed is no longer retried: each project gets one review item listing those tickets. A skipped ticket file is logged once until it changes.
+- Checks and PR comments are acted on only while the worktree is on the run's own branch. Otherwise nothing is started there, and you are told once when the PR needs work. A job without a log still gets its fix round, and a merge is seen after the worktree is gone.
+- A command whose output is closed early (`fleet ls | head`) now ends quietly, with exit code 141 unless it still has work to finish.
+- Hub mode: stopping a relaunch that is still waiting on a worker host, or was refused, now tells the hub that the previous worker is dead. Upgrade the worker hosts to get this.
+
 ### Upgrading to 0.6.3
 
 - From 0.6.2: no database migration and no config change. From an older version, read the notes below first.

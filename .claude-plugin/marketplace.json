@@ -6,7 +6,7 @@
       "name": "fleet",
       "source": "./plugin",
       "description": "Skills and commands to run fleet: a manager session, workers in their own tabs and tickets.",
-      "version": "0.6.3"
+      "version": "0.6.4"
     }
   ]
 }
