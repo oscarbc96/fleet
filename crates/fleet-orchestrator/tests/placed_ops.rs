@@ -2503,6 +2503,12 @@ struct PairLink {
 }
 
 impl PairLink {
+    fn no_panics(&self) {
+        // not under the lock's guard: that would poison it for the calls still to fail
+        let panics = self.panics.lock().unwrap().clone();
+        assert!(panics.is_empty(), "a harness call panicked: {panics:?}");
+    }
+
     /// The host does `call` in full, also when the hub that sent it is gone.
     async fn host(&self, host: &str, call: HostCall) -> fleet_orchestrator::Result<HostReply> {
         let reply = self.exec.handle(call).await;
@@ -2594,7 +2600,9 @@ impl PairLink {
         // the host started a newer one by itself
         let stale = matches!(&reply, Err(e) if e.to_string().ends_with("stale launch"));
         // a resend does not ask for what `opens` says: the host has the launch as it first came
-        let again = self.refused.lock().unwrap().contains(&id);
+        let missing = format!("base branch nope-{n} not found");
+        let again = self.refused.lock().unwrap().contains(&id)
+            && matches!(&reply, Err(e) if e.to_string().contains(&missing));
         if reply.is_err() {
             self.refused.lock().unwrap().push(id);
         }
@@ -2665,6 +2673,15 @@ impl PairLink {
                     _ => self.host(host, call).await,
                 }
             }
+        }
+    }
+}
+
+/// A call that panics after the last wait fails the test too.
+impl Drop for Pair {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.link.no_panics();
         }
     }
 }
@@ -2797,9 +2814,7 @@ impl Pair {
             }
             calm = if busy() { 0 } else { calm + 1 };
         }
-        // not under the lock's guard: that would poison it for the calls still to fail
-        let panics = self.link.panics.lock().unwrap().clone();
-        assert!(panics.is_empty(), "a harness call panicked: {panics:?}");
+        self.link.no_panics();
     }
 
     /// What each side has written down.
@@ -3212,6 +3227,20 @@ impl Pair {
         false
     }
 
+    /// The hub hears what became of the launch it is spawning.
+    async fn leaves_spawning(&self) -> bool {
+        for _ in 0..50 {
+            self.quiet().await;
+            if self.fx.run(self.run.id).await.state != RunState::Spawning {
+                return true;
+            }
+            self.host.clock.advance(Duration::from_secs(60));
+            supervise(&self.host.ctx, self.host.dir.path()).await;
+            self.signals().await;
+        }
+        false
+    }
+
     /// A running run has a live worker on the host, under a launch that is open on the hub.
     async fn has_worker(&self) -> bool {
         if self.fx.run(self.run.id).await.state != RunState::Running {
@@ -3513,8 +3542,9 @@ async fn an_abandoned_stop_of_a_waiting_host_relaunch_leaves_no_silent_run() {
 /// Random launches, host relaunches, hellos, lost replies, lost stops, resends and restarts of one run on one host, then
 /// a close. A tab that outlives the close is told to the owner, and once the owed stops get
 /// through no tab is left.
-/// `Ok(true)`: a hello named a host relaunch the hub had not heard of, below a refused launch.
-async fn random_run(seed: u64) -> Result<bool, String> {
+/// `Ok((below, held))`: a hello named a host relaunch the hub had not heard of, below a refused
+/// launch; the run was closed with a reply held at the gate.
+async fn random_run(seed: u64) -> Result<(bool, bool), String> {
     let mut below = false;
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut p = Pair::numbered(seed as i64).await;
@@ -3590,12 +3620,17 @@ async fn random_run(seed: u64) -> Result<bool, String> {
     }
     // without a hello, which would find out
     let mut works = p.comes_to_work().await;
-    // a run still spawning says nothing yet: a hello decides it, and then it has to hold as above
-    if works && p.fx.run(p.run.id).await.state == RunState::Spawning {
+    // a run still spawning says nothing yet: for some seeds a hello decides it, and then it has to
+    // hold as above; the others close with the launch unanswered
+    if works && p.fx.run(p.run.id).await.state == RunState::Spawning && rng.below(2) == 0 {
         p.link.release();
         p.quiet().await;
         p.hello().await;
         steps.push("hello".into());
+        if !p.leaves_spawning().await {
+            let state = p.both().await;
+            return Err(format!("seed {seed}: still spawning: {steps:?}\n{state}"));
+        }
         works = p.comes_to_work().await;
     }
     if !works {
@@ -3609,7 +3644,8 @@ async fn random_run(seed: u64) -> Result<bool, String> {
     ops::close(&p.fx.ctx, &run_ref(&p.run), Verdict::Pass, None)
         .await
         .map_err(|e| format!("seed {seed}: close: {e}: {steps:?}"))?;
-    if p.link.holds() {
+    let held = p.link.holds();
+    if held {
         if rng.below(2) == 0 {
             p.link.release();
             steps.push("release".into());
@@ -3645,7 +3681,7 @@ async fn random_run(seed: u64) -> Result<bool, String> {
             "seed {seed}: left {tabs:?}, owed {owed:?}: {steps:?}"
         ));
     }
-    Ok(below)
+    Ok((below, held))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3655,16 +3691,20 @@ async fn no_worker_outlives_its_run_unnoticed() {
         runs.spawn(random_run(seed));
     }
     let mut bad = Vec::new();
-    let mut below = 0;
+    let (mut below, mut held) = (0, 0);
     while let Some(r) = runs.join_next().await {
         match r.unwrap() {
-            Ok(b) => below += usize::from(b),
+            Ok((b, h)) => {
+                below += usize::from(b);
+                held += usize::from(h);
+            }
             Err(e) => bad.push(e),
         }
     }
     bad.sort();
     assert!(bad.is_empty(), "{} runs:\n{}", bad.len(), bad.join("\n"));
     assert!(below > 0, "no run had a relaunch below a refused launch");
+    assert!(held > 0, "no run was closed with a reply held");
 }
 
 // --- a crash of either side, then a hello ---
@@ -3677,6 +3717,13 @@ async fn a_panic_in_a_link_call_fails_the_test() {
     let bare = p.host.dir.path().join("remotes/example/side-app.git");
     fs::remove_dir_all(bare).unwrap();
     p.launch(Opens::Yes, Answer::Now).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "a harness call panicked")]
+async fn a_panic_after_the_last_wait_fails_the_test() {
+    let p = Pair::new().await;
+    p.link.panics.lock().unwrap().push("late".into());
 }
 
 #[tokio::test]
