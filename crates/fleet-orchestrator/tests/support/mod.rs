@@ -359,11 +359,11 @@ if [ "$1" = exec ]; then
   if bad && [ "${MISE_EXEC_AUTO_INSTALL:-1}" != 0 ]; then echo 'mise ERROR install' >&2; exit 1; fi
   shift; [ "$1" = -- ] && shift
   if [ "$1" = sh ]; then
-    (shift 4; echo "sh $*" | sed "s|$HOME|~|g") >> 'LOG.exec'
-  else echo "$*" >> 'LOG.exec'; fi
+    (shift 4; /usr/bin/perl -e '$_ = "@ARGV\n"; s/\Q$ENV{HOME}\E/~/g; syswrite STDOUT, $_' -- sh "$*") >> 'LOG.exec'
+  else /usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$@" >> 'LOG.exec'; fi
   exec "$@"
 fi
-echo "mise $*" >> 'LOG'
+/usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- mise "$*" >> 'LOG'
 if [ "$1" = ls ]; then
   [ -f "$HOME/ls-fails" ] && { echo 'mise ERROR ls' >&2; exit 1; }
   for v in $(cat "$HOME/installed" 2>/dev/null); do echo "github:oscarbc96/fleet  $v"; done
@@ -383,7 +383,7 @@ fi
 exit 0
 "#;
     let fleet = r#"[ "$*" = "ls --json" ] && { cat "$HOME/runs.json" 2>/dev/null; exit 0; }
-echo "fleet $*" >> 'LOG'
+/usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- fleet "$*" >> 'LOG'
 left=$(cat "$HOME/down-left" 2>/dev/null || echo 0)
 if [ "$1" = daemon ] && [ "$left" -gt 0 ]; then
   echo $((left - 1)) > "$HOME/down-left"; echo 'fleetd is not running' >&2; exit 1
