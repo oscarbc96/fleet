@@ -16,7 +16,7 @@ use fleet_orchestrator::forge::{
 };
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::Project;
-use fleet_orchestrator::protocol::{SetParams, SpawnParams};
+use fleet_orchestrator::protocol::{SetParams, SpawnParams, WorktreeReq};
 use fleet_orchestrator::review;
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
@@ -185,6 +185,11 @@ impl Fx {
     }
 
     async fn work(&self) -> RunRow {
+        self.work_in(None).await
+    }
+
+    /// T-1 started in the project root, or in its own worktree on `branch`.
+    async fn work_in(&self, branch: Option<&str>) -> RunRow {
         let p = SpawnParams {
             manager: None,
             host: None,
@@ -199,8 +204,14 @@ impl Fx {
             exec: None,
             brief_path: None,
             goal: None,
-            worktree: None,
-            cwd: Some(self.project.root.display().to_string()),
+            worktree: branch.map(|b| WorktreeReq {
+                branch: b.into(),
+                base: Some("main".into()),
+            }),
+            cwd: match branch {
+                Some(_) => None,
+                None => Some(self.project.root.display().to_string()),
+            },
             rex_session: Some("S-test".into()),
             force: false,
             rounds: None,
@@ -1008,4 +1019,468 @@ async fn no_merge_after_fix_cap_with_new_trusted_comment() {
     assert_eq!(items[0].url, "https://github.com/demo/side/pull/7#c1");
     assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
     assert_eq!(fx.run(work.id).await.state, RunState::Review);
+}
+
+/// The worktree of T-1 now holds another ticket's branch, whose PR is red. That PR is not
+/// T-1's: nothing is recorded on T-1, no fix round starts and its worker is not relaunched.
+#[tokio::test]
+async fn another_branch_in_the_worktree_is_not_this_runs_pr() {
+    let fx = Fx::new().await;
+    let work = fx.work_in(Some("feat/1-first")).await;
+    fx.set(&work, WorkerState::Review).await;
+    let wt = PathBuf::from(work.cwd.as_deref().unwrap());
+    git(&wt, &["checkout", "-q", "-b", "feat/2-second"]);
+    git(&wt, &["commit", "-q", "--allow-empty", "-m", "second"]);
+    let info = |number, sha: String, merged| PrInfo {
+        number,
+        head_sha: sha,
+        base: "main".into(),
+        merged,
+        open: !merged,
+    };
+    fx.forge.set_branch_pr(
+        "feat/1-first",
+        info(7, git(&wt, &["rev-parse", "feat/1-first"]), true),
+    );
+    fx.forge.set_branch_pr(
+        "feat/2-second",
+        info(8, git(&wt, &["rev-parse", "HEAD"]), false),
+    );
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_log(12, "boom");
+    let rep = fx.tick().await;
+    let run = fx.run(work.id).await;
+    assert_ne!(run.pr, Some(8), "recorded the PR of feat/2-second");
+    assert_eq!(rep.fixes, 0, "started a fix round for feat/2-second");
+    assert_eq!(run.state, RunState::Review);
+    // whoever is on the other branch keeps it
+    assert_eq!(
+        git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "feat/2-second"
+    );
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 0, "7 is merged");
+}
+
+/// The run's own red PR while its worktree is elsewhere: its state is recorded, one owner item
+/// says so, and the fix round starts once the branch is back.
+async fn red_elsewhere(leave: &[&str]) {
+    let fx = Fx::new().await;
+    let work = fx.work_in(Some("feat/1-first")).await;
+    fx.set(&work, WorkerState::Review).await;
+    let wt = PathBuf::from(work.cwd.as_deref().unwrap());
+    let sha = git(&wt, &["rev-parse", "HEAD"]);
+    git(&wt, leave);
+    let there = git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    fx.forge.set_branch_pr(
+        "feat/1-first",
+        PrInfo {
+            number: 7,
+            head_sha: sha,
+            base: "main".into(),
+            merged: false,
+            open: true,
+        },
+    );
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_log(12, "boom");
+    for _ in 0..2 {
+        assert_eq!(fx.tick().await.fixes, 0);
+    }
+    let run = fx.run(work.id).await;
+    assert_eq!((run.pr, run.checks.as_deref()), (Some(7), Some("red")));
+    assert_eq!(run.state, RunState::Review);
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    assert_eq!(git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]), there);
+}
+
+#[tokio::test]
+async fn red_pr_with_the_worktree_on_another_branch_asks_the_owner_once() {
+    red_elsewhere(&["checkout", "-q", "-b", "feat/2-second"]).await;
+}
+
+#[tokio::test]
+async fn detached_head_is_not_the_runs_branch() {
+    red_elsewhere(&["checkout", "-q", "--detach"]).await;
+}
+
+/// Only the old name is known: the renamed branch is not followed, the owner is told.
+#[tokio::test]
+async fn renamed_branch_asks_the_owner() {
+    red_elsewhere(&["branch", "-m", "feat/1-renamed"]).await;
+}
+
+#[tokio::test]
+async fn merge_of_a_branch_deleted_here_is_still_seen() {
+    let fx = Fx::new().await;
+    let work = fx.work_in(Some("feat/1-first")).await;
+    let wt = PathBuf::from(work.cwd.as_deref().unwrap());
+    let sha = git(&wt, &["rev-parse", "HEAD"]);
+    git(&wt, &["checkout", "-q", "--detach"]);
+    git(&wt, &["branch", "-q", "-D", "feat/1-first"]);
+    fx.store
+        .set_checks(work.id, Some(7), None, Some(&sha))
+        .await
+        .unwrap();
+    fx.store
+        .set_run_verdict(work.id, Some(Verdict::Pass))
+        .await
+        .unwrap();
+    fx.forge.set_pr(Some(PrInfo {
+        number: 7,
+        head_sha: sha,
+        base: "main".into(),
+        merged: true,
+        open: false,
+    }));
+    fx.tick().await;
+    assert!(fx.run(work.id).await.merged_at.is_some());
+}
+
+fn open_pr(sha: &str) -> PrInfo {
+    PrInfo {
+        number: 7,
+        head_sha: sha.into(),
+        base: "main".into(),
+        merged: false,
+        open: true,
+    }
+}
+
+/// T-1 in its own worktree on `feat/1-first`, its PR 7 red with a failing `test` job.
+async fn red_on_own_branch(fx: &Fx) -> (RunRow, PathBuf) {
+    let work = fx.work_in(Some("feat/1-first")).await;
+    let wt = PathBuf::from(work.cwd.as_deref().unwrap());
+    let sha = git(&wt, &["rev-parse", "HEAD"]);
+    fx.forge.set_branch_pr("feat/1-first", open_pr(&sha));
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_log(12, "boom");
+    (work, wt)
+}
+
+fn new_head(fx: &Fx, wt: &Path) {
+    git(wt, &["commit", "-q", "--allow-empty", "-m", "again"]);
+    fx.forge
+        .set_branch_pr("feat/1-first", open_pr(&git(wt, &["rev-parse", "HEAD"])));
+}
+
+async fn spend_fix_rounds(fx: &Fx, run: RunId) {
+    for _ in 0..fx.cfg.checks.fix_max {
+        fx.store.bump_fix_round(run).await.unwrap();
+    }
+}
+
+/// Telling the owner about a detour does not use up the fix cap alert, and a second detour is
+/// told again once the branch was back.
+#[tokio::test]
+async fn a_detour_alert_leaves_the_other_alerts_alone() {
+    let fx = Fx::new().await;
+    let (work, wt) = red_on_own_branch(&fx).await;
+    fx.set(&work, WorkerState::Review).await;
+    git(&wt, &["checkout", "-q", "--detach"]);
+    fx.tick().await;
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    git(&wt, &["checkout", "-q", "feat/1-first"]);
+    spend_fix_rounds(&fx, work.id).await;
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 2, "cap alert lost");
+    new_head(&fx, &wt);
+    git(&wt, &["checkout", "-q", "--detach"]);
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 3, "second detour");
+}
+
+/// An earlier cap alert does not silence a later detour.
+#[tokio::test]
+async fn an_earlier_cap_alert_does_not_silence_a_detour() {
+    let fx = Fx::new().await;
+    let (work, wt) = red_on_own_branch(&fx).await;
+    fx.set(&work, WorkerState::Review).await;
+    spend_fix_rounds(&fx, work.id).await;
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    new_head(&fx, &wt);
+    git(&wt, &["checkout", "-q", "--detach"]);
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 2);
+}
+
+/// Stops `git rebase` of `branch` on a conflict, leaving a detached HEAD.
+fn stop_in_rebase(wt: &Path, branch: &str, apply: bool) {
+    git(wt, &["checkout", "-q", branch]);
+    fs::write(wt.join("f.txt"), "mine\n").unwrap();
+    git(wt, &["commit", "-qam", "mine"]);
+    git(wt, &["checkout", "-q", "-b", "up", "main"]);
+    fs::write(wt.join("f.txt"), "theirs\n").unwrap();
+    git(wt, &["commit", "-qam", "theirs"]);
+    git(wt, &["checkout", "-q", branch]);
+    let how = if apply { "--apply" } else { "--merge" };
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["rebase", how, "up"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(git(wt, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+}
+
+async fn rebase_of_the_runs_branch(apply: bool) {
+    let fx = Fx::new().await;
+    let (work, wt) = red_on_own_branch(&fx).await;
+    stop_in_rebase(&wt, "feat/1-first", apply);
+    // the branch is where the PR's head was: the fix round goes to its worker
+    fx.forge.set_branch_pr(
+        "feat/1-first",
+        open_pr(&git(&wt, &["rev-parse", "feat/1-first"])),
+    );
+    assert_eq!(fx.tick().await.fixes, 1);
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 0);
+    assert_eq!(fx.run(work.id).await.pr, Some(7));
+}
+
+/// A worker stopped on a conflict in its own rebase is still on its branch.
+#[tokio::test]
+async fn mid_rebase_is_still_the_runs_branch() {
+    rebase_of_the_runs_branch(false).await;
+}
+
+#[tokio::test]
+async fn mid_apply_rebase_is_still_the_runs_branch() {
+    rebase_of_the_runs_branch(true).await;
+}
+
+#[tokio::test]
+async fn rebase_of_another_branch_is_elsewhere() {
+    let fx = Fx::new().await;
+    let (_, wt) = red_on_own_branch(&fx).await;
+    git(&wt, &["branch", "feat/2-second"]);
+    stop_in_rebase(&wt, "feat/2-second", false);
+    assert_eq!(fx.tick().await.fixes, 0);
+    let owner = fx.events("NEEDS_OWNER").await;
+    assert_eq!(owner.len(), 1);
+    assert!(owner[0].contains("is on feat/2-second"), "{owner:?}");
+}
+
+/// A run in review relaunches for a fix round, which a stopped rebase refuses: it is elsewhere.
+#[tokio::test]
+async fn mid_rebase_in_review_starts_nothing() {
+    let fx = Fx::new().await;
+    let (work, wt) = red_on_own_branch(&fx).await;
+    fx.set(&work, WorkerState::Review).await;
+    stop_in_rebase(&wt, "feat/1-first", false);
+    fx.forge.set_branch_pr(
+        "feat/1-first",
+        open_pr(&git(&wt, &["rev-parse", "feat/1-first"])),
+    );
+    for _ in 0..2 {
+        assert_eq!(fx.tick().await.fixes, 0);
+    }
+    assert_eq!(fx.run(work.id).await.state, RunState::Review);
+    let owner = fx.events("NEEDS_OWNER").await;
+    assert_eq!(owner.len(), 1);
+    assert!(owner[0].contains("stopped rebase"), "{owner:?}");
+}
+
+/// The detached commit of a stopped rebase is nobody's reviewed code.
+#[tokio::test]
+async fn carry_over_waits_out_a_stopped_rebase() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.passed(&work).await;
+    let reviewed = fx.head();
+    review::mark_ci_fix(&fx.ctx, work.id).await.unwrap();
+    commit_lines(&fx, 4);
+    let root = fx.project.root.clone();
+    stop_in_rebase(&root, "fleet/T-1", false);
+    git(&root, &["update-ref", "refs/remotes/origin/HEAD", "HEAD"]);
+    fx.set(&work, WorkerState::Review).await;
+    assert!(fx.review_runs().await.is_empty());
+    assert!(fx.events("REVIEW_DONE").await.is_empty());
+    let run = fx.run(work.id).await;
+    assert_eq!(run.review_sha.as_deref(), Some(reviewed.as_str()));
+    // the rebase is over and the branch pushed: the carry over finishes
+    git(&root, &["rebase", "--abort"]);
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(1, "build", "in_progress", None)]);
+    fx.tick().await;
+    let run = fx.run(work.id).await;
+    assert_eq!(run.review_sha.as_deref(), Some(fx.head().as_str()));
+}
+
+/// A real failure is fixed while the rerun of an infrastructure one is still refused.
+#[tokio::test]
+async fn a_refused_rerun_does_not_hold_back_a_real_failure() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.pr(&fx.head());
+    fx.forge.set_checks(vec![
+        cr(11, "test", "completed", Some("failure")),
+        cr(12, "lint", "completed", Some("timed_out")),
+    ]);
+    fx.forge.set_log(11, "boom");
+    fx.forge.set_rerun_running(true);
+    let rep = fx.tick().await;
+    assert_eq!((rep.reruns, rep.fixes), (0, 1));
+    assert_eq!(fx.run(work.id).await.ci_reruns, 0);
+}
+
+#[tokio::test]
+async fn no_detour_alert_once_the_sha_had_its_fix_round() {
+    let fx = Fx::new().await;
+    let (_, wt) = red_on_own_branch(&fx).await;
+    assert_eq!(fx.tick().await.fixes, 1);
+    git(&wt, &["checkout", "-q", "--detach"]);
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 0);
+}
+
+/// The PR was opened from a renamed branch: it is not followed, the owner is told once.
+#[tokio::test]
+async fn a_pr_on_another_branch_of_the_worktree_is_told_once() {
+    let fx = Fx::new().await;
+    let work = fx.work_in(Some("feat/1-first")).await;
+    fx.set(&work, WorkerState::Review).await;
+    let wt = PathBuf::from(work.cwd.as_deref().unwrap());
+    git(&wt, &["branch", "-m", "feat/1-renamed"]);
+    fx.forge
+        .set_branch_pr("feat/1-renamed", open_pr(&git(&wt, &["rev-parse", "HEAD"])));
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    for _ in 0..2 {
+        assert_eq!(fx.tick().await.fixes, 0);
+    }
+    let owner = fx.events("NEEDS_OWNER").await;
+    assert_eq!(owner.len(), 1);
+    assert!(owner[0].contains("feat/1-renamed"), "{owner:?}");
+    assert_eq!(fx.run(work.id).await.pr, None);
+    // told: nothing more is asked about the other branch
+    let asked = |c: &String| c.starts_with("pr_for_branch") && c.contains("renamed");
+    assert_eq!(fx.forge.calls().iter().filter(|c| asked(c)).count(), 1);
+}
+
+#[tokio::test]
+async fn another_branch_without_a_pr_is_not_told() {
+    let fx = Fx::new().await;
+    let work = fx.work_in(Some("feat/1-first")).await;
+    let wt = PathBuf::from(work.cwd.as_deref().unwrap());
+    git(&wt, &["checkout", "-q", "-b", "scratch"]);
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 0);
+}
+
+/// GitHub refuses a rerun while another job of the workflow run is going: nothing is spent.
+#[tokio::test]
+async fn a_rerun_refused_while_running_is_tried_again() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("timed_out"))]);
+    fx.forge.set_rerun_running(true);
+    for _ in 0..3 {
+        let rep = fx.tick().await;
+        assert_eq!((rep.reruns, rep.fixes), (0, 0));
+    }
+    assert_eq!(fx.events("CI_RERUN").await.len(), 0);
+    assert_eq!(fx.run(work.id).await.ci_reruns, 0);
+    fx.forge.set_rerun_running(false);
+    assert_eq!(fx.tick().await.reruns, 1);
+    assert_eq!(fx.events("CI_RERUN").await.len(), 1);
+    assert_eq!(fx.run(work.id).await.ci_reruns, 1);
+}
+
+/// A spawn.json that is missing, or from a version without the field: the checked out branch.
+#[tokio::test]
+async fn without_a_recorded_branch_the_checked_out_one_is_watched() {
+    for old in [None, Some(r#"{"title":"Fix the thing"}"#)] {
+        let fx = Fx::new().await;
+        let work = fx.work_in(Some("feat/1-first")).await;
+        let wt = PathBuf::from(work.cwd.as_deref().unwrap());
+        git(&wt, &["checkout", "-q", "-b", "feat/2-second"]);
+        let file = PathBuf::from(&work.run_dir).join("spawn.json");
+        match old {
+            Some(text) => fs::write(&file, text).unwrap(),
+            None => fs::remove_file(&file).unwrap(),
+        }
+        fx.pr(&git(&wt, &["rev-parse", "HEAD"]));
+        fx.tick().await;
+        assert!(
+            fx.forge
+                .calls()
+                .iter()
+                .any(|c| c == "pr_for_branch demo/side feat/2-second"),
+            "{old:?}: {:?}",
+            fx.forge.calls()
+        );
+    }
+}
+
+/// GitHub has no log for the red job (404 BlobNotFound). The check is red all the same: the
+/// worker gets its fix round, with a note where the log would be.
+#[tokio::test]
+async fn missing_job_log_still_starts_a_fix_round() {
+    use fleet_orchestrator::forge::GithubForge;
+    use serde_json::{Value, json};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    let sha = fx.head();
+    let gh = MockServer::start().await;
+    let get = |at: String, status: u16, body: Value| {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/demo/side/{at}")))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&gh)
+    };
+    get(
+        "pulls".into(),
+        200,
+        json!([{
+            "number": 7, "state": "open", "merged_at": null,
+            "head": {"sha": sha, "ref": "fleet/T-1"}, "base": {"ref": "main"},
+        }]),
+    )
+    .await;
+    get(
+        format!("commits/{sha}/check-runs"),
+        200,
+        json!({"total_count": 1, "check_runs": [{
+            "id": 12, "name": "test", "status": "completed", "conclusion": "failure",
+            "details_url": "https://github.com/demo/side/actions/runs/500/job/12",
+        }]}),
+    )
+    .await;
+    get(
+        format!("commits/{sha}/status"),
+        200,
+        json!({"statuses": []}),
+    )
+    .await;
+    get(
+        "branches/main/protection/required_status_checks".into(),
+        404,
+        json!({"message": "Branch not protected"}),
+    )
+    .await;
+    get(
+        "actions/jobs/12/logs".into(),
+        404,
+        json!({"message": "BlobNotFound"}),
+    )
+    .await;
+    let forge = GithubForge::new(Some(&gh.uri()), "t").unwrap();
+    let rep = checks::tick(&fx.ctx, &forge).await.unwrap();
+    assert_eq!(rep.red, 1);
+    assert_eq!(rep.fixes, 1, "no fix round for a red check without a log");
+    let md = fs::read_to_string(PathBuf::from(&work.run_dir).join("ci-failure.md")).unwrap();
+    assert!(md.contains("# test"), "{md}");
+    assert_eq!(fx.run(work.id).await.fix_rounds, 1);
 }

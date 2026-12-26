@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use crate::Result;
 use crate::config::{Config, Merge};
 use crate::events::{EventKind, raise_needs_owner};
-use crate::forge::{CheckRun, CheckState, Forge, PrInfo, RepoRef};
+use crate::forge::{CheckRun, CheckState, Forge, PrInfo, PrState, RepoRef, Rerun};
 use crate::ops;
 use crate::paths::RunKind;
 use crate::protocol::RunRef;
@@ -40,6 +40,8 @@ pub struct TickReport {
 #[derive(Default)]
 pub struct Checker {
     last_poll: Mutex<HashMap<i64, i64>>,
+    /// The poll error last warned about, per run.
+    warned: Mutex<HashMap<i64, String>>,
 }
 
 /// One tick without poll gating (every watched run is polled).
@@ -130,12 +132,18 @@ impl Checker {
                 g.insert(run.id, now);
             }
             match watch(ctx, forge, &cfg, &run, &mut rep).await {
-                Ok(()) => {}
+                Ok(()) => {
+                    self.warned.lock().unwrap().remove(&run.id);
+                }
                 Err(crate::Error::RateLimited { until }) => {
                     tracing::debug!(ticket = %run.ticket, until, "checks poll skipped: rate limited");
                 }
                 Err(e) => {
-                    tracing::warn!(ticket = %run.ticket, error = %e, "checks poll failed");
+                    if self.first_failure(run.id, &e.to_string()) {
+                        tracing::warn!(ticket = %run.ticket, error = %e, "checks poll failed");
+                    } else {
+                        tracing::debug!(ticket = %run.ticket, error = %e, "checks poll failed again");
+                    }
                     if matches!(e, crate::Error::Unauthorized(_)) {
                         rep.auth_failed = true;
                     }
@@ -147,28 +155,130 @@ impl Checker {
         }
         Ok(rep)
     }
+
+    /// Whether this run's poll error is new: not the text of its last failed poll.
+    fn first_failure(&self, run: i64, error: &str) -> bool {
+        let mut g = self.warned.lock().unwrap();
+        g.insert(run, error.to_string()).as_deref() != Some(error)
+    }
 }
 
-/// Repo and branch of the run's worktree, `None` when it is not watchable.
+/// Where the run's pull request is looked for.
+struct Located {
+    repo: RepoRef,
+    /// The run's own branch.
+    branch: String,
+    /// The local head of that branch, `None` once the branch is deleted here.
+    head: Option<String>,
+    /// What the worktree is on when that is not the run's branch: it is somebody else's now,
+    /// and nothing may be started there.
+    elsewhere: Option<String>,
+    /// The name of that other branch, when it can carry a pull request.
+    other: Option<String>,
+}
+
+/// The `needs_owner` reason, and dedupe slot, of a worktree that left its run's branch.
+const ELSEWHERE: &str = "worktree_elsewhere";
+
+/// The branch a rebase stopped in `cwd` will return to.
+async fn rebasing(cwd: &str) -> Option<String> {
+    for state in ["rebase-merge", "rebase-apply"] {
+        let file = format!("{state}/head-name");
+        let path = git(cwd, &["rev-parse", "--git-path", &file]).await?;
+        if let Ok(name) = std::fs::read_to_string(Path::new(cwd).join(path))
+            && let Some(branch) = name.trim().strip_prefix("refs/heads/")
+        {
+            return Some(branch.to_string());
+        }
+    }
+    None
+}
+
+/// What the run's worktree is on when that is not the run's branch.
+pub(crate) async fn elsewhere(ctx: &SpawnCtx, run: &RunRow) -> Option<String> {
+    locate(ctx, run).await?.elsewhere
+}
+
+fn spawn_file(run: &RunRow) -> Option<SpawnFile> {
+    let text = std::fs::read_to_string(Path::new(&run.run_dir).join("spawn.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Repo and branch of the run, `None` when it is not watchable. The branch is the one the run's
+/// worktree was made for; a run started in a plain directory has the one checked out there.
 ///
 /// A placed run's come from what its host reported (`placed_runs`).
-async fn locate(ctx: &SpawnCtx, run: &RunRow) -> Option<(RepoRef, String, String)> {
+async fn locate(ctx: &SpawnCtx, run: &RunRow) -> Option<Located> {
     let watchable = |b: &str| !matches!(b, "main" | "master" | "HEAD" | "");
     if run.host.is_some() {
         let row = crate::placed::row(&*ctx.store, run).await.ok()??;
         let repo = crate::placed::repo(&row)?;
         let branch = row.branch.filter(|b| watchable(b))?;
-        return Some((repo, branch, row.head_sha?));
+        return Some(Located {
+            repo,
+            branch,
+            head: Some(row.head_sha?),
+            elsewhere: None,
+            other: None,
+        });
     }
     let cwd = run.cwd.as_deref()?;
     let url = git(cwd, &["remote", "get-url", "origin"]).await?;
     let repo = RepoRef::from_remote(&url)?;
-    let branch = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    let mut checked_out = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    // a worker stopped on a conflict in its own rebase is still on its branch
+    let mut stopped = false;
+    if checked_out == "HEAD"
+        && let Some(b) = rebasing(cwd).await
+    {
+        checked_out = b;
+        stopped = true;
+    }
+    let own = spawn_file(run).and_then(|s| s.worktree).map(|w| w.branch);
+    let branch = own.unwrap_or_else(|| checked_out.clone());
     if !watchable(&branch) {
         return None;
     }
-    let head = git(cwd, &["rev-parse", "HEAD"]).await?;
-    Some((repo, branch, head))
+    let local = format!("refs/heads/{branch}");
+    let head = git(cwd, &["rev-parse", "--verify", "-q", &local]).await;
+    let elsewhere = (checked_out != branch).then(|| match checked_out.as_str() {
+        "HEAD" => "has a detached HEAD".to_string(),
+        other => format!("is on {other}"),
+    });
+    // outside `running` a fix round relaunches, and the relaunch refuses a detached HEAD
+    let elsewhere = elsewhere.or_else(|| {
+        (stopped && run.state != RunState::Running).then(|| "has a stopped rebase".into())
+    });
+    let other = Some(checked_out).filter(|b| *b != branch && watchable(b));
+    Some(Located {
+        repo,
+        branch,
+        head,
+        elsewhere,
+        other,
+    })
+}
+
+/// One owner item for a pull request that needs work while its worktree is on something else.
+pub(crate) async fn tell_elsewhere(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    pr: &PrInfo,
+    elsewhere: &str,
+) -> Result<()> {
+    let text = format!(
+        "{} PR #{} needs work but its worktree {elsewhere}: nothing was started",
+        run.ticket, pr.number
+    );
+    tell_detour(ctx, run, &text).await
+}
+
+/// Told once per detour: `watch` clears the slot when the branch is back.
+async fn tell_detour(ctx: &SpawnCtx, run: &RunRow, text: &str) -> Result<()> {
+    if ctx.store.was_notified(run.id, ELSEWHERE).await? {
+        return Ok(());
+    }
+    raise_needs_owner(&ctx.hub, ctx.notifier.as_ref(), run, ELSEWHERE, text).await
 }
 
 async fn watch(
@@ -178,16 +288,40 @@ async fn watch(
     run: &RunRow,
     rep: &mut TickReport,
 ) -> Result<()> {
-    let Some((repo, branch, local_head)) = locate(ctx, run).await else {
+    let Some(Located {
+        repo,
+        branch,
+        head: local_head,
+        elsewhere,
+        other,
+    }) = locate(ctx, run).await
+    else {
         return Ok(());
     };
+    let elsewhere = elsewhere.as_deref();
+    if elsewhere.is_none() && ctx.store.was_notified(run.id, ELSEWHERE).await? {
+        ctx.store.clear_notified(run.id, ELSEWHERE).await?;
+    }
     rep.watched += 1;
     let Some(pr) = forge.pr_for_branch(&repo, &branch).await? else {
+        // a PR opened from a renamed or new branch is not followed: the owner is told
+        if let Some(other) = other
+            && run.state != RunState::Closing
+            && !ctx.store.was_notified(run.id, ELSEWHERE).await?
+            && let Some(pr) = forge.pr_for_branch(&repo, &other).await?
+            && pr.open
+        {
+            let text = format!(
+                "{} has no PR on {branch}; its worktree is on {other}, whose PR #{} is not followed",
+                run.ticket, pr.number
+            );
+            tell_detour(ctx, run, &text).await?;
+        }
         return Ok(());
     };
     if pr.merged {
         // the branch's newest PR may be an older attempt's: it must be this run's
-        if pr.head_sha != local_head && Some(pr.number) != run.pr {
+        if local_head.as_ref() != Some(&pr.head_sha) && Some(pr.number) != run.pr {
             return Ok(());
         }
         // merged by hand: the ticket is done once (a pass verdict is the worker's word)
@@ -205,8 +339,11 @@ async fn watch(
         return Ok(());
     }
     // a small CI fix that was not pushed when the worker set review: finish the carry over
-    if run.state == RunState::Review && review::carry_waiting(ctx, run.id).await {
-        let pushed = pr.head_sha == local_head;
+    if elsewhere.is_none()
+        && run.state == RunState::Review
+        && review::carry_waiting(ctx, run.id).await
+    {
+        let pushed = local_head.as_ref() == Some(&pr.head_sha);
         if pushed {
             match review::try_carry_over(ctx, cfg, run, Some(true)).await? {
                 Carry::Done(_) | Carry::Wait => {}
@@ -236,6 +373,11 @@ async fn watch(
     let changed = run.checks.as_deref() != Some(state.as_str())
         || run.checks_sha.as_deref() != Some(&pr.head_sha)
         || run.pr != Some(pr.number);
+    // the number means nothing without its repo, and the worktree may not outlive the run
+    let (key, name) = (pr_repo_key(run.id), repo.to_string());
+    if ctx.store.meta_get(&key).await?.as_ref() != Some(&name) {
+        ctx.store.meta_set(&key, &name).await?;
+    }
     ctx.store
         .set_checks(run.id, Some(pr.number), Some(state), Some(&pr.head_sha))
         .await?;
@@ -264,7 +406,7 @@ async fn watch(
     }
     // the review state is read this tick, before the merge decision: never merge on a stale one
     let fresh = ctx.store.get_run(run.id).await?;
-    let gate = match crate::prloop::watch(ctx, forge, &fresh, &repo, &pr, cfg).await {
+    let gate = match crate::prloop::watch(ctx, forge, &fresh, &repo, &pr, cfg, elsewhere).await {
         Ok(g) => Some(g),
         Err(crate::Error::RateLimited { .. }) => return Ok(()),
         Err(e @ crate::Error::Unauthorized(_)) => return Err(e),
@@ -288,11 +430,37 @@ async fn watch(
                 &pr,
                 &checks,
                 required.as_deref(),
+                elsewhere,
                 rep,
             )
             .await
         }
     }
+}
+
+fn pr_repo_key(run: i64) -> String {
+    format!("pr_repo:{run}")
+}
+
+/// The repo the run's PR number belongs to: the one recorded with it, else the one its worktree
+/// or host still names. `None` when neither is there.
+async fn pr_repo(ctx: &SpawnCtx, run: &RunRow) -> Result<Option<RepoRef>> {
+    let stored = ctx.store.meta_get(&pr_repo_key(run.id)).await?;
+    if let Some((owner, name)) = stored.as_deref().and_then(|s| s.split_once('/')) {
+        return Ok(Some(RepoRef {
+            owner: owner.into(),
+            name: name.into(),
+        }));
+    }
+    if run.host.is_some() {
+        let row = crate::placed::row(&*ctx.store, run).await?;
+        return Ok(row.as_ref().and_then(crate::placed::repo));
+    }
+    let Some(cwd) = run.cwd.as_deref() else {
+        return Ok(None);
+    };
+    let url = git(cwd, &["remote", "get-url", "origin"]).await;
+    Ok(url.and_then(|u| RepoRef::from_remote(&u)))
 }
 
 async fn queue_done(ctx: &SpawnCtx, run: &RunRow) {
@@ -326,8 +494,10 @@ async fn watch_closed(
         .await?;
     for run in runs {
         let fresh = run.updated_at.is_some_and(|t| now - t < CLOSED_WATCH_SECS);
-        if run.pr.is_none()
-            || run.merged_at.is_some()
+        let Some(number) = run.pr else {
+            continue;
+        };
+        if run.merged_at.is_some()
             || !fresh
             || run.verdict.as_deref().and_then(Verdict::parse) != Some(Verdict::Pass)
         {
@@ -346,14 +516,10 @@ async fn watch_closed(
             }
             g.insert(run.id, now);
         }
-        let Some((repo, branch, _)) = locate(ctx, &run).await else {
+        let Some(repo) = pr_repo(ctx, &run).await? else {
             continue;
         };
-        let merged = forge
-            .pr_for_branch(&repo, &branch)
-            .await?
-            .is_some_and(|pr| pr.merged && Some(pr.number) == run.pr);
-        if merged {
+        if forge.pr_state(&repo, number).await? == PrState::Merged {
             ctx.store.set_merged_at(run.id).await?;
             if ctx.store.notify_once(run.id, "merged-done").await? {
                 queue_done(ctx, &run).await;
@@ -378,9 +544,7 @@ async fn update_label(ctx: &SpawnCtx, run: &RunRow, state: CheckState) {
     let Some(window) = l.window_id else {
         return;
     };
-    let title = std::fs::read_to_string(Path::new(&run.run_dir).join("spawn.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<SpawnFile>(&t).ok())
+    let title = spawn_file(run)
         .map(|s| s.title)
         .filter(|t| !t.is_empty())
         .unwrap_or_default();
@@ -401,6 +565,7 @@ async fn red(
     pr: &PrInfo,
     checks: &[CheckRun],
     required: Option<&[String]>,
+    elsewhere: Option<&str>,
     rep: &mut TickReport,
 ) -> Result<()> {
     rep.red += 1;
@@ -427,26 +592,46 @@ async fn red(
     if !infra.is_empty() && reruns < cfg.checks.rerun {
         let ids: BTreeSet<u64> = infra.iter().filter_map(|c| c.workflow_run_id).collect();
         if !ids.is_empty() {
+            let mut started = false;
             for id in &ids {
-                forge.rerun_failed(repo, *id).await?;
+                started |= forge.rerun_failed(repo, *id).await? == Rerun::Started;
             }
-            ctx.store.bump_ci_rerun(run.id, &pr.head_sha).await?;
-            rep.reruns += 1;
-            let names: Vec<&str> = infra.iter().map(|c| c.name.as_str()).collect();
-            ctx.hub
-                .emit(EventKind::CiRerun.new_event(
-                    Some(&run.project),
-                    Some(run.id),
-                    Some(&run.ticket),
-                    &format!("rerun failed jobs of {}", names.join(", ")),
-                ))
-                .await?;
-            return Ok(());
+            if started {
+                ctx.store.bump_ci_rerun(run.id, &pr.head_sha).await?;
+                rep.reruns += 1;
+                let names: Vec<&str> = infra.iter().map(|c| c.name.as_str()).collect();
+                ctx.hub
+                    .emit(EventKind::CiRerun.new_event(
+                        Some(&run.project),
+                        Some(run.id),
+                        Some(&run.ticket),
+                        &format!("rerun failed jobs of {}", names.join(", ")),
+                    ))
+                    .await?;
+                return Ok(());
+            }
+            // refused while a job is still going: nothing was spent, the next poll asks again.
+            // A real failure does not wait for it.
+            if failing.iter().all(|c| c.is_infra()) {
+                let key = format!("ci_rerun_wait:{}", run.id);
+                if ctx.store.meta_get(&key).await?.as_ref() != Some(&pr.head_sha) {
+                    tracing::info!(ticket = %run.ticket, "rerun waits for the running jobs");
+                    ctx.store.meta_set(&key, &pr.head_sha).await?;
+                }
+                return Ok(());
+            }
         }
     }
     let sha_key = format!("ci_fix_sha:{}", run.id);
     let say_key = format!("ci_say_pending:{}", run.id);
     let done_sha = ctx.store.meta_get(&sha_key).await?.unwrap_or_default();
+    if let Some(at) = elsewhere {
+        // a sha that had its fix round needs nothing more from anybody
+        if done_sha != pr.head_sha {
+            tell_elsewhere(ctx, run, pr, at).await?;
+        }
+        return Ok(());
+    }
     let text = fix_text(&pr.head_sha);
     if done_sha == pr.head_sha {
         // this sha already had its fix round: only a say that found the worker busy retries
@@ -491,8 +676,14 @@ async fn red(
         doc.push_str(&format!("# {}\n\n", c.name));
         match c.job_id {
             Some(job) => {
-                let tail = forge.job_log_tail(repo, job, cfg.checks.log_lines).await?;
-                doc.push_str(&format!("```\n{}\n```\n\n", redact(tail.trim_end())));
+                match forge.job_log_tail(repo, job, cfg.checks.log_lines).await {
+                    Ok(tail) => {
+                        doc.push_str(&format!("```\n{}\n```\n\n", redact(tail.trim_end())));
+                    }
+                    // GitHub has none for this job: the check is red all the same
+                    Err(crate::Error::NotFound(_)) => doc.push_str("(log not available)\n\n"),
+                    Err(e) => return Err(e),
+                }
             }
             None => doc.push_str("(no job log: a commit status)\n\n"),
         }
@@ -1062,5 +1253,22 @@ impl Runner {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Checker;
+
+    #[test]
+    fn a_poll_error_is_new_until_it_repeats() {
+        let c = Checker::new();
+        assert!(c.first_failure(1, "a"));
+        assert!(!c.first_failure(1, "a"));
+        assert!(c.first_failure(2, "a"));
+        assert!(c.first_failure(1, "b"));
+        assert!(c.first_failure(1, "a"));
+        c.warned.lock().unwrap().remove(&1);
+        assert!(c.first_failure(1, "a"));
     }
 }

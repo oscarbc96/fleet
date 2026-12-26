@@ -5,16 +5,18 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use super::{CheckRun, Forge, NoteKind, PrInfo, PrNote, PrState, RepoRef, Review};
+use super::{CheckRun, Forge, NoteKind, PrInfo, PrNote, PrState, RepoRef, Rerun, Review};
 use crate::{Error, Result};
 
 #[derive(Default)]
 struct Inner {
     pr: Option<PrInfo>,
+    branch_prs: HashMap<String, PrInfo>,
     checks: Vec<CheckRun>,
     required: Option<Vec<String>>,
     logs: HashMap<u64, String>,
     fail: bool,
+    rerun_running: bool,
     unauthorized: bool,
     titles: HashMap<u64, String>,
     states: HashMap<u64, PrState>,
@@ -45,6 +47,18 @@ impl FakeForge {
 
     pub fn set_pr(&self, pr: Option<PrInfo>) {
         self.with(|i| i.pr = pr);
+    }
+
+    /// The PR of one branch; branches without one answer `set_pr`.
+    pub fn set_branch_pr(&self, branch: &str, pr: PrInfo) {
+        self.with(|i| {
+            i.branch_prs.insert(branch.into(), pr);
+        });
+    }
+
+    /// Refuse reruns because the workflow run is still going.
+    pub fn set_rerun_running(&self, running: bool) {
+        self.with(|i| i.rerun_running = running);
     }
 
     pub fn set_checks(&self, checks: Vec<CheckRun>) {
@@ -213,7 +227,7 @@ impl FakeForge {
 impl Forge for FakeForge {
     async fn pr_for_branch(&self, repo: &RepoRef, branch: &str) -> Result<Option<PrInfo>> {
         self.record(format!("pr_for_branch {repo} {branch}"))?;
-        Ok(self.with(|i| i.pr.clone()))
+        Ok(self.with(|i| i.branch_prs.get(branch).or(i.pr.as_ref()).cloned()))
     }
 
     async fn checks(&self, repo: &RepoRef, sha: &str) -> Result<Vec<CheckRun>> {
@@ -231,8 +245,12 @@ impl Forge for FakeForge {
         Ok(self.with(|i| i.logs.get(&job_id).cloned().unwrap_or_default()))
     }
 
-    async fn rerun_failed(&self, repo: &RepoRef, workflow_run_id: u64) -> Result<()> {
-        self.record(format!("rerun_failed {repo} {workflow_run_id}"))
+    async fn rerun_failed(&self, repo: &RepoRef, workflow_run_id: u64) -> Result<Rerun> {
+        self.record(format!("rerun_failed {repo} {workflow_run_id}"))?;
+        Ok(match self.with(|i| i.rerun_running) {
+            true => Rerun::StillRunning,
+            false => Rerun::Started,
+        })
     }
 
     async fn merge(&self, repo: &RepoRef, pr: u64, sha: &str) -> Result<()> {
