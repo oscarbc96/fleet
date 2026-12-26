@@ -26,8 +26,9 @@ Rex, a real Claude, a real forge.
   Monitor sees `REVIEW_DONE`.
 - [ ] Kill a worker process by hand on a second ticket: one desktop notification `NEEDS_OWNER`
   with the ticket id arrives, and only one.
-- [ ] `fleet close <ID> --verdict pass`: the outcome has tokens (`fleet events --project
-  <p>` shows the close event with verdict and tokens; no sqlite3 CLI needed).
+- [ ] `fleet close <ID> --verdict pass`: the outcome has tokens (`fleet ls --all --json` or
+  `fleet stats --json` show them; the close event carries only the verdict; no sqlite3 CLI
+  needed).
 - [ ] `fleet dash` shows the run moving through RUNNING, NEEDS YOU and closed; enter jumps to
   the tab.
 - [ ] On a second ticket with a real draft PR, push a commit that fails CI. Within a minute or two
