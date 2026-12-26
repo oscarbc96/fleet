@@ -562,7 +562,10 @@ impl Forge for GithubForge {
             )
             .await?;
         if !(200..300).contains(&r.status) {
-            return Err(status_error("job log", r.status, &r.body));
+            return Err(match status_error("job log", r.status, &r.body) {
+                Error::Other(msg) if matches!(r.status, 404 | 410) => Error::NotFound(msg),
+                e => e,
+            });
         }
         let all: Vec<&str> = r.body.lines().collect();
         let from = all.len().saturating_sub(lines);
@@ -581,7 +584,12 @@ impl Forge for GithubForge {
                 None,
             )
             .await?;
-        if (200..300).contains(&r.status) {
+        // somebody else's rerun of the same run does the job
+        let running = r.status == 403
+            && message_of(&r.body)
+                .to_lowercase()
+                .contains("already running");
+        if (200..300).contains(&r.status) || running {
             Ok(())
         } else {
             Err(status_error("rerun", r.status, &r.body))

@@ -320,6 +320,42 @@ async fn trusted_change_request_one_round() {
     assert_eq!(fx.events("PR_CHANGES").await.len(), 1);
 }
 
+/// The worktree left the run's branch: review feedback is not sent to whoever is there.
+#[tokio::test]
+async fn change_request_waits_while_the_worktree_is_on_another_branch() {
+    let fx = Fx::pr_fx(|_| {}).await;
+    let work = fx.work().await;
+    let file = PathBuf::from(&work.run_dir).join("spawn.json");
+    let mut sf: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    sf["worktree"] = serde_json::json!({"branch": "fleet/T-1", "base": "main"});
+    fs::write(&file, sf.to_string()).unwrap();
+    git(&fx.project.root, &["checkout", "-q", "-b", "other"]);
+    fx.forge.set_reviews(
+        &repo(),
+        7,
+        vec![rev(
+            1,
+            "alice",
+            ReviewState::ChangesRequested,
+            "please rename the helper",
+        )],
+    );
+    fx.tick().await;
+    fx.tick().await;
+    assert_eq!(fx.run(work.id).await.pr_rounds, 0);
+    assert!(!fx.sent().contains("pr-feedback"), "{}", fx.sent());
+    assert_eq!(
+        fx.comment_state(work.id, "review:1").await,
+        "trusted/pending"
+    );
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    assert_eq!(fx.items("pr_comment").await, 0);
+    git(&fx.project.root, &["checkout", "-q", "fleet/T-1"]);
+    fx.tick().await;
+    assert_eq!(fx.run(work.id).await.pr_rounds, 1);
+}
+
 #[tokio::test]
 async fn team_member_is_trusted() {
     let fx = Fx::pr_fx(|_| {}).await;
@@ -627,7 +663,7 @@ async fn held(fx: &Fx, run: &RunRow) -> Option<&'static str> {
         merged: false,
         open: true,
     };
-    prloop::watch(&fx.ctx, &fx.forge, &fresh, &repo(), &pr, &fx.cfg)
+    prloop::watch(&fx.ctx, &fx.forge, &fresh, &repo(), &pr, &fx.cfg, None)
         .await
         .unwrap()
         .hold
