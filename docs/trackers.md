@@ -43,10 +43,11 @@ Ticket ids are `GH-<n>` on GitHub, the issue key on Jira and Linear, `T-<n>` for
 
 A Jira or Linear transition that does not exist prints the ones that are available.
 
-GitHub and closed issues: `todo` always reopens. An explicit `fleet ticket status GH-7 <state>`
-(by you or a worker) also reopens a closed issue for `ready`, `in_progress`, `blocked` and `review`.
-Writes that follow run state (the outbox: a run starts, goes to review, and so on) only change
-labels, so an issue you closed outside fleet stays closed and `TICKET_CLOSED` is the signal.
+GitHub and closed issues: an explicit `fleet ticket status GH-7 <state>` (by you or a worker)
+reopens a closed issue for `todo`, `ready`, `in_progress`, `blocked` and `review`.
+Writes that follow run state (the outbox: a run starts, goes to review, and so on) write nothing
+on a closed issue, so an issue you closed outside fleet stays closed and `TICKET_CLOSED` is the
+signal.
 
 ## Ticket labels and front matter
 
@@ -98,6 +99,10 @@ State changes, PR links and comments are queued in the store and delivered after
 order per ticket, so a tracker outage never blocks a run. Failed writes back off and retry. After
 `write_retries` failures the write is dropped and one `tracker_write_failed` review item is
 raised. A network error waits and never gives up. While `op` is locked the outbox pauses.
+
+A local ticket file that cannot be parsed is not retried. The project gets one
+`tracker_write_failed` item listing the affected tickets; a later state write that succeeds takes
+its ticket off the list, and the item closes when the list is empty.
 
 ## Auto start
 
