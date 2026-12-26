@@ -123,6 +123,13 @@ fn nc_style_line() {
     assert_eq!(v["result"]["protocol"], json!([1, 7]));
 }
 
+/// The last line fleetd logs says what stopped it. It is written before the process exits.
+fn assert_exit_logged(env: &TestEnv, line: &str) {
+    let log = std::fs::read_to_string(env.temp.path().join("state/fleetd.log")).unwrap();
+    let last = log.lines().last().unwrap_or_default();
+    assert!(last.ends_with(line), "last line: {last}");
+}
+
 #[test]
 fn daemon_restart_exits_75() {
     let env = TestEnv::new();
@@ -133,6 +140,7 @@ fn daemon_restart_exits_75() {
         .stdout(predicates::str::contains("fleetd restarting (pid "));
     assert_eq!(d.wait_exit().code(), Some(75));
     assert!(!d.socket.exists());
+    assert_exit_logged(&env, "fleetd exiting code=75 cause=restart");
 
     let mut d2 = env.start_fleetd();
     let mut c = Client::connect(&paths(&env)).unwrap();
@@ -140,15 +148,30 @@ fn daemon_restart_exits_75() {
         .call("shutdown", &ShutdownParams { restart: false })
         .unwrap();
     assert_eq!(d2.wait_exit().code(), Some(0));
+    assert_exit_logged(&env, "fleetd exiting code=0 cause=rpc shutdown");
 }
 
+/// An unannounced SIGTERM is a failure to the service manager, which then restarts fleetd.
 #[test]
-fn sigterm_exits_clean_and_removes_socket() {
+fn sigterm_exits_143_and_removes_socket() {
     let env = TestEnv::new();
     let mut d = env.start_fleetd();
     let st = d.stop();
+    assert_eq!(st.code(), Some(143), "{:?}", st.signal());
+    assert!(!d.socket.exists());
+    assert_exit_logged(&env, "fleetd exiting code=143 cause=SIGTERM");
+}
+
+#[test]
+fn sigint_exits_clean_and_removes_socket() {
+    let env = TestEnv::new();
+    let mut d = env.start_fleetd();
+    // SAFETY: plain signal to our own child.
+    unsafe { libc::kill(d.child.id() as i32, libc::SIGINT) };
+    let st = d.wait_exit();
     assert_eq!(st.code(), Some(0), "{:?}", st.signal());
     assert!(!d.socket.exists());
+    assert_exit_logged(&env, "fleetd exiting code=0 cause=SIGINT");
 }
 
 #[test]

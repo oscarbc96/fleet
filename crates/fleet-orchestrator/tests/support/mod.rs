@@ -213,7 +213,7 @@ impl Fleetd {
         self.child.wait().expect("wait");
     }
 
-    /// SIGTERM and wait for a clean exit.
+    /// SIGTERM and wait for the graceful exit (status `daemon::EXIT_SIGTERM`).
     pub fn stop(&mut self) -> ExitStatus {
         // SAFETY: plain signal to our own child.
         unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };

@@ -544,11 +544,17 @@ async fn worker_role_does_not_schedule() {
     let drained = rpc(&daemon.socket, "drain", serde_json::json!({}));
     assert!(drained["error"].is_null(), "{drained}");
     std::thread::sleep(Duration::from_millis(1500));
-    assert!(daemon.stop().success());
+    assert_eq!(
+        daemon.stop().code(),
+        Some(fleet_orchestrator::daemon::EXIT_SIGTERM)
+    );
     // a restart says nothing new
     let mut daemon = worker_daemon(&env);
     std::thread::sleep(Duration::from_millis(1500));
-    assert!(daemon.stop().success());
+    assert_eq!(
+        daemon.stop().code(),
+        Some(fleet_orchestrator::daemon::EXIT_SIGTERM)
+    );
     let store = open_store(&env).await;
     let run = store.get_run(id).await.unwrap();
     assert_eq!(run.state, RunState::Queued);
@@ -613,7 +619,10 @@ async fn stop_and_close_typed_on_a_worker_host_tell_the_hub() {
         let r = rpc(&daemon.socket, method, params);
         assert!(r["error"].is_null(), "{method}: {r}");
     }
-    assert!(daemon.stop().success());
+    assert_eq!(
+        daemon.stop().code(),
+        Some(fleet_orchestrator::daemon::EXIT_SIGTERM)
+    );
     let store = open_store(&env).await;
     let mut out = store.link_outbox_head(100, usize::MAX).await.unwrap();
     out.retain(|e| e.body.contains("closed_on_host"));

@@ -30,6 +30,9 @@ use crate::store::{LaunchRow, PlacedRow, RunFilter, RunId, RunRow, Store};
 
 /// Exit code that makes the mise user service restart fleetd.
 pub const EXIT_RESTART: i32 = 75;
+/// Exit code after a SIGTERM (128 + 15). Not 0, so that the service manager restarts fleetd:
+/// a deliberate stop goes through the service manager, which does not restart it.
+pub const EXIT_SIGTERM: i32 = 143;
 
 /// Send tracing output to `<state>/fleetd.log`.
 pub fn init_logging(paths: &Paths) -> anyhow::Result<()> {
@@ -1845,8 +1848,9 @@ async fn migrate_hook_aliases(store: &dyn Store, fleet_bin: &Path) {
 pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     // Claim the singleton before touching the store.
     let bound = server::bind(&paths)?;
-    // Registered before the slow start-up work: a SIGTERM during it still exits cleanly.
+    // Registered before the slow start-up work: a signal during it still shuts down cleanly.
     let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let store = Arc::new(TursoStore::open(&paths.db_path, clock.clone()).await?);
     let global = match config::load(&paths, None, &toml::Table::new()) {
@@ -2262,14 +2266,17 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
             }
         })
     };
-    let code = tokio::select! {
+    let (code, cause) = tokio::select! {
         r = &mut server_task => {
             // serve only returns on a bind failure or accept error.
             r??;
-            0
+            (0, "other")
         }
-        Some(code) = rx.recv() => code,
-        _ = term.recv() => 0,
+        Some(code) = rx.recv() => {
+            (code, if code == EXIT_RESTART { "restart" } else { "rpc shutdown" })
+        }
+        _ = term.recv() => (EXIT_SIGTERM, "SIGTERM"),
+        _ = int.recv() => (0, "SIGINT"),
     };
     rex_task.abort();
     cswap_task.abort();
@@ -2291,7 +2298,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     }
     server_task.abort();
     let _ = std::fs::remove_file(&paths.socket_path);
-    tracing::info!(code, "fleetd exiting");
+    tracing::info!(code, cause = %cause, "fleetd exiting");
     Ok(code)
 }
 
