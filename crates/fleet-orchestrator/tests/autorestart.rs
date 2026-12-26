@@ -1,4 +1,6 @@
 //! Auto-restart of an older fleetd, against fake daemons on temp sockets.
+mod support;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -77,7 +79,7 @@ fn opts(client: &str, enabled: bool) -> UpgradeOpts {
     UpgradeOpts {
         client_version: client.into(),
         enabled,
-        wait: Duration::from_secs(5),
+        wait: support::WAIT,
     }
 }
 

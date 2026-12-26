@@ -451,7 +451,7 @@ fn opencode_event_refuses_actions_applied_in_the_hook() {
         if let SpoolOp::OpencodeEvent(p) = &mut e.op {
             p.entry = e.uuid.to_string();
         }
-        submit_within(&paths, e, std::time::Duration::from_secs(5))
+        submit_within(&paths, e, support::WAIT)
     };
     assert!(send(OcAction::Beat).is_err());
     assert!(send(OcAction::Ignore).is_err());

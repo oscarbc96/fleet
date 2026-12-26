@@ -296,7 +296,7 @@ fn start_with(
     svc.sampler = Arc::new(Fixed);
     svc.timers = Timers {
         beat: Duration::from_millis(100),
-        reply: Duration::from_millis(500),
+        reply: support::WAIT,
         poll: Duration::from_millis(20),
         retry: Duration::from_millis(50),
         op_probe: Duration::from_secs(300),
@@ -517,7 +517,10 @@ async fn ack_lost_resends_same_uuid() {
         ..Default::default()
     })
     .await;
-    let _stop = fx.start(addr);
+    // the lost ack is only noticed when the reply limit runs out
+    let _stop = start_with(fx.ctx.clone(), addr, |svc| {
+        svc.timers.reply = Duration::from_millis(500)
+    });
     fx.drained().await;
     let b = h.batches();
     assert_eq!(b.len(), 2);
@@ -1060,8 +1063,7 @@ async fn op_probe_states() {
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         p
     };
-    let state =
-        |bin: PathBuf| async move { OpCliProbe::new(bin, Duration::from_secs(2)).state().await };
+    let state = |bin: PathBuf| async move { OpCliProbe::new(bin, support::WAIT).state().await };
     let ok = script("ok", "[ \"$1 $2\" = 'vault list' ] && echo secretname");
     assert_eq!(state(ok).await, OpState::Unlocked);
     let locked = script(

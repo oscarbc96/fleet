@@ -360,7 +360,7 @@ fn source() -> (Arc<FakeClock>, CommandSource) {
     let as_clock: Arc<dyn Clock> = clock.clone();
     (
         clock,
-        CommandSource::new(as_clock).with_timeout(Duration::from_secs(2)),
+        CommandSource::new(as_clock).with_timeout(support::WAIT),
     )
 }
 
@@ -376,6 +376,8 @@ async fn command_source_times_out_keeps_last() {
         "list --json\n"
     );
 
+    // short only now: the read above had to answer
+    let src = src.with_timeout(Duration::from_secs(2));
     fs::write(dir.join("hang"), "").unwrap();
     src.refresh(&bin).await;
     assert_eq!(src.snapshot(), CswapState::Ok(good.clone()));

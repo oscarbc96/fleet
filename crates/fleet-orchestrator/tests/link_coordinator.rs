@@ -261,7 +261,7 @@ impl Rig {
 }
 
 async fn ask(peer: &Peer, method: &str, params: Value) -> Result<Value> {
-    peer.request(method, params, Duration::from_secs(5)).await
+    peer.request(method, params, support::WAIT).await
 }
 
 fn hello(link: (u32, u32)) -> Value {

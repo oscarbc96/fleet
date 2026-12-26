@@ -1288,7 +1288,7 @@ fn p29_live_upgrade_across_rename() {
         &UpgradeOpts {
             client_version: "0.3.0".into(),
             enabled: true,
-            wait: std::time::Duration::from_secs(5),
+            wait: support::WAIT,
         },
     )
     .expect("older client connects");

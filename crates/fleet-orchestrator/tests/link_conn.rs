@@ -177,7 +177,7 @@ async fn linked() -> (Peer, Peer, Arc<Recorder>, Arc<Recorder>) {
     (w, h, on_worker, on_hub)
 }
 
-const T: Duration = Duration::from_secs(10);
+const T: Duration = support::WAIT;
 
 async fn wait_closed(peer: &Peer) {
     let mut closed = peer.closed();

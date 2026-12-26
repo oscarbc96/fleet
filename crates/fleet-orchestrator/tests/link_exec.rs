@@ -882,7 +882,8 @@ async fn hung_or_failed_clone_is_killed_and_cleared() {
     // macOS checks a new executable on its first run, which may outlast the timeout
     assert!(Command::new(&gh).arg("warm").status().unwrap().success());
     fx.exec = fx.exec.with_gh(gh).with_gh_timeout(Duration::from_secs(5));
-    let left = || fs::read_dir(fx.t().join("work")).unwrap().count();
+    let work = fx.t().join("work");
+    let left = || fs::read_dir(&work).unwrap().count();
 
     let started = std::time::Instant::now();
     let e = fx.err(spec(7, 1)).await;
@@ -907,6 +908,8 @@ async fn hung_or_failed_clone_is_killed_and_cleared() {
     }
     assert!(!alive(), "gh still runs");
 
+    // the calls from here on are answered: only the hung one needed a short limit
+    fx.exec = fx.exec.with_gh_timeout(support::WAIT);
     let e = fx.err(spec(7, 1)).await;
     assert!(e.contains("gh repo clone failed"), "{e}");
     assert_eq!(left(), 0);

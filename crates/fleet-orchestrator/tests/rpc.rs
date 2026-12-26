@@ -526,12 +526,7 @@ fn hook_status_is_applied_live() {
     let env = TestEnv::new();
     let dir = seed_running(&env);
     let mut d = env.start_fleetd();
-    let sent = submit_within(
-        &paths(&env),
-        status_entry(&dir),
-        std::time::Duration::from_secs(5),
-    )
-    .unwrap();
+    let sent = submit_within(&paths(&env), status_entry(&dir), support::WAIT).unwrap();
     assert_eq!(sent, Sent::Live);
     assert!(!env.temp.path().join("state/spool.jsonl").exists());
     d.stop();
@@ -576,12 +571,7 @@ fn hook_status_is_spooled_for_a_1_0_daemon() {
             }
         }
     });
-    let sent = submit_within(
-        &paths(&env),
-        status_entry("/r/T-1"),
-        std::time::Duration::from_secs(5),
-    )
-    .unwrap();
+    let sent = submit_within(&paths(&env), status_entry("/r/T-1"), support::WAIT).unwrap();
     assert_eq!(sent, Sent::Spooled);
     let spool = std::fs::read_to_string(env.temp.path().join("state/spool.jsonl")).unwrap();
     assert_eq!(spool.lines().count(), 1);
