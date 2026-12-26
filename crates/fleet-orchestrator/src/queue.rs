@@ -39,7 +39,14 @@ pub fn slot_class(exec: ExecLevel) -> SlotClass {
 
 #[async_trait]
 pub trait Spawner: Send + Sync {
+    /// Claimed run: open its tab. Returns once the tab is open; a runtime that is told its
+    /// first message afterwards (opencode) may still be starting.
     async fn start(&self, run: RunId) -> Result<()>;
+
+    /// The daemon is shutting down: nothing more is claimed or started.
+    fn stopping(&self) -> bool {
+        false
+    }
 
     /// Which of these queued runs still have a live tab of their last launch on this machine;
     /// asked once per pass, with worker hosts. An error: the tabs cannot be checked.
@@ -914,6 +921,9 @@ pub async fn pass_placed(
         let host = on.as_ref().map(|(_, name)| name.as_str());
         if run.host.as_deref() != host && !store.place_run(run.id, host).await? {
             continue;
+        }
+        if spawner.stopping() {
+            break;
         }
         if !store.claim_queued(run.id).await? {
             continue;
