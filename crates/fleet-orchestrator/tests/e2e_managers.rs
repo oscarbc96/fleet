@@ -4,6 +4,7 @@ mod managers_rig;
 mod support;
 
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
@@ -213,4 +214,45 @@ fn no_name_is_v060() {
     assert_no_name_keys(&json(&rig, &[], &["ls", "--json"]));
     assert_no_name_keys(&json(&rig, &[], &["get", "T-1"]));
     assert_no_name_keys(&json(&rig, &[], &["top", "--json"]));
+}
+
+/// The first tick can be late enough for its tracker drain to find the write the spawn queued.
+/// The rig's brief takes that write, so no review item is filed.
+#[test]
+fn late_first_tick_files_nothing() {
+    let rig = Rig::new(PROJECT_TOML);
+    let gate = rig.env.temp.path().join("gate");
+    let asked = rig.env.temp.path().join("gate.asked");
+    // A fake `route` whose first call, the first tick's, answers only once the gate is open.
+    // Later calls answer at once, and the loop ends if the temp dir is gone.
+    let route = rig.env.temp.path().join("route-fake");
+    let script = format!(
+        "#!/bin/sh\nmkdir '{gate}.first' 2>/dev/null || exit 0\ntouch '{asked}'\n\
+         while [ ! -e '{gate}' ] && [ -e '{asked}' ]; do sleep 0.05; done\n",
+        gate = gate.display(),
+        asked = asked.display(),
+    );
+    std::fs::write(&route, script).unwrap();
+    std::fs::set_permissions(&route, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = rig.env.fleetd_command();
+    cmd.envs(rig.extra()).env("FLEET_ROUTE_BIN", &route);
+    let _d = support::start_daemon(cmd, rig.env.socket_path(), support::WAIT);
+
+    wait_for("the first tick", || asked.exists());
+    spawn(&rig, "T-1", None);
+    let ticket = rig.repo.join(".fleet/tickets/T-1.md");
+    let brief = std::fs::read_to_string(&ticket).unwrap();
+    as_worker(&rig, "T-1", &["set", "blocked", "why"]);
+    wait_for("blocked", || state_of(&rig, "T-1") == "blocked");
+    std::fs::write(&gate, "").unwrap();
+
+    // the drain ends in one of two ways: the ticket is written, or an item is filed
+    let mut top = String::new();
+    wait_for("the tracker drain", || {
+        top = ok(&rig, &[], &["top"]);
+        !top.contains("review queue: 0 pending")
+            || std::fs::read_to_string(&ticket).unwrap() != brief
+    });
+    let top = ok(&rig, &[], &["top"]);
+    assert!(top.contains("review queue: 0 pending"), "{top}");
 }

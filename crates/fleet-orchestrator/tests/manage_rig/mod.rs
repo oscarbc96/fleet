@@ -110,7 +110,9 @@ impl Rig {
     pub fn brief(&self, ticket: &str) {
         let d = self.repo.join(".fleet/tickets");
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join(format!("{ticket}.md")), "# brief\n").unwrap();
+        // front matter: the daemon writes the ticket's state back, and a file without it is an owner item
+        let text = format!("---\nid: {ticket}\ntitle: {ticket}\nstate: ready\n---\n# brief\n");
+        std::fs::write(d.join(format!("{ticket}.md")), text).unwrap();
     }
 
     pub fn state(&self) -> PathBuf {
