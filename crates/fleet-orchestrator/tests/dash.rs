@@ -1,5 +1,3 @@
-mod support;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1976,6 +1974,8 @@ impl ratatui::backend::Backend for Watched {
     }
 }
 
+const WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// What a script sees of a running dashboard.
 struct Driver {
     dir: PathBuf,
@@ -1991,7 +1991,7 @@ impl Driver {
     /// Wait until the newest frame satisfies `p`.
     async fn until(&mut self, what: &str, p: impl Fn(&str) -> bool) {
         let seen = tokio::time::timeout(
-            support::WAIT,
+            WAIT,
             self.frames.wait_for(|f| f.last().is_some_and(|s| p(s))),
         )
         .await
@@ -2007,7 +2007,7 @@ impl Driver {
     }
 
     async fn called(&self, what: &str, n: usize) {
-        tokio::time::timeout(support::WAIT, async {
+        tokio::time::timeout(WAIT, async {
             while self.calls(what) < n {
                 tokio::task::yield_now().await;
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -2020,7 +2020,7 @@ impl Driver {
     /// Wait until a rex call is held on `name` and has recorded its pid.
     async fn held(&self, name: &str) {
         let file = self.dir.join(format!("held.{name}"));
-        tokio::time::timeout(support::WAIT, async {
+        tokio::time::timeout(WAIT, async {
             while !fs::read_to_string(&file).is_ok_and(|p| p.ends_with('\n')) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -2040,7 +2040,7 @@ impl Driver {
                 .unwrap()
                 .success()
         };
-        tokio::time::timeout(support::WAIT, async {
+        tokio::time::timeout(WAIT, async {
             while pids.lines().any(alive) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -2051,7 +2051,7 @@ impl Driver {
 
     /// Wait until a jump reached the app client, its last call.
     async fn jumped(&self) {
-        tokio::time::timeout(support::WAIT, async {
+        tokio::time::timeout(WAIT, async {
             while !fs::read_to_string(self.dir.join("sent.log"))
                 .is_ok_and(|l| l.contains("client.perform"))
             {

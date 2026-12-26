@@ -2,7 +2,6 @@
 mod fake_store;
 mod link_fx;
 mod opencode_db;
-mod support;
 
 use std::collections::HashSet;
 use std::fs;
@@ -328,7 +327,8 @@ async fn a_say_during_an_own_relaunch_does_not_wait_for_it() {
             _ = &mut own => panic!("the relaunch ended before the say was answered"),
         }
     };
-    let said = tokio::time::timeout(support::WAIT, said).await;
+    // below the hub's 15 s `CALL_TIMEOUT` for a say
+    let said = tokio::time::timeout(Duration::from_secs(10), said).await;
     let said = said.expect("the say waits for the launch").unwrap();
     assert!(
         matches!(&said, HostReply::Said(s) if s.outcome == SayOutcome::Inboxed),

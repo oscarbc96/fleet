@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// How long a test waits for something that will happen. A passing test never waits it out, so
-/// it is far above what a loaded machine needs. Stays well under the nextest slow-timeout.
+/// it is far above what a loaded machine needs. nextest marks a test slow at this point (60 s) and
+/// kills it at 600 s, so an expired wait still reports its own message.
 pub const WAIT: Duration = Duration::from_secs(60);
 
 /// How many polls, `every_ms` apart, add up to at least [`WAIT`].
@@ -226,7 +227,9 @@ impl Fleetd {
     }
 
     pub fn wait_exit(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + WAIT;
+        // Not WAIT: on SIGTERM the daemon gives a stuck loop 10 s before it aborts it, so a
+        // longer limit here would hide a loop that ignores `stop`.
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(s) = self.child.try_wait().expect("try_wait") {
                 return s;
