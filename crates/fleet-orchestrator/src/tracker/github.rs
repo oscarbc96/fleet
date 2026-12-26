@@ -360,13 +360,16 @@ fn check(r: &Resp) -> R<()> {
 }
 
 impl GithubTracker {
-    /// Labels follow the state. `done` closes as completed and `cancelled` as not planned. `todo`
-    /// always reopens. `ready`, `in_progress`, `blocked` and `review` reopen a closed issue only when
-    /// `reopen` is set (an explicit `ticket status`); the outbox never sets it, so an issue the
-    /// owner closed stays closed and TICKET_CLOSED stays the signal.
+    /// Labels follow the state. `done` closes as completed and `cancelled` as not planned. The
+    /// open states reopen a closed issue only when `reopen` is set (an explicit `ticket status`);
+    /// the outbox never sets it and writes nothing on a closed issue, so an issue the owner
+    /// closed stays closed and TICKET_CLOSED stays the signal.
     async fn write_state(&self, id: &str, s: TicketState, reopen: bool) -> R<()> {
         let n = Self::number(id)?;
         let cur = self.issue(id).await?;
+        if !reopen && !s.is_closed() && cur.state == "closed" {
+            return Ok(());
+        }
         let mut labels: Vec<String> = cur
             .labels
             .into_iter()

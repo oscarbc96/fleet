@@ -167,32 +167,6 @@ async fn set_cancelled_closes_not_planned() {
 }
 
 #[tokio::test]
-async fn set_in_progress_on_closed_issue_changes_labels_only() {
-    let s = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path(issue_path(4)))
-        .respond_with(json_resp(fixture("issue_done.json")))
-        .mount(&s)
-        .await;
-    Mock::given(method("PATCH"))
-        .and(path(issue_path(4)))
-        .and(body_partial_json(json!({"labels": ["status:in-progress"]})))
-        .and(|r: &wiremock::Request| {
-            serde_json::from_slice::<serde_json::Value>(&r.body)
-                .map(|v| v.get("state").is_none())
-                .unwrap_or(false)
-        })
-        .respond_with(json_resp(fixture("issue_status.json")))
-        .expect(1)
-        .mount(&s)
-        .await;
-    tracker(&s)
-        .set_state("GH-4", TicketState::InProgress)
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
 async fn explicit_status_reopens_a_closed_issue() {
     for (state, label) in [
         (TicketState::InProgress, "status:in-progress"),
@@ -232,32 +206,6 @@ async fn explicit_status_reopens_a_closed_issue() {
         .await;
     tracker(&s)
         .set_state_explicit("GH-4", TicketState::Ready)
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn set_review_on_closed_issue_sends_no_state() {
-    let s = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path(issue_path(4)))
-        .respond_with(json_resp(fixture("issue_done.json")))
-        .mount(&s)
-        .await;
-    Mock::given(method("PATCH"))
-        .and(path(issue_path(4)))
-        .and(body_partial_json(json!({"labels": ["status:review"]})))
-        .and(|r: &wiremock::Request| {
-            serde_json::from_slice::<serde_json::Value>(&r.body)
-                .map(|v| v.get("state").is_none())
-                .unwrap_or(false)
-        })
-        .respond_with(json_resp(fixture("issue_status.json")))
-        .expect(1)
-        .mount(&s)
-        .await;
-    tracker(&s)
-        .set_state("GH-4", TicketState::Review)
         .await
         .unwrap();
 }
@@ -596,4 +544,39 @@ async fn ad_hoc_ticket_id_is_not_found() {
         Err(TrackerError::NotFound(_))
     ));
     assert!(s.received_requests().await.unwrap().is_empty());
+}
+
+/// A run's late `in_progress` or `review` leaves a closed issue as it is, like every other
+/// backend: no label comes back on it.
+#[tokio::test]
+async fn run_state_write_leaves_a_closed_issue_alone() {
+    for state in [
+        TicketState::InProgress,
+        TicketState::Review,
+        TicketState::Blocked,
+        TicketState::Ready,
+        TicketState::Todo,
+    ] {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(issue_path(4)))
+            .respond_with(json_resp(fixture("issue_done.json")))
+            .mount(&s)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path(issue_path(4)))
+            .respond_with(json_resp(fixture("issue_status.json")))
+            .mount(&s)
+            .await;
+        tracker(&s).set_state("GH-4", state).await.unwrap();
+        let writes: Vec<String> = s
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert!(writes.is_empty(), "{state:?} wrote {writes:?}");
+    }
 }

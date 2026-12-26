@@ -24,6 +24,10 @@ fn err(msg: impl Into<String>) -> TrackerError {
     TrackerError::Other(msg.into())
 }
 
+fn unreadable(msg: impl Into<String>) -> TrackerError {
+    TrackerError::Unreadable(msg.into())
+}
+
 fn io(path: &Path, e: std::io::Error) -> TrackerError {
     TrackerError::Other(format!("io error at {}: {e}", path.display()))
 }
@@ -203,7 +207,7 @@ fn parse(id: &str, path: &Path, text: &str, strict: bool) -> R<Ticket> {
     };
     let Some((fm, body)) = split(text) else {
         if strict {
-            return Err(err(format!("ticket {id}: empty or no front matter")));
+            return Err(unreadable(format!("ticket {id}: empty or no front matter")));
         }
         return Ok(t);
     };
@@ -220,7 +224,7 @@ fn parse(id: &str, path: &Path, text: &str, strict: bool) -> R<Ticket> {
             "state" | "status" => {
                 // bash has no `ready` status: a `todo` ticket is ready
                 t.state = match TicketState::parse(v)
-                    .ok_or_else(|| err(format!("ticket {id}: unknown state {v:?}")))?
+                    .ok_or_else(|| unreadable(format!("ticket {id}: unknown state {v:?}")))?
                 {
                     TicketState::Todo => TicketState::Ready,
                     other => other,
@@ -249,7 +253,7 @@ fn front_edit(
 ) -> R<String> {
     let mut lines = text.split_inclusive('\n');
     if lines.next().map(str::trim_end) != Some("---") {
-        return Err(err(format!("ticket {id} has no front matter")));
+        return Err(unreadable(format!("ticket {id} has no front matter")));
     }
     let mut out = String::from("---\n");
     let mut done = false;
@@ -284,7 +288,9 @@ fn front_edit(
         }
     }
     if !closed {
-        return Err(err(format!("ticket {id}: front matter is not closed")));
+        return Err(unreadable(format!(
+            "ticket {id}: front matter is not closed"
+        )));
     }
     Ok(out)
 }

@@ -23,10 +23,12 @@ use fleet_orchestrator::secrets::SecretError;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::state::WorkerState;
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{ApplyResult, OutboxRow, RunRow, SpoolOp, Store, Verdict};
+use fleet_orchestrator::store::{
+    ApplyResult, OutboxRow, ReviewState, RunRow, SpoolOp, Store, Verdict,
+};
 use fleet_orchestrator::tracker::outbox::{self, DrainReport, Explicit, OutboxOp};
 use fleet_orchestrator::tracker::{
-    FakeTracker, FixedOpener, Ticket, TicketState, Tracker, TrackerError,
+    FakeTracker, FixedOpener, LocalTracker, Ticket, TicketState, Tracker, TrackerError,
 };
 use tempfile::TempDir;
 
@@ -974,4 +976,92 @@ async fn timed_out_explicit_status_is_queued_and_delivered() {
         TicketState::Review,
         "the queued explicit write reopens"
     );
+}
+
+const BROKEN: &str = "# No front matter\n";
+const FIXED: &str = "---\ntitle: ok\nstatus: todo\n---\n";
+
+/// Local tickets in the project's folder and a `review` write queued for each.
+async fn queue_local(fx: &Fx, ids: &[&str], text: &str) -> FixedOpener {
+    let dir = fx.project.root.join(".fleet/tickets");
+    for id in ids {
+        fs::write(dir.join(format!("{id}.md")), text).unwrap();
+        outbox::enqueue(
+            &*fx.store,
+            &*fx.clock,
+            "demo",
+            id,
+            OutboxOp::SetState(TicketState::Review),
+        )
+        .await
+        .unwrap();
+    }
+    FixedOpener(Arc::new(LocalTracker::new(dir)))
+}
+
+/// `(state, note)` of every review item, oldest first.
+async fn item_notes(fx: &Fx) -> Vec<(ReviewState, String)> {
+    let mut items = fx.items().await;
+    items.sort_by_key(|i| i.id);
+    items.into_iter().map(|i| (i.state, i.note)).collect()
+}
+
+/// Three ticket files fleet cannot read are one problem of the project, not three items.
+#[tokio::test]
+async fn unreadable_tickets_raise_one_item_for_the_project() {
+    let fx = Fx::with(|c| c.tracker.write_retries = 2).await;
+    let local = queue_local(&fx, &["T-11", "T-12", "T-13"], BROKEN).await;
+    let rep = outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    assert_eq!((rep.failed, rep.retried), (3, 0), "no retry: {rep:?}");
+    assert!(fx.rows().await.is_empty());
+    let notes = item_notes(&fx).await;
+    assert_eq!(notes.len(), 1, "{notes:#?}");
+    for id in ["T-11", "T-12", "T-13"] {
+        assert!(notes[0].1.contains(id), "{notes:#?}");
+    }
+}
+
+#[tokio::test]
+async fn a_fixed_ticket_leaves_the_unreadable_item() {
+    let fx = Fx::new().await;
+    let local = queue_local(&fx, &["T-11", "T-12"], BROKEN).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+
+    queue_local(&fx, &["T-11"], FIXED).await;
+    assert_eq!(outbox::drain(&fx.ctx, &local, 50).await.unwrap().done, 1);
+    let notes = item_notes(&fx).await;
+    assert_eq!(notes[0].0, ReviewState::Pending, "{notes:#?}");
+    assert!(!notes[0].1.contains("T-11"), "{notes:#?}");
+    assert!(notes[0].1.contains("T-12"), "{notes:#?}");
+
+    queue_local(&fx, &["T-12"], FIXED).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    let notes = item_notes(&fx).await;
+    assert_eq!(notes[0].0, ReviewState::Closed, "{notes:#?}");
+}
+
+#[tokio::test]
+async fn an_outage_after_the_item_cleared_is_raised_again() {
+    let fx = Fx::new().await;
+    let local = queue_local(&fx, &["T-11"], BROKEN).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    queue_local(&fx, &["T-11"], FIXED).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    queue_local(&fx, &["T-11"], BROKEN).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    let states: Vec<ReviewState> = item_notes(&fx).await.into_iter().map(|n| n.0).collect();
+    assert_eq!(states, [ReviewState::Closed, ReviewState::Pending]);
+}
+
+#[tokio::test]
+async fn the_unreadable_item_lists_a_bounded_number_of_tickets() {
+    let fx = Fx::new().await;
+    let ids: Vec<String> = (10..35).map(|n| format!("T-{n}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let local = queue_local(&fx, &ids, BROKEN).await;
+    outbox::drain(&fx.ctx, &local, 50).await.unwrap();
+    let notes = item_notes(&fx).await;
+    assert_eq!(notes.len(), 1, "{notes:#?}");
+    assert!(notes[0].1.contains("and 5 more"), "{notes:#?}");
+    assert!(!notes[0].1.contains("T-34,"), "{notes:#?}");
 }

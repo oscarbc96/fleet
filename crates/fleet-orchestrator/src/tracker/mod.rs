@@ -122,6 +122,9 @@ pub enum TrackerError {
     },
     #[error("http {status}: {msg}")]
     Http { status: u16, msg: String },
+    /// The ticket itself cannot be parsed: retrying the write cannot help.
+    #[error("{0}")]
+    Unreadable(String),
     #[error("network error: {0}")]
     Network(String),
     #[error("{0}")]
