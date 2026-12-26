@@ -36,6 +36,7 @@ use fleet_orchestrator::store::{
     LaunchRow, NewLaunch, NewRun, PlacedRow, RunId, RunRow, Store, Tokens, Verdict,
 };
 use fleet_orchestrator::{Error, ops, switch};
+use futures_util::FutureExt as _;
 use queue_fx::{FakeSampler, clock, sample, vm_cfg};
 use support::fake_link::FakeLink;
 use tempfile::TempDir;
@@ -2456,6 +2457,23 @@ impl Drop for Busy<'_> {
     }
 }
 
+/// Leaves a call out of the count while it waits, and puts it back also when the wait panics or
+/// is dropped.
+struct Idle<'a>(&'a AtomicUsize);
+
+impl<'a> Idle<'a> {
+    fn new(active: &'a AtomicUsize) -> Idle<'a> {
+        active.fetch_sub(1, Ordering::SeqCst);
+        Idle(active)
+    }
+}
+
+impl Drop for Idle<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// The hub's link to an [`Executor`] in this process. A stop is lost while `lose_stops` is set,
 /// or now and then when `lossy` is.
 struct PairLink {
@@ -2478,6 +2496,10 @@ struct PairLink {
     active: AtomicUsize,
     /// Restarts of the hub so far: a call of an earlier one is never answered.
     hubs: AtomicUsize,
+    /// What calls panicked with: they run in tasks of their own, whose panics fail no test.
+    panics: std::sync::Mutex<Vec<String>>,
+    /// Launches the host refused: it may refuse the same one when it is sent again.
+    refused: std::sync::Mutex<Vec<fleet_orchestrator::store::LaunchId>>,
 }
 
 impl PairLink {
@@ -2490,9 +2512,8 @@ impl PairLink {
     async fn gate(&self) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         *self.held.lock().unwrap() = Some(tx);
-        self.active.fetch_sub(1, Ordering::SeqCst);
+        let _idle = Idle::new(&self.active);
         rx.await.unwrap();
-        self.active.fetch_add(1, Ordering::SeqCst);
     }
 
     fn release(&self) {
@@ -2556,9 +2577,11 @@ impl PairLink {
                 None => Err(Error::HostUnclear("spawn: the link closed".into())),
             };
         }
-        let n = match &call {
-            HostCall::Relaunch { spec, .. } | HostCall::Spawn(spec) => spec.at.launch_n,
-            _ => 0,
+        let (n, id) = match &call {
+            HostCall::Relaunch { spec, .. } | HostCall::Spawn(spec) => {
+                (spec.at.launch_n, spec.at.launch_id.clone())
+            }
+            _ => unreachable!(),
         };
         let reply = self.host(host, call).await;
         if opens == Opens::NeverAndRetires {
@@ -2570,8 +2593,13 @@ impl PairLink {
         }
         // the host started a newer one by itself
         let stale = matches!(&reply, Err(e) if e.to_string().ends_with("stale launch"));
+        // a resend does not ask for what `opens` says: the host has the launch as it first came
+        let again = self.refused.lock().unwrap().contains(&id);
+        if reply.is_err() {
+            self.refused.lock().unwrap().push(id);
+        }
         // a host that died in a launch may refuse the same one later
-        if !stale && !self.died.load(Ordering::SeqCst) {
+        if !stale && !again && !self.died.load(Ordering::SeqCst) {
             assert_eq!(reply.is_ok(), opens == Opens::Yes, "{opens:?}: {reply:?}");
         }
         match answer {
@@ -2588,7 +2616,13 @@ impl HostLink for PairLink {
     async fn call(&self, host: &str, call: HostCall) -> fleet_orchestrator::Result<HostReply> {
         let hub = self.hubs.load(Ordering::SeqCst);
         let busy = Busy::new(&self.active);
-        let reply = self.answer(host, call).await;
+        let answer = std::panic::AssertUnwindSafe(self.answer(host, call));
+        let reply = answer.catch_unwind().await.unwrap_or_else(|panic| {
+            let text = panic.downcast_ref::<String>().cloned();
+            let text = text.or_else(|| panic.downcast_ref::<&str>().map(|t| t.to_string()));
+            self.panics.lock().unwrap().push(text.unwrap_or_default());
+            std::panic::resume_unwind(panic)
+        });
         drop(busy);
         if hub != self.hubs.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
@@ -2707,6 +2741,8 @@ impl Pair {
             stops: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             hubs: AtomicUsize::new(0),
+            panics: Default::default(),
+            refused: Default::default(),
         });
         assert!(fx.ctx.link.set(link.clone() as Arc<dyn HostLink>).is_ok());
         let run = fx.placed("SIDE-1").await;
@@ -2761,6 +2797,9 @@ impl Pair {
             }
             calm = if busy() { 0 } else { calm + 1 };
         }
+        // not under the lock's guard: that would poison it for the calls still to fail
+        let panics = self.link.panics.lock().unwrap().clone();
+        assert!(panics.is_empty(), "a harness call panicked: {panics:?}");
     }
 
     /// What each side has written down.
@@ -3159,6 +3198,20 @@ impl Pair {
         assert!(self.tabs().is_empty(), "the worker outlived its run");
     }
 
+    /// The host's passes bring a running run its live worker, if it lacks one.
+    async fn comes_to_work(&self) -> bool {
+        for _ in 0..50 {
+            self.quiet().await;
+            self.host.clock.advance(Duration::from_secs(60));
+            supervise(&self.host.ctx, self.host.dir.path()).await;
+            self.signals().await;
+            if self.has_worker().await {
+                return true;
+            }
+        }
+        false
+    }
+
     /// A running run has a live worker on the host, under a launch that is open on the hub.
     async fn has_worker(&self) -> bool {
         if self.fx.run(self.run.id).await.state != RunState::Running {
@@ -3380,8 +3433,7 @@ async fn a_launch_sent_again_after_its_host_run_closed_can_be_stopped() {
 
 /// The host's worker died, its own relaunch waits for a passing error, and the answer to the
 /// hub's relaunch is lost. The hello stops the host's own one, which closes the host run, and the
-/// resend is refused: the hub must not go on with the dead worker. Found by
-/// `no_worker_outlives_its_run_unnoticed`, seed 15.
+/// resend is refused: the hub must not go on with the dead worker.
 #[tokio::test]
 async fn a_hello_that_stops_a_waiting_host_relaunch_leaves_no_silent_run() {
     let p = Pair::new().await;
@@ -3537,16 +3589,14 @@ async fn random_run(seed: u64) -> Result<bool, String> {
         }
     }
     // without a hello, which would find out
-    let mut works = false;
-    for _ in 0..50 {
+    let mut works = p.comes_to_work().await;
+    // a run still spawning says nothing yet: a hello decides it, and then it has to hold as above
+    if works && p.fx.run(p.run.id).await.state == RunState::Spawning {
+        p.link.release();
         p.quiet().await;
-        p.host.clock.advance(Duration::from_secs(60));
-        supervise(&p.host.ctx, p.host.dir.path()).await;
-        p.signals().await;
-        works = p.has_worker().await;
-        if works {
-            break;
-        }
+        p.hello().await;
+        steps.push("hello".into());
+        works = p.comes_to_work().await;
     }
     if !works {
         let state = p.both().await;
@@ -3618,6 +3668,27 @@ async fn no_worker_outlives_its_run_unnoticed() {
 }
 
 // --- a crash of either side, then a hello ---
+
+#[tokio::test]
+#[should_panic(expected = "a harness call panicked")]
+async fn a_panic_in_a_link_call_fails_the_test() {
+    let p = Pair::new().await;
+    // the host cannot clone, so it refuses a launch the harness expects to open
+    let bare = p.host.dir.path().join("remotes/example/side-app.git");
+    fs::remove_dir_all(bare).unwrap();
+    p.launch(Opens::Yes, Answer::Now).await;
+}
+
+#[tokio::test]
+async fn a_call_dropped_at_the_gate_leaves_the_count_right() {
+    let p = Pair::new().await;
+    let call = async {
+        let _busy = Busy::new(&p.link.active);
+        p.link.gate().await;
+    };
+    assert!(steps_of(1, call).await.is_none());
+    assert_eq!(p.link.active.load(Ordering::SeqCst), 0);
+}
 
 /// Drive `f` for at most `steps` polls; dropped then, as when its process dies.
 async fn steps_of<T>(steps: usize, f: impl Future<Output = T>) -> Option<T> {
