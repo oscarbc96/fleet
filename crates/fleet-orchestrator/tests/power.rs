@@ -65,6 +65,7 @@ fn network_probe_uses_route_exit_status() {
     let t = tempfile::tempdir().unwrap();
     let up = script(t.path(), "route-up", "exit 0");
     let down = script(t.path(), "route-down", "exit 1");
+    fleet_orchestrator::power::set_probe_limit(support::WAIT);
     assert_eq!(network_up(&up), Some(true));
     assert_eq!(network_up(&down), Some(false));
     assert_eq!(network_up(&t.path().join("missing")), None);

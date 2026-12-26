@@ -8,10 +8,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fleet_orchestrator::notify::{Notifier, Osascript};
-use fleet_orchestrator::power::{PowerCache, network_up, read_power_cached, set_power_ttl};
+use fleet_orchestrator::power::{
+    PowerCache, network_up, read_power_bounded, read_power_cached, set_power_ttl,
+    set_probe_backoff, set_probe_limit,
+};
 
-/// Far above the probe limit, far below the fake's 60 s hang.
+/// Far above the short limit, far below the fake's 60 s hang.
 const BOUND: Duration = Duration::from_secs(30);
+/// The limit for a fake that hangs: enough for it to record itself first.
+const SHORT: Duration = Duration::from_secs(2);
+/// A back off no test outlasts.
+const LONG: Duration = Duration::from_secs(3600);
+
+/// A healthy fake gets the wide limit, a hanging one the short one.
+fn set_hang(dir: &Path, on: bool) {
+    hang(dir, on);
+    set_probe_limit(if on { SHORT } else { support::WAIT });
+}
 
 /// A fake tool: logs each call; while `<dir>/hang` exists it records its pid and hangs,
 /// else it runs `answer`.
@@ -84,57 +97,132 @@ impl Logs {
 }
 
 #[test]
-fn hung_pmset_is_killed_keeps_the_last_reading_and_is_probed_again() {
+fn hung_pmset_backs_off_then_is_probed_again_and_recovers() {
     let t = tempfile::tempdir().unwrap();
     let pmset = fake(t.path(), "echo \"Now drawing from 'Battery Power'\"");
     let (logs, _g) = Logs::capture();
     set_power_ttl(Duration::ZERO);
+    set_probe_limit(support::WAIT);
+    set_probe_backoff(LONG);
     let known = (Some(false), None);
     assert_eq!(read_power_cached(&pmset), known);
 
-    hang(t.path(), true);
+    set_hang(t.path(), true);
     let t0 = Instant::now();
     assert_eq!(read_power_cached(&pmset), known);
     assert!(t0.elapsed() < BOUND, "{:?}", t0.elapsed());
     assert_reaped(t.path());
+    let t1 = Instant::now();
     assert_eq!(read_power_cached(&pmset), known);
-    assert_eq!(calls(t.path()), 3, "the next read probes again");
+    assert!(t1.elapsed() < SHORT, "{:?}", t1.elapsed());
+    assert_eq!(calls(t.path()), 2, "nothing is spawned during the back off");
+
+    set_probe_backoff(Duration::ZERO);
+    assert_eq!(read_power_cached(&pmset), known);
+    assert_eq!(calls(t.path()), 3, "probed again after the back off");
     assert_eq!(logs.count("pmset timed out"), 1);
 
-    hang(t.path(), false);
+    set_hang(t.path(), false);
     assert_eq!(read_power_cached(&pmset), known);
+    assert_eq!(calls(t.path()), 4);
     assert_eq!(logs.count("pmset answers again"), 1);
 }
 
 #[test]
-fn hung_route_is_killed_and_keeps_the_last_answer() {
+fn hung_route_backs_off_and_keeps_the_last_answer() {
     let t = tempfile::tempdir().unwrap();
     let route = fake(t.path(), "exit 1");
     let (logs, _g) = Logs::capture();
+    set_probe_limit(support::WAIT);
+    set_probe_backoff(LONG);
     assert_eq!(network_up(&route), Some(false));
 
-    hang(t.path(), true);
+    set_hang(t.path(), true);
     let t0 = Instant::now();
     // still down: an unknown answer here would read as "the network is back"
     assert_eq!(network_up(&route), Some(false));
     assert!(t0.elapsed() < BOUND, "{:?}", t0.elapsed());
     assert_reaped(t.path());
     assert_eq!(network_up(&route), Some(false));
+    assert_eq!(calls(t.path()), 2, "nothing is spawned during the back off");
+
+    set_probe_backoff(Duration::ZERO);
+    assert_eq!(network_up(&route), Some(false));
     assert_eq!(calls(t.path()), 3);
     assert_eq!(logs.count("route timed out"), 1);
 
-    hang(t.path(), false);
+    set_hang(t.path(), false);
     assert_eq!(network_up(&route), Some(false));
+    assert_eq!(calls(t.path()), 4);
     assert_eq!(logs.count("route answers again"), 1);
+}
+
+/// While one caller waits on a hung `route`, the others get the last answer without spawning.
+#[test]
+fn concurrent_route_callers_share_one_probe() {
+    let t = tempfile::tempdir().unwrap();
+    let route = fake(t.path(), "exit 1");
+    set_probe_limit(support::WAIT);
+    set_probe_backoff(LONG);
+    assert_eq!(network_up(&route), Some(false));
+    set_hang(t.path(), true);
+    std::thread::scope(|s| {
+        let first = s.spawn(|| network_up(&route));
+        let t0 = Instant::now();
+        while !t.path().join("pid").exists() {
+            assert!(t0.elapsed() < BOUND, "the hung probe never started");
+            std::thread::yield_now();
+        }
+        assert_eq!(network_up(&route), Some(false));
+        assert_eq!(first.join().unwrap(), Some(false));
+    });
+    assert_eq!(calls(t.path()), 2);
+}
+
+/// The reads one tick of the daemon makes, with both tools hung: liveness, the power tick, the
+/// queue sampler, caffeinate, then an idle check per project.
+#[tokio::test]
+async fn a_tick_with_both_tools_hung_probes_each_once() {
+    let (p, r) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let pmset = fake(p.path(), "exit 0");
+    let route = fake(r.path(), "exit 0");
+    set_probe_backoff(LONG);
+    // a first exec can be slow: run both once before the clock matters
+    set_probe_limit(support::WAIT);
+    read_power_cached(&pmset);
+    network_up(&route);
+    set_power_ttl(Duration::ZERO);
+    set_hang(p.path(), true);
+    set_hang(r.path(), true);
+    let sampler = || {
+        read_power_cached(&pmset);
+        network_up(&route);
+    };
+    network_up(&route);
+    read_power_bounded(pmset.clone(), support::WAIT).await;
+    sampler();
+    read_power_bounded(pmset.clone(), support::WAIT).await;
+    for _project in 0..3 {
+        sampler();
+    }
+    let spawned = (calls(p.path()) - 1, calls(r.path()) - 1);
+    assert_eq!(spawned, (1, 1));
 }
 
 #[test]
 fn hung_osascript_is_killed_and_reports_a_failure() {
     let t = tempfile::tempdir().unwrap();
-    let osascript = Osascript::new(fake(t.path(), "exit 0"));
+    let bin = fake(t.path(), "exit 0");
+    Osascript::new(&bin)
+        .with_limit(support::WAIT)
+        .notify("fleet", "warm")
+        .unwrap();
     hang(t.path(), true);
     let t0 = Instant::now();
-    let err = osascript.notify("fleet", "hello").unwrap_err();
+    let err = Osascript::new(&bin)
+        .with_limit(SHORT)
+        .notify("fleet", "hello")
+        .unwrap_err();
     assert!(t0.elapsed() < BOUND, "{:?}", t0.elapsed());
     assert!(err.to_string().contains("did not finish"), "{err}");
     assert_reaped(t.path());

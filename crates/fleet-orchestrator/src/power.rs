@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 fn bin_from_env(var: &str, system: &str) -> PathBuf {
@@ -50,15 +50,47 @@ pub fn parse_pmset(text: &str) -> (Option<bool>, Option<f64>) {
 /// Longest an external tool (`pmset`, `route`, `osascript`) may run before it is killed.
 pub const PROBE_LIMIT: Duration = Duration::from_secs(5);
 
-/// Runs `cmd` and returns its stdout. A child still running after [`PROBE_LIMIT`] is killed and
-/// reaped, and the error is `TimedOut`.
-pub(crate) fn run_limited(mut cmd: Command) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+/// How long `pmset` or `route` is left alone after it hung and was killed, so that one tick's
+/// many readers do not each wait out the limit.
+pub const PROBE_BACKOFF: Duration = Duration::from_secs(30);
+
+static LIMIT_MS: AtomicU64 = AtomicU64::new(PROBE_LIMIT.as_millis() as u64);
+static BACKOFF_MS: AtomicU64 = AtomicU64::new(PROBE_BACKOFF.as_millis() as u64);
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Change the process-wide limit of a `pmset` or `route` run (default [`PROBE_LIMIT`]).
+pub fn set_probe_limit(limit: Duration) {
+    LIMIT_MS.store(millis(limit), Ordering::Relaxed);
+}
+
+/// Change the process-wide pause after a hung probe (default [`PROBE_BACKOFF`]).
+pub fn set_probe_backoff(backoff: Duration) {
+    BACKOFF_MS.store(millis(backoff), Ordering::Relaxed);
+}
+
+fn probe_backoff() -> Duration {
+    Duration::from_millis(BACKOFF_MS.load(Ordering::Relaxed))
+}
+
+fn probe_limit() -> Duration {
+    Duration::from_millis(LIMIT_MS.load(Ordering::Relaxed))
+}
+
+/// Runs `cmd` and returns its stdout. A child still running after `limit` is killed and reaped,
+/// and the error is `TimedOut`.
+pub(crate) fn run_limited(
+    mut cmd: Command,
+    limit: Duration,
+) -> std::io::Result<(ExitStatus, Vec<u8>)> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    crate::doctor::wait_reading(&mut child, Some(Instant::now() + PROBE_LIMIT))
+    crate::doctor::wait_reading(&mut child, Some(Instant::now() + limit))
 }
 
 /// Logs a hung probe once, until it answers again.
@@ -95,7 +127,7 @@ static ROUTE_HANG: HangLog = HangLog::new("route");
 fn probe_power(pmset: &Path) -> Option<PowerReading> {
     let mut cmd = Command::new(pmset);
     cmd.args(["-g", "batt"]);
-    match run_limited(cmd) {
+    match run_limited(cmd, probe_limit()) {
         Err(e) if e.kind() == ErrorKind::TimedOut => {
             PMSET_HANG.timed_out();
             None
@@ -123,23 +155,28 @@ pub const POWER_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 type PowerReading = (Option<bool>, Option<f64>);
 
-/// A time-limited cache of one power reading. The lock is never held while a read runs: one
-/// caller reads, the others get the cached (stale) value at once, so a hung `pmset` cannot stall
-/// anything but the caller that started the read.
-pub struct PowerCache {
-    ttl_ms: std::sync::atomic::AtomicU64,
-    state: Mutex<CacheState>,
+/// A time-limited cache of one probe's answer. The lock is never held while a read runs: one
+/// caller reads, the others get the cached (stale) value at once, so a hung tool cannot stall
+/// anything but the caller that started the read. A read that gave no answer (the tool hung)
+/// is not tried again until the back off ([`PROBE_BACKOFF`]) is over.
+pub struct ProbeCache<T> {
+    ttl_ms: AtomicU64,
+    state: Mutex<CacheState<T>>,
 }
 
-struct CacheState {
-    last: Option<(std::time::Instant, PowerReading)>,
+/// The cache of the power reading.
+pub type PowerCache = ProbeCache<PowerReading>;
+
+struct CacheState<T> {
+    last: Option<(Instant, T)>,
     in_flight: bool,
+    hung_at: Option<Instant>,
 }
 
 /// Clears `in_flight` when the read ends, also on a panic.
-struct FlightGuard<'a>(&'a Mutex<CacheState>);
+struct FlightGuard<'a, T>(&'a Mutex<CacheState<T>>);
 
-impl Drop for FlightGuard<'_> {
+impl<T> Drop for FlightGuard<'_, T> {
     fn drop(&mut self) {
         if let Ok(mut g) = self.0.lock() {
             g.in_flight = false;
@@ -147,70 +184,62 @@ impl Drop for FlightGuard<'_> {
     }
 }
 
-impl PowerCache {
-    pub const fn new(ttl: std::time::Duration) -> Self {
+impl<T: Copy + Default> ProbeCache<T> {
+    pub const fn new(ttl: Duration) -> Self {
         Self {
-            ttl_ms: std::sync::atomic::AtomicU64::new(ttl.as_millis() as u64),
+            ttl_ms: AtomicU64::new(ttl.as_millis() as u64),
             state: Mutex::new(CacheState {
                 last: None,
                 in_flight: false,
+                hung_at: None,
             }),
         }
     }
 
     /// Change how long a reading stays good.
-    pub fn set_ttl(&self, ttl: std::time::Duration) {
-        self.ttl_ms.store(
-            u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+    pub fn set_ttl(&self, ttl: Duration) {
+        self.ttl_ms.store(millis(ttl), Ordering::Relaxed);
     }
 
-    /// The last reading, however old (`(None, None)` before the first).
-    pub fn peek(&self) -> PowerReading {
+    /// The last reading, however old (the default before the first).
+    pub fn peek(&self) -> T {
         self.state
             .lock()
-            .expect("power cache lock")
+            .expect("probe cache lock")
             .last
-            .map_or((None, None), |(_, v)| v)
+            .map_or_else(T::default, |(_, v)| v)
     }
 
     /// The cached reading, or `read()` when there is none or it is older than the ttl. While
     /// another caller's read is in flight the last reading is returned without waiting.
-    pub fn get_at(
-        &self,
-        now: std::time::Instant,
-        read: impl FnOnce() -> (Option<bool>, Option<f64>),
-    ) -> (Option<bool>, Option<f64>) {
+    pub fn get_at(&self, now: Instant, read: impl FnOnce() -> T) -> T {
         self.refresh_at(now, || Some(read()))
     }
 
     /// [`Self::get_at`] with a read that may give no answer (`None`): the last reading is then
-    /// returned and stays expired, so the next call reads again.
-    fn refresh_at(
-        &self,
-        now: std::time::Instant,
-        read: impl FnOnce() -> Option<PowerReading>,
-    ) -> PowerReading {
+    /// returned, and no read is made until the back off, counted from now on, is over.
+    fn refresh_at(&self, now: Instant, read: impl FnOnce() -> Option<T>) -> T {
         {
-            let mut g = self.state.lock().expect("power cache lock");
-            if let Some((at, v)) = g.last
-                && now.saturating_duration_since(at)
-                    < std::time::Duration::from_millis(
-                        self.ttl_ms.load(std::sync::atomic::Ordering::Relaxed),
-                    )
-            {
-                return v;
-            }
-            if g.in_flight {
-                return g.last.map_or((None, None), |(_, v)| v);
+            let mut g = self.state.lock().expect("probe cache lock");
+            let ttl = Duration::from_millis(self.ttl_ms.load(Ordering::Relaxed));
+            let fresh = g
+                .last
+                .is_some_and(|(at, _)| now.saturating_duration_since(at) < ttl);
+            let backing_off = g.hung_at.is_some_and(|at| at.elapsed() < probe_backoff());
+            if fresh || backing_off || g.in_flight {
+                return g.last.map_or_else(T::default, |(_, v)| v);
             }
             g.in_flight = true;
         }
         let guard = FlightGuard(&self.state);
         let v = read();
-        if let Some(v) = v {
-            self.state.lock().expect("power cache lock").last = Some((now, v));
+        {
+            let mut g = self.state.lock().expect("probe cache lock");
+            // the read is over: a hung child is killed by now
+            g.hung_at = v.is_none().then(Instant::now);
+            if let Some(v) = v {
+                g.last = Some((now, v));
+            }
         }
         drop(guard);
         v.unwrap_or_else(|| self.peek())
@@ -233,8 +262,8 @@ pub fn read_power_cached(pmset: &Path) -> (Option<bool>, Option<f64>) {
 pub const POWER_READ_TIMEOUT: Duration = PROBE_LIMIT;
 
 /// `read_power_cached` off the runtime: the blocking read runs on the blocking pool and the
-/// caller waits at most `timeout`. On a timeout the last known reading is returned; until the
-/// hung child is killed the cache's in-flight mark keeps others from waiting on it.
+/// caller waits at most `timeout`. On a timeout the last known reading is returned; the cache's
+/// in-flight mark and then its back off keep others from waiting on the hung tool.
 pub async fn read_power_bounded(
     pmset: PathBuf,
     timeout: std::time::Duration,
@@ -253,30 +282,30 @@ pub async fn read_power_bounded(
     }
 }
 
-/// What `route` last answered, kept for when it hangs.
-static NET_LAST: Mutex<Option<bool>> = Mutex::new(None);
+/// `route` answers, never cached between calls: only shared while one runs and kept when it hangs.
+static ROUTE: ProbeCache<Option<bool>> = ProbeCache::new(Duration::ZERO);
 
-/// `route -n get default` exit 0 means a default route exists. `None` when `route` cannot run.
-/// A hung `route` is killed and the last answer stands, so it is not seen as a network change.
-pub fn network_up(route_bin: &Path) -> Option<bool> {
+/// One `route -n get default`; `None` when it hung and was killed.
+fn probe_route(route_bin: &Path) -> Option<Option<bool>> {
     let mut cmd = Command::new(route_bin);
     cmd.args(["-n", "get", "default"]);
-    let r = run_limited(cmd);
-    let mut last = NET_LAST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match r {
+    match run_limited(cmd, probe_limit()) {
         Err(e) if e.kind() == ErrorKind::TimedOut => {
             ROUTE_HANG.timed_out();
-            *last
+            None
         }
         r => {
             ROUTE_HANG.answered();
-            let up = r.ok().map(|(status, _)| status.success());
-            *last = up.or(*last);
-            up
+            Some(r.ok().map(|(status, _)| status.success()))
         }
     }
+}
+
+/// `route -n get default` exit 0 means a default route exists. `None` when `route` cannot run.
+/// While `route` runs or after it hung the last answer stands, so a hang is not seen as a
+/// network change.
+pub fn network_up(route_bin: &Path) -> Option<bool> {
+    ROUTE.refresh_at(Instant::now(), || probe_route(route_bin))
 }
 
 /// Keeps the machine awake (`caffeinate -i -w <fleetd pid>`) while workers run on AC power.

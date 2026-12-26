@@ -1781,7 +1781,9 @@ impl Sched {
         .await
         {
             Ok(Some(n)) => {
-                let _ = self.spawner.0.notifier.notify("fleet", &n);
+                if let Err(e) = self.spawner.0.notifier.notify("fleet", &n) {
+                    tracing::warn!(error = %e, "spawn paused notification failed");
+                }
             }
             Ok(None) => {}
             Err(e) => tracing::warn!(error = %e, "power tick failed"),
