@@ -282,7 +282,13 @@ pub async fn on_worker_review(
     let prev = match prev {
         Some(r) if r.state == RunState::Failed => {
             // a failed reviewer holds no slot: close it so a fresh one can be queued
-            Some(close_failed(ctx, &r).await?)
+            let stops = owe_stops(ctx, &r, Verdict::Abandoned).await?;
+            let closed = close_failed(ctx, &r).await;
+            let r = closed_or_undo(ctx, &stops, closed).await?;
+            let note = Some("abandoned");
+            let closed = book_launches(ctx, r.clone(), Verdict::Abandoned, note, stops).await;
+            send_stops(ctx, closed);
+            Some(r)
         }
         other => other,
     };
@@ -627,7 +633,8 @@ async fn record_launch(
     verdict: Verdict,
     note: Option<String>,
 ) {
-    if let Err(e) = ctx.store.end_launch(&l.id, verdict, l.tokens).await {
+    let tokens = crate::spawn::launch_tokens(ctx, run, l).await;
+    if let Err(e) = ctx.store.end_launch(&l.id, verdict, tokens).await {
         tracing::warn!(error = %e, run = run.id, "could not end the review launch");
         return;
     }
@@ -652,7 +659,7 @@ async fn record_launch(
         launches: i64::from(l.n),
         messages: l.messages,
         note,
-        tokens: l.tokens,
+        tokens,
         source: None,
         account: l.account.clone(),
     };
