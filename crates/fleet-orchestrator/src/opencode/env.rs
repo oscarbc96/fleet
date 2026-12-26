@@ -106,10 +106,25 @@ fn stable_install(real: &Path) -> PathBuf {
 /// gives access goes here: `SSH_AUTH_SOCK` would let the worker use every key of the agent.
 const OWNER_VARS: [&str; 4] = ["USER", "LOGNAME", "TMPDIR", "LANG"];
 
+/// The owner's gh config dir, found the way gh does, when it exists. Workers use the owner's gh
+/// login, and gh would look for it under the run's own `XDG_CONFIG_HOME`.
+fn owner_gh_config_dir(home: &Path) -> Option<PathBuf> {
+    let var = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let dir = var("GH_CONFIG_DIR")
+        .or_else(|| var("XDG_CONFIG_HOME").map(|d| d.join("gh")))
+        .unwrap_or_else(|| home.join(".config/gh"));
+    // the worker runs in another directory than fleetd
+    std::path::absolute(dir).ok().filter(|d| d.is_dir())
+}
+
 /// The env of an opencode run (see the module doc). The caller must `env_clear()` the child
 /// before applying it, so nothing of the owner's environment (opencode config, XDG dirs, mise)
-/// leaks in, except `HOME` and [`OWNER_VARS`]. `which` resolves a tool name to its binary
-/// in the run's cwd; shim results are dropped.
+/// leaks in, except `HOME`, [`OWNER_VARS`] and the gh config dir. `which` resolves a tool name to
+/// its binary in the run's cwd; shim results are dropped.
 pub fn build_env(
     paths: &Paths,
     cfg: &OpencodeCfg,
@@ -207,6 +222,9 @@ pub fn build_env(
         if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
             env.push((k.into(), v));
         }
+    }
+    if let Some(d) = owner_gh_config_dir(&paths.home) {
+        env.push(("GH_CONFIG_DIR".into(), d.display().to_string()));
     }
     if let Some(id) = launch_id(&run_dir) {
         env.push(("FLEET_LAUNCH".into(), id));
