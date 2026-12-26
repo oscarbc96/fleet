@@ -20,14 +20,18 @@ use fleet_orchestrator::clock::Clock;
 use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::opencode;
 use fleet_orchestrator::ops::{self};
+use fleet_orchestrator::probe::{Pressure, Sampler, SystemSample, Thermal};
 use fleet_orchestrator::protocol::{SetParams, SpawnOverrides};
+use fleet_orchestrator::queue::{RecentSpawns, pass_with};
 use fleet_orchestrator::reconcile;
+use fleet_orchestrator::remote::hostcache::NoHosts;
 use fleet_orchestrator::spawn;
 use fleet_orchestrator::state::{Cause, RunState, WorkerState};
-use fleet_orchestrator::store::{ReviewFilter, RunRow, SpoolOp, Store};
+use fleet_orchestrator::store::{ReviewFilter, RunRow, SpoolOp, Store, Verdict};
 use uuid::Uuid;
 
 use opencode_fx::{Fx, host_fake, split_window};
+use support::TestEnv;
 
 /// opencode 2.3+ has no `--agent` or `--model` on the TUI: both travel in the config content.
 #[tokio::test]
@@ -1285,6 +1289,8 @@ struct FailPaste {
     fail: Arc<AtomicBool>,
     /// A file that gets a note appended while the paste is in flight.
     append: Option<std::path::PathBuf>,
+    /// Panic instead of failing.
+    panic: bool,
 }
 
 #[async_trait]
@@ -1326,6 +1332,7 @@ impl Terminal for FailPaste {
         self.inner.cursor(s, b).await
     }
     async fn paste(&self, s: &str, b: &str, t: &str) -> RexResult<()> {
+        assert!(!self.panic, "injected panic");
         if self.fail.load(Ordering::SeqCst) {
             return Err(RexError::Call {
                 method: "block.paste".into(),
@@ -1360,6 +1367,7 @@ async fn failed_paste_keeps_inbox_and_round_then_retries() {
         inner: fx.ctx.term.clone(),
         fail: fail.clone(),
         append: None,
+        panic: false,
     });
     opencode::driver::on_idle(&fx.ctx, &fx.idle(&run, &l.id)).await;
     assert_eq!(
@@ -1393,6 +1401,7 @@ async fn note_appended_during_paste_survives_for_next_idle() {
         inner: fx.ctx.term.clone(),
         fail: Arc::new(AtomicBool::new(false)),
         append: Some(dir.join("inbox.md")),
+        panic: false,
     });
     opencode::driver::on_idle(&fx.ctx, &fx.idle(&run, &l.id)).await;
     assert_eq!(
@@ -1468,4 +1477,314 @@ async fn auth_switch_failure_fails_launch() {
         "{status}"
     );
     assert_eq!(fx.windows(), 0);
+}
+
+struct Roomy;
+
+impl Sampler for Roomy {
+    fn sample(&self, _: &Path) -> fleet_orchestrator::Result<SystemSample> {
+        Ok(SystemSample {
+            free_gb: 100.0,
+            ncpu: 8,
+            disk_free_gb: 100.0,
+            pressure: Pressure::Normal,
+            thermal: Thermal::Nominal,
+            ..Default::default()
+        })
+    }
+}
+
+/// One queue pass on a machine with two slots; returns the runs it started.
+async fn queue_pass(fx: &Fx, recent: &RecentSpawns) -> Vec<i64> {
+    let mut machine = fx.cfg.capacity.clone();
+    machine.hard_max = 2;
+    let cfg = fx.cfg.clone();
+    let report = pass_with(
+        &*fx.store,
+        &Roomy,
+        &move |_| cfg.clone(),
+        &*fx.clock,
+        &fx.ctx,
+        &machine,
+        recent,
+        &NoHosts,
+        &|_| None,
+    )
+    .await
+    .unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    report.started
+}
+
+/// A queued run of ticket `id`.
+async fn queue_run(fx: &Fx, id: &str, runtime: &str) -> RunRow {
+    fs::write(
+        fx.project.root.join(format!(".fleet/tickets/{id}.md")),
+        format!("---\nid: {id}\ntitle: Fix the thing\nstate: ready\n---\n\nDo it.\n"),
+    )
+    .unwrap();
+    let mut params = fx.params(None);
+    params.ticket = id.into();
+    params.runtime = Some(runtime.into());
+    spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &params)
+        .await
+        .unwrap()
+}
+
+/// Poll until `run` is in `want`.
+async fn reaches(fx: &Fx, run: &RunRow, want: RunState) {
+    for _ in 0..support::polls(10) {
+        if fx.state(run).await == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("still {:?}, not {want:?}", fx.state(run).await);
+}
+
+/// The wait for the composer is not part of the queue pass: the runs behind an opencode that is
+/// never ready start, and the waiting launch keeps its slot.
+#[tokio::test]
+async fn never_ready_opencode_does_not_hold_the_queue() {
+    let fx = Fx::new().await;
+    let knob = fx.rex().join("oc.notready");
+    fs::write(&knob, "").unwrap();
+    let stuck = queue_run(&fx, "T-1", "opencode").await;
+    let next = queue_run(&fx, "T-2", "claude").await;
+    let over = queue_run(&fx, "T-3", "claude").await;
+
+    let recent = RecentSpawns::default();
+    assert_eq!(queue_pass(&fx, &recent).await, [stuck.id, next.id]);
+    assert_eq!(
+        (fx.state(&stuck).await, fx.state(&next).await),
+        (RunState::Spawning, RunState::Running),
+        "the pass waited for the opencode launch to end"
+    );
+
+    assert!(queue_pass(&fx, &recent).await.is_empty());
+    assert_eq!(fx.state(&over).await, RunState::Queued);
+    assert_eq!(fx.windows(), 2, "the waiting launch lost its slot");
+
+    fs::remove_file(&knob).unwrap();
+    reaches(&fx, &stuck, RunState::Running).await;
+    assert_eq!(fx.pastes().len(), 1, "{:?}", fx.pastes());
+}
+
+/// A launch that fails after the pass went on is recorded like any other failed launch.
+#[tokio::test]
+async fn failure_after_the_queue_pass_keeps_the_reason_and_the_messages() {
+    let fx = short_wait().await;
+    fs::write(fx.rex().join("oc.notready"), "").unwrap();
+    let run = queue_run(&fx, "T-1", "opencode").await;
+    ops::say(&fx.ctx, &fx.r(), "use the old API").await.unwrap();
+    assert_eq!(queue_pass(&fx, &RecentSpawns::default()).await, [run.id]);
+    reaches(&fx, &run, RunState::Failed).await;
+    // the lock is free once the tab is closed and the messages are back
+    drop(fx.ctx.run_locks.lock_for(run.id).lock_owned().await);
+    let status = fs::read_to_string(fx.run_dir().join("status")).unwrap();
+    assert!(status.contains("was not ready"), "{status}");
+    assert!(!fx.rex().join("alive/b1").exists(), "the tab stays open");
+    let events = fake_store::events(&fx.store).await;
+    let told = events.iter().filter(|e| e.kind == "NEEDS_OWNER").count();
+    assert_eq!(told, 1, "{events:?}");
+    relaunch_after_failure(&fx).await;
+}
+
+/// Close and stop take no lock: they end a launch the pass left behind.
+#[tokio::test]
+async fn close_or_stop_during_a_detached_launch_ends_it() {
+    for stop in [false, true] {
+        let fx = Fx::new().await;
+        fs::write(fx.rex().join("oc.notready"), "").unwrap();
+        let run = queue_run(&fx, "T-1", "opencode").await;
+        assert_eq!(queue_pass(&fx, &RecentSpawns::default()).await, [run.id]);
+        assert_eq!(fx.state(&run).await, RunState::Spawning);
+
+        if stop {
+            ops::stop(&fx.ctx, &fx.r()).await.unwrap();
+        } else {
+            ops::close(&fx.ctx, &fx.r(), Verdict::Abandoned, None)
+                .await
+                .unwrap();
+        }
+        let lock = fx.ctx.run_locks.lock_for(run.id);
+        tokio::time::timeout(Duration::from_secs(10), lock.lock_owned())
+            .await
+            .expect("the launch still holds the run's lock");
+        assert_eq!(fx.state(&run).await, RunState::Closed, "stop: {stop}");
+        assert!(!fx.rex().join("alive/b1").exists(), "the tab stays open");
+        assert_eq!(fx.sent().matches("enter").count(), 0, "stop: {stop}");
+        let events = fake_store::events(&fx.store).await;
+        assert!(
+            events.iter().all(|e| e.kind != "NEEDS_OWNER"),
+            "stop: {stop}: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn relaunch_during_a_detached_launch_waits() {
+    let fx = Fx::new().await;
+    let knob = fx.rex().join("oc.notready");
+    fs::write(&knob, "").unwrap();
+    let run = queue_run(&fx, "T-1", "opencode").await;
+    ops::say(&fx.ctx, &fx.r(), "use the old API").await.unwrap();
+    assert_eq!(queue_pass(&fx, &RecentSpawns::default()).await, [run.id]);
+    assert_eq!(fx.state(&run).await, RunState::Spawning);
+    tab_goes_away(&fx, &run, window_closed()).await;
+
+    let (r, o) = (fx.r(), SpawnOverrides::default());
+    let mut second = Box::pin(ops::relaunch(&fx.ctx, &r, false, false, &o));
+    // the first launch may end and let the second in, but never beside it
+    assert_eq!(fx.windows(), 1);
+    fs::remove_file(&knob).unwrap();
+    (&mut second).await.unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_eq!(fx.windows(), 2);
+    assert_message_typed_once(&fx);
+}
+
+/// A panic after the pass went on is a failed launch, not a run left `spawning`.
+#[tokio::test]
+async fn panic_in_a_detached_launch_fails_the_run() {
+    let mut fx = Fx::new().await;
+    fx.ctx.term = Arc::new(FailPaste {
+        inner: fx.ctx.term.clone(),
+        fail: Arc::new(AtomicBool::new(false)),
+        append: None,
+        panic: true,
+    });
+    let run = queue_run(&fx, "T-1", "opencode").await;
+    ops::say(&fx.ctx, &fx.r(), "use the old API").await.unwrap();
+    assert_eq!(queue_pass(&fx, &RecentSpawns::default()).await, [run.id]);
+    reaches(&fx, &run, RunState::Failed).await;
+    drop(fx.ctx.run_locks.lock_for(run.id).lock_owned().await);
+    assert!(!fx.rex().join("alive/b1").exists(), "the tab stays open");
+    let inbox = fs::read_to_string(fx.run_dir().join("inbox.md")).unwrap();
+    assert!(inbox.contains("use the old API"), "{inbox}");
+}
+
+#[tokio::test]
+async fn no_launch_starts_once_shutdown_began() {
+    let fx = Fx::new().await;
+    let run = queue_run(&fx, "T-1", "claude").await;
+    fx.ctx.run_locks.stop_launches();
+    assert!(queue_pass(&fx, &RecentSpawns::default()).await.is_empty());
+    assert_eq!(fx.state(&run).await, RunState::Queued);
+    assert_eq!(fx.windows(), 0);
+}
+
+/// The daemon gives a launch it left behind the same grace as its own tick before it exits.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_waits_for_a_detached_launch() {
+    let env = TestEnv::new();
+    let t = env.temp.path().to_path_buf();
+    let rex = t.join("rexdir");
+    for d in [&rex, &t.join("home"), &t.join("bash"), &t.join("config")] {
+        fs::create_dir_all(d).unwrap();
+    }
+    // linked, not copied: the fixture's stable path is vetted once
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"),
+        t.join("rex"),
+    )
+    .unwrap();
+    fs::write(
+        t.join("config/config.toml"),
+        "[capacity]\nreserve_gb = 0.1\nper_worker_gb = 0.1\nlight_worker_gb = 0.1\nmax_load_ratio = 1000.0\nmin_disk_gb = 1\nlight_min_free_gb = 0.1\n[timers]\ntick = \"100ms\"\nidle_every = \"1h\"\n[opencode]\ndefault_model = \"fake/model-a\"\n",
+    )
+    .unwrap();
+    let kit = env.paths().with_oc_kit("");
+    let seed = opencode::seed_db_path(&kit);
+    fs::create_dir_all(seed.parent().unwrap()).unwrap();
+    let db = opencode_db::create(&seed).await;
+    opencode_db::exec(
+        &db,
+        "INSERT INTO account VALUES ('a1','me@example.test','https://x.test','tok','ref',1,1,1)",
+    )
+    .await;
+    db.finish().await;
+    let repo = t.join("side");
+    fs::create_dir_all(repo.join(".fleet/tickets")).unwrap();
+    fs::write(
+        repo.join(".fleet/tickets/T-1.md"),
+        "---\nid: T-1\ntitle: Fix the thing\nstate: ready\n---\n\nDo it.\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("HOME", t.join("home"))
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+
+    let extra = [
+        ("PATH", "/usr/bin:/bin".to_owned()),
+        ("FAKE_REX_DIR", rex.display().to_string()),
+        ("FLEET_OSASCRIPT", "/usr/bin/true".to_owned()),
+        (
+            "FLEET_OPENCODE_BIN",
+            host_fake("opencode-tui").display().to_string(),
+        ),
+    ];
+    let mut cmd = env.fleetd_command();
+    cmd.envs(extra.iter().map(|(k, v)| (k, v)));
+    let mut daemon = support::start_daemon(cmd, env.socket_path(), support::WAIT);
+    let cli = |args: &[&str]| {
+        let mut c = env.fleet(args);
+        c.current_dir(&repo);
+        for (k, v) in &extra {
+            c.env(k, v);
+        }
+        c.assert().success();
+    };
+    let knob = rex.join("oc.notready");
+    fs::write(&knob, "").unwrap();
+    cli(&["adopt"]);
+    cli(&["spawn", "T-1", "--runtime", "opencode"]);
+    let calls = || fs::read_to_string(rex.join("calls.log")).unwrap_or_default();
+    for n in 0.. {
+        if calls().contains("capture ") {
+            break;
+        }
+        assert!(
+            n < support::polls(20),
+            "the launch never waited: {}",
+            calls()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let ready = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        fs::remove_file(knob).unwrap();
+    });
+    daemon.stop();
+    ready.join().unwrap();
+
+    let store =
+        fleet_orchestrator::store::turso::TursoStore::open_read_only(&t.join("state/fleet.db"))
+            .await
+            .unwrap();
+    let run = store.list_runs(Default::default()).await.unwrap().remove(0);
+    let launch = store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!((run.state, launch.round), (RunState::Running, 1));
 }
