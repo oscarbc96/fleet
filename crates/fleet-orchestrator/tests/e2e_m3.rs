@@ -644,13 +644,21 @@ fn m3_end_to_end() {
     let work_env8 = env_of(&news[0]);
 
     // 5. the issue is closed under a live run: one TICKET_CLOSED, the run is untouched, and a
-    // label write that follows the close (the run goes to review) never reopens the issue
+    // state write that follows the close (the run goes to review) leaves the issue alone
     let patches = |rig: &Rig| rig.gh.count("PATCH /repos/example-org/demo/issues/8");
     rig.gh.close_from_outside("demo", 8, "not_planned");
     rig.wait_for("TICKET_CLOSED", 10, || {
         rig.event_count("TICKET_CLOSED GH-8") >= 1
     });
     let patches_at_close = patches(&rig);
+    let reads = |rig: &Rig| {
+        let get = "GET /repos/example-org/demo/issues/8";
+        let all = rig.gh.requests();
+        all.iter()
+            .filter(|l| *l == get || l.starts_with(&format!("{get} ")))
+            .count()
+    };
+    let reads_at_close = reads(&rig);
     let run_dir8 = PathBuf::from(rig.ok(&["dir", "GH-8"]));
     fs::write(
         run_dir8.join("report.md"),
@@ -659,13 +667,11 @@ fn m3_end_to_end() {
     .unwrap();
     let (ok, out) = rig.as_worker(&work_env8, &["set", "review", "ready"]);
     assert!(ok, "{out}");
-    rig.wait_for("a write on #8 after the close", 10, || {
-        rig.gh.requests().iter().any(|l| {
-            l.starts_with("PATCH /repos/example-org/demo/issues/8") && l.contains("status:review")
-        })
+    rig.wait_for("a read of #8 after the close", 10, || {
+        reads(&rig) > reads_at_close
     });
-    assert!(patches(&rig) > patches_at_close);
     std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(patches(&rig), patches_at_close, "{}", rig.diag());
     assert_eq!(rig.event_count("TICKET_CLOSED GH-8"), 1, "{}", rig.diag());
     assert_eq!(rig.state("GH-8"), "review");
     assert_eq!(rig.gh.issue("demo", 8)["state"], "closed", "{}", rig.diag());
