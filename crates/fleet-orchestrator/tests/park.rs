@@ -337,18 +337,26 @@ async fn a_worker_that_leaves_review_at_the_last_moment_is_not_parked() {
     let hold = fx.path("rex/hold.capture");
     fs::write(&hold, "").unwrap();
     let park = try_park(&fx.ctx, fx.dir.path(), PS_IDLE);
-    let change = async {
-        while !fx.path("rex/held.capture").exists() {
+    tokio::pin!(park);
+    let captured = async {
+        for _ in 0..support::polls(5) {
+            if fx.path("rex/held.capture").exists() {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        fx.store
-            .transition(run.id, RunState::Running, Cause::ChangesAsked, None)
-            .await
-            .unwrap();
-        fs::remove_file(&hold).unwrap();
+        panic!("no capture in {:?}, try_park still runs", support::WAIT);
     };
-    let (parked, ()) = tokio::join!(park, change);
-    assert!(!parked);
+    tokio::select! {
+        parked = &mut park => panic!("try_park answered {parked} before any capture was held"),
+        () = captured => {}
+    }
+    fx.store
+        .transition(run.id, RunState::Running, Cause::ChangesAsked, None)
+        .await
+        .unwrap();
+    fs::remove_file(&hold).unwrap();
+    assert!(!park.await);
     assert!(alive(&fx, 1));
 }
 
