@@ -15,6 +15,7 @@ use fleet_orchestrator::protocol::{
 };
 use fleet_orchestrator::rpc::client::{Client, ClientError, ConnectError, connect_upgrading};
 use fleet_orchestrator::state::WorkerState;
+use fleet_orchestrator::stdout_pipe;
 use fleet_orchestrator::store::turso::TursoStore;
 use fleet_orchestrator::store::{RunFilter, Store, Verdict};
 use fleet_orchestrator::worker::{self, Sent, WorkerEnv};
@@ -909,6 +910,10 @@ fn paths_from_env() -> Paths {
 }
 
 fn main() -> anyhow::Result<()> {
+    stdout_pipe::guard(run)
+}
+
+fn run() -> anyhow::Result<()> {
     // The `op` guard shim: reached as argv0 `op` or through the guardbin script's `op-shim`.
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let argv0 = raw
@@ -1026,7 +1031,7 @@ fn main() -> anyhow::Result<()> {
                 shell,
                 &mut Cli::command(),
                 fleet_orchestrator::BIN_NAME,
-                &mut std::io::stdout(),
+                &mut stdout_pipe::Stdout,
             );
         }
         Some(Cmd::State { ticket }) => {
@@ -1348,7 +1353,7 @@ fn main() -> anyhow::Result<()> {
                 last,
             };
             if let Err(e) =
-                fleet_orchestrator::events::run_events(&paths, &opts, &mut std::io::stdout())
+                fleet_orchestrator::events::run_events(&paths, &opts, &mut stdout_pipe::Stdout)
             {
                 eprintln!("{e}");
                 let mismatch = e.is::<fleet_orchestrator::events::MajorMismatch>();
@@ -2156,7 +2161,7 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
                 if !yes && !confirmed(&name)? {
                     fail("nothing done");
                 }
-                bootstrap::apply(&host, &plan, &limits, &mut std::io::stdout()).await?;
+                bootstrap::apply(&host, &plan, &limits, &mut stdout_pipe::Stdout).await?;
                 anyhow::Ok(())
             })?;
             println!(
@@ -2190,7 +2195,7 @@ fn hosts(paths: &Paths, cmd: HostsCmd) -> anyhow::Result<()> {
                 allow_downgrade,
                 &bootstrap::Limits::current(),
                 view,
-                &mut std::io::stdout(),
+                &mut stdout_pipe::Stdout,
             ))?;
         }
     }
@@ -2214,7 +2219,7 @@ fn confirmed(name: &str) -> anyhow::Result<bool> {
         fail("not a terminal: nothing done; pass --yes to go ahead");
     }
     print!("go ahead on {name}? [y/N] ");
-    std::io::stdout().flush()?;
+    stdout_pipe::Stdout.flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(matches!(line.trim(), "y" | "Y" | "yes"))

@@ -55,6 +55,7 @@ pub mod spawn;
 pub mod spool;
 pub mod state;
 pub mod stats;
+pub mod stdout_pipe;
 pub mod store;
 pub mod supervise;
 pub mod switch;

@@ -664,3 +664,60 @@ fn relaunch_to_the_hub_takes_the_callers_session() {
         .success()
         .stdout(predicate::str::contains("session:S-cli"));
 }
+
+fn add_event(env: &TestEnv) {
+    use fleet_orchestrator::clock::SystemClock;
+    use fleet_orchestrator::events::EventKind;
+    use fleet_orchestrator::store::{Store, turso::TursoStore};
+    let db = env.temp.path().join("state/fleet.db");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let s = TursoStore::open(&db, std::sync::Arc::new(SystemClock))
+            .await
+            .unwrap();
+        let event = EventKind::TrackerSync.new_event(Some("demo"), None, None, "synced");
+        s.append_event(event).await.unwrap();
+    });
+}
+
+/// Run `fleet` with a stdout nobody reads any more, as after `fleet ls | head`.
+fn closed_stdout(env: &TestEnv, args: &[&str]) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    std::process::Command::new(env!("CARGO_BIN_EXE_fleet"))
+        .env_clear()
+        .envs(env.env_vars())
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_closed_stdout_ends_the_command_quietly() {
+    let env = TestEnv::new();
+    seed(&env);
+    // `events` reads from the daemon, and prints only when there is one
+    add_event(&env);
+    let _fleetd = env.start_fleetd();
+    let cases: [&[&str]; 4] = [
+        &["ls", "--all", "--json"],
+        &["ls", "--all"],
+        &["completions", "zsh"],
+        &["events", "--all"],
+    ];
+    for args in cases {
+        let out = closed_stdout(&env, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.contains("panic") && !err.contains("Broken pipe"),
+            "{args:?}: {err}"
+        );
+        assert_eq!(out.status.code(), Some(141), "{args:?}: {err}");
+    }
+}

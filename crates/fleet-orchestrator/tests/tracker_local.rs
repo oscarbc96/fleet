@@ -484,3 +484,75 @@ async fn front_matter_fleet_keys_become_labels() {
         ]
     );
 }
+
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_skipped_file_is_logged_once_per_file_and_reason() {
+    let log = Log::default();
+    let sink = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish(),
+    );
+    let d = TempDir::new().unwrap();
+    let t = local(&d);
+    let put = |name: &str, text: &str, secs: u64| {
+        write(&d, name, text);
+        fs::File::options()
+            .write(true)
+            .open(d.path().join(format!("{name}.md")))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    };
+    let count = |needle: &str| {
+        String::from_utf8(log.0.lock().unwrap().clone())
+            .unwrap()
+            .matches(needle)
+            .count()
+    };
+    let poll = async || {
+        for _ in 0..3 {
+            t.list(None).await.unwrap();
+        }
+    };
+
+    put("T-1", "no front matter\n", 1);
+    put("T-2", "---\nstate: nonsense\n---\n", 1);
+    put("bad name", "x\n", 1);
+    poll().await;
+    assert_eq!(count("skipping unreadable ticket"), 2);
+    assert_eq!(count("bad file name"), 1);
+
+    // the reason changes while the file's size and time stay the same
+    put("T-2", "---\nstate: whatever\n---\n", 1);
+    poll().await;
+    assert_eq!(count("skipping unreadable ticket"), 3);
+
+    // the file changes, the reason stays
+    put("T-1", "still no front matter\n", 2);
+    poll().await;
+    assert_eq!(count("skipping unreadable ticket"), 4);
+
+    // readable again, then broken again exactly as before
+    put("T-1", "---\ntitle: ok\n---\n", 2);
+    poll().await;
+    put("T-1", "still no front matter\n", 2);
+    poll().await;
+    assert_eq!(count("skipping unreadable ticket"), 5);
+}
