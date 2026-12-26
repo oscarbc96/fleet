@@ -2440,6 +2440,22 @@ impl Rng {
 
 type Gate = tokio::sync::oneshot::Sender<()>;
 
+/// Counts one call as under way while it lives, also when the call panics.
+struct Busy<'a>(&'a AtomicUsize);
+
+impl<'a> Busy<'a> {
+    fn new(active: &'a AtomicUsize) -> Busy<'a> {
+        active.fetch_add(1, Ordering::SeqCst);
+        Busy(active)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The hub's link to an [`Executor`] in this process. A stop is lost while `lose_stops` is set,
 /// or now and then when `lossy` is.
 struct PairLink {
@@ -2458,23 +2474,25 @@ struct PairLink {
     /// The host's checkout of the project.
     clone: PathBuf,
     stops: AtomicUsize,
-    /// Calls the host works on.
+    /// Calls on their way, but for the ones held at the gate or never answered.
     active: AtomicUsize,
+    /// Restarts of the hub so far: a call of an earlier one is never answered.
+    hubs: AtomicUsize,
 }
 
 impl PairLink {
     /// The host does `call` in full, also when the hub that sent it is gone.
     async fn host(&self, host: &str, call: HostCall) -> fleet_orchestrator::Result<HostReply> {
-        self.active.fetch_add(1, Ordering::SeqCst);
         let reply = self.exec.handle(call).await;
-        self.active.fetch_sub(1, Ordering::SeqCst);
         reply.map_err(|e| Error::HostRefused(format!("host {host}: {e}")))
     }
 
     async fn gate(&self) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         *self.held.lock().unwrap() = Some(tx);
+        self.active.fetch_sub(1, Ordering::SeqCst);
         rx.await.unwrap();
+        self.active.fetch_add(1, Ordering::SeqCst);
     }
 
     fn release(&self) {
@@ -2531,9 +2549,7 @@ impl PairLink {
         let cut = self.cut.lock().unwrap().take();
         if let Some(steps) = cut {
             self.died.store(true, Ordering::SeqCst);
-            self.active.fetch_add(1, Ordering::SeqCst);
             let reply = steps_of(steps, self.exec.handle(call)).await;
-            self.active.fetch_sub(1, Ordering::SeqCst);
             return match reply {
                 Some(Ok(r)) => Ok(r),
                 Some(Err(e)) => Err(Error::HostRefused(format!("host {host}: {e}"))),
@@ -2570,6 +2586,27 @@ impl PairLink {
 #[async_trait::async_trait]
 impl HostLink for PairLink {
     async fn call(&self, host: &str, call: HostCall) -> fleet_orchestrator::Result<HostReply> {
+        let hub = self.hubs.load(Ordering::SeqCst);
+        let busy = Busy::new(&self.active);
+        let reply = self.answer(host, call).await;
+        drop(busy);
+        if hub != self.hubs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        reply
+    }
+
+    async fn ready(&self, _host: &str) -> fleet_orchestrator::Result<()> {
+        Ok(())
+    }
+
+    fn hosts(&self) -> Vec<WorkerHost> {
+        vec![worker("vm")]
+    }
+}
+
+impl PairLink {
+    async fn answer(&self, host: &str, call: HostCall) -> fleet_orchestrator::Result<HostReply> {
         let unclear = || Err(Error::HostUnclear("stop: timed out".into()));
         match call {
             HostCall::Relaunch { .. } | HostCall::Spawn(_) => {
@@ -2595,14 +2632,6 @@ impl HostLink for PairLink {
                 }
             }
         }
-    }
-
-    async fn ready(&self, _host: &str) -> fleet_orchestrator::Result<()> {
-        Ok(())
-    }
-
-    fn hosts(&self) -> Vec<WorkerHost> {
-        vec![worker("vm")]
     }
 }
 
@@ -2677,6 +2706,7 @@ impl Pair {
             clone: top.join("work/side-app"),
             stops: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
+            hubs: AtomicUsize::new(0),
         });
         assert!(fx.ctx.link.set(link.clone() as Arc<dyn HostLink>).is_ok());
         let run = fx.placed("SIDE-1").await;
@@ -2721,13 +2751,15 @@ impl Pair {
 
     /// Wait until the host has nothing to do and the hub took its replies.
     async fn quiet(&self) {
+        let busy = || self.link.active.load(Ordering::SeqCst) != 0;
         let mut calm = 0;
         while calm < 5 {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            calm = match self.link.active.load(Ordering::SeqCst) {
-                0 => calm + 1,
-                _ => 0,
-            };
+            // the hub applies a reply under the run's lock, which it asks for as the call ends
+            if !busy() {
+                drop(self.fx.ctx.run_locks.lock_for(self.run.id).lock().await);
+            }
+            calm = if busy() { 0 } else { calm + 1 };
         }
     }
 
@@ -2744,7 +2776,8 @@ impl Pair {
             all.push(format!("host {l:?}"));
         }
         for r in self.host.store.list_runs(Default::default()).await.unwrap() {
-            all.push(format!("host run {} {:?}", r.id, r.state));
+            let (state, why) = (r.state, r.waiting_reason);
+            all.push(format!("host run {} {state:?} {why:?}", r.id));
         }
         all.push(format!("owed {:?}", self.fx.owed().await));
         all.push(format!("told {:?}", self.fx.needs_owner().await));
@@ -2756,7 +2789,9 @@ impl Pair {
     async fn settles(&self) -> bool {
         for _ in 0..support::polls(100) {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            // a relaunch that a late stop got in the way of is the next pass's work
+            // a relaunch that a late stop got in the way of is the next pass's work, and one
+            // that waits for its backoff needs the time to pass
+            self.host.clock.advance(Duration::from_secs(60));
             supervise(&self.host.ctx, self.host.dir.path()).await;
             self.signals().await;
             let state = self.fx.run(self.run.id).await.state;
@@ -2772,6 +2807,7 @@ impl Pair {
         if let Some(tx) = self.link.held.lock().unwrap().take() {
             self.link.dead.lock().unwrap().push(tx);
         }
+        self.link.hubs.fetch_add(1, Ordering::SeqCst);
         self.fx.restart();
     }
 
@@ -3342,6 +3378,86 @@ async fn a_launch_sent_again_after_its_host_run_closed_can_be_stopped() {
     assert!(p.tabs().is_empty(), "the worker outlived its run");
 }
 
+/// The host's worker died, its own relaunch waits for a passing error, and the answer to the
+/// hub's relaunch is lost. The hello stops the host's own one, which closes the host run, and the
+/// resend is refused: the hub must not go on with the dead worker. Found by
+/// `no_worker_outlives_its_run_unnoticed`, seed 15.
+#[tokio::test]
+async fn a_hello_that_stops_a_waiting_host_relaunch_leaves_no_silent_run() {
+    let p = Pair::new().await;
+    p.launch(Opens::Yes, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    let host_run = p.host.store.list_runs(Default::default()).await.unwrap()[0].clone();
+    let inbox = Path::new(&host_run.run_dir).join("inbox.md");
+    let _ = fs::remove_file(&inbox);
+    fs::create_dir(&inbox).unwrap();
+    assert!(p.host_relaunches().await);
+    fs::remove_dir(&inbox).unwrap();
+    let there = p.host.run(host_run.id).await.state;
+    assert_eq!(there, RunState::Queued, "{}", p.both().await);
+    assert!(p.tabs().is_empty());
+    p.launch(Opens::Never, Answer::Lost).await;
+    // the resend reaches the host after the stop, whatever the machine does
+    *p.link.plan.lock().unwrap() = (Opens::Never, Answer::HeldBefore);
+    p.hello().await;
+    assert!(p.link.holds());
+    p.link.release();
+    p.quiet().await;
+    p.signals().await;
+    // past every backoff of the host's own relaunch
+    for _ in 0..5 {
+        p.host.clock.advance(Duration::from_secs(3600));
+        supervise(&p.host.ctx, p.host.dir.path()).await;
+        p.quiet().await;
+        p.signals().await;
+    }
+    assert!(p.has_worker().await, "no live worker\n{}", p.both().await);
+    // the hub asks again for the stops: nothing more is said
+    let told = p.fx.needs_owner().await;
+    for l in p.host.store.link_launches().await.unwrap() {
+        if l.stopped_at.is_some() {
+            let at = LaunchRef {
+                run: l.hub_run,
+                launch_id: l.launch_id,
+                launch_n: l.hub_n,
+            };
+            let (close, note) = (None, None);
+            let _ = p.link.exec.handle(HostCall::Stop { at, close, note }).await;
+        }
+    }
+    p.signals().await;
+    assert_eq!(p.fx.needs_owner().await, told);
+}
+
+/// The same waiting relaunch, stopped as a launch the hub saw refused: the run it closes on the
+/// host had a dead worker, which the hub must hear of.
+#[tokio::test]
+async fn an_abandoned_stop_of_a_waiting_host_relaunch_leaves_no_silent_run() {
+    let p = Pair::new().await;
+    p.launch(Opens::Yes, Answer::Now).await;
+    p.fx.state(p.run.id, RunState::Running).await;
+    let host_run = p.host.store.list_runs(Default::default()).await.unwrap()[0].clone();
+    let inbox = Path::new(&host_run.run_dir).join("inbox.md");
+    let _ = fs::remove_file(&inbox);
+    fs::create_dir(&inbox).unwrap();
+    assert!(p.host_relaunches().await);
+    fs::remove_dir(&inbox).unwrap();
+    let there = p.host.run(host_run.id).await.state;
+    assert_eq!(there, RunState::Queued, "{}", p.both().await);
+    let links = p.host.store.link_launches().await.unwrap();
+    let own = links.into_iter().find(|l| l.hub_n == 2).unwrap();
+    let at = LaunchRef {
+        run: own.hub_run,
+        launch_id: own.launch_id,
+        launch_n: own.hub_n,
+    };
+    let (close, note) = (Some(Verdict::Abandoned), None);
+    let stop = HostCall::Stop { at, close, note };
+    p.link.exec.handle(stop).await.unwrap();
+    p.signals().await;
+    assert!(p.has_worker().await, "no live worker\n{}", p.both().await);
+}
+
 /// Random launches, host relaunches, hellos, lost replies, lost stops, resends and restarts of one run on one host, then
 /// a close. A tab that outlives the close is told to the owner, and once the owed stops get
 /// through no tab is left.
@@ -3424,6 +3540,7 @@ async fn random_run(seed: u64) -> Result<bool, String> {
     let mut works = false;
     for _ in 0..50 {
         p.quiet().await;
+        p.host.clock.advance(Duration::from_secs(60));
         supervise(&p.host.ctx, p.host.dir.path()).await;
         p.signals().await;
         works = p.has_worker().await;
