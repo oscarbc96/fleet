@@ -138,5 +138,8 @@ fn fleetd_startup_rewrites_open_runs_and_skips_bad_files() {
         fs::read_to_string(bad.join("settings.json")).unwrap(),
         "not json"
     );
-    assert!(d.stop().success());
+    assert_eq!(
+        d.stop().code(),
+        Some(fleet_orchestrator::daemon::EXIT_SIGTERM)
+    );
 }

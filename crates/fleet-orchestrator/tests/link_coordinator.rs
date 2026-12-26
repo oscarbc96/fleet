@@ -1075,7 +1075,10 @@ mod daemon {
         env.fleet(&["ls"]).assert().success();
         let mut c = Client::connect(&env.paths()).unwrap();
         assert_eq!(hosts(&mut c)[0].state, "never");
-        assert!(d.stop().success());
+        assert_eq!(
+            d.stop().code(),
+            Some(fleet_orchestrator::daemon::EXIT_SIGTERM)
+        );
         let text = std::fs::read_to_string(&log).unwrap();
         assert_eq!(text.matches("link cannot listen").count(), 1, "{text}");
         assert!(!text.contains("secret-stderr"), "{text}");
@@ -1091,13 +1094,19 @@ mod daemon {
             c.call::<_, Value>("hosts.drain", &json!({"name": "nope"}))
                 .is_err()
         );
-        assert!(d.stop().success());
+        assert_eq!(
+            d.stop().code(),
+            Some(fleet_orchestrator::daemon::EXIT_SIGTERM)
+        );
         let mut d = env.start_fleetd();
         let mut c = Client::connect(&env.paths()).unwrap();
         assert!(hosts(&mut c)[0].draining);
         let _: Value = c.call("hosts.undrain", &json!({"name": "vm"})).unwrap();
         assert!(!hosts(&mut c)[0].draining);
-        assert!(d.stop().success());
+        assert_eq!(
+            d.stop().code(),
+            Some(fleet_orchestrator::daemon::EXIT_SIGTERM)
+        );
     }
 }
 

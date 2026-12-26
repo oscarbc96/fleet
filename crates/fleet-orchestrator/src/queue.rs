@@ -118,13 +118,16 @@ pub async fn sync_no_spawn(
         }
     } else if prev {
         store.meta_set(NO_SPAWN_KEY, "0").await?;
+        // same order as `no_spawn_next`: the setting wins over the power reading
+        let why = if !power.battery_no_spawn {
+            "turned off in config".to_string()
+        } else if on_ac == Some(true) {
+            format!("on AC, battery {pct}%")
+        } else {
+            format!("battery {pct}%")
+        };
         store
-            .append_event(EventKind::NoSpawnCleared.new_event(
-                None,
-                None,
-                None,
-                &format!("battery {pct}%"),
-            ))
+            .append_event(EventKind::NoSpawnCleared.new_event(None, None, None, &why))
             .await?;
         hub.wake_followers();
     }

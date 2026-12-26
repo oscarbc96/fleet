@@ -27,6 +27,8 @@ mise bootstrap services apply
 mise bootstrap services status
 ```
 
+The service manager restarts `fleetd` after any exit that is not clean. Every SIGTERM that `fleetd` handles exits 143. One that did not come from the service manager is therefore followed by a restart; `launchctl bootout gui/$(id -u)/dev.mise.fleetd` on macOS and `systemctl --user stop dev.mise.fleetd.service` on Linux stop it without one (Linux may then list the unit as failed because of the 143). SIGINT (Ctrl-C on a `fleetd` run by hand) and a shutdown asked over its socket exit 0 and it stays down; a restart exits 75. The last `fleetd exiting` line in `<state dir>/fleetd.log` names the cause of a graceful exit; a crash, SIGKILL or startup error writes none.
+
 The `postinstall` hook keeps a `fleet-next` link next to `fleet` (hooks that v0.3.0 wrote into live runs call that name; the link goes away one release later), reshims and restarts fleetd after every `mise install` or `mise upgrade` of fleet, so the daemon runs the new version. `|| true` keeps the install green when fleetd is not running.
 
 If the hook did not run (for example the tool was installed some other way), the CLI covers it: when a command finds a fleetd older than itself, or one whose protocol major differs, it asks fleetd to restart once, waits up to 10 seconds for it to return and carries on, printing `fleetd upgraded a.b.c -> x.y.z` on stderr. A newer or equal daemon is never restarted, and a failed attempt is not repeated for the same CLI version. Auto-restart needs the mise service, because a fleetd started by hand just exits instead of coming back. Set `FLEET_NO_AUTO_RESTART=1` to turn this off. As a last resort restart by hand:
