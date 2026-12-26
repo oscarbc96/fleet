@@ -891,3 +891,78 @@ async fn replaced_failed_reviewer_is_booked() {
         .expect("a fresh reviewer");
     assert_booked(&fx, &rv, Verdict::Abandoned).await;
 }
+
+/// A reviewer closed before fleetd read transcripts: no tokens, and its transcript `used`.
+async fn old_review(fx: &Fx, used: Option<[u64; 4]>) -> RunRow {
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review, None, "ready").await;
+    let rv = fx.review_runs().await[0].clone();
+    let rv = fx.start(rv.id).await;
+    fx.set(&rv, WorkerState::Done, Some(Verdict::Pass), "read it")
+        .await;
+    let launch = fx.store.latest_launch(rv.id).await.unwrap().unwrap();
+    assert!(launch.tokens.is_none(), "closed without a transcript");
+    if let Some(used) = used {
+        write_transcript(fx, &launch.id, used);
+    }
+    rv
+}
+
+async fn backfill(fx: &Fx, stopped: bool) {
+    let (_tx, rx) = tokio::sync::watch::channel(stopped);
+    review::backfill_tokens(&fx.ctx, &rx).await.unwrap();
+}
+
+/// The launch and outcome tokens of the reviewer.
+async fn booked(fx: &Fx, rv: &RunRow) -> [Option<[u64; 4]>; 2] {
+    let used = |t: Option<fleet_orchestrator::store::Tokens>| {
+        t.map(|t| [t.input, t.output, t.cache_read, t.cache_write])
+    };
+    let l = fx.store.latest_launch(rv.id).await.unwrap().unwrap();
+    let outs = fx.store.list_outcomes(rv.id).await.unwrap();
+    assert_eq!(outs.len(), 1);
+    [used(l.tokens), used(outs[0].tokens)]
+}
+
+#[tokio::test]
+async fn backfill_books_launch_and_outcome() {
+    let fx = Fx::new().await;
+    let rv = old_review(&fx, Some(USED)).await;
+    backfill(&fx, false).await;
+    assert_eq!(booked(&fx, &rv).await, [Some(USED); 2]);
+}
+
+#[tokio::test]
+async fn backfill_runs_once() {
+    let fx = Fx::new().await;
+    let rv = old_review(&fx, None).await;
+    backfill(&fx, false).await;
+    assert_eq!(booked(&fx, &rv).await, [None; 2], "missing transcript");
+    // a second start does not read it again
+    let l = fx.store.latest_launch(rv.id).await.unwrap().unwrap();
+    write_transcript(&fx, &l.id, USED);
+    backfill(&fx, false).await;
+    assert_eq!(booked(&fx, &rv).await, [None; 2]);
+}
+
+#[tokio::test]
+async fn backfill_never_lowers_booked_tokens() {
+    let fx = Fx::new().await;
+    let (_, rv) = reviewer_with_transcript(&fx).await;
+    fx.set(&rv, WorkerState::Done, Some(Verdict::Pass), "read it")
+        .await;
+    let l = fx.store.latest_launch(rv.id).await.unwrap().unwrap();
+    write_transcript(&fx, &l.id, [1, 1, 0, 0]);
+    backfill(&fx, false).await;
+    assert_eq!(booked(&fx, &rv).await, [Some(USED); 2]);
+}
+
+#[tokio::test]
+async fn backfill_stops_on_shutdown_and_resumes_on_the_next_start() {
+    let fx = Fx::new().await;
+    let rv = old_review(&fx, Some(USED)).await;
+    backfill(&fx, true).await;
+    assert_eq!(booked(&fx, &rv).await, [None; 2]);
+    backfill(&fx, false).await;
+    assert_eq!(booked(&fx, &rv).await, [Some(USED); 2]);
+}

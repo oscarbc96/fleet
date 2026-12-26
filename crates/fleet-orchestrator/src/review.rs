@@ -860,3 +860,46 @@ pub async fn after_set(ctx: &SpawnCtx, cfg: &Config, p: &SetParams, was: RunStat
         _ => Ok(()),
     }
 }
+
+/// Set after one whole pass of [`backfill_tokens`]: a transcript that is gone stays gone, so
+/// the old reviews are not read again on every start.
+const BACKFILLED_KEY: &str = "backfill:review_tokens";
+
+/// Book the transcript tokens of the hub's closed reviews that have none, once. A `stop` ends
+/// the pass between two launches, and the next start does it again.
+pub async fn backfill_tokens(
+    ctx: &SpawnCtx,
+    stop: &tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    if ctx.store.meta_get(BACKFILLED_KEY).await?.is_some() {
+        return Ok(());
+    }
+    let filter = crate::store::RunFilter {
+        kind: Some(RunKind::Review),
+        state: Some(RunState::Closed),
+        ..Default::default()
+    };
+    let (mut booked, mut unread) = (0_u32, 0_u32);
+    for run in ctx.store.list_runs(filter).await? {
+        for l in ctx.store.list_launches(run.id).await? {
+            if l.tokens.is_some() || !l.on_hub() {
+                continue;
+            }
+            if *stop.borrow() {
+                return Ok(());
+            }
+            match crate::spawn::launch_tokens(ctx, &run, &l).await {
+                Some(t) => {
+                    ctx.store.raise_launch_tokens(&l.id, t).await?;
+                    booked += 1;
+                }
+                None => unread += 1,
+            }
+            // a transcript is read without yielding: let the daemon's other tasks in
+            tokio::task::yield_now().await;
+        }
+    }
+    ctx.store.meta_set(BACKFILLED_KEY, "1").await?;
+    tracing::info!(booked, unread, "review token backfill done");
+    Ok(())
+}
