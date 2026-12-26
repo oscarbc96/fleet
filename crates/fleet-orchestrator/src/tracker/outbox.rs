@@ -549,7 +549,7 @@ async fn unreadable_note(store: &dyn Store, project: &str) -> Result<Option<Stri
         list.push_str(&format!(" and {} more", all.len() - LISTED_TICKETS));
     }
     Ok(Some(format!(
-        "unreadable ticket files, state writes dropped: {list}. {first}"
+        "unreadable ticket files, writes dropped: {list}. {first}"
     )))
 }
 
