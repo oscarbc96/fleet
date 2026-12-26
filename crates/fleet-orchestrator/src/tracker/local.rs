@@ -124,7 +124,13 @@ impl LocalTracker {
     /// logged once until they change.
     fn load_all(&self) -> R<Vec<(Ticket, u128)>> {
         let mut by_id: std::collections::BTreeMap<String, PathBuf> = Default::default();
-        for p in self.md_files()? {
+        let files = self.md_files()?;
+        // a file that went away is forgotten: put back, it is news again
+        self.skipped
+            .lock()
+            .expect("skipped tickets lock")
+            .retain(|p, _| files.binary_search(p).is_ok());
+        for p in files {
             let stem = p
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())

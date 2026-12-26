@@ -685,17 +685,65 @@ fn add_event(env: &TestEnv) {
 
 /// Run `fleet` with a stdout nobody reads any more, as after `fleet ls | head`.
 fn closed_stdout(env: &TestEnv, args: &[&str]) -> std::process::Output {
+    closed_stdout_in(env, env.temp.path(), args)
+}
+
+fn closed_stdout_in(env: &TestEnv, cwd: &std::path::Path, args: &[&str]) -> std::process::Output {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     std::process::Command::new(env!("CARGO_BIN_EXE_fleet"))
         .env_clear()
         .envs(env.env_vars())
         .args(args)
+        .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(writer)
         .stderr(std::process::Stdio::piped())
         .output()
         .unwrap()
+}
+
+#[test]
+fn a_closed_stdout_does_not_stop_init_half_way() {
+    let env = TestEnv::new();
+    let repo = git_repo(&env, "demo");
+    let out = closed_stdout_in(&env, &repo, &["init", "--auto"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let personal = env.temp.path().join("config/projects/demo.toml");
+    assert!(personal.is_file(), "{err}");
+    assert!(
+        !err.contains("panic") && !err.contains("Broken pipe"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_closed_stdout_does_not_stop_account_add_half_way() {
+    let env = TestEnv::new();
+    let args = [
+        "account",
+        "add",
+        "work",
+        "--runtime",
+        "claude",
+        "--no-login",
+    ];
+    let out = closed_stdout_in(&env, env.temp.path(), &args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let home = env.paths().home.join(".claude-accounts/work");
+    assert!(home.is_dir(), "{home:?}: {err}");
+    assert!(
+        !err.contains("panic") && !err.contains("Broken pipe"),
+        "{err}"
+    );
+}
+
+#[test]
+fn dash_on_a_closed_stdout_ends_quietly() {
+    let env = TestEnv::new();
+    let out = closed_stdout(&env, &["dash"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!((out.status.code(), &*err), (Some(141), ""));
 }
 
 #[test]

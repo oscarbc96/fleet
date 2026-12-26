@@ -555,4 +555,11 @@ async fn a_skipped_file_is_logged_once_per_file_and_reason() {
     put("T-1", "still no front matter\n", 2);
     poll().await;
     assert_eq!(count("skipping unreadable ticket"), 5);
+
+    // removed, then put back exactly as before
+    fs::remove_file(d.path().join("T-1.md")).unwrap();
+    poll().await;
+    put("T-1", "still no front matter\n", 2);
+    poll().await;
+    assert_eq!(count("skipping unreadable ticket"), 6);
 }

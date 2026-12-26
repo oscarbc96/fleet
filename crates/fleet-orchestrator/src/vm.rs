@@ -228,7 +228,7 @@ pub fn run(paths: &Paths, flag: Option<&str>, dir: Option<&str>, argv: &[String]
     };
     *watch.held.lock().unwrap() = Some(held.clone());
 
-    // a closed stdout must not skip the release of the slot below
+    // a closed stdout drops the output and keeps the remote exit code
     let mut out = crate::stdout_pipe::Discard(std::io::stdout().lock());
     let res = ctx.remote.run(&dir, argv, &mut out);
     drop(out);
