@@ -48,9 +48,15 @@ The worker starts through `env -i`, so nothing of the owner's shell leaks in. It
 also gets `FLEET_RUN`, `FLEET_TICKET`, `FLEET_EXEC`, `FLEET_BIN` and `FLEET_LAUNCH`.
 
 From the owner it gets `HOME` (fleet, git, ssh, cargo and `op` need it) and, when they are set for
-fleetd, `USER`, `LOGNAME`, `TMPDIR` and `LANG`. No other variable is passed, so no token reaches
-the worker that way. `SSH_AUTH_SOCK` is left out on purpose: it would let the worker use every key
-in the agent. An agent named in `~/.ssh/config` (`IdentityAgent`) works without it.
+fleetd, `USER`, `LOGNAME`, `TMPDIR` and `LANG`. It also gets `GH_CONFIG_DIR` (see below). No other
+variable is passed, so no token (`GH_TOKEN`, `GITHUB_TOKEN`) is in its environment.
+`SSH_AUTH_SOCK` is left out on purpose: it would let the worker use every key in the agent. An
+agent named in `~/.ssh/config` (`IdentityAgent`) works without it.
+
+Workers act on GitHub with the owner's `gh` login and its full permissions: whatever the owner can
+do with `gh`, a worker can do too. `GH_CONFIG_DIR` points at the owner's gh config dir: fleetd's own
+`GH_CONFIG_DIR` if set, else `$XDG_CONFIG_HOME/gh`, else `$HOME/.config/gh`. It is left out when
+that directory does not exist.
 
 `FLEET_BIN` is never a mise shim when mise can name the binary behind it. The shim is mise itself:
 it does not find its data under the run's `XDG_*`, and it refuses to run in a folder with an
