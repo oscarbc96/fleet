@@ -12,11 +12,11 @@ use fake_store::RecordingNotifier;
 use fleet_orchestrator::checks;
 use fleet_orchestrator::clock::{Clock, FakeClock};
 use fleet_orchestrator::config::{self, Config, Merge};
-use fleet_orchestrator::forge::{CheckRun, FakeForge, PrInfo};
+use fleet_orchestrator::forge::{CheckRun, FakeForge, PrInfo, PrState};
 use fleet_orchestrator::ops;
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::Project;
-use fleet_orchestrator::protocol::{RunRef, SetParams, SpawnParams};
+use fleet_orchestrator::protocol::{RunRef, SetParams, SpawnParams, WorktreeReq};
 use fleet_orchestrator::review;
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::secrets::SecretError;
@@ -212,7 +212,11 @@ impl Fx {
 
     /// T-1 enqueued and started.
     async fn work(&self) -> RunRow {
-        let run = spawn::prepare_run(&self.ctx, &self.project, &self.cfg, &self.params())
+        self.work_with(self.params()).await
+    }
+
+    async fn work_with(&self, p: SpawnParams) -> RunRow {
+        let run = spawn::prepare_run(&self.ctx, &self.project, &self.cfg, &p)
             .await
             .unwrap();
         if let Some(t) = spawn::start(&self.ctx, run.id).await.unwrap() {
@@ -638,6 +642,7 @@ async fn hand_merge_after_close_enqueues_done() {
         merged: true,
         open: false,
     }));
+    fx.forge.set_pr_state(7, PrState::Merged);
     checks::tick(&fx.ctx, &fx.forge).await.unwrap();
     assert_eq!(
         fx.queued().await,
@@ -974,4 +979,118 @@ async fn timed_out_explicit_status_is_queued_and_delivered() {
         TicketState::Review,
         "the queued explicit write reopens"
     );
+}
+
+/// The worktree is removed right after a passing run closes, before anyone saw the merge:
+/// the ticket is still done once its PR is merged.
+#[tokio::test]
+async fn merge_seen_after_the_worktree_is_gone_enqueues_done() {
+    let fx = Fx::new().await;
+    let mut p = fx.params();
+    p.cwd = None;
+    p.worktree = Some(WorktreeReq {
+        branch: "feat/1-first".into(),
+        base: Some("main".into()),
+    });
+    let work = fx.work_with(p).await;
+    // the PR is seen while the worktree is there
+    fx.forge.set_pr(Some(PrInfo {
+        number: 7,
+        head_sha: fx.head(),
+        base: "main".into(),
+        merged: false,
+        open: true,
+    }));
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert_eq!(fx.store.get_run(work.id).await.unwrap().pr, Some(7));
+    ops::close(&fx.ctx, &fx.run_ref(), Verdict::Pass, None)
+        .await
+        .unwrap();
+    git(
+        &fx.project.root,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            work.cwd.as_deref().unwrap(),
+        ],
+    );
+    fx.forge.set_pr(Some(PrInfo {
+        number: 7,
+        head_sha: fx.head(),
+        base: "main".into(),
+        merged: true,
+        open: false,
+    }));
+    fx.forge.set_pr_state(7, PrState::Merged);
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert_eq!(
+        fx.queued().await,
+        [
+            "set_state \"in_progress\"",
+            "link_pr \"https://github.com/demo/side/pull/7\"",
+            "set_state \"done\""
+        ]
+    );
+}
+
+/// A run started with `--cwd` in another repo: its PR number belongs to that repo, also after
+/// the directory is gone.
+#[tokio::test]
+async fn closed_run_in_another_repo_is_asked_about_there() {
+    let fx = Fx::new().await;
+    let other = fx.project.root.parent().unwrap().join("other");
+    fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "feat/x"]);
+    git(&other, &["commit", "-q", "--allow-empty", "-m", "i"]);
+    let origin = "git@github.com:demo/other.git";
+    git(&other, &["remote", "add", "origin", origin]);
+    let mut p = fx.params();
+    p.cwd = Some(other.display().to_string());
+    let work = fx.work_with(p).await;
+    fx.forge.set_pr(Some(PrInfo {
+        number: 7,
+        head_sha: git(&other, &["rev-parse", "HEAD"]),
+        base: "main".into(),
+        merged: false,
+        open: true,
+    }));
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert_eq!(fx.store.get_run(work.id).await.unwrap().pr, Some(7));
+    ops::close(&fx.ctx, &fx.run_ref(), Verdict::Pass, None)
+        .await
+        .unwrap();
+    fs::remove_dir_all(&other).unwrap();
+    fx.forge.set_pr_state(7, PrState::Merged);
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    let asked: Vec<String> = fx
+        .forge
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("pr_state"))
+        .collect();
+    assert_eq!(asked, ["pr_state demo/other 7"]);
+}
+
+/// A PR number whose repo was never recorded and whose directory is gone: no `done`.
+#[tokio::test]
+async fn closed_run_with_an_unknown_repo_is_left_alone() {
+    let fx = Fx::new().await;
+    let other = fx.project.root.parent().unwrap().join("other");
+    fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "feat/x"]);
+    let mut p = fx.params();
+    p.cwd = Some(other.display().to_string());
+    let work = fx.work_with(p).await;
+    fx.store
+        .set_checks(work.id, Some(7), None, Some("abc"))
+        .await
+        .unwrap();
+    ops::close(&fx.ctx, &fx.run_ref(), Verdict::Pass, None)
+        .await
+        .unwrap();
+    fs::remove_dir_all(&other).unwrap();
+    fx.forge.set_pr_state(7, PrState::Merged);
+    checks::tick(&fx.ctx, &fx.forge).await.unwrap();
+    assert!(fx.store.get_run(work.id).await.unwrap().merged_at.is_none());
 }

@@ -285,6 +285,50 @@ async fn unreadable_branch_protection_counts_every_check() {
 }
 
 #[tokio::test]
+async fn rerun_of_a_running_workflow_is_told_apart() {
+    use fleet_orchestrator::forge::{Forge, GithubForge, Rerun};
+    let gh = MockServer::start().await;
+    for (run, message) in [
+        (1, "The workflow run containing this job is already running"),
+        (2, "Resource not accessible by integration"),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/repos/demo/side/actions/runs/{run}/rerun-failed-jobs"
+            )))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message": message})))
+            .mount(&gh)
+            .await;
+    }
+    let forge = GithubForge::new(Some(&gh.uri()), "t").unwrap();
+    let got = forge.rerun_failed(&side(), 1).await.unwrap();
+    assert_eq!(got, Rerun::StillRunning);
+    assert!(forge.rerun_failed(&side(), 2).await.is_err());
+}
+
+/// Only a log GitHub does not have is `NotFound`; anything else is a failed read.
+#[tokio::test]
+async fn a_job_without_a_log_is_not_found() {
+    use fleet_orchestrator::Error;
+    use fleet_orchestrator::forge::{Forge, GithubForge};
+    let gh = MockServer::start().await;
+    for (job, status) in [(1, 404), (2, 410), (3, 500)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/demo/side/actions/jobs/{job}/logs")))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({"message": "gone"})))
+            .mount(&gh)
+            .await;
+    }
+    let forge = GithubForge::new(Some(&gh.uri()), "t").unwrap();
+    for job in [1, 2] {
+        let e = forge.job_log_tail(&side(), job, 10).await.unwrap_err();
+        assert!(matches!(e, Error::NotFound(_)), "{e:?}");
+    }
+    let e = forge.job_log_tail(&side(), 3, 10).await.unwrap_err();
+    assert!(!matches!(e, Error::NotFound(_)), "{e:?}");
+}
+
+#[tokio::test]
 async fn refused_merge_is_a_lasting_refusal() {
     use fleet_orchestrator::Error;
     use fleet_orchestrator::forge::{Forge, GithubForge};

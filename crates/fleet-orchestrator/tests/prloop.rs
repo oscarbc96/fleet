@@ -320,6 +320,96 @@ async fn trusted_change_request_one_round() {
     assert_eq!(fx.events("PR_CHANGES").await.len(), 1);
 }
 
+/// The worktree left the run's branch: review feedback is not sent to whoever is there.
+#[tokio::test]
+async fn change_request_waits_while_the_worktree_is_on_another_branch() {
+    let fx = Fx::pr_fx(|_| {}).await;
+    let work = fx.work().await;
+    let file = PathBuf::from(&work.run_dir).join("spawn.json");
+    let mut sf: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    sf["worktree"] = serde_json::json!({"branch": "fleet/T-1", "base": "main"});
+    fs::write(&file, sf.to_string()).unwrap();
+    git(&fx.project.root, &["checkout", "-q", "-b", "other"]);
+    fx.forge.set_reviews(
+        &repo(),
+        7,
+        vec![rev(
+            1,
+            "alice",
+            ReviewState::ChangesRequested,
+            "please rename the helper",
+        )],
+    );
+    fx.tick().await;
+    fx.tick().await;
+    assert_eq!(fx.run(work.id).await.pr_rounds, 0);
+    assert!(!fx.sent().contains("pr-feedback"), "{}", fx.sent());
+    assert_eq!(
+        fx.comment_state(work.id, "review:1").await,
+        "trusted/pending"
+    );
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    assert_eq!(fx.items("pr_comment").await, 0);
+    git(&fx.project.root, &["checkout", "-q", "fleet/T-1"]);
+    fx.tick().await;
+    assert_eq!(fx.run(work.id).await.pr_rounds, 1);
+}
+
+/// A run in review stopped in a rebase: the feedback waits, no relaunch is tried.
+#[tokio::test]
+async fn change_request_in_review_waits_out_a_stopped_rebase() {
+    use fleet_orchestrator::state::{Cause, RunState};
+    let fx = Fx::pr_fx(|_| {}).await;
+    let work = fx.work().await;
+    let file = PathBuf::from(&work.run_dir).join("spawn.json");
+    let mut sf: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    sf["worktree"] = serde_json::json!({"branch": "fleet/T-1", "base": "main"});
+    fs::write(&file, sf.to_string()).unwrap();
+    fx.store
+        .transition(work.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    // a rebase stopped on a conflict
+    let root = fx.project.root.clone();
+    fs::write(root.join("f.txt"), "mine\n").unwrap();
+    git(&root, &["commit", "-qam", "mine"]);
+    git(&root, &["checkout", "-q", "-b", "up", "main"]);
+    fs::write(root.join("f.txt"), "theirs\n").unwrap();
+    git(&root, &["commit", "-qam", "theirs"]);
+    git(&root, &["checkout", "-q", "fleet/T-1"]);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["rebase", "up"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    fx.forge.set_reviews(
+        &repo(),
+        7,
+        vec![rev(
+            1,
+            "alice",
+            ReviewState::ChangesRequested,
+            "please rename the helper",
+        )],
+    );
+    fx.tick().await;
+    fx.tick().await;
+    let run = fx.run(work.id).await;
+    assert_eq!((run.state, run.pr_rounds), (RunState::Review, 0));
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    let e = prloop::follow(&fx.ctx, &cp("review:1")).await.unwrap_err();
+    assert!(e.to_string().contains("stopped rebase"), "{e}");
+    assert_eq!(
+        fx.comment_state(work.id, "review:1").await,
+        "trusted/pending"
+    );
+}
+
 #[tokio::test]
 async fn team_member_is_trusted() {
     let fx = Fx::pr_fx(|_| {}).await;
@@ -627,7 +717,7 @@ async fn held(fx: &Fx, run: &RunRow) -> Option<&'static str> {
         merged: false,
         open: true,
     };
-    prloop::watch(&fx.ctx, &fx.forge, &fresh, &repo(), &pr, &fx.cfg)
+    prloop::watch(&fx.ctx, &fx.forge, &fresh, &repo(), &pr, &fx.cfg, None)
         .await
         .unwrap()
         .hold
@@ -697,6 +787,43 @@ async fn follow_at_cap_errors_and_keeps_hold() {
         held(&fx, &work).await,
         Some("trusted PR comments unhandled")
     );
+}
+
+/// `pr follow` and `review yes` do not send to a worktree that is on another branch.
+#[tokio::test]
+async fn follow_is_refused_while_the_worktree_is_on_another_branch() {
+    let fx = Fx::pr_fx(|c| c.pr.others = PrPolicy::Ask).await;
+    let work = fx.work().await;
+    let file = PathBuf::from(&work.run_dir).join("spawn.json");
+    let mut sf: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    sf["worktree"] = serde_json::json!({"branch": "fleet/T-1", "base": "main"});
+    fs::write(&file, sf.to_string()).unwrap();
+    fx.forge.push_note(&repo(), 7, ic(5, "bob", "please fix"));
+    fx.tick().await;
+    git(&fx.project.root, &["checkout", "-q", "-b", "other"]);
+    let item = |fx: &Fx| {
+        let store = fx.store.clone();
+        async move {
+            let all = store.list_review_items(ReviewFilter::default()).await;
+            all.unwrap()
+                .into_iter()
+                .find(|i| i.reason == "pr_comment")
+                .unwrap()
+        }
+    };
+    let id = item(&fx).await.id;
+    let e = prloop::follow(&fx.ctx, &cp("ic:5")).await.unwrap_err();
+    assert!(e.to_string().contains("worktree is on other"), "{e}");
+    let e = review_set(&fx, &format!("#{id}"), "yes").await.unwrap_err();
+    assert!(e.contains("worktree is on other"), "{e}");
+    assert_eq!(fx.comment_state(work.id, "ic:5").await, "other/pending");
+    assert_eq!(item(&fx).await.state, ItemState::Pending);
+    assert_eq!(fx.run(work.id).await.pr_rounds, 0);
+    assert!(!fx.sent().contains("pr-feedback"), "{}", fx.sent());
+    git(&fx.project.root, &["checkout", "-q", "fleet/T-1"]);
+    prloop::follow(&fx.ctx, &cp("ic:5")).await.unwrap();
+    assert_eq!(fx.run(work.id).await.pr_rounds, 1);
 }
 
 #[tokio::test]
