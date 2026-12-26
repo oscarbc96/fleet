@@ -9,6 +9,7 @@ use fleet_orchestrator::events::Hub;
 use fleet_orchestrator::power::{Caffeinate, network_up, parse_pmset};
 use fleet_orchestrator::queue::{self, sync_no_spawn};
 use fleet_orchestrator::state::RunState;
+use fleet_orchestrator::store::Store;
 
 mod fake_store;
 mod support;
@@ -185,6 +186,45 @@ async fn idle_tick_emits_entry_and_exit() {
     assert!(tick(&store, false, 19.0).await.is_some());
     assert!(tick(&store, true, 19.0).await.is_none());
     assert_eq!(kinds(&store).await, vec!["NO_SPAWN", "NO_SPAWN_CLEARED"]);
+}
+
+/// The detail of the last `NO_SPAWN_CLEARED` event.
+async fn cleared_detail(store: &MemStore) -> String {
+    store
+        .s
+        .events_after(0, Default::default(), 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .rfind(|e| e.kind == "NO_SPAWN_CLEARED")
+        .and_then(|e| Some(e.payload?["detail"].as_str()?.to_owned()))
+        .expect("a NO_SPAWN_CLEARED event")
+}
+
+#[tokio::test]
+async fn cleared_event_says_why() {
+    let store = MemStore::new().await;
+    tick(&store, false, 19.0).await;
+    tick(&store, true, 1.0).await;
+    assert_eq!(cleared_detail(&store).await, "on AC, battery 1%");
+
+    tick(&store, false, 19.0).await;
+    tick(&store, false, 25.0).await;
+    assert_eq!(cleared_detail(&store).await, "battery 25%");
+
+    tick(&store, false, 19.0).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let clock = Arc::new(fleet_orchestrator::clock::FakeClock::new(
+        "2026-12-21T10:00:00Z".parse().unwrap(),
+    ));
+    let hub = Hub::new(fake_store::open(dir.path(), clock.clone()).await, clock);
+    let mut off = power();
+    off.battery_no_spawn = false;
+    // on AC too: the setting is why the hold ended, whatever the power says
+    sync_no_spawn(&store.s, &hub, Some(true), Some(19.0), &off)
+        .await
+        .unwrap();
+    assert_eq!(cleared_detail(&store).await, "turned off in config");
 }
 
 #[tokio::test]
