@@ -407,6 +407,24 @@ async fn closed_runs_leave_no_per_run_state() {
     assert_eq!(fx.live.tracked(), (0, 0, 0, 0));
 }
 
+#[tokio::test]
+async fn a_nudge_to_a_busy_worker_is_not_kept() {
+    let mut fx = Fx::new().await;
+    fx.cfg.liveness.max_nudges = 3;
+    let cfg = fx.cfg.clone();
+    fx.ctx.cfg_for = Arc::new(move |_| cfg.clone());
+    let run = fx.spawn("T-1").await;
+    let rex = fx.dir.path().join("rex");
+    fs::write(rex.join("screen.b1"), "\u{273b} Working\u{2026}\n").unwrap();
+    fx.pass(&none()).await;
+    fx.run_for(10 * 60, &none()).await;
+    fx.run_for(TICK, &none()).await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l.nudges, 1, "the nudge was due");
+    let inbox = fs::read_to_string(fx.run_dir("T-1").join("inbox.md")).unwrap_or_default();
+    assert!(inbox.is_empty(), "{inbox}");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn nudge_signature_does_not_block_the_runtime() {
     let mut fx = Fx::new().await;

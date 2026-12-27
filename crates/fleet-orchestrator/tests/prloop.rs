@@ -1283,6 +1283,30 @@ async fn busy_worker_gets_feedback_later_once_and_no_merge_before() {
 }
 
 #[tokio::test]
+async fn feedback_flushed_by_a_say_counts_as_one_round() {
+    let fx = Fx::pr_fx(|_| {}).await;
+    let work = fx.work().await;
+    fx.busy(&work, true).await;
+    fx.forge.push_note(&repo(), 7, ic(1, "alice", "one"));
+    fx.tick().await;
+    fx.busy(&work, false).await;
+    let r = fleet_orchestrator::protocol::RunRef {
+        project: work.project.clone(),
+        ticket: work.ticket.clone(),
+        kind: work.kind,
+    };
+    fleet_orchestrator::ops::say(&fx.ctx, &r, "also this")
+        .await
+        .unwrap();
+    assert_eq!(typed(&fx), 1, "{}", fx.sent());
+    fx.tick().await;
+    fx.tick().await;
+    assert_eq!(typed(&fx), 1, "{}", fx.sent());
+    assert_eq!(fx.comment_state(work.id, "ic:1").await, "trusted/followed");
+    assert_eq!(fx.run(work.id).await.pr_rounds, 1);
+}
+
+#[tokio::test]
 async fn failed_say_is_retried_and_never_merges() {
     let fx = Fx::pr_fx(|c| c.merge = config::Merge::OnGreen).await;
     let work = fx.work().await;

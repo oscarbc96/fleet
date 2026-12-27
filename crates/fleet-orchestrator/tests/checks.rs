@@ -473,6 +473,84 @@ async fn red_check_wakes_a_parked_worker() {
     assert_eq!(now.matches("see ").count(), 1, "{now}");
 }
 
+/// Make the work run's tab busy or idle.
+async fn busy(fx: &Fx, run: &RunRow, on: bool) {
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    let dir = fx.rex().join("status");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{}.json", l.block_id.unwrap()));
+    if on {
+        fs::write(file, r#"{"records":[{"state":"working"}]}"#).unwrap();
+    } else {
+        let _ = fs::remove_file(file);
+    }
+}
+
+fn kept(run: &RunRow) -> String {
+    fs::read_to_string(PathBuf::from(&run.run_dir).join("inbox.md")).unwrap_or_default()
+}
+
+/// A busy worker on red CI, sha `s1`: the note waits in its inbox.
+async fn red_while_busy() -> (Fx, RunRow) {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    busy(&fx, &work, true).await;
+    fx.pr("s1");
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_log(12, "boom");
+    fx.tick().await;
+    assert!(kept(&work).contains("CI is red on"), "{}", kept(&work));
+    (fx, work)
+}
+
+#[tokio::test]
+async fn a_red_note_is_written_once_while_the_worker_is_busy() {
+    let (fx, work) = red_while_busy().await;
+    for _ in 0..3 {
+        fx.tick().await;
+    }
+    let inbox = kept(&work);
+    assert_eq!(inbox.matches("CI is red on s1: see ").count(), 1, "{inbox}");
+    assert_eq!(inbox.matches("then set review again").count(), 1, "{inbox}");
+    busy(&fx, &work, false).await;
+    fx.tick().await;
+    fx.tick().await;
+    assert_eq!(
+        fx.sent().matches("then set review again").count(),
+        1,
+        "{}",
+        fx.sent()
+    );
+    assert!(kept(&work).is_empty(), "{}", kept(&work));
+}
+
+#[tokio::test]
+async fn a_red_note_goes_when_the_sha_changes() {
+    let (fx, work) = red_while_busy().await;
+    fx.pr("s2");
+    fx.forge
+        .set_checks(vec![cr(13, "test", "in_progress", None)]);
+    fx.tick().await;
+    assert!(kept(&work).trim().is_empty(), "{}", kept(&work));
+}
+
+#[tokio::test]
+async fn a_red_note_goes_when_ci_goes_green() {
+    let (fx, work) = red_while_busy().await;
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("success"))]);
+    fx.tick().await;
+    assert!(kept(&work).trim().is_empty(), "{}", kept(&work));
+}
+
+#[tokio::test]
+async fn a_red_note_goes_when_the_run_enters_review() {
+    let (fx, work) = red_while_busy().await;
+    fx.set(&work, WorkerState::Review).await;
+    assert!(kept(&work).trim().is_empty(), "{}", kept(&work));
+}
+
 /// Park the idle worker, as the queue pass does.
 async fn park(fx: &Fx, work: &RunRow) {
     use std::os::unix::fs::PermissionsExt;

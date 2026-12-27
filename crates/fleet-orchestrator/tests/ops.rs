@@ -419,6 +419,57 @@ async fn say_busy_goes_to_inbox() {
 }
 
 #[tokio::test]
+async fn say_delivers_the_kept_text_then_the_new_once() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.screen("b1", "\u{273b} Working\u{2026}\n");
+    ops::say(&fx.ctx, &fx.r("T-1"), "first words")
+        .await
+        .unwrap();
+    fx.screen("b1", "some output\n\u{276f} \n");
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "second words")
+        .await
+        .unwrap();
+    assert_eq!(out.outcome, SayOutcome::Typed);
+    let sent = fx.sent();
+    assert_eq!(sent.matches("first words").count(), 1, "{sent}");
+    assert_eq!(sent.matches("second words").count(), 1, "{sent}");
+    assert!(
+        sent.find("first words") < sent.find("second words"),
+        "{sent}"
+    );
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l.messages, 1, "one paste");
+    let inbox = fs::read_to_string(fx.run_dir().join("inbox.md")).unwrap();
+    assert!(inbox.is_empty(), "{inbox}");
+    let done = fs::read_to_string(fx.run_dir().join("inbox.delivered.md")).unwrap();
+    assert_eq!(done.matches("first words").count(), 1, "{done}");
+    assert_eq!(done.matches("second words").count(), 1, "{done}");
+    ops::say(&fx.ctx, &fx.r("T-1"), "third words")
+        .await
+        .unwrap();
+    assert_eq!(fx.sent().matches("first words").count(), 1, "{}", fx.sent());
+}
+
+#[tokio::test]
+async fn text_appended_during_the_paste_stays_in_the_inbox() {
+    let mut fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    let inbox = fx.run_dir().join("inbox.md");
+    fs::write(&inbox, "\n## then manager\nkept words\n").unwrap();
+    fx.ctx.term = Arc::new(CaptureLog {
+        inner: RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
+            .with_env("FAKE_REX_DIR", fx.rex()),
+        lines: Default::default(),
+        grow: Some(inbox.clone()),
+    });
+    ops::say(&fx.ctx, &fx.r("T-1"), "new words").await.unwrap();
+    let left = fs::read_to_string(&inbox).unwrap();
+    assert_eq!(left, "\n## now manager\nlate words\n");
+    assert!(fx.sent().contains("kept words"), "{}", fx.sent());
+}
+
+#[tokio::test]
 async fn say_idle_with_text_in_box_goes_to_inbox() {
     let fx = Fx::new().await;
     fx.spawn("T-1").await;
@@ -1520,6 +1571,8 @@ async fn close_finishes_when_the_review_run_cannot_be_cancelled() {
 struct CaptureLog {
     inner: RexCli,
     lines: std::sync::Mutex<Vec<u32>>,
+    /// Gets a late note while a paste is on its way.
+    grow: Option<PathBuf>,
 }
 
 #[async_trait::async_trait]
@@ -1586,7 +1639,13 @@ impl fleet_orchestrator::rex::Terminal for CaptureLog {
         self.inner.cursor(s, b).await
     }
     async fn paste(&self, s: &str, b: &str, t: &str) -> fleet_orchestrator::rex::Result<()> {
-        self.inner.paste(s, b, t).await
+        self.inner.paste(s, b, t).await?;
+        if let Some(p) = &self.grow {
+            let mut all = fs::read_to_string(p).unwrap_or_default();
+            all.push_str("\n## now manager\nlate words\n");
+            fs::write(p, all).unwrap();
+        }
+        Ok(())
     }
     async fn key(&self, s: &str, b: &str, k: &str) -> fleet_orchestrator::rex::Result<()> {
         self.inner.key(s, b, k).await
@@ -1612,6 +1671,7 @@ async fn say_captures_sixty_lines_for_the_goal_baseline() {
         inner: RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
             .with_env("FAKE_REX_DIR", fx.rex()),
         lines: Default::default(),
+        grow: None,
     });
     fx.ctx.term = log.clone();
     ops::say(&fx.ctx, &fx.r("T-1"), "use option b")

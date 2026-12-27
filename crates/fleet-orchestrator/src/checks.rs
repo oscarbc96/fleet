@@ -6,6 +6,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 
+use serde::{Deserialize, Serialize};
+
 use crate::Result;
 use crate::config::{Config, Merge};
 use crate::events::{EventKind, raise_needs_owner};
@@ -342,6 +344,8 @@ async fn watch(
     let checks = forge.checks(&repo, &pr.head_sha).await?;
     let required = forge.required(&repo, &pr.base).await?;
     let state = summarize(&checks, required.as_deref(), &cfg.checks.ignore);
+    let still_red = (state != CheckState::Green).then_some(pr.head_sha.as_str());
+    drop_ci_note(ctx, run, still_red).await?;
 
     // re-read: the carry over may have changed the row
     let run = ctx.store.get_run(run.id).await?;
@@ -541,6 +545,77 @@ async fn update_label(ctx: &SpawnCtx, run: &RunRow, state: CheckState) {
     }
 }
 
+/// The entries the CI passes left in a run's inbox for a red `sha`.
+#[derive(Serialize, Deserialize, Default)]
+struct CiNote {
+    sha: String,
+    entries: Vec<String>,
+}
+
+fn ci_note_key(run: i64) -> String {
+    format!("ci_note:{run}")
+}
+
+async fn ci_note(ctx: &SpawnCtx, run: i64) -> Result<Option<CiNote>> {
+    Ok(ctx
+        .store
+        .meta_get(&ci_note_key(run))
+        .await?
+        .and_then(|v| serde_json::from_str(&v).ok()))
+}
+
+async fn leave_ci_note(ctx: &SpawnCtx, run: &RunRow, sha: &str, text: &str) -> Result<()> {
+    let lock = ctx.run_locks.lock_for(run.id);
+    let _guard = lock.lock().await;
+    let mut note = ci_note(ctx, run.id)
+        .await?
+        .filter(|n| n.sha == sha)
+        .unwrap_or_default();
+    note.sha = sha.to_owned();
+    let entry = ops::entry(ctx, text);
+    ops::append(&Path::new(&run.run_dir).join("inbox.md"), &entry)?;
+    note.entries.push(entry);
+    let value = serde_json::to_string(&note).map_err(|e| crate::Error::Other(e.to_string()))?;
+    ctx.store.meta_set(&ci_note_key(run.id), &value).await
+}
+
+/// Take the CI note out of the inbox, unless it is about the sha `keep`: the PR moved on, CI is
+/// green or the run is in review, so the worker must not be told it is red.
+pub(crate) async fn drop_ci_note(ctx: &SpawnCtx, run: &RunRow, keep: Option<&str>) -> Result<()> {
+    let lock = ctx.run_locks.lock_for(run.id);
+    let _guard = lock.lock().await;
+    let Some(note) = ci_note(ctx, run.id).await? else {
+        return Ok(());
+    };
+    if keep == Some(note.sha.as_str()) {
+        return Ok(());
+    }
+    let dir = Path::new(&run.run_dir);
+    let path = dir.join("inbox.md");
+    if let Ok(mut text) = std::fs::read_to_string(&path) {
+        for e in &note.entries {
+            text = text.replacen(e.as_str(), "", 1);
+        }
+        std::fs::write(&path, text).map_err(|e| crate::Error::Io { path, source: e })?;
+    }
+    // inside a launch: it may come back, so it stays known
+    let now = std::fs::read_to_string(dir.join("inbox.now.md")).unwrap_or_default();
+    if !note.entries.iter().any(|e| now.contains(e.as_str())) {
+        ctx.store.meta_delete(&ci_note_key(run.id)).await?;
+    }
+    Ok(())
+}
+
+/// A say or a launch took the note of `sha` out of the inbox.
+async fn ci_note_taken(ctx: &SpawnCtx, run: &RunRow, sha: &str) -> Result<bool> {
+    let Some(note) = ci_note(ctx, run.id).await?.filter(|n| n.sha == sha) else {
+        return Ok(false);
+    };
+    let inbox = std::fs::read_to_string(Path::new(&run.run_dir).join("inbox.md"));
+    let inbox = inbox.unwrap_or_default();
+    Ok(!note.entries.iter().any(|e| inbox.contains(e.as_str())))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn red(
     ctx: &SpawnCtx,
@@ -624,11 +699,11 @@ async fn red(
         if ctx.store.meta_get(&say_key).await?.as_deref() == Some(&pr.head_sha)
             && run.state == RunState::Running
             && run.host.is_none()
+            && (ci_note_taken(ctx, run, &pr.head_sha).await?
+                || ops::say_retry(ctx, &run_ref(run), &text).await?.outcome
+                    != ops::SayOutcome::Inboxed)
         {
-            let r = ops::say(ctx, &run_ref(run), &text).await?;
-            if r.outcome != ops::SayOutcome::Inboxed {
-                ctx.store.meta_set(&say_key, "").await?;
-            }
+            ctx.store.meta_set(&say_key, "").await?;
         }
         return Ok(());
     }
@@ -704,12 +779,13 @@ async fn red(
         }
     }
     if relaunching {
-        ops::leave_note(ctx, run, &message).await?;
+        leave_ci_note(ctx, run, &pr.head_sha, &message).await?;
     }
     if !placed {
-        ops::leave_note(
+        leave_ci_note(
             ctx,
             run,
+            &pr.head_sha,
             &format!(
                 "CI is red on {}: see {}",
                 sha7(&pr.head_sha),
@@ -743,8 +819,10 @@ async fn red(
     }
     match run.state {
         RunState::Running if !placed => {
+            // kept once, however long the worker stays busy; the say types it from there
+            leave_ci_note(ctx, run, &pr.head_sha, &message).await?;
             // the sha is already marked handled: a failed say must stay retryable
-            let r = match ops::say(ctx, &run_ref(run), &message).await {
+            let r = match ops::say_retry(ctx, &run_ref(run), &message).await {
                 Ok(r) => r,
                 Err(e) => {
                     ctx.store.meta_set(&say_key, &pr.head_sha).await?;
@@ -760,7 +838,7 @@ async fn red(
                 .transition(run.id, RunState::Running, Cause::ChangesAsked, None)
                 .await?;
             review::on_changes_asked(ctx, run.id).await?;
-            ops::leave_note(ctx, run, &message).await?;
+            leave_ci_note(ctx, run, &pr.head_sha, &message).await?;
             ops::relaunch_or_fail(
                 ctx,
                 &run_ref(run),

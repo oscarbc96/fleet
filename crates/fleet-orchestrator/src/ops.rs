@@ -188,7 +188,7 @@ fn stamp(ctx: &SpawnCtx) -> String {
         .to_string()
 }
 
-fn append(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn append(path: &Path, text: &str) -> Result<()> {
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1003,11 +1003,7 @@ async fn say_once(
                 "busy: message saved to inbox".into(),
             ));
         }
-        ctx.term.paste(&session, &block, text).await.map_err(rex)?;
-        end_idle(ctx, run.id).await?;
-        ctx.term.key(&session, &block, "enter").await.map_err(rex)?;
-        append(&dir.join("inbox.delivered.md"), &entry(ctx, text))?;
-        ctx.store.bump_launch_messages(&launch.id, 1).await?;
+        paste_inbox(ctx, &run, &session, &launch, Some(text)).await?;
     }
     if let Some((cause, reason)) = resume {
         // Under the run's lock, with the store first: a worker `set` (it takes the same lock)
@@ -1030,6 +1026,52 @@ async fn say_once(
         clear_needs_owner(ctx.notifier.as_ref(), &run, reason);
     }
     Ok(res(SayOutcome::Typed, format!("sent to {}", run.ticket)))
+}
+
+/// Type what the inbox of `run` keeps, then `new`, into the tab of `launch` as one paste, and
+/// move what was typed to `inbox.delivered.md`; text added to the inbox meanwhile stays. A `new`
+/// that the inbox already holds is typed once. Returns whether there was anything to type.
+///
+/// The caller holds the run's lock and has seen an idle worker with an empty input box.
+pub(crate) async fn paste_inbox(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    session: &str,
+    launch: &LaunchRow,
+    new: Option<&str>,
+) -> Result<bool> {
+    let dir = Path::new(&run.run_dir);
+    let inbox = dir.join("inbox.md");
+    let kept = std::fs::read_to_string(&inbox).unwrap_or_default();
+    let new = new.filter(|t| !kept.contains(&format!(" manager\n{t}\n")));
+    let parts: Vec<&str> = [Some(kept.trim()).filter(|k| !k.is_empty()), new]
+        .into_iter()
+        .flatten()
+        .collect();
+    if parts.is_empty() {
+        return Ok(false);
+    }
+    let block = launch.block_id.as_deref().unwrap_or_default();
+    ctx.term
+        .paste(session, block, &parts.join("\n\n"))
+        .await
+        .map_err(rex)?;
+    end_idle(ctx, run.id).await?;
+    ctx.term.key(session, block, "enter").await.map_err(rex)?;
+    // delivered first, then cut: a crash between the two repeats the text
+    let mut done = kept.clone();
+    if let Some(t) = new {
+        done.push_str(&entry(ctx, t));
+    }
+    append(&dir.join("inbox.delivered.md"), &done)?;
+    if !kept.is_empty() {
+        let now = std::fs::read_to_string(&inbox).map_err(|e| io(&inbox, e))?;
+        if let Some(rest) = now.strip_prefix(&kept) {
+            std::fs::write(&inbox, rest).map_err(|e| io(&inbox, e))?;
+        }
+    }
+    ctx.store.bump_launch_messages(&launch.id, 1).await?;
+    Ok(true)
 }
 
 /// Keep `text` for a worker on this machine whose opencode launch still waits for its first
@@ -2469,14 +2511,6 @@ fn redact_logs(dir: &Path) {
             tracing::warn!(path = %p.display(), error = %e, "log redaction failed");
         }
     }
-}
-
-/// [`inbox_note`] under the run's lock, for a caller that does not hold it: a launch takes the
-/// inbox along under this lock, so no text falls between the two.
-pub(crate) async fn leave_note(ctx: &SpawnCtx, run: &RunRow, text: &str) -> Result<()> {
-    let lock = ctx.run_locks.lock_for(run.id);
-    let _guard = lock.lock().await;
-    inbox_note(ctx, Path::new(&run.run_dir), text)
 }
 
 /// Save a daemon message in the run's `inbox.md` (read at the next launch). The caller holds the

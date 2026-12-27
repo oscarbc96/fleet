@@ -859,7 +859,7 @@ impl Liveness {
                                 ticket: run.ticket.clone(),
                                 kind: run.kind,
                             };
-                            if let Err(e) = crate::ops::say(ctx, &r, "continue").await {
+                            if let Err(e) = crate::ops::say_retry(ctx, &r, "continue").await {
                                 tracing::warn!(error = %e, ticket = %run.ticket, "continue after the limit failed");
                                 said = false;
                             } else {
@@ -1094,7 +1094,7 @@ impl Liveness {
             ticket: run.ticket.clone(),
             kind: run.kind,
         };
-        if let Err(e) = crate::ops::say(ctx, &r, "continue").await {
+        if let Err(e) = crate::ops::say_retry(ctx, &r, "continue").await {
             tracing::warn!(error = %e, ticket = %run.ticket, "continue after the network came back failed");
             return;
         }
@@ -1228,7 +1228,7 @@ impl Liveness {
                     ticket: run.ticket.clone(),
                     kind: run.kind,
                 };
-                let sent = crate::ops::say(ctx, &r, &nudge::text(quiet / 60, &why)).await;
+                let sent = crate::ops::say_retry(ctx, &r, &nudge::text(quiet / 60, &why)).await;
                 if let Err(e) = &sent {
                     tracing::warn!(error = %e, ticket = %run.ticket, "nudge failed");
                 }
