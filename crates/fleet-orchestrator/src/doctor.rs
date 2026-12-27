@@ -744,8 +744,17 @@ pub fn checks_loaded(
 
     // opencode
     let oc_used = uses_opencode(cfg, &projects);
-    match find_bin(&paths.opencode_bin, env) {
-        Some(p) => {
+    // the binary a launch runs, so a shim with nothing behind it shows here
+    let resolved = crate::opencode::resolve_opencode(&paths.opencode_bin, &paths.home, &|k| {
+        env(k).map(Into::into)
+    });
+    let found = resolved.map(|p| find_bin(&p, env));
+    match found {
+        Err(e) => {
+            let status = if oc_used { Status::Miss } else { Status::Warn };
+            out.push(mk(status, "opencode", e.to_string()));
+        }
+        Ok(Some(p)) => {
             let v = run(&p, &["--version"], env)
                 .filter(|(ok, _)| *ok)
                 .map(|(_, v)| v);
@@ -755,12 +764,12 @@ pub fn checks_loaded(
                 None => mk(Status::Warn, "opencode", "--version failed"),
             });
         }
-        None if oc_used => out.push(mk(
+        Ok(None) if oc_used => out.push(mk(
             Status::Miss,
             "opencode",
             "not found (a runtime opencode is configured)",
         )),
-        None => out.push(mk(Status::Warn, "opencode", "not found (not used)")),
+        Ok(None) => out.push(mk(Status::Warn, "opencode", "not found (not used)")),
     }
 
     // op and gh sessions

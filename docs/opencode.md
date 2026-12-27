@@ -35,7 +35,8 @@ The `[opencode]` table:
 `backoff_start`, `backoff_max` and `retry_cap` are accepted in the table but nothing reads them
 yet.
 
-The opencode binary is `opencode` on `PATH`, or `FLEET_OPENCODE_BIN`. The owner's own opencode
+The opencode binary is `opencode` on `PATH`, or `FLEET_OPENCODE_BIN`; a mise shim is never run:
+fleet uses the binary behind it, or fails naming the shim. The owner's own opencode
 data dir is `~/.local/share/opencode`, or `FLEET_OPENCODE_HOME`.
 
 ### Isolated environment

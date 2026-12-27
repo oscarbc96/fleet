@@ -1,12 +1,15 @@
 //! The isolated environment of an opencode worker: no mise shims, no LSP, an empty ZDOTDIR,
 //! its own data and config dirs.
 
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::config::ExecLevel;
 use crate::config::OpencodeCfg;
 use crate::paths::Paths;
 use crate::store::RunRow;
+use crate::{Error, Result};
 
 /// `OPENCODE_CONFIG_CONTENT`: no LSP and no formatter (the fleet plugin is auto-loaded from the
 /// run's config dir, so there is no plugin entry here).
@@ -61,6 +64,64 @@ pub fn system_which(tool: &str, cwd: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file() && !is_shim(p))
 }
 
+/// The opencode binary fleet runs for `bin` (`FLEET_OPENCODE_BIN`, or the bare `opencode`), never
+/// a mise shim: under the cleared environment a shim does not find its data. A shim is followed
+/// through mise from `home`; a bare name then falls back to a later `PATH` entry. `get` reads
+/// `PATH` and `FLEET_MISE_BIN`. A `bin` found nowhere is returned as it is, for the spawn to
+/// report.
+pub fn resolve_opencode(
+    bin: &Path,
+    home: &Path,
+    get: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<PathBuf> {
+    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let on_path: Vec<PathBuf> = if bin.components().count() > 1 {
+        vec![absolute(bin)]
+    } else {
+        get("PATH")
+            .map(|path| {
+                std::env::split_paths(&path)
+                    .map(|d| absolute(&d.join(bin)))
+                    .filter(|p| {
+                        std::fs::metadata(p)
+                            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let Some(first) = on_path.first() else {
+        return Ok(bin.to_path_buf());
+    };
+    if !is_shim(first) {
+        return Ok(first.clone());
+    }
+    let tool = bin.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    behind_shim(first, tool, home, get("FLEET_MISE_BIN"))
+        .or_else(|| on_path.iter().find(|p| !is_shim(p)).cloned())
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "{} is a mise shim and mise names no binary behind it: install opencode, or set \
+                 FLEET_OPENCODE_BIN to the real binary",
+                first.display()
+            ))
+        })
+}
+
+/// The binary mise runs for `shim`, asked from `home`: the version of the owner's own config,
+/// not of a project's. `mise` is `FLEET_MISE_BIN`.
+fn behind_shim(shim: &Path, tool: &str, home: &Path, mise: Option<OsString>) -> Option<PathBuf> {
+    // the shim links to the mise binary, which need not be on fleetd's PATH
+    let mise = mise
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| shim.canonicalize().ok().filter(|p| !is_shim(p)))
+        .unwrap_or_else(|| "mise".into());
+    mise_which(&mise, tool, home)
+        .filter(|real| real.is_file() && !is_shim(real))
+        .map(|real| stable_install(&real))
+}
+
 /// The fleet binary an opencode worker calls. A mise shim is mise itself: under the run's `XDG_*`
 /// it does not find its data, and in a folder with an untrusted `mise.toml` it refuses to run.
 /// Both would make the guard deny every command, so the worker gets the binary behind the shim.
@@ -70,23 +131,15 @@ pub(crate) fn worker_fleet_bin(fleet_bin: &Path, home: &Path) -> PathBuf {
     if !is_shim(&bin) {
         return bin;
     }
-    // the shim links to the mise binary, which need not be on fleetd's PATH
-    let mise = std::env::var_os("FLEET_MISE_BIN")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| bin.canonicalize().ok().filter(|p| !is_shim(p)))
-        .unwrap_or_else(|| "mise".into());
-    // from the home dir: the version of the owner's own config, not of a project's
-    match mise_which(&mise, crate::BIN_NAME, home) {
-        Some(real) if real.is_file() && !is_shim(&real) => stable_install(&real),
-        _ => {
+    behind_shim(&bin, crate::BIN_NAME, home, std::env::var_os("FLEET_MISE_BIN")).unwrap_or_else(
+        || {
             tracing::warn!(shim = %bin.display(), "mise does not resolve this shim; opencode workers may not be able to run it");
             bin
-        }
-    }
+        },
+    )
 }
 
-/// `<tool>/<version>/fleet` through mise's `global` or `latest` link when one points at that
+/// `<tool>/<version>/<bin>` through mise's `global` or `latest` link when one points at that
 /// version: mise moves the links on an upgrade, while the version dir may be pruned under a
 /// running worker.
 fn stable_install(real: &Path) -> PathBuf {

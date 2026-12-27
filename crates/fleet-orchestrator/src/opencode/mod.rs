@@ -7,7 +7,7 @@ pub(crate) mod launch;
 pub mod seed;
 pub mod tokens;
 
-pub use env::{build_env, system_which};
+pub use env::{build_env, resolve_opencode, system_which};
 pub use seed::{copy_seed_into, credential_counts, rebuild_seed, seed_db_path};
 pub use tokens::{opencode_tokens, tokens_since};
 

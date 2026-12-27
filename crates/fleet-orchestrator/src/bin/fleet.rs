@@ -1985,9 +1985,13 @@ fn seed(paths: &Paths, rebuild: bool) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let oc_bin =
+        fleet_orchestrator::opencode::resolve_opencode(&paths.opencode_bin, &paths.home, &|k| {
+            std::env::var_os(k)
+        })?;
     let made = rt.block_on(fleet_orchestrator::opencode::rebuild_seed(
         &paths,
-        &paths.opencode_bin,
+        &oc_bin,
         cfg.opencode.seed_timeout,
     ))?;
     println!("{}", made.display());
