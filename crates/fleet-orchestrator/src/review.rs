@@ -257,6 +257,87 @@ pub(crate) async fn source(ctx: &SpawnCtx, run: &RunRow) -> Result<ReviewSource>
     }))
 }
 
+/// The branch of the hub worktree of a work run: the one it was made for.
+fn own_branch(work: &RunRow) -> Option<String> {
+    let text = std::fs::read_to_string(Path::new(&work.run_dir).join("spawn.json")).ok()?;
+    let file: SpawnFile = serde_json::from_str(&text).ok()?;
+    file.worktree.map(|w| w.branch)
+}
+
+/// The branch checked out in the run's hub worktree, `Some(None)` for a detached HEAD.
+fn head_branch(work: &RunRow) -> Option<Option<String>> {
+    let cwd = work.cwd.as_deref().filter(|_| work.host.is_none())?;
+    let out = std::process::Command::new("git")
+        .args(["-C", cwd, "symbolic-ref", "--short", "-q", "HEAD"])
+        .output()
+        .ok()?;
+    match out.status.code() {
+        Some(0) => Some(Some(
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )),
+        Some(1) => Some(None),
+        _ => None,
+    }
+}
+
+/// Whether the work run's worktree is stopped in a rebase of the run's own branch.
+fn stopped_rebase(work: &RunRow) -> bool {
+    let (Some(None), Some(cwd)) = (head_branch(work), work.cwd.as_deref()) else {
+        return false;
+    };
+    let own = own_branch(work);
+    crate::worktree::rebasing(Path::new(cwd)).is_some_and(|b| own.is_none_or(|o| o == b))
+}
+
+/// Whether the worktree is back on the run's branch.
+fn on_own_branch(work: &RunRow) -> bool {
+    let own = own_branch(work);
+    head_branch(work)
+        .flatten()
+        .is_some_and(|b| own.is_none_or(|o| o == b))
+}
+
+/// The owner hears of a review that waits for a rebase: once, until the branch is back.
+async fn tell_waiting(ctx: &SpawnCtx, work: &RunRow) -> Result<()> {
+    let text = format!(
+        "{} is in review but its worktree has a stopped rebase: the review waits for it to end",
+        work.ticket
+    );
+    crate::checks::tell_detour(ctx, work, &text).await
+}
+
+/// Queue the reviewer that waited for a rebase to end. A carry over that waits is finished by
+/// the PR poll instead.
+pub(crate) async fn resume_deferred(ctx: &SpawnCtx, cfg: &Config, work: &RunRow) -> Result<()> {
+    if work.state != RunState::Review || !carry_waiting(ctx, work.id).await {
+        return Ok(());
+    }
+    let pending = ctx.store.meta_get(&pending_key(work.id)).await?;
+    if pending.is_some_and(|v| !v.is_empty()) || !on_own_branch(work) {
+        return Ok(());
+    }
+    ctx.store
+        .clear_notified(work.id, crate::checks::ELSEWHERE)
+        .await?;
+    queue_or_tell(ctx, cfg, work).await
+}
+
+/// [`on_worker_review`]; a reviewer that cannot be queued is the owner's to sort out.
+async fn queue_or_tell(ctx: &SpawnCtx, cfg: &Config, run: &RunRow) -> Result<()> {
+    if let Err(e) = on_worker_review(ctx, cfg, run.id).await {
+        tracing::warn!(ticket = %run.ticket, error = %e, "could not queue the reviewer");
+        raise_needs_owner(
+            &ctx.hub,
+            ctx.notifier.as_ref(),
+            run,
+            "review",
+            &format!("no reviewer queued: {e}"),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// A work run entered `review`: queue a reviewer run unless `review.auto` is off or a review
 /// run of the ticket is still open. Returns the new review run.
 pub async fn on_worker_review(
@@ -275,6 +356,17 @@ pub async fn on_worker_review(
         Carry::Done(_) => return Ok(None),
         Carry::Wait => {
             ctx.store.meta_set(&wait_key(work.id), "1").await?;
+            if stopped_rebase(&work) {
+                tell_waiting(ctx, &work).await?;
+            }
+            return Ok(None);
+        }
+        // the reviewer reads the worktree: not while a rebase of the run's branch is stopped
+        // there (any other detached HEAD is reviewed as it is)
+        Carry::No if stopped_rebase(&work) => {
+            ctx.store.meta_set(&pending_key(work.id), "").await?;
+            ctx.store.meta_set(&wait_key(work.id), "1").await?;
+            tell_waiting(ctx, &work).await?;
             return Ok(None);
         }
         Carry::No => {
@@ -829,17 +921,7 @@ pub async fn after_set(ctx: &SpawnCtx, cfg: &Config, p: &SetParams, was: RunStat
                 crate::tracker::outbox::OutboxOp::SetState(crate::tracker::TicketState::Review),
             )
             .await;
-            if let Err(e) = on_worker_review(ctx, cfg, run.id).await {
-                tracing::warn!(ticket = %run.ticket, error = %e, "could not queue the reviewer");
-                raise_needs_owner(
-                    &ctx.hub,
-                    ctx.notifier.as_ref(),
-                    &run,
-                    "review",
-                    &format!("no reviewer queued: {e}"),
-                )
-                .await?;
-            }
+            queue_or_tell(ctx, cfg, &run).await?;
             Ok(())
         }
         (RunKind::Work, WorkerState::Working) if was == RunState::Review => {

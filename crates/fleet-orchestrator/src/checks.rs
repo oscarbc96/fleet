@@ -178,21 +178,7 @@ struct Located {
 }
 
 /// The `needs_owner` reason, and dedupe slot, of a worktree that left its run's branch.
-const ELSEWHERE: &str = "worktree_elsewhere";
-
-/// The branch a rebase stopped in `cwd` will return to.
-async fn rebasing(cwd: &str) -> Option<String> {
-    for state in ["rebase-merge", "rebase-apply"] {
-        let file = format!("{state}/head-name");
-        let path = git(cwd, &["rev-parse", "--git-path", &file]).await?;
-        if let Ok(name) = std::fs::read_to_string(Path::new(cwd).join(path))
-            && let Some(branch) = name.trim().strip_prefix("refs/heads/")
-        {
-            return Some(branch.to_string());
-        }
-    }
-    None
-}
+pub(crate) const ELSEWHERE: &str = "worktree_elsewhere";
 
 /// What the run's worktree is on when that is not the run's branch.
 pub(crate) async fn elsewhere(ctx: &SpawnCtx, run: &RunRow) -> Option<String> {
@@ -229,7 +215,7 @@ async fn locate(ctx: &SpawnCtx, run: &RunRow) -> Option<Located> {
     // a worker stopped on a conflict in its own rebase is still on its branch
     let mut stopped = false;
     if checked_out == "HEAD"
-        && let Some(b) = rebasing(cwd).await
+        && let Some(b) = crate::worktree::rebasing(Path::new(cwd))
     {
         checked_out = b;
         stopped = true;
@@ -245,7 +231,7 @@ async fn locate(ctx: &SpawnCtx, run: &RunRow) -> Option<Located> {
         "HEAD" => "has a detached HEAD".to_string(),
         other => format!("is on {other}"),
     });
-    // outside `running` a fix round relaunches, and the relaunch refuses a detached HEAD
+    // outside `running` a fix round relaunches: not into a half done rebase
     let elsewhere = elsewhere.or_else(|| {
         (stopped && run.state != RunState::Running).then(|| "has a stopped rebase".into())
     });
@@ -274,7 +260,7 @@ pub(crate) async fn tell_elsewhere(
 }
 
 /// Told once per detour: `watch` clears the slot when the branch is back.
-async fn tell_detour(ctx: &SpawnCtx, run: &RunRow, text: &str) -> Result<()> {
+pub(crate) async fn tell_detour(ctx: &SpawnCtx, run: &RunRow, text: &str) -> Result<()> {
     if ctx.store.was_notified(run.id, ELSEWHERE).await? {
         return Ok(());
     }
@@ -1103,6 +1089,13 @@ impl Runner {
                 return;
             }
         };
+        // a review that waited for a rebase needs neither checks nor a forge
+        for run in runs.iter().filter(|r| r.merged_at.is_none()) {
+            let cfg = (ctx.cfg_for)(&run.project);
+            if let Err(e) = review::resume_deferred(ctx, &cfg, run).await {
+                tracing::warn!(ticket = %run.ticket, error = %e, "resuming a waiting review failed");
+            }
+        }
         let first = runs.iter().find(|r| {
             matches!(
                 r.state,

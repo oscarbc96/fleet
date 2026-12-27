@@ -191,6 +191,20 @@ pub(crate) fn default_base(main: &Path) -> String {
     .unwrap_or_else(|| "main".to_string())
 }
 
+/// The branch a rebase stopped in `dir` will return to, from that worktree's own git dir.
+pub(crate) fn rebasing(dir: &Path) -> Option<String> {
+    for state in ["rebase-merge", "rebase-apply"] {
+        let file = format!("{state}/head-name");
+        let path = git_text(dir, &["rev-parse", "--git-path", &file]).ok()?;
+        if let Ok(name) = std::fs::read_to_string(dir.join(path))
+            && let Some(branch) = name.trim().strip_prefix("refs/heads/")
+        {
+            return Some(branch.to_string());
+        }
+    }
+    None
+}
+
 /// Create (or reuse) the worktree for `branch` next to `clone` and return its path.
 pub fn ensure(clone: &Path, branch: &str, base: Option<&str>) -> Result<PathBuf> {
     // a name that starts with a dash would be read by git as an option
@@ -207,7 +221,8 @@ pub fn ensure(clone: &Path, branch: &str, base: Option<&str>) -> Result<PathBuf>
 
     if dir.exists() {
         let head = git_text(&dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-        if head == branch {
+        // a worker that died in its own rebase is relaunched into it, untouched
+        if head == branch || (head == "HEAD" && rebasing(&dir).as_deref() == Some(branch)) {
             return Ok(dir);
         }
         return Err(err(format!(
@@ -338,7 +353,10 @@ pub fn catch_up(clone: &Path, branch: &str, wait: Duration) -> Result<()> {
     check_name(clone, branch)?;
     let main = main_dir(clone)?;
     let dir = sibling(&main, branch);
-    if dir.exists() && !on_branch(&dir, branch) {
+    // a rebase of the branch stopped there: nothing may move it
+    let stopped =
+        dir.exists() && !on_branch(&dir, branch) && rebasing(&dir).as_deref() == Some(branch);
+    if dir.exists() && !stopped && !on_branch(&dir, branch) {
         return Err(err(format!("{} is not on {branch}", dir.display())));
     }
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
@@ -360,6 +378,12 @@ pub fn catch_up(clone: &Path, branch: &str, wait: Duration) -> Result<()> {
     let before = |a: &str, b: &str| git_ok(&main, &["merge-base", "--is-ancestor", a, b]);
     if before(&remote, &local) {
         return Ok(());
+    }
+    if stopped {
+        return Err(err(format!(
+            "{} is stopped in a rebase and newer commits of {branch} were pushed",
+            dir.display()
+        )));
     }
     if !before(&local, &remote) {
         return Err(err(format!(
