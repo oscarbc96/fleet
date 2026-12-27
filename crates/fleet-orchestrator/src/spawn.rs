@@ -2816,7 +2816,10 @@ enum Then {
     /// Text for the worker that just opened.
     Say(String),
     /// The head a rebase left, for the work run's row: under that run's lock.
-    Head { work: RunId, head: String },
+    Head {
+        work: RunId,
+        head: String,
+    },
     /// Send this owed stop, and tell the owner when it is not confirmed.
     Stop {
         owed: crate::ops::OwedStop,

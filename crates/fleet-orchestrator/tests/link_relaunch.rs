@@ -140,7 +140,10 @@ async fn a_hub_relaunch_opens_no_reviewer_in_a_stopped_rebase() {
     let head = git(cwd, &["rev-parse", "HEAD"]);
     let e = relaunch(&fx, at(9, 1), reviewer(4, &half)).await;
     let e = e.unwrap_err().to_string();
-    assert!(e.ends_with(&format!("the worktree is now at {head}")), "{e}");
+    assert!(
+        e.ends_with(&format!("the worktree is now at {head}")),
+        "{e}"
+    );
     relaunch(&fx, at(9, 1), reviewer(5, &head)).await.unwrap();
     assert_eq!(fx.tabs(), 3);
 }
@@ -149,7 +152,13 @@ async fn a_hub_relaunch_opens_no_reviewer_in_a_stopped_rebase() {
 async fn the_hosts_own_relaunch_of_a_reviewer_waits_for_the_rebase() {
     let (fx, cwd, _) = reviewed_then_rebased().await;
     let cwd = std::path::Path::new(&cwd);
-    let id = fx.runs().await.iter().find(|r| r.parent_run.is_some()).unwrap().id;
+    let id = fx
+        .runs()
+        .await
+        .iter()
+        .find(|r| r.parent_run.is_some())
+        .unwrap()
+        .id;
     fs::remove_file(fx.t().join("rex/alive/b2")).unwrap();
     fx.store
         .transition(id, RunState::Failed, Cause::Daemon, Some("died".into()))

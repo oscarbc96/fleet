@@ -2154,7 +2154,12 @@ async fn a_close_while_the_reviewer_waits_leaves_nothing_to_start() {
 async fn the_rebase_wait_backs_off_to_five_minutes() {
     let fx = Fx::new().await;
     let (_, rv) = refused_reviewer(&fx).await;
-    let after = |asked: u32, secs: i64| format!("{asked}:{}", fleet_orchestrator::clock::Clock::now(&*fx.clock).as_second() + secs);
+    let after = |asked: u32, secs: i64| {
+        format!(
+            "{asked}:{}",
+            fleet_orchestrator::clock::Clock::now(&*fx.clock).as_second() + secs
+        )
+    };
     assert_eq!(retry_key(&fx, rv).await, Some(after(1, 60)));
     for (asked, secs) in [(2, 120), (3, 240), (4, 300), (5, 300)] {
         wait(&fx);
