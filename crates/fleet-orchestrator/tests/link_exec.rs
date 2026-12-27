@@ -373,24 +373,6 @@ async fn review_reuses_worktree() {
 
 /// Stop the rebase of the branch of `cwd` after its last commit: a detached HEAD on a half
 /// rebased commit.
-fn stop_rebase(cwd: &Path) {
-    git(cwd, &["commit", "-q", "--allow-empty", "-m", "work"]);
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-        .args(["-c", "commit.gpgsign=false"])
-        .args(["rebase", "-f", "-x", "false", "HEAD~1"])
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "the rebase did not stop: {out:?}");
-    git(
-        cwd,
-        &["commit", "-q", "--amend", "--allow-empty", "-m", "half"],
-    );
-}
-
 fn reuse(run: i64, work: i64, sha: &str) -> SpawnSpec {
     SpawnSpec {
         worktree: None,
@@ -426,6 +408,39 @@ async fn no_reviewer_in_a_stopped_rebase_and_the_new_head_is_named_after_it() {
 
     fx.spawn(reuse(9, 7, &head)).await.unwrap();
     assert_eq!(fx.tabs(), 2);
+}
+
+/// The mark of a seen rebase is judged only on the run's own branch, and is gone once a review of
+/// the head it left opened.
+#[tokio::test]
+async fn a_seen_rebase_is_forgotten_once_its_head_is_reviewed() {
+    let fx = Fx::new().await;
+    let work = fx.spawn(spec(7, 1)).await.unwrap();
+    let cwd = Path::new(&work.cwd);
+    let local = fx.runs().await[0].id;
+    let key = format!("rebase_seen:{local}");
+    let seen = || async { fx.store.meta_get(&key).await.unwrap() };
+    stop_rebase(cwd);
+    let half = git(cwd, &["rev-parse", "HEAD"]);
+    fx.err(reuse(9, 7, &half)).await;
+    assert_eq!(seen().await.as_deref(), Some("1"));
+
+    git(cwd, &["rebase", "--abort"]);
+    let branch = git(cwd, &["symbolic-ref", "--short", "HEAD"]);
+    git(cwd, &["checkout", "-q", "-b", "other"]);
+    fx.spawn(reuse(9, 7, &"a".repeat(40))).await.unwrap();
+    assert_eq!(seen().await.as_deref(), Some("1"));
+
+    git(cwd, &["checkout", "-q", &branch]);
+    let again = |n, sha: &str| SpawnSpec {
+        at: at(9, n),
+        ..reuse(9, 7, sha)
+    };
+    let head = git(cwd, &["rev-parse", "HEAD"]);
+    let e = fx.err(again(2, &"a".repeat(40))).await;
+    assert!(e.contains(&format!("the worktree is now at {head}")), "{e}");
+    fx.spawn(again(3, &head)).await.unwrap();
+    assert_eq!(seen().await, None);
 }
 
 #[tokio::test]

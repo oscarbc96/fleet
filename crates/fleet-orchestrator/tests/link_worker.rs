@@ -82,6 +82,10 @@ impl Fx {
     }
 
     async fn build(linked: bool) -> Fx {
+        Fx::of(linked, RunKind::Work).await
+    }
+
+    async fn of(linked: bool, kind: RunKind) -> Fx {
         let dir = TempDir::new().unwrap();
         let t = dir.path().canonicalize().unwrap();
         for d in ["rex", "work", "run", "config"] {
@@ -104,7 +108,7 @@ impl Fx {
             .insert_run(NewRun {
                 project: "work-app".into(),
                 ticket: "T-1".into(),
-                kind: RunKind::Work,
+                kind,
                 parent_run: None,
                 exec: ExecLevel::Local,
                 exec_host: None,
@@ -481,10 +485,7 @@ async fn set_reaches_hub_with_same_uuid() {
     h.wait("a beat", |h| !h.calls("host.beat").is_empty()).await;
 }
 
-/// The hub hears the head of a half done rebase: the host notes it for the run's reviewer.
-#[tokio::test]
-async fn a_set_from_a_stopped_rebase_is_noted() {
-    let fx = Fx::new().await;
+fn stop_rebase(fx: &Fx) {
     let work = fx.t().join("work");
     let out = std::process::Command::new("git")
         .arg("-C")
@@ -496,9 +497,26 @@ async fn a_set_from_a_stopped_rebase_is_noted() {
         .output()
         .unwrap();
     assert!(!out.status.success(), "the rebase did not stop: {out:?}");
+}
+
+/// The hub hears the head of a half done rebase: the host notes it for the run's reviewer.
+#[tokio::test]
+async fn a_set_from_a_stopped_rebase_is_noted() {
+    let fx = Fx::new().await;
+    stop_rebase(&fx);
     assert_eq!(fx.set(WorkerState::Working, 1).await, ApplyResult::Applied);
     let key = format!("rebase_seen:{}", fx.run);
     assert_eq!(fx.store.meta_get(&key).await.unwrap().as_deref(), Some("1"));
+}
+
+/// Only the work run's worktree state says anything about a review of it.
+#[tokio::test]
+async fn a_set_of_a_reviewer_notes_no_rebase() {
+    let fx = Fx::of(true, RunKind::Review).await;
+    stop_rebase(&fx);
+    assert_eq!(fx.set(WorkerState::Working, 1).await, ApplyResult::Applied);
+    let key = format!("rebase_seen:{}", fx.run);
+    assert_eq!(fx.store.meta_get(&key).await.unwrap(), None);
 }
 
 #[tokio::test]

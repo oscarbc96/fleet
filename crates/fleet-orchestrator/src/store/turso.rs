@@ -475,6 +475,30 @@ async fn get_run_on(c: &Connection, id: RunId) -> Result<RunRow> {
     }
 }
 
+/// The run moved or closed: a review of it, or it as a review, no longer waits for a rebase
+/// (`review::rebase_retry_key`), and the next wait is told again.
+async fn end_rebase_wait_on(c: &Conn, id: RunId) -> Result<()> {
+    exec(
+        c,
+        "DELETE FROM notified WHERE reason=?2 AND channel IN ('rex','ntfy','link') AND run_id IN \
+         (SELECT r.parent_run FROM runs r JOIN meta m ON m.key='rebase_retry:'||r.id \
+          WHERE r.id=?1 OR r.parent_run=?1)",
+        vec![
+            Value::Integer(id),
+            Value::Text(crate::checks::ELSEWHERE.into()),
+        ],
+    )
+    .await?;
+    exec(
+        c,
+        "DELETE FROM meta WHERE key IN \
+         (SELECT 'rebase_retry:'||id FROM runs WHERE id=?1 OR parent_run=?1)",
+        vec![Value::Integer(id)],
+    )
+    .await?;
+    Ok(())
+}
+
 async fn transition_on(
     c: &Conn,
     (now, now_ms): (i64, i64),
@@ -489,6 +513,9 @@ async fn transition_on(
         return Ok(cur);
     }
     state::check(cur.state, to, cause)?;
+    if to == RunState::Closed {
+        end_rebase_wait_on(c, id).await?;
+    }
     exec(
         c,
         "UPDATE runs SET state=?1, updated_at=?2 WHERE id=?3",
@@ -2533,6 +2560,9 @@ impl Store for TursoStore {
                 {
                     return Ok(false);
                 }
+            }
+            if run.host.as_deref() != host {
+                end_rebase_wait_on(&c, id).await?;
             }
             exec(
                 &c,

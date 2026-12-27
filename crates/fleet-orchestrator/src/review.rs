@@ -299,6 +299,9 @@ fn on_own_branch(work: &RunRow) -> bool {
 
 /// A worker host's refusal to open a reviewer in a stopped rebase, as the end of its error.
 pub(crate) const REBASING: &str = "the worktree is stopped in a rebase of its branch";
+/// After [`REBASING`] when the run's reviewer on the host is still alive: the hub leaves the run
+/// with it, and does not make it wait.
+pub(crate) const STILL_RUNS: &str = "; its worker still runs";
 /// The same after the rebase, for a review of another commit: followed by the worktree's head.
 pub(crate) const MOVED: &str = "the worktree is now at ";
 
@@ -394,7 +397,7 @@ pub(crate) async fn wait_for_rebase(
     let now = ctx.clock.now().as_second();
     let (asked, not_before) = match refusal {
         RebaseRefusal::Moved(head) => {
-            take_head(ctx, &work, run, host, &head).await?;
+            take_head(ctx, run, &head).await?;
             (asked, now)
         }
         RebaseRefusal::Stopped => {
@@ -402,9 +405,7 @@ pub(crate) async fn wait_for_rebase(
             (asked.saturating_add(1), now + delay)
         }
     };
-    ctx.store
-        .meta_set(&key, &format!("{asked}:{not_before}"))
-        .await?;
+    // told before the count is saved: a crash between the two tells again
     if asked == 1 && not_before > now {
         let text = format!(
             "{} is in review but its worktree on {host} has a stopped rebase: the review waits \
@@ -414,29 +415,39 @@ pub(crate) async fn wait_for_rebase(
         let notifier = ctx.notifier.as_ref();
         raise_needs_owner(&ctx.hub, notifier, &work, crate::checks::ELSEWHERE, &text).await?;
     }
+    ctx.store
+        .meta_set(&key, &format!("{asked}:{not_before}"))
+        .await?;
     Ok(rebase_reason(host))
 }
 
 /// Make the waiting review name `head`, in its row and its brief.
-async fn take_head(
-    ctx: &SpawnCtx,
-    work: &RunRow,
-    review: &RunRow,
-    host: &str,
-    head: &str,
-) -> Result<()> {
-    if let Some(mut row) = crate::placed::row(&*ctx.store, work).await? {
-        row.host = host.to_string();
-        row.head_sha = Some(head.to_string());
-        row.updated_at = ctx.clock.now().as_second();
-        ctx.store.upsert_placed(&row).await?;
-    }
+async fn take_head(ctx: &SpawnCtx, review: &RunRow, head: &str) -> Result<()> {
     if let Some(old) = review.review_sha.as_deref().filter(|s| !s.is_empty()) {
         let path = Path::new(&review.run_dir).join("brief.md");
         let brief = read(&path).replace(old, head);
         crate::worker::atomic_write(&path, brief.as_bytes())?;
     }
     ctx.store.set_review_sha(review.id, Some(head)).await
+}
+
+/// The same for the work run's placed row. Takes that run's lock: the caller holds none.
+pub(crate) async fn take_work_head(
+    ctx: &SpawnCtx,
+    work: RunId,
+    host: &str,
+    head: &str,
+) -> Result<()> {
+    let lock = ctx.run_locks.lock_for(work);
+    let _guard = lock.lock().await;
+    let work = ctx.store.get_run(work).await?;
+    let Some(mut row) = crate::placed::row(&*ctx.store, &work).await? else {
+        return Ok(());
+    };
+    row.host = host.to_string();
+    row.head_sha = Some(head.to_string());
+    row.updated_at = ctx.clock.now().as_second();
+    ctx.store.upsert_placed(&row).await
 }
 
 /// The reviewer opened: its wait is over, and a later rebase is told again.

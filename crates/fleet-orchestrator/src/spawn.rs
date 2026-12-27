@@ -2815,6 +2815,8 @@ enum Then {
     Nothing,
     /// Text for the worker that just opened.
     Say(String),
+    /// The head a rebase left, for the work run's row: under that run's lock.
+    Head { work: RunId, head: String },
     /// Send this owed stop, and tell the owner when it is not confirmed.
     Stop {
         owed: crate::ops::OwedStop,
@@ -2851,6 +2853,9 @@ impl Sent {
         match then {
             Then::Nothing => {}
             Then::Say(text) => done = self.say_late(&run, text).await,
+            Then::Head { work, head } => {
+                done = crate::review::take_work_head(ctx, work, &self.host, &head).await;
+            }
             Then::Stop { owed, tell: true } => {
                 crate::ops::settle_and_tell(ctx, &run, &owed).await;
             }
@@ -2926,13 +2931,18 @@ impl Sent {
             Err(Error::HostRefused(ref why))
                 if current
                     && run.kind == RunKind::Review
-                    && !self.has_worker(&launches)
                     && let Some(refusal) = crate::review::rebase_refusal(why) =>
             {
                 ctx.store
                     .end_launch(&self.at.launch_id, Verdict::Abandoned, None)
                     .await?;
                 redeliver_inbox(&run_dir)?;
+                if let (crate::review::RebaseRefusal::Moved(head), Some(work)) =
+                    (&refusal, run.parent_run)
+                {
+                    let head = head.clone();
+                    *then = Then::Head { work, head };
+                }
                 let why = crate::review::wait_for_rebase(ctx, run, &self.host, refusal).await?;
                 hold_launch(ctx, run, why).await?;
                 crate::ops::clear_owed_stop(ctx, &self.at.launch_id).await
@@ -2959,16 +2969,6 @@ impl Sent {
             Err(_) => crate::ops::clear_owed_stop(ctx, &self.at.launch_id).await,
             Ok(_) => Ok(()),
         }
-    }
-
-    /// Whether an earlier launch of the run may still have a worker on this host.
-    fn has_worker(&self, launches: &[LaunchRow]) -> bool {
-        launches.iter().any(|l| {
-            l.id != self.at.launch_id
-                && l.host.as_deref() == Some(self.host.as_str())
-                && l.block_id.is_some()
-                && l.ended_at.is_none()
-        })
     }
 
     /// The text waiting on the hub, now inside a call: before the lock goes, so that a crash

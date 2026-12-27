@@ -2044,6 +2044,27 @@ fn wait(fx: &Fx) {
     fx.clock.advance(Duration::from_secs(301));
 }
 
+/// The hub's record of a reviewer that waits: `<asks>:<not before>`.
+async fn retry_key(fx: &Fx, rv: i64) -> Option<String> {
+    fx.store
+        .meta_get(&format!("rebase_retry:{rv}"))
+        .await
+        .unwrap()
+}
+
+async fn told_of_rebase(fx: &Fx, work: i64) -> bool {
+    fx.store
+        .was_notified(work, "worktree_elsewhere")
+        .await
+        .unwrap()
+}
+
+fn relaunches(fx: &Fx) -> usize {
+    let calls = fx.link.calls();
+    let relaunch = |c: &&(String, HostCall)| matches!(c.1, HostCall::Relaunch { .. });
+    calls.iter().filter(relaunch).count()
+}
+
 #[tokio::test]
 async fn a_reviewer_refused_for_a_rebase_waits_and_starts_by_itself() {
     let mut fx = Fx::new().await;
@@ -2081,6 +2102,7 @@ async fn a_reviewer_refused_for_a_rebase_waits_and_starts_by_itself() {
     pass(&fx, WorkerState::Up).await;
     eventually!("running", fx.run(rv).await.state == RunState::Running);
     assert_eq!(specs(&fx)[2].reuse_run, Some(work.id));
+    assert_eq!(retry_key(&fx, rv).await, None);
     let slot = fx.store.was_notified(work.id, "worktree_elsewhere").await;
     assert!(!slot.unwrap());
     assert_eq!(owner_events(&fx).await.len(), 1);
@@ -2126,4 +2148,144 @@ async fn a_close_while_the_reviewer_waits_leaves_nothing_to_start() {
     wait(&fx);
     pass(&fx, WorkerState::Up).await;
     assert_eq!(specs(&fx).len(), 1);
+}
+
+#[tokio::test]
+async fn the_rebase_wait_backs_off_to_five_minutes() {
+    let fx = Fx::new().await;
+    let (_, rv) = refused_reviewer(&fx).await;
+    let after = |asked: u32, secs: i64| format!("{asked}:{}", fleet_orchestrator::clock::Clock::now(&*fx.clock).as_second() + secs);
+    assert_eq!(retry_key(&fx, rv).await, Some(after(1, 60)));
+    for (asked, secs) in [(2, 120), (3, 240), (4, 300), (5, 300)] {
+        wait(&fx);
+        fx.link.answer("spawn", refuse(REBASING));
+        pass(&fx, WorkerState::Up).await;
+        let want = Some(after(asked, secs));
+        eventually!("asked again", retry_key(&fx, rv).await == want);
+        eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    }
+}
+
+/// The reviewer opened, then its worker died and the hub's next launch meets a stopped rebase.
+#[tokio::test]
+async fn a_refused_relaunch_of_a_dead_reviewer_waits() {
+    let fx = Fx::new().await;
+    let (_, rv) = refused_reviewer(&fx).await;
+    wait(&fx);
+    fx.link.answer("spawn", opened());
+    pass(&fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    fx.store
+        .transition(rv, RunState::Failed, Cause::Worker, Some("died".into()))
+        .await
+        .unwrap();
+    fx.link.answer("relaunch", refuse(REBASING));
+    relaunch(&fx, &fx.run(rv).await).await;
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    assert!(retry_key(&fx, rv).await.is_some());
+
+    wait(&fx);
+    fx.link.answer("relaunch", opened());
+    pass(&fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    assert_eq!(relaunches(&fx), 2);
+}
+
+/// A refusal that says the worker still runs leaves it its run.
+#[tokio::test]
+async fn a_refused_relaunch_of_a_live_reviewer_keeps_it() {
+    let fx = Fx::new().await;
+    let (_, rv) = refused_reviewer(&fx).await;
+    wait(&fx);
+    fx.link.answer("spawn", opened());
+    pass(&fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    let alive = format!("{REBASING}; its worker still runs");
+    fx.link.answer("relaunch", refuse(&alive));
+    relaunch(&fx, &fx.run(rv).await).await;
+    eventually!(
+        "the run stays",
+        relaunches(&fx) == 1 && fx.run(rv).await.state == RunState::Running
+    );
+    assert_eq!(retry_key(&fx, rv).await, None);
+}
+
+#[tokio::test]
+async fn a_move_ends_the_rebase_wait() {
+    for of_work in [false, true] {
+        let fx = Fx::new().await;
+        let (work, rv) = refused_reviewer(&fx).await;
+        let id = if of_work {
+            for l in fx.store.list_launches(work.id).await.unwrap() {
+                fx.store
+                    .end_launch(&l.id, Verdict::Relaunched, None)
+                    .await
+                    .unwrap();
+            }
+            work.id
+        } else {
+            rv
+        };
+        // the same host again is no move
+        assert!(fx.store.place_run(id, Some("vm")).await.unwrap());
+        assert!(retry_key(&fx, rv).await.is_some());
+        assert!(told_of_rebase(&fx, work.id).await);
+        assert!(fx.store.place_run(id, Some("vm2")).await.unwrap());
+        assert_eq!(retry_key(&fx, rv).await, None, "work run: {of_work}");
+        assert!(!told_of_rebase(&fx, work.id).await);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_try_puts_its_messages_back_and_owes_no_stop() {
+    let fx = Fx::new().await;
+    let work = fx.placed("T-1").await;
+    let work = fx.to_review(&work).await;
+    let rv = review::on_worker_review(&fx.ctx, &fx.cfg, work.id)
+        .await
+        .unwrap()
+        .expect("a review run");
+    fx.spawnable(&work);
+    let inbox = std::path::Path::new(&fx.run(rv).await.run_dir).join("inbox.md");
+    std::fs::write(&inbox, "hello\n").unwrap();
+    let held = fx.link.hold("spawn");
+    pass(&fx, WorkerState::Up).await;
+    eventually!("sent", specs(&fx).len() == 1);
+    let launch = specs(&fx)[0].at.launch_id.clone();
+    // a stop owed while the call was open: the host opened nothing to stop
+    let stop = serde_json::json!({
+        "run": rv, "host": "vm", "launch": launch, "n": 1, "close": "stopped",
+    });
+    fx.store
+        .meta_set(&format!("stop_owed:{launch}"), &stop.to_string())
+        .await
+        .unwrap();
+    assert_eq!(owed(&fx).await, [(rv, launch)]);
+    held.send(refuse(REBASING)).unwrap();
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    eventually!("no stop owed", owed(&fx).await.is_empty());
+    let text = std::fs::read_to_string(&inbox).unwrap();
+    assert!(text.contains("hello"), "{text}");
+}
+
+/// The work run's placed row is its own: it is written under its lock.
+#[tokio::test]
+async fn the_moved_head_is_taken_under_the_work_runs_lock() {
+    let fx = Fx::new().await;
+    let (work, rv) = refused_reviewer(&fx).await;
+    wait(&fx);
+    let moved = format!("the worktree is now at {NEW_HEAD}");
+    fx.link.answer("spawn", refuse(&moved));
+    let lock = fx.ctx.run_locks.lock_for(work.id);
+    let guard = lock.lock().await;
+    pass(&fx, WorkerState::Up).await;
+    eventually!(
+        "the review names the new head",
+        fx.run(rv).await.review_sha.as_deref() == Some(NEW_HEAD)
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let head = || async { fx.store.placed(work.id).await.unwrap().unwrap().head_sha };
+    assert_eq!(head().await.as_deref(), Some(HEAD));
+    drop(guard);
+    eventually!("the row follows", head().await.as_deref() == Some(NEW_HEAD));
 }
