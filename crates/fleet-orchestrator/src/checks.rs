@@ -1092,6 +1092,9 @@ impl Runner {
         // a review that waited for a rebase needs neither checks nor a forge
         for run in runs.iter().filter(|r| r.merged_at.is_none()) {
             let cfg = (ctx.cfg_for)(&run.project);
+            if let Err(e) = Box::pin(review::fulfil_owed(ctx, run.id)).await {
+                tracing::warn!(ticket = %run.ticket, error = %e, "queueing an owed review failed");
+            }
             if let Err(e) = review::resume_deferred(ctx, &cfg, run).await {
                 tracing::warn!(ticket = %run.ticket, error = %e, "resuming a waiting review failed");
             }

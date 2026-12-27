@@ -2705,6 +2705,7 @@ async fn prepare_placed(
         launch_id,
         launch_n: launch.n,
     };
+    name_review(ctx, &spec).await?;
     stop_elsewhere(ctx, run, Some(host)).await?;
     // only a launch that opened on this host can be relaunched there, unless the host lost it
     let known = match prev {
@@ -2728,6 +2729,15 @@ async fn prepare_placed(
         None => HostCall::Spawn(Box::new(spec)),
     };
     Ok((call, at, repo))
+}
+
+/// Before a reviewer's spec is sent: the commit its brief names.
+async fn name_review(ctx: &SpawnCtx, spec: &SpawnSpec) -> Result<()> {
+    if spec.kind != RunKind::Review {
+        return Ok(());
+    }
+    let sha = spec.review_sha.as_deref();
+    crate::review::name_launch(&*ctx.store, &spec.at.launch_id, sha).await
 }
 
 /// The run is starting somewhere else than the hosts of these launches: book every one still
@@ -2828,6 +2838,10 @@ async fn fail_placed(
         &text,
     )
     .await?;
+    // a moved head said of the kept launch while the refused one was in its call
+    if run.kind == RunKind::Review {
+        crate::review::take_kept_head(ctx, run.id, host, &kept.id).await?;
+    }
     crate::link::apply::settle_kept(ctx, run.id);
     Ok(())
 }
@@ -2876,7 +2890,7 @@ pub(crate) async fn placed_spec(
         })?
         .to_string();
     let brief_path = run_dir.join("brief.md");
-    let brief = std::fs::read_to_string(&brief_path).map_err(|e| io(&brief_path, e))?;
+    let mut brief = std::fs::read_to_string(&brief_path).map_err(|e| io(&brief_path, e))?;
     let guard = crate::guard::read_spec(&run_dir)
         .ok_or_else(|| err(format!("{}: the run has no guard file", run.ticket)))?;
     let (mut worktree, mut reuse_run, mut review_sha, mut goal) = (None, None, None, None);
@@ -2888,7 +2902,7 @@ pub(crate) async fn placed_spec(
                 return Err(err(format!("{}: the work run is on the hub", run.ticket)));
             }
         }
-        review_sha = run.review_sha.clone();
+        (review_sha, brief) = crate::review::next_review(&*ctx.store, run, brief).await?;
     } else {
         worktree = sf.worktree.clone();
         goal = sf.goal.clone();
@@ -2935,6 +2949,11 @@ enum Then {
     Nothing,
     /// Text for the worker that just opened.
     Say(String),
+    /// The head a rebase left, for the work run's row: under that run's lock.
+    Head {
+        work: RunId,
+        head: String,
+    },
     /// Send this owed stop, and tell the owner when it is not confirmed.
     Stop {
         owed: crate::ops::OwedStop,
@@ -2971,6 +2990,9 @@ impl Sent {
         match then {
             Then::Nothing => {}
             Then::Say(text) => done = self.say_late(&run, text).await,
+            Then::Head { work, head } => {
+                done = crate::review::take_work_head(ctx, work, &self.host, &head).await;
+            }
             Then::Stop { owed, tell: true } => {
                 crate::ops::settle_and_tell(ctx, &run, &owed).await;
             }
@@ -2985,7 +3007,7 @@ impl Sent {
     }
 
     async fn apply(&self, run: &RunRow, reply: Result<HostReply>, then: &mut Then) -> Result<()> {
-        let (ctx, id) = (&self.ctx, self.at.run);
+        let (ctx, id, launch) = (&self.ctx, self.at.run, &self.at.launch_id);
         let launches = match again(|| ctx.store.list_launches(id)).await {
             Ok(l) => l,
             Err(e) => {
@@ -3015,7 +3037,11 @@ impl Sent {
                     return Ok(());
                 };
                 self.running(run, &launches, facts, &block).await?;
-                if let Some(text) = self.take_waiting(&run_dir).await? {
+                // said while the launch was in its call: the worker is gone already
+                let news = crate::link::apply::heard_moved(ctx, id, &self.host, launch).await?;
+                if let Some((work, head)) = news {
+                    *then = Then::Head { work, head };
+                } else if let Some(text) = self.take_waiting(&run_dir).await? {
                     *then = Then::Say(text);
                 }
                 Ok(())
@@ -3041,6 +3067,26 @@ impl Sent {
                     *then = self.stop_left(run, Verdict::Stopped, true).await;
                 }
                 Ok(())
+            }
+            // no reviewer in a stopped rebase: it goes back to the queue, not failed
+            Err(Error::HostRefused(ref why))
+                if current
+                    && run.kind == RunKind::Review
+                    && let Some(refusal) = crate::review::rebase_refusal(why) =>
+            {
+                ctx.store
+                    .end_launch(&self.at.launch_id, Verdict::Abandoned, None)
+                    .await?;
+                redeliver_inbox(&run_dir)?;
+                if let (crate::review::RebaseRefusal::Moved(head), Some(work)) =
+                    (&refusal, run.parent_run)
+                {
+                    let head = head.clone();
+                    *then = Then::Head { work, head };
+                }
+                let why = crate::review::wait_for_rebase(ctx, run, &self.host, refusal).await?;
+                hold_launch(ctx, run, why).await?;
+                crate::ops::clear_owed_stop(ctx, &self.at.launch_id).await
             }
             Err(e) if self.resend || matches!(e, Error::HostRefused(_)) => {
                 let why = match e {
@@ -3134,6 +3180,7 @@ impl Sent {
                 updated_at: ctx.clock.now().as_second(),
             })
             .await?;
+        crate::review::rebase_over(ctx, run).await?;
         // the worker has its text
         carry_now(Path::new(&run.run_dir))?;
         let unbooked = unbooked_launches(ctx, id).await?;
@@ -3424,6 +3471,7 @@ pub(crate) async fn resend_placed(ctx: &SpawnCtx, host: &str, at: &LaunchRef) ->
         }
     };
     spec.at = at.clone();
+    name_review(ctx, &spec).await?;
     let launches = ctx.store.list_launches(run.id).await?;
     if launches
         .iter()

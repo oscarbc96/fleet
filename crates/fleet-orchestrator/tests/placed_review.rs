@@ -2,21 +2,28 @@
 
 mod fake_store;
 mod placed_fx;
+mod queue_fx;
 mod support;
 
 use std::fs;
 use std::time::Duration;
 
 use fleet_orchestrator::checks;
+use fleet_orchestrator::config::HostRole;
 use fleet_orchestrator::forge::{CheckRun, CheckState, PrInfo};
 use fleet_orchestrator::link::apply::apply_batch;
+use fleet_orchestrator::link::wire::{Beat, OpState};
 use fleet_orchestrator::link::wire::{
-    HostCall, HostReply, LaunchRef, Signal, SignalBody, SignalEnvelope, Spawned,
+    HostCall, HostReply, LaunchRef, Signal, SignalBody, SignalEnvelope, SpawnSpec, Spawned,
 };
+use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::ops::{self, SayOutcome, SayResult};
 use fleet_orchestrator::paths::RunKind;
+use fleet_orchestrator::placement::{HostState as WorkerState, WorkerHost};
 use fleet_orchestrator::prloop;
 use fleet_orchestrator::protocol::{PrCommentParams, RunRef, SpawnOverrides};
+use fleet_orchestrator::queue::{RecentSpawns, pass_placed};
+use fleet_orchestrator::remote::hostcache::NoHosts;
 use fleet_orchestrator::review;
 use fleet_orchestrator::reviewq;
 use fleet_orchestrator::state::{Cause, RunState};
@@ -1034,6 +1041,138 @@ async fn placed_reviewer(fx: &Fx) -> (i64, i64) {
     (work.id, fx.launched(new, Some("vm"), "b2").await.id)
 }
 
+/// A placed work run in review and its running reviewer, whose launch has no record of the
+/// commit it named, as one an older hub sent.
+async fn unrecorded_reviewer(fx: &Fx) -> (RunRow, i64) {
+    let work = fx.placed("T-1").await;
+    let work = fx.to_review(&work).await;
+    let new = fx.insert("T-1", RunKind::Review, Some(work.id)).await;
+    let rv = fx.launched(new, Some("vm"), "b2").await.id;
+    fx.store.set_review_sha(rv, Some(HEAD)).await.unwrap();
+    let key = format!("launch_sha:l-{rv}");
+    fx.store.meta_delete(&key).await.unwrap();
+    fx.spawnable(&work);
+    fx.link
+        .answer("stop", Ok(HostReply::Stopped { tokens: None }));
+    (work, rv)
+}
+
+/// The review run queued after `rv`, if there is one.
+async fn next_review_run(fx: &Fx, work: &RunRow, rv: i64) -> Option<RunRow> {
+    fx.store
+        .find_run(&work.project, &work.ticket, RunKind::Review)
+        .await
+        .unwrap()
+        .filter(|r| r.id != rv)
+}
+
+async fn review_done(fx: &Fx) -> Vec<String> {
+    fake_store::all_events(&fx.store)
+        .await
+        .iter()
+        .filter(|e| e.kind == "REVIEW_DONE")
+        .map(events::format_line)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_pass_of_a_launch_without_a_record_is_asked_again() {
+    let fx = Fx::new().await;
+    let (work, rv) = unrecorded_reviewer(&fx).await;
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, Some("looks good"))
+        .await
+        .unwrap();
+    let after = fx.run(work.id).await;
+    assert_eq!((after.verdict, after.review_sha), (None, None));
+    let next = next_review_run(&fx, &work, rv).await.expect("a new review");
+    assert_eq!(next.state, RunState::Queued);
+    let done = review_done(&fx).await;
+    assert!(done[0].contains("not counted"), "{done:?}");
+    assert!(done[0].contains("looks good"), "{done:?}");
+}
+
+#[tokio::test]
+async fn a_fail_of_an_unknown_commit_still_counts() {
+    let fx = Fx::new().await;
+    let (work, rv) = unrecorded_reviewer(&fx).await;
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Fail, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.run(work.id).await.verdict.as_deref(), Some("fail"));
+    assert!(next_review_run(&fx, &work, rv).await.is_none());
+}
+
+#[tokio::test]
+async fn an_uncounted_pass_that_queues_nothing_is_told() {
+    let fx = Fx::new().await;
+    let (work, rv) = unrecorded_reviewer(&fx).await;
+    fs::remove_file(fx.run_dir(&work).join("guard.json")).unwrap();
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, None)
+        .await
+        .unwrap();
+    assert!(next_review_run(&fx, &work, rv).await.is_none());
+    let told = owner_events(&fx).await;
+    assert!(
+        told.iter().any(|t| t.contains("no reviewer queued")),
+        "{told:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_uncounted_pass_without_auto_review_asks_for_none_and_says_why() {
+    let mut fx = Fx::new().await;
+    fx.cfg.review.auto = false;
+    let cfg = fx.cfg.clone();
+    fx.ctx.cfg_for = std::sync::Arc::new(move |_| cfg.clone());
+    let (work, rv) = unrecorded_reviewer(&fx).await;
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, None)
+        .await
+        .unwrap();
+    assert!(next_review_run(&fx, &work, rv).await.is_none());
+    let done = review_done(&fx).await;
+    assert!(!done[0].contains("reviewing again"), "{done:?}");
+    let told = owner_events(&fx).await;
+    assert!(
+        told.iter()
+            .any(|t| t.contains("did not count") && t.contains("commit")),
+        "{told:?}"
+    );
+}
+
+/// fleetd dies between the close of the reviewer and the queueing of the next one.
+#[tokio::test]
+async fn the_review_owed_by_an_uncounted_pass_survives_a_crash() {
+    let mut fx = Fx::new().await;
+    let (work, rv) = unrecorded_reviewer(&fx).await;
+    dies_after_the_close(&mut fx, rv, None).await;
+    assert!(next_review_run(&fx, &work, rv).await.is_none());
+    // the hook is replayed, then fleetd starts
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, None)
+        .await
+        .unwrap();
+    review::on_start(&fx.ctx).await;
+    let next = next_review_run(&fx, &work, rv).await.expect("a new review");
+    review::on_start(&fx.ctx).await;
+    assert_eq!(next_review_run(&fx, &work, rv).await.unwrap().id, next.id);
+    assert_eq!(owner_events(&fx).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_closed_reviewer_keeps_no_record_of_its_launches() {
+    let fx = Fx::new().await;
+    let (_, rv) = placed_reviewer(&fx).await;
+    let keys = [format!("launch_sha:l-{rv}"), format!("launch_moved:l-{rv}")];
+    fx.store.meta_set(&keys[1], NEW_HEAD).await.unwrap();
+    fx.link
+        .answer("stop", Ok(HostReply::Stopped { tokens: None }));
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, None)
+        .await
+        .unwrap();
+    for key in keys {
+        assert_eq!(fx.store.meta_get(&key).await.unwrap(), None, "{key}");
+    }
+}
+
 #[tokio::test]
 async fn a_failed_booking_still_stops_the_reviewer_on_its_host() {
     let fx = Fx::new().await;
@@ -1947,4 +2086,672 @@ async fn a_note_of_a_run_that_moved_to_the_hub_is_still_kept_in_step() {
     assert_eq!((times(&doc, A), times(&doc, B)), (0, 1), "{doc}");
     prloop::dismiss(&fx.ctx, &params("ic:2")).await.unwrap();
     assert_eq!(times(&inbox(&fx, &run), pointer), 0);
+}
+
+const REBASING: &str = "the worktree is stopped in a rebase of its branch";
+const NEW_HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+fn refuse(why: &str) -> Result<HostReply, Error> {
+    Err(Error::HostRefused(format!("host vm: {why}")))
+}
+
+/// A queue pass with `vm` in `state`; the hub is allowed too and has room.
+async fn pass(fx: &Fx, state: WorkerState) {
+    let mut vm = queue_fx::vm_cfg(Some(4));
+    vm.role = HostRole::Worker;
+    vm.accept = vec!["demo".into()];
+    let mut load = queue_fx::sample(64.0, 0.0);
+    load.ncpu = 16;
+    let workers = [WorkerHost {
+        cfg: vm,
+        state,
+        draining: false,
+        beat: Some(Beat {
+            sample: load.clone(),
+            live: vec![],
+            lock_used: 0,
+            lock_total: 2,
+            op: OpState::Unlocked,
+            accounts: vec![],
+            runtimes: vec!["claude".into()],
+            version: "0.6.0".into(),
+            link: (1, 0),
+        }),
+        live: 0,
+        light_live: 0,
+        placed_since_beat: 0,
+    }];
+    let cfg = fx.cfg.clone();
+    let cfg_for = move |_: &str| {
+        let mut c = cfg.clone();
+        c.requires.hosts = Some(vec!["vm".into(), "mac".into()]);
+        c.machine.name = Some("mac".into());
+        c
+    };
+    pass_placed(
+        &*fx.store,
+        &queue_fx::FakeSampler(queue_fx::sample(64.0, 0.0)),
+        &cfg_for,
+        &*fx.clock,
+        &fx.ctx,
+        &fx.cfg.capacity,
+        &RecentSpawns::default(),
+        &NoHosts,
+        &|_| None,
+        &workers,
+    )
+    .await
+    .unwrap();
+}
+
+fn specs(fx: &Fx) -> Vec<SpawnSpec> {
+    fx.link
+        .calls()
+        .into_iter()
+        .filter_map(|(_, c)| match c {
+            HostCall::Spawn(s) => Some(*s),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A placed work run in review whose reviewer was just refused for a stopped rebase.
+async fn refused_reviewer(fx: &Fx) -> (RunRow, i64) {
+    let work = fx.placed("T-1").await;
+    let work = fx.to_review(&work).await;
+    let rv = review::on_worker_review(&fx.ctx, &fx.cfg, work.id)
+        .await
+        .unwrap()
+        .expect("a review run");
+    fx.spawnable(&work);
+    fx.link.answer("spawn", refuse(REBASING));
+    pass(fx, WorkerState::Up).await;
+    eventually!(
+        "the reviewer waits",
+        fx.run(rv).await.state == RunState::Queued && !owner_events(fx).await.is_empty()
+    );
+    (work, rv)
+}
+
+fn wait(fx: &Fx) {
+    fx.clock.advance(Duration::from_secs(301));
+}
+
+/// The hub's record of a reviewer that waits: `<asks>:<not before>`.
+async fn retry_key(fx: &Fx, rv: i64) -> Option<String> {
+    fx.store
+        .meta_get(&format!("rebase_retry:{rv}"))
+        .await
+        .unwrap()
+}
+
+async fn told_of_rebase(fx: &Fx, work: i64) -> bool {
+    fx.store
+        .was_notified(work, "worktree_elsewhere")
+        .await
+        .unwrap()
+}
+
+fn relaunches(fx: &Fx) -> usize {
+    let calls = fx.link.calls();
+    let relaunch = |c: &&(String, HostCall)| matches!(c.1, HostCall::Relaunch { .. });
+    calls.iter().filter(relaunch).count()
+}
+
+#[tokio::test]
+async fn a_reviewer_refused_for_a_rebase_waits_and_starts_by_itself() {
+    let mut fx = Fx::new().await;
+    let (work, rv) = refused_reviewer(&fx).await;
+    let row = fx.run(rv).await;
+    assert_eq!(
+        row.waiting_reason.as_deref(),
+        Some("waiting: the worktree on vm is stopped in a rebase")
+    );
+    assert!(fx.store.list_outcomes(rv).await.unwrap().is_empty());
+    let told = owner_events(&fx).await;
+    assert!(told[0].contains("stopped rebase"), "{told:?}");
+
+    // not again at once
+    pass(&fx, WorkerState::Up).await;
+    assert_eq!(specs(&fx).len(), 1);
+
+    // the hub restarts, the host is away: the reviewer goes nowhere else
+    restart(&mut fx);
+    wait(&fx);
+    pass(&fx, WorkerState::Down).await;
+    assert_eq!(specs(&fx).len(), 1);
+    assert_eq!(fx.run(rv).await.state, RunState::Queued);
+
+    fx.link.answer("spawn", refuse(REBASING));
+    pass(&fx, WorkerState::Up).await;
+    eventually!(
+        "asked again",
+        specs(&fx).len() == 2 && fx.run(rv).await.state == RunState::Queued
+    );
+    assert_eq!(owner_events(&fx).await.len(), 1);
+
+    wait(&fx);
+    fx.link.answer("spawn", opened());
+    pass(&fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    assert_eq!(specs(&fx)[2].reuse_run, Some(work.id));
+    assert_eq!(retry_key(&fx, rv).await, None);
+    let slot = fx.store.was_notified(work.id, "worktree_elsewhere").await;
+    assert!(!slot.unwrap());
+    assert_eq!(owner_events(&fx).await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_waiting_reviewer_takes_the_head_the_rebase_left() {
+    let fx = Fx::new().await;
+    let (work, rv) = refused_reviewer(&fx).await;
+    wait(&fx);
+    let moved = format!("the worktree is now at {NEW_HEAD}");
+    fx.link.answer("spawn", refuse(&moved));
+    pass(&fx, WorkerState::Up).await;
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    // named once the launch that reads it opened
+    assert_eq!(fx.run(rv).await.review_sha.as_deref(), Some(HEAD));
+    let placed = fx.store.placed(work.id).await.unwrap().unwrap();
+    assert_eq!(placed.head_sha.as_deref(), Some(NEW_HEAD));
+    fx.link.answer("spawn", opened());
+    pass(&fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    assert_eq!(fx.run(rv).await.review_sha.as_deref(), Some(NEW_HEAD));
+    let sent = &specs(&fx)[2];
+    assert_eq!(sent.review_sha.as_deref(), Some(NEW_HEAD));
+    assert!(sent.brief.contains(NEW_HEAD), "{}", sent.brief);
+    assert!(!sent.brief.contains(HEAD), "{}", sent.brief);
+}
+
+#[tokio::test]
+async fn a_close_while_the_reviewer_waits_leaves_nothing_to_start() {
+    let fx = Fx::new().await;
+    let (work, rv) = refused_reviewer(&fx).await;
+    // the worker only: the reviewer was never opened
+    fx.link.answer("stop", stopped());
+    let r = RunRef {
+        project: work.project.clone(),
+        ticket: work.ticket.clone(),
+        kind: work.kind,
+    };
+    ops::close(&fx.ctx, &r, Verdict::Pass, None).await.unwrap();
+    assert_eq!(fx.run(rv).await.state, RunState::Closed);
+    wait(&fx);
+    pass(&fx, WorkerState::Up).await;
+    assert_eq!(specs(&fx).len(), 1);
+}
+
+#[tokio::test]
+async fn the_rebase_wait_backs_off_to_five_minutes() {
+    let fx = Fx::new().await;
+    let (_, rv) = refused_reviewer(&fx).await;
+    let after = |asked: u32, secs: i64| {
+        format!(
+            "{asked}:{}",
+            fleet_orchestrator::clock::Clock::now(&*fx.clock).as_second() + secs
+        )
+    };
+    assert_eq!(retry_key(&fx, rv).await, Some(after(1, 60)));
+    for (asked, secs) in [(2, 120), (3, 240), (4, 300), (5, 300)] {
+        wait(&fx);
+        fx.link.answer("spawn", refuse(REBASING));
+        pass(&fx, WorkerState::Up).await;
+        let want = Some(after(asked, secs));
+        eventually!("asked again", retry_key(&fx, rv).await == want);
+        eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    }
+}
+
+/// The reviewer opened, then its worker died and the hub's next launch meets a stopped rebase.
+#[tokio::test]
+async fn a_refused_relaunch_of_a_dead_reviewer_waits() {
+    let fx = Fx::new().await;
+    let (_, rv) = refused_reviewer(&fx).await;
+    wait(&fx);
+    fx.link.answer("spawn", opened());
+    pass(&fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    fx.store
+        .transition(rv, RunState::Failed, Cause::Worker, Some("died".into()))
+        .await
+        .unwrap();
+    fx.link.answer("relaunch", refuse(REBASING));
+    relaunch(&fx, &fx.run(rv).await).await;
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    assert!(retry_key(&fx, rv).await.is_some());
+
+    wait(&fx);
+    fx.link.answer("relaunch", opened());
+    pass(&fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    assert_eq!(relaunches(&fx), 2);
+}
+
+/// A refusal that says the worker still runs leaves it its run.
+#[tokio::test]
+async fn a_refused_relaunch_of_a_live_reviewer_keeps_it() {
+    let fx = Fx::new().await;
+    let (_, rv) = refused_reviewer(&fx).await;
+    wait(&fx);
+    fx.link.answer("spawn", opened());
+    pass(&fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    let alive = format!("{REBASING}; its worker still runs");
+    fx.link.answer("relaunch", refuse(&alive));
+    relaunch(&fx, &fx.run(rv).await).await;
+    eventually!(
+        "the run stays",
+        relaunches(&fx) == 1 && fx.run(rv).await.state == RunState::Running
+    );
+    assert_eq!(retry_key(&fx, rv).await, None);
+}
+
+/// The first reviewer is running, on `HEAD`.
+async fn running_reviewer(fx: &Fx) -> (RunRow, i64) {
+    let (work, rv) = refused_reviewer(fx).await;
+    wait(fx);
+    fx.link.answer("spawn", opened());
+    pass(fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    (work, rv)
+}
+
+/// The host judged the reviewer dead and named the new head, then refused the relaunch for
+/// another reason: the old launch stays, and its verdict is of the commit it read.
+#[tokio::test]
+async fn a_verdict_of_the_old_launch_names_the_commit_it_read() {
+    let fx = Fx::new().await;
+    let (work, rv) = running_reviewer(&fx).await;
+    let moved = format!("the worktree is now at {NEW_HEAD}");
+    fx.link.answer("relaunch", refuse(&moved));
+    relaunch(&fx, &fx.run(rv).await).await;
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    fx.link
+        .answer("relaunch", refuse("not relaunched: no account"));
+    pass(&fx, WorkerState::Up).await;
+    eventually!("the old launch stays", {
+        relaunches(&fx) == 2 && fx.run(rv).await.state == RunState::Running
+    });
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.run(work.id).await.review_sha.as_deref(), Some(HEAD));
+}
+
+fn from_host(at: LaunchRef, body: SignalBody) -> SignalEnvelope {
+    SignalEnvelope::try_from(Signal {
+        uuid: uuid::Uuid::new_v4().to_string(),
+        at,
+        ts_ms: 1_766_138_400_000,
+        body,
+    })
+    .unwrap()
+}
+
+async fn latest(fx: &Fx, run: i64) -> LaunchRef {
+    let l = fx.store.latest_launch(run).await.unwrap().unwrap();
+    LaunchRef {
+        run,
+        launch_id: l.id,
+        launch_n: l.n,
+    }
+}
+
+/// The host replaces `old` with a launch of its own, and the hub hears of it.
+async fn host_relaunches(fx: &Fx, old: &LaunchRef) {
+    let Ok(HostReply::Spawned(spawned)) = opened() else {
+        panic!("a spawn reply");
+    };
+    let at = LaunchRef {
+        run: old.run,
+        launch_id: uuid::Uuid::new_v4().to_string(),
+        launch_n: old.launch_n + 1,
+    };
+    let body = SignalBody::Launched {
+        replaces: old.launch_id.clone(),
+        spawned,
+    };
+    let news = vec![from_host(at.clone(), body)];
+    let stop = apply_batch(&fx.ctx, None, Some(&fx.ctx), "vm", news)
+        .await
+        .unwrap();
+    assert!(stop.stop.is_empty(), "{stop:?}");
+    let launches = fx.store.list_launches(old.run).await.unwrap();
+    assert!(
+        launches.iter().any(|l| l.id == at.launch_id),
+        "{launches:?}"
+    );
+    assert_eq!(fx.run(old.run).await.state, RunState::Running);
+}
+
+/// The reviewer passes: the commit its work run records.
+async fn passes(fx: &Fx, work: &RunRow, rv: i64) -> (Option<String>, Option<String>) {
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, None)
+        .await
+        .unwrap();
+    let work = fx.run(work.id).await;
+    let verdict = work.verdict;
+    (verdict, work.review_sha)
+}
+
+/// The head moved under the running reviewer: the hub's relaunch is refused for it.
+async fn refused_for_the_new_head(fx: &Fx, rv: i64) {
+    let moved = format!("the worktree is now at {NEW_HEAD}");
+    fx.link.answer("relaunch", refuse(&moved));
+    relaunch(fx, &fx.run(rv).await).await;
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+}
+
+#[tokio::test]
+async fn a_reviewer_the_host_relaunched_read_the_commit_the_hub_sent_it() {
+    let fx = Fx::new().await;
+    let (work, rv) = running_reviewer(&fx).await;
+    let old = latest(&fx, rv).await;
+    host_relaunches(&fx, &old).await;
+    let got = passes(&fx, &work, rv).await;
+    assert_eq!(got, (Some("pass".into()), Some(HEAD.into())));
+}
+
+/// The launch with the new head opened and its reply was lost: the host's next launch of the
+/// reviewer read that head.
+#[tokio::test]
+async fn an_adopted_reviewer_after_a_lost_reply_names_the_new_head() {
+    let fx = Fx::new().await;
+    let (work, rv) = running_reviewer(&fx).await;
+    refused_for_the_new_head(&fx, rv).await;
+    let lost = Err(Error::HostUnclear("vm: no answer".into()));
+    fx.link.answer("relaunch", lost);
+    pass(&fx, WorkerState::Up).await;
+    eventually!("sent", relaunches(&fx) == 2);
+    let sent = latest(&fx, rv).await;
+    host_relaunches(&fx, &sent).await;
+    assert_eq!(fx.run(rv).await.review_sha.as_deref(), Some(NEW_HEAD));
+    assert_eq!(fx.store.meta_get(&head_key(rv)).await.unwrap(), None);
+    let got = passes(&fx, &work, rv).await;
+    assert_eq!(got, (Some("pass".into()), Some(NEW_HEAD.into())));
+}
+
+/// The launch with the new head was refused: before or after the host stored that head, the hub
+/// cannot tell. What the host then launches by itself counts for no commit.
+#[tokio::test]
+async fn a_reviewer_that_may_have_read_either_head_is_asked_again() {
+    for why in [
+        "not relaunched: no account",
+        "the launch opened no tab: rex failed",
+    ] {
+        let fx = Fx::new().await;
+        let (work, rv) = running_reviewer(&fx).await;
+        let old = latest(&fx, rv).await;
+        refused_for_the_new_head(&fx, rv).await;
+        fx.link.answer("relaunch", refuse(why));
+        pass(&fx, WorkerState::Up).await;
+        eventually!("the old launch stays", {
+            relaunches(&fx) == 2 && fx.run(rv).await.state == RunState::Running
+        });
+        host_relaunches(&fx, &old).await;
+        let pending = fx.store.meta_get(&head_key(rv)).await.unwrap();
+        assert_eq!(pending.as_deref(), Some(NEW_HEAD), "{why}");
+        assert_eq!(fx.run(rv).await.review_sha.as_deref(), Some(HEAD), "{why}");
+        assert_eq!(passes(&fx, &work, rv).await, (None, None), "{why}");
+        let next = fx
+            .store
+            .find_run(&work.project, &work.ticket, RunKind::Review)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(next.id, rv, "{why}");
+        assert_eq!(next.state, RunState::Queued);
+        assert_eq!(next.review_sha.as_deref(), Some(NEW_HEAD));
+    }
+}
+
+/// The host says it once per launch: news that arrives while a launch is in its call is kept.
+#[tokio::test]
+async fn a_moved_head_heard_while_the_launch_is_in_its_call_is_not_lost() {
+    let fx = Fx::new().await;
+    let (_, rv) = refused_reviewer(&fx).await;
+    wait(&fx);
+    let held = fx.link.hold("spawn");
+    pass(&fx, WorkerState::Up).await;
+    eventually!("sent", specs(&fx).len() == 2);
+    assert_eq!(fx.run(rv).await.state, RunState::Spawning);
+    let body = SignalBody::NeedsOwner {
+        reason: "launch_waits".into(),
+        text: format!("waiting: the worktree is now at {NEW_HEAD}"),
+    };
+    let news = vec![from_host(specs(&fx)[1].at.clone(), body)];
+    apply_batch(&fx.ctx, None, Some(&fx.ctx), "vm", news)
+        .await
+        .unwrap();
+    held.send(opened()).unwrap();
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    let work = fx.run(rv).await.parent_run.unwrap();
+    eventually!("the row has the head", {
+        let row = fx.store.placed(work).await.unwrap().unwrap();
+        row.head_sha.as_deref() == Some(NEW_HEAD)
+    });
+    fx.link.answer("relaunch", opened());
+    pass(&fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    assert_eq!(fx.run(rv).await.review_sha.as_deref(), Some(NEW_HEAD));
+}
+
+fn moved_news(at: LaunchRef) -> SignalEnvelope {
+    let body = SignalBody::NeedsOwner {
+        reason: "launch_waits".into(),
+        text: format!("waiting: the worktree is now at {NEW_HEAD}"),
+    };
+    from_host(at, body)
+}
+
+/// The news names the launch the run keeps, and arrives while a later one is in its call.
+#[tokio::test]
+async fn a_moved_head_is_not_lost_when_the_next_launch_is_refused() {
+    let fx = Fx::new().await;
+    let (_, rv) = running_reviewer(&fx).await;
+    let old = latest(&fx, rv).await;
+    let held = fx.link.hold("relaunch");
+    relaunch(&fx, &fx.run(rv).await).await;
+    eventually!("sent", relaunches(&fx) == 1);
+    let news = vec![moved_news(old)];
+    apply_batch(&fx.ctx, None, Some(&fx.ctx), "vm", news)
+        .await
+        .unwrap();
+    held.send(refuse("not relaunched: no account")).unwrap();
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+}
+
+/// fleetd died between the reply that opened the launch and the news kept for it.
+#[tokio::test]
+async fn a_kept_moved_head_is_taken_when_fleetd_starts() {
+    let fx = Fx::new().await;
+    let (_, rv) = running_reviewer(&fx).await;
+    let old = latest(&fx, rv).await;
+    let key = format!("launch_moved:{}", old.launch_id);
+    fx.store.meta_set(&key, NEW_HEAD).await.unwrap();
+    review::on_start(&fx.ctx).await;
+    assert_eq!(fx.run(rv).await.state, RunState::Queued);
+}
+
+/// The head of the row changed between the launch and its resend: the host may have stored
+/// either brief.
+#[tokio::test]
+async fn a_launch_sent_with_two_commits_counts_for_none() {
+    let fx = Fx::new().await;
+    let (work, rv) = unclear_reviewer(&fx).await;
+    // the first brief named no commit
+    assert_eq!(fx.run(rv).await.review_sha, None);
+    fx.store.set_review_sha(rv, Some(NEW_HEAD)).await.unwrap();
+    fx.clock.advance(Duration::from_secs(3600));
+    fx.link.answer("spawn", opened());
+    Liveness::new()
+        .pass(&fx.ctx, &Default::default())
+        .await
+        .unwrap();
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    assert_eq!(passes(&fx, &work, rv).await, (None, None));
+}
+
+fn head_key(review: i64) -> String {
+    format!("rebase_head:{review}")
+}
+
+/// What the host sends when its own relaunch of the reviewer finds another head.
+#[tokio::test]
+async fn a_head_the_host_reports_is_taken_and_relaunched() {
+    let fx = Fx::new().await;
+    let (_, rv) = running_reviewer(&fx).await;
+    let l = fx.store.latest_launch(rv).await.unwrap().unwrap();
+    let news = SignalEnvelope::try_from(Signal {
+        uuid: uuid::Uuid::new_v4().to_string(),
+        at: LaunchRef {
+            run: rv,
+            launch_id: l.id.clone(),
+            launch_n: l.n,
+        },
+        ts_ms: 1_766_138_400_000,
+        body: SignalBody::NeedsOwner {
+            reason: "launch_waits".into(),
+            text: format!("waiting: the worktree is now at {NEW_HEAD}"),
+        },
+    })
+    .unwrap();
+    let before = owner_events(&fx).await.len();
+    apply_batch(&fx.ctx, None, Some(&fx.ctx), "vm", vec![news])
+        .await
+        .unwrap();
+    assert_eq!(fx.run(rv).await.state, RunState::Queued);
+    assert_eq!(owner_events(&fx).await.len(), before);
+    assert_eq!(fx.run(rv).await.review_sha.as_deref(), Some(HEAD));
+    fx.link.answer("relaunch", opened());
+    pass(&fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    assert_eq!(fx.run(rv).await.review_sha.as_deref(), Some(NEW_HEAD));
+}
+
+/// A work run that left the host just before the row is written keeps its own row.
+#[tokio::test]
+async fn the_moved_head_leaves_a_moved_work_run_alone() {
+    let fx = Fx::new().await;
+    let (work, rv) = refused_reviewer(&fx).await;
+    wait(&fx);
+    let moved = format!("the worktree is now at {NEW_HEAD}");
+    fx.link.answer("spawn", refuse(&moved));
+    let lock = fx.ctx.run_locks.lock_for(work.id);
+    let guard = lock.lock().await;
+    pass(&fx, WorkerState::Up).await;
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    for l in fx.store.list_launches(work.id).await.unwrap() {
+        fx.store
+            .end_launch(&l.id, Verdict::Relaunched, None)
+            .await
+            .unwrap();
+    }
+    assert!(fx.store.place_run(work.id, Some("vm2")).await.unwrap());
+    fx.row(&work, "vm2", Some(HEAD)).await;
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let row = fx.store.placed(work.id).await.unwrap().unwrap();
+    assert_eq!(
+        (row.host.as_str(), row.head_sha.as_deref()),
+        ("vm2", Some(HEAD))
+    );
+}
+
+#[tokio::test]
+async fn a_closed_reviewer_no_longer_waits_for_the_rebase() {
+    let fx = Fx::new().await;
+    let (work, rv) = refused_reviewer(&fx).await;
+    assert!(told_of_rebase(&fx, work.id).await);
+    fx.store.meta_set(&head_key(rv), NEW_HEAD).await.unwrap();
+    review::on_changes_asked(&fx.ctx, work.id).await.unwrap();
+    assert_eq!(fx.run(rv).await.state, RunState::Closed);
+    assert_eq!(retry_key(&fx, rv).await, None);
+    assert_eq!(fx.store.meta_get(&head_key(rv)).await.unwrap(), None);
+    assert!(!told_of_rebase(&fx, work.id).await);
+}
+
+#[tokio::test]
+async fn a_move_ends_the_rebase_wait() {
+    for of_work in [false, true] {
+        let fx = Fx::new().await;
+        let (work, rv) = refused_reviewer(&fx).await;
+        let id = if of_work {
+            for l in fx.store.list_launches(work.id).await.unwrap() {
+                fx.store
+                    .end_launch(&l.id, Verdict::Relaunched, None)
+                    .await
+                    .unwrap();
+            }
+            work.id
+        } else {
+            rv
+        };
+        fx.store.meta_set(&head_key(rv), NEW_HEAD).await.unwrap();
+        // the same host again is no move
+        assert!(fx.store.place_run(id, Some("vm")).await.unwrap());
+        assert!(fx.store.meta_get(&head_key(rv)).await.unwrap().is_some());
+        assert!(retry_key(&fx, rv).await.is_some());
+        assert!(told_of_rebase(&fx, work.id).await);
+        assert!(fx.store.place_run(id, Some("vm2")).await.unwrap());
+        assert_eq!(retry_key(&fx, rv).await, None, "work run: {of_work}");
+        assert_eq!(fx.store.meta_get(&head_key(rv)).await.unwrap(), None);
+        assert!(!told_of_rebase(&fx, work.id).await);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_try_puts_its_messages_back_and_owes_no_stop() {
+    let fx = Fx::new().await;
+    let work = fx.placed("T-1").await;
+    let work = fx.to_review(&work).await;
+    let rv = review::on_worker_review(&fx.ctx, &fx.cfg, work.id)
+        .await
+        .unwrap()
+        .expect("a review run");
+    fx.spawnable(&work);
+    let inbox = std::path::Path::new(&fx.run(rv).await.run_dir).join("inbox.md");
+    std::fs::write(&inbox, "hello\n").unwrap();
+    let held = fx.link.hold("spawn");
+    pass(&fx, WorkerState::Up).await;
+    eventually!("sent", specs(&fx).len() == 1);
+    let launch = specs(&fx)[0].at.launch_id.clone();
+    // a stop owed while the call was open: the host opened nothing to stop
+    let stop = serde_json::json!({
+        "run": rv, "host": "vm", "launch": launch, "n": 1, "close": "stopped",
+    });
+    fx.store
+        .meta_set(&format!("stop_owed:{launch}"), &stop.to_string())
+        .await
+        .unwrap();
+    assert_eq!(owed(&fx).await, [(rv, launch)]);
+    held.send(refuse(REBASING)).unwrap();
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    eventually!("no stop owed", owed(&fx).await.is_empty());
+    let text = std::fs::read_to_string(&inbox).unwrap();
+    assert!(text.contains("hello"), "{text}");
+}
+
+/// The work run's placed row is its own: it is written under its lock.
+#[tokio::test]
+async fn the_moved_head_is_taken_under_the_work_runs_lock() {
+    let fx = Fx::new().await;
+    let (work, rv) = refused_reviewer(&fx).await;
+    wait(&fx);
+    let moved = format!("the worktree is now at {NEW_HEAD}");
+    fx.link.answer("spawn", refuse(&moved));
+    let lock = fx.ctx.run_locks.lock_for(work.id);
+    let guard = lock.lock().await;
+    pass(&fx, WorkerState::Up).await;
+    let key = format!("rebase_head:{rv}");
+    eventually!(
+        "the new head is kept",
+        fx.store.meta_get(&key).await.unwrap().as_deref() == Some(NEW_HEAD)
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let head = || async { fx.store.placed(work.id).await.unwrap().unwrap().head_sha };
+    assert_eq!(head().await.as_deref(), Some(HEAD));
+    drop(guard);
+    eventually!("the row follows", head().await.as_deref() == Some(NEW_HEAD));
 }

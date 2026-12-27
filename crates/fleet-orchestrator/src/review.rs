@@ -13,7 +13,7 @@ use crate::paths::RunKind;
 use crate::protocol::{SetParams, WorktreeReq};
 use crate::spawn::{SpawnCtx, SpawnFile, enqueue_run};
 use crate::state::{Cause, RunState, WorkerState};
-use crate::store::{LaunchRow, NewRun, Outcome, RunGate, RunId, RunRow, Verdict};
+use crate::store::{LaunchRow, NewRun, Outcome, RunGate, RunId, RunRow, Store, Verdict};
 use crate::{Error, Result};
 
 const TEMPLATE: &str = include_str!("../templates/review-brief.md");
@@ -281,7 +281,7 @@ fn head_branch(work: &RunRow) -> Option<Option<String>> {
 }
 
 /// Whether the work run's worktree is stopped in a rebase of the run's own branch.
-fn stopped_rebase(work: &RunRow) -> bool {
+pub(crate) fn stopped_rebase(work: &RunRow) -> bool {
     let (Some(None), Some(cwd)) = (head_branch(work), work.cwd.as_deref()) else {
         return false;
     };
@@ -295,6 +295,265 @@ fn on_own_branch(work: &RunRow) -> bool {
     head_branch(work)
         .flatten()
         .is_some_and(|b| own.is_none_or(|o| o == b))
+}
+
+/// A worker host's refusal to open a reviewer in a stopped rebase, as the end of its error.
+pub(crate) const REBASING: &str = "the worktree is stopped in a rebase of its branch";
+/// After [`REBASING`] or [`MOVED`]'s head when the run's reviewer on the host is still alive: the
+/// hub leaves the run with it, and does not make it wait.
+pub(crate) const STILL_RUNS: &str = "; its worker still runs";
+/// The same after the rebase, for a review of another commit: followed by the worktree's head.
+pub(crate) const MOVED: &str = "the worktree is now at ";
+
+/// Meta key on a worker host: the hub may hold a commit of a half done rebase of this work run.
+pub(crate) fn rebase_seen_key(local_run: RunId) -> String {
+    format!("rebase_seen:{local_run}")
+}
+
+/// Meta key on the hub: a reviewer waits for a rebase on its host, `<asks>:<not before>`.
+pub(crate) fn rebase_retry_key(review_run: RunId) -> String {
+    format!("rebase_retry:{review_run}")
+}
+
+/// On a worker host, before a reviewer is opened in the worktree of `work`: refused while a
+/// rebase of the run's branch is stopped there, and once after it when `sha` is not the head.
+pub(crate) async fn check_reuse(store: &dyn Store, work: &RunRow, sha: Option<&str>) -> Result<()> {
+    let key = rebase_seen_key(work.id);
+    if stopped_rebase(work) {
+        store.meta_set(&key, "1").await?;
+        return Err(Error::Other(REBASING.into()));
+    }
+    let seen = store.meta_get(&key).await?.is_some_and(|v| !v.is_empty());
+    if let Some(cwd) = work.cwd.as_deref().filter(|_| seen && on_own_branch(work)) {
+        let head = head_sha(cwd).await?;
+        if sha != Some(head.as_str()) {
+            return Err(Error::Other(format!("{MOVED}{head}")));
+        }
+        store.meta_delete(&key).await?;
+    }
+    Ok(())
+}
+
+/// The host of a placed reviewer's worktree while it waits for a rebase there.
+pub(crate) struct RebaseWait {
+    pub host: String,
+    /// Unix seconds: the host is not asked before.
+    pub not_before: i64,
+}
+
+pub(crate) async fn rebase_wait(store: &dyn Store, run: &RunRow) -> Result<Option<RebaseWait>> {
+    let (RunKind::Review, Some(parent)) = (run.kind, run.parent_run) else {
+        return Ok(None);
+    };
+    let Some(v) = store.meta_get(&rebase_retry_key(run.id)).await? else {
+        return Ok(None);
+    };
+    let Some((_, not_before)) = crate::ops::parse_relaunch_retry(&v) else {
+        return Ok(None);
+    };
+    let host = store.get_run(parent).await?.host;
+    Ok(host.map(|host| RebaseWait { host, not_before }))
+}
+
+pub(crate) fn rebase_reason(host: &str) -> String {
+    format!("waiting: the worktree on {host} is stopped in a rebase")
+}
+
+/// What a host said when it refused a reviewer because of a rebase in the worktree it reads.
+pub(crate) enum RebaseRefusal {
+    Stopped,
+    /// The rebase is over, on another head than the review names.
+    Moved(String),
+}
+
+pub(crate) fn rebase_refusal(why: &str) -> Option<RebaseRefusal> {
+    if why.ends_with(REBASING) {
+        return Some(RebaseRefusal::Stopped);
+    }
+    let (_, head) = why.rsplit_once(MOVED)?;
+    crate::link::apply::is_sha(head).then(|| RebaseRefusal::Moved(head.to_string()))
+}
+
+/// Book a refusal of a placed reviewer before it goes back to the queue. A stopped rebase is
+/// asked about again after 1, 2, 4, then every 5 minutes, and the owner hears of it once; a
+/// moved head is taken into the review and sent at the next pass. Returns why the run waits.
+pub(crate) async fn wait_for_rebase(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    host: &str,
+    refusal: RebaseRefusal,
+) -> Result<String> {
+    let parent = run
+        .parent_run
+        .ok_or_else(|| err(format!("{}: the review has no work run", run.ticket)))?;
+    let work = ctx.store.get_run(parent).await?;
+    let key = rebase_retry_key(run.id);
+    let asked = ctx
+        .store
+        .meta_get(&key)
+        .await?
+        .and_then(|v| crate::ops::parse_relaunch_retry(&v))
+        .map_or(0, |(n, _)| n);
+    let now = ctx.clock.now().as_second();
+    let (asked, not_before) = match refusal {
+        RebaseRefusal::Moved(head) => {
+            ctx.store.meta_set(&rebase_head_key(run.id), &head).await?;
+            (asked, now)
+        }
+        RebaseRefusal::Stopped => {
+            let delay = (60_i64 << asked.min(3)).min(300);
+            (asked.saturating_add(1), now + delay)
+        }
+    };
+    // told before the count is saved: a crash between the two tells again
+    if asked == 1 && not_before > now {
+        let text = format!(
+            "{} is in review but its worktree on {host} has a stopped rebase: the review waits \
+             for it to end",
+            work.ticket
+        );
+        let notifier = ctx.notifier.as_ref();
+        raise_needs_owner(&ctx.hub, notifier, &work, crate::checks::ELSEWHERE, &text).await?;
+    }
+    ctx.store
+        .meta_set(&key, &format!("{asked}:{not_before}"))
+        .await?;
+    Ok(rebase_reason(host))
+}
+
+/// The record of a launch whose reviewer may have read one of several commits.
+const UNKNOWN_COMMIT: &str = "?";
+
+/// The commit the brief of one launch of a placed reviewer names: empty when it names none,
+/// `UNKNOWN_COMMIT` when the hub cannot know it. A launch without a record is unknown too.
+fn launch_commit_key(launch: &str) -> String {
+    format!("launch_sha:{launch}")
+}
+
+async fn launch_commit(store: &dyn Store, launch: &str) -> Result<Option<String>> {
+    let v = store.meta_get(&launch_commit_key(launch)).await?;
+    Ok(v.filter(|v| v != UNKNOWN_COMMIT))
+}
+
+/// Keep the commit sent with `launch`, before it is sent. One launch sent with two commits
+/// reads an unknown one: the host may have either.
+pub(crate) async fn name_launch(store: &dyn Store, launch: &str, sha: Option<&str>) -> Result<()> {
+    let key = launch_commit_key(launch);
+    let sha = sha.unwrap_or_default();
+    let v = match store.meta_get(&key).await? {
+        Some(old) if old != sha => UNKNOWN_COMMIT,
+        _ => sha,
+    };
+    store.meta_set(&key, v).await
+}
+
+/// The host opened `launch` by itself in place of `replaces`, with the brief it last stored:
+/// that of `replaces` or of a launch sent since. Known only when all of these name one commit.
+pub(crate) async fn name_adopted(
+    store: &dyn Store,
+    launches: &[LaunchRow],
+    replaces: &LaunchRow,
+    launch: &str,
+) -> Result<()> {
+    let mut named = launch_commit(store, &replaces.id).await?;
+    for l in launches.iter().filter(|l| l.n >= replaces.n) {
+        if launch_commit(store, &l.id).await? != named {
+            named = None;
+        }
+    }
+    let named = named.as_deref().unwrap_or(UNKNOWN_COMMIT);
+    name_launch(store, launch, Some(named)).await
+}
+
+/// The launch the host opened by itself is the run's reviewer. A moved head it read is taken
+/// into the review.
+pub(crate) async fn adopted(ctx: &SpawnCtx, run: &RunRow, launch: &str) -> Result<()> {
+    let pending = ctx.store.meta_get(&rebase_head_key(run.id)).await?;
+    if pending.is_some() && pending != launch_commit(&*ctx.store, launch).await? {
+        return Ok(());
+    }
+    rebase_over(ctx, run).await
+}
+
+/// The commit a verdict of `review` is about: the one the brief of its current launch names.
+/// `None` when a host's reviewer gave it and the hub cannot know which commit that one read.
+async fn verdict_commit(store: &dyn Store, review: &RunRow) -> Result<Option<Option<String>>> {
+    let launches = store.list_launches(review.id).await?;
+    match crate::link::apply::current_launch(&launches).filter(|l| !l.on_hub()) {
+        Some(l) => Ok(launch_commit(store, &l.id)
+            .await?
+            .map(|sha| Some(sha).filter(|s| !s.is_empty()))),
+        None => Ok(Some(review.review_sha.clone())),
+    }
+}
+
+/// The head the next launch of a waiting review reads. The row and the brief keep the old one
+/// until that launch opened: the old launch can still report until then.
+fn rebase_head_key(review: RunId) -> String {
+    format!("rebase_head:{review}")
+}
+
+/// The commit and the brief the next launch of `review` gets.
+pub(crate) async fn next_review(
+    store: &dyn Store,
+    review: &RunRow,
+    brief: String,
+) -> Result<(Option<String>, String)> {
+    let Some(head) = store.meta_get(&rebase_head_key(review.id)).await? else {
+        return Ok((review.review_sha.clone(), brief));
+    };
+    let brief = match review.review_sha.as_deref().filter(|s| !s.is_empty()) {
+        Some(old) => brief.replace(old, &head),
+        None => brief,
+    };
+    Ok((Some(head), brief))
+}
+
+/// The same for the work run's placed row. Takes that run's lock: the caller holds none.
+pub(crate) async fn take_work_head(
+    ctx: &SpawnCtx,
+    work: RunId,
+    host: &str,
+    head: &str,
+) -> Result<()> {
+    let lock = ctx.run_locks.lock_for(work);
+    let _guard = lock.lock().await;
+    let work = ctx.store.get_run(work).await?;
+    // moved since the refusal: the row is another host's
+    if work.host.as_deref() != Some(host) {
+        return Ok(());
+    }
+    let Some(mut row) = crate::placed::row(&*ctx.store, &work).await? else {
+        return Ok(());
+    };
+    row.host = host.to_string();
+    row.head_sha = Some(head.to_string());
+    row.updated_at = ctx.clock.now().as_second();
+    ctx.store.upsert_placed(&row).await
+}
+
+/// The reviewer opened: its wait is over, and a later rebase is told again.
+pub(crate) async fn rebase_over(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+    let (RunKind::Review, Some(parent)) = (run.kind, run.parent_run) else {
+        return Ok(());
+    };
+    // the new launch opened: the review now names the head it reads
+    let head_key = rebase_head_key(run.id);
+    if ctx.store.meta_get(&head_key).await?.is_some() {
+        let path = Path::new(&run.run_dir).join("brief.md");
+        let (head, brief) = next_review(&*ctx.store, run, read(&path)).await?;
+        crate::worker::atomic_write(&path, brief.as_bytes())?;
+        ctx.store.set_review_sha(run.id, head.as_deref()).await?;
+        ctx.store.meta_delete(&head_key).await?;
+    }
+    let key = rebase_retry_key(run.id);
+    if ctx.store.meta_get(&key).await?.is_none() {
+        return Ok(());
+    }
+    ctx.store
+        .clear_notified(parent, crate::checks::ELSEWHERE)
+        .await?;
+    ctx.store.meta_delete(&key).await
 }
 
 /// The owner hears of a review that waits for a rebase: once, until the branch is back.
@@ -817,17 +1076,32 @@ async fn close_reviewer(
     }
     // Verdict and REVIEW_DONE first, the close last: a retry after a crash never loses the event.
     ctx.store.set_run_verdict(run.id, Some(verdict)).await?;
-    if let Some(parent) = run.parent_run {
+    let commit = verdict_commit(&*ctx.store, &run).await?;
+    // a pass of an unknown commit is no pass: the review is asked for again
+    let unread = verdict == Verdict::Pass && commit.is_none();
+    let owed = run.parent_run.filter(|_| unread);
+    if let Some(parent) = run.parent_run.filter(|_| !unread) {
         // a verdict never lands on a work run that was closed or sent back to work meanwhile
         let parent_row = ctx.store.get_run(parent).await?;
         if matches!(parent_row.state, RunState::Review | RunState::Closing) {
             ctx.store.set_run_verdict(parent, Some(verdict)).await?;
             // the merge guard compares the work run's review_sha with the PR head
             ctx.store
-                .set_review_sha(parent, run.review_sha.as_deref())
+                .set_review_sha(parent, commit.flatten().as_deref())
                 .await?;
         }
     }
+    let uncounted = unread.then(|| {
+        let mut text = "not counted: the commit its reviewer read is not known".to_string();
+        if (ctx.cfg_for)(&run.project).review.auto {
+            text.push_str("; reviewing again");
+        }
+        if let Some(own) = note.map(str::trim).filter(|n| !n.is_empty()) {
+            text.push_str(&format!(" (reviewer: {own})"));
+        }
+        text
+    });
+    let note = uncounted.as_deref().or(note);
     let detail = match note.map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) => format!("{} {n}", verdict.as_str()),
         None => verdict.as_str().to_string(),
@@ -846,12 +1120,97 @@ async fn close_reviewer(
         Cause::Stop
     };
     let stops = owe_stops(ctx, &run, verdict).await?;
-    let closed = ctx
-        .store
-        .transition(run.id, RunState::Closed, cause, None)
-        .await;
+    let closed = match owed {
+        Some(work) => ctx.store.close_owing(run.id, cause, &owed_key(work)).await,
+        None => {
+            ctx.store
+                .transition(run.id, RunState::Closed, cause, None)
+                .await
+        }
+    };
     let run = closed_or_undo(ctx, &stops, closed).await?;
-    Ok(Some(book_launches(ctx, run, verdict, note, stops).await))
+    let closed = book_launches(ctx, run, verdict, note, stops).await;
+    if let Some(work) = owed
+        && let Err(e) = fulfil_owed(ctx, work).await
+    {
+        // still owed: the daemon's pass tries again
+        tracing::warn!(run = work, error = %e, "the review was not asked again");
+    }
+    Ok(Some(closed))
+}
+
+/// Set with the close of a reviewer whose pass did not count, until its work run got another.
+fn owed_key(work: RunId) -> String {
+    format!("review_owed:{work}")
+}
+
+/// Queue the review owed to `work`, or say why there is none. Once: the record goes only after.
+pub(crate) async fn fulfil_owed(ctx: &SpawnCtx, work: RunId) -> Result<()> {
+    // the close that owes it and the daemon's pass must not both queue it
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    let key = owed_key(work);
+    if ctx.store.meta_get(&key).await?.is_none() {
+        return Ok(());
+    }
+    let work = ctx.store.get_run(work).await?;
+    let cfg = (ctx.cfg_for)(&work.project);
+    if cfg.review.auto {
+        queue_or_tell(ctx, &cfg, &work).await?;
+    } else if work.state == RunState::Review {
+        let text = "the reviewer's pass did not count: the commit it read is not known. \
+                    review.auto is off, so no review is queued";
+        raise_needs_owner(&ctx.hub, ctx.notifier.as_ref(), &work, "review", text).await?;
+    }
+    ctx.store.meta_delete(&key).await
+}
+
+/// Book the moved head kept for `launch`, outside its call. The work run's row is written by a
+/// task of its own, as that takes the work run's lock.
+pub(crate) async fn take_kept_head(
+    ctx: &SpawnCtx,
+    run: RunId,
+    host: &str,
+    launch: &str,
+) -> Result<()> {
+    if let Some((work, head)) = crate::link::apply::heard_moved(ctx, run, host, launch).await? {
+        let (ctx, host) = (ctx.clone(), host.to_string());
+        tokio::spawn(async move {
+            if let Err(e) = take_work_head(&ctx, work, &host, &head).await {
+                tracing::warn!(error = %e, run = work, "the moved head was not written");
+            }
+        });
+    }
+    Ok(())
+}
+
+/// What a fleetd before this one left of the reviews.
+pub async fn on_start(ctx: &SpawnCtx) {
+    if let Err(e) = settle_left_reviews(ctx).await {
+        tracing::warn!(error = %e, "could not settle the reviews left over");
+    }
+}
+
+async fn settle_left_reviews(ctx: &SpawnCtx) -> Result<()> {
+    let filter = crate::store::RunFilter {
+        open_only: true,
+        ..Default::default()
+    };
+    for run in ctx.store.list_runs(filter).await? {
+        match (run.kind, run.host.as_deref()) {
+            (RunKind::Work, _) => fulfil_owed(ctx, run.id).await?,
+            // it died between the reply that opened the launch and the news kept for it
+            (RunKind::Review, Some(host)) if run.state == RunState::Running => {
+                let _one = ctx.run_locks.lock_for(run.id).lock_owned().await;
+                let launches = ctx.store.list_launches(run.id).await?;
+                if let Some(l) = crate::link::apply::current_launch(&launches) {
+                    take_kept_head(ctx, run.id, host, &l.id).await?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The work run left `review` for work (changes asked): round N's verdict and pinned sha are

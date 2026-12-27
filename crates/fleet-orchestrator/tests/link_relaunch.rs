@@ -91,6 +91,194 @@ fn launched(s: &Signal) -> (&str, &Spawned) {
     }
 }
 
+const REBASING: &str = "the worktree is stopped in a rebase of its branch";
+
+/// Launch `n` of hub run 9: a review of `sha` in the worktree of hub run 7.
+fn reviewer(n: u32, sha: &str) -> SpawnSpec {
+    SpawnSpec {
+        at: at(9, n),
+        kind: fleet_orchestrator::paths::RunKind::Review,
+        review_sha: Some(sha.into()),
+        worktree: None,
+        reuse_run: Some(7),
+        ..spec(9, n)
+    }
+}
+
+/// A work run and its reviewer, then a rebase that stops in their worktree.
+async fn reviewed_then_rebased() -> (Fx, String, String) {
+    let fx = Fx::new().await;
+    let work = fx.spawn(spec(7, 1)).await.unwrap();
+    let cwd = std::path::PathBuf::from(&work.cwd);
+    let before = git(&cwd, &["rev-parse", "HEAD"]);
+    fx.spawn(reviewer(1, &before)).await.unwrap();
+    stop_rebase(&cwd);
+    let half = git(&cwd, &["rev-parse", "HEAD"]);
+    (fx, work.cwd, half)
+}
+
+#[tokio::test]
+async fn a_hub_relaunch_opens_no_reviewer_in_a_stopped_rebase() {
+    let (fx, cwd, half) = reviewed_then_rebased().await;
+    let cwd = std::path::Path::new(&cwd);
+    // its worker still runs: the refusal says so, by either call
+    let alive = format!("{REBASING}; its worker still runs");
+    let e = relaunch(&fx, at(9, 1), reviewer(2, &half)).await;
+    let e = e.unwrap_err().to_string();
+    assert!(e.ends_with(&alive), "{e}");
+    let e = fx.err(reviewer(2, &half)).await;
+    assert!(e.ends_with(&alive), "{e}");
+
+    fs::remove_file(fx.t().join("rex/alive/b2")).unwrap();
+    let e = relaunch(&fx, at(9, 1), reviewer(3, &half)).await;
+    let e = e.unwrap_err().to_string();
+    assert!(e.ends_with(REBASING), "{e}");
+    assert_eq!(fx.tabs(), 2);
+
+    git(cwd, &["commit", "-q", "--allow-empty", "-m", "rest"]);
+    git(cwd, &["rebase", "--continue"]);
+    let head = git(cwd, &["rev-parse", "HEAD"]);
+    let e = relaunch(&fx, at(9, 1), reviewer(4, &half)).await;
+    let e = e.unwrap_err().to_string();
+    assert!(
+        e.ends_with(&format!("the worktree is now at {head}")),
+        "{e}"
+    );
+    relaunch(&fx, at(9, 1), reviewer(5, &head)).await.unwrap();
+    assert_eq!(fx.tabs(), 3);
+}
+
+#[tokio::test]
+async fn the_hosts_own_relaunch_of_a_reviewer_waits_for_the_rebase() {
+    let (fx, cwd, _) = reviewed_then_rebased().await;
+    let cwd = std::path::Path::new(&cwd);
+    let id = fx
+        .runs()
+        .await
+        .iter()
+        .find(|r| r.parent_run.is_some())
+        .unwrap()
+        .id;
+    fs::remove_file(fx.t().join("rex/alive/b2")).unwrap();
+    fx.store
+        .transition(id, RunState::Failed, Cause::Daemon, Some("died".into()))
+        .await
+        .unwrap();
+    fx.store
+        .set_fail_kind(id, Some("process_exited"))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        pass(&fx).await;
+    }
+    let run = fx.store.get_run(id).await.unwrap();
+    assert_eq!(run.state, RunState::Queued);
+    let why = run.waiting_reason.unwrap();
+    assert!(why.contains("stopped in a rebase"), "{why}");
+    // no launch was tried, and the hub heard once
+    assert_eq!(fx.store.list_launches(id).await.unwrap().len(), 1);
+    assert_eq!(fx.tabs(), 2);
+    let got = signals(&fx).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(
+        matches!(&got[0].body, SignalBody::NeedsOwner { text, .. } if text.contains("rebase")),
+        "{got:?}"
+    );
+
+    git(cwd, &["commit", "-q", "--allow-empty", "-m", "rest"]);
+    git(cwd, &["rebase", "--continue"]);
+    // back on the commit under review
+    git(cwd, &["reset", "-q", "--hard", "HEAD~2"]);
+    pass(&fx).await;
+    assert_eq!(fx.store.get_run(id).await.unwrap().state, RunState::Running);
+    assert_eq!(fx.tabs(), 3);
+}
+
+/// End the rebase that stopped in `cwd`; returns the head it leaves.
+fn finish_rebase(cwd: &std::path::Path) -> String {
+    git(cwd, &["commit", "-q", "--allow-empty", "-m", "rest"]);
+    git(cwd, &["rebase", "--continue"]);
+    git(cwd, &["rev-parse", "HEAD"])
+}
+
+/// A live reviewer read the old commit: its hub must not give its run another one.
+#[tokio::test]
+async fn a_moved_refusal_says_that_a_live_reviewer_still_runs() {
+    let (fx, cwd, half) = reviewed_then_rebased().await;
+    // the host sees the rebase while it is stopped
+    relaunch(&fx, at(9, 1), reviewer(2, &half))
+        .await
+        .unwrap_err();
+    let head = finish_rebase(std::path::Path::new(&cwd));
+    let e = relaunch(&fx, at(9, 1), reviewer(3, &half)).await;
+    let e = e.unwrap_err().to_string();
+    let want = format!("the worktree is now at {head}; its worker still runs");
+    assert!(e.ends_with(&want), "{e}");
+}
+
+#[tokio::test]
+async fn a_reviewer_rex_cannot_answer_for_counts_as_running() {
+    let (fx, _, half) = reviewed_then_rebased().await;
+    fs::create_dir_all(fx.t().join("rex/procfail")).unwrap();
+    fs::write(fx.t().join("rex/procfail/b2"), "4").unwrap();
+    let e = relaunch(&fx, at(9, 1), reviewer(2, &half)).await;
+    let e = e.unwrap_err().to_string();
+    let want = format!("{REBASING}; its worker still runs");
+    assert!(e.ends_with(&want), "{e}");
+}
+
+/// The host's own relaunch opens no reviewer on a commit it was not asked about: the hub is
+/// told the new head, and its relaunch opens it.
+#[tokio::test]
+async fn the_hosts_own_relaunch_reports_a_moved_head() {
+    let (fx, cwd, _) = reviewed_then_rebased().await;
+    let cwd = std::path::Path::new(&cwd);
+    let id = fx
+        .runs()
+        .await
+        .iter()
+        .find(|r| r.parent_run.is_some())
+        .unwrap()
+        .id;
+    let die = |block: &'static str| {
+        let fx = &fx;
+        async move {
+            fs::remove_file(fx.t().join("rex/alive").join(block)).unwrap();
+            fx.store
+                .transition(id, RunState::Failed, Cause::Daemon, Some("died".into()))
+                .await
+                .unwrap();
+            fx.store
+                .set_fail_kind(id, Some("process_exited"))
+                .await
+                .unwrap();
+        }
+    };
+    die("b2").await;
+    // the rebase is seen while it is stopped
+    pass(&fx).await;
+    let head = finish_rebase(cwd);
+    for _ in 0..3 {
+        pass(&fx).await;
+    }
+    assert_eq!(fx.tabs(), 2);
+    assert_eq!(fx.store.get_run(id).await.unwrap().state, RunState::Queued);
+    let moved = format!("the worktree is now at {head}");
+    let got = signals(&fx).await;
+    let told = got.iter().filter(
+        |s| matches!(&s.body, SignalBody::NeedsOwner { text, .. } if text.ends_with(&moved)),
+    );
+    assert_eq!(told.count(), 1, "{got:?}");
+
+    relaunch(&fx, at(9, 1), reviewer(2, &head)).await.unwrap();
+    assert_eq!(fx.tabs(), 3);
+    // the host's own relaunch knows the commit the hub sent last
+    die("b3").await;
+    pass(&fx).await;
+    pass(&fx).await;
+    assert_eq!(fx.tabs(), 4);
+}
+
 #[tokio::test]
 async fn hub_relaunch_starts_next_launch() {
     let fx = Fx::new().await;

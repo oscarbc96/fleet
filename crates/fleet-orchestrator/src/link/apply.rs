@@ -20,8 +20,10 @@ use crate::link::wire::{
     GitFacts, LaunchRef, ReportParams, SignalBody, SignalEnvelope, SignalReply, Spawned,
 };
 use crate::opencode::events::OcAction;
+use crate::paths::RunKind;
 use crate::placed::is_repo;
 use crate::redact::redact;
+use crate::review::{RebaseRefusal, rebase_refusal, take_work_head, wait_for_rebase};
 use crate::spawn::{RunLocks, SpawnCtx};
 use crate::spool::{ApplyGate, SetHook, SpoolOp, apply_op_ordered, hook_mark};
 use crate::state::{Cause, RunState, WorkerState};
@@ -540,7 +542,7 @@ async fn apply_one(
             Ok(stop)
         }
         body => {
-            let _held = hold(ctx, gate, at.run).await?;
+            let held = hold(ctx, gate, at.run).await?;
             let run = match current(ctx, host, &at).await? {
                 Ok(run) => run,
                 Err(why) => return Ok(refused(host, &at, why)),
@@ -548,6 +550,7 @@ async fn apply_one(
             if seen {
                 return Ok(None);
             }
+            let mut moved = None;
             match body {
                 SignalBody::Exited { tokens: Some(t) } => {
                     ctx.store
@@ -561,38 +564,108 @@ async fn apply_one(
                 }
                 SignalBody::NeedsOwner { reason, text } => {
                     let text = clean(&text, TEXT_MAX, true);
-                    raise_needs_owner(
-                        &ctx.hub,
-                        ctx.notifier.as_ref(),
-                        &run,
-                        reason_of(&reason),
-                        &text,
-                    )
-                    .await?;
-                    crate::reviewq::file_notice(&ctx.hub, &run, &reason, &text).await?;
-                    // a launch without an answer may never have opened: the next hello sends that
-                    // one again, and gives up one that opened and died
-                    let undecided = reason == SPAWN_FAILED
-                        && ctx
-                            .store
-                            .list_launches(run.id)
-                            .await?
-                            .iter()
-                            .any(|l| l.id == at.launch_id && unanswered(l));
-                    // any other reason, as of a launch that only waits there, leaves the run as
-                    // it is
-                    if !undecided && (is_gone(&reason) || is_failed(&reason)) {
-                        give_up(ctx, &run, &at, &reason, text).await?;
+                    if run.kind == RunKind::Review
+                        && let Some(RebaseRefusal::Moved(head)) = rebase_refusal(&text)
+                    {
+                        // the launch is still in its call: kept for when it is running
+                        if run.state == RunState::Spawning {
+                            let key = moved_key(&at.launch_id);
+                            ctx.store.meta_set(&key, &head).await?;
+                        } else {
+                            moved = review_moved(ctx, &run, host, &head)
+                                .await?
+                                .map(|w| (w, head));
+                        }
+                    } else {
+                        raise_needs_owner(
+                            &ctx.hub,
+                            ctx.notifier.as_ref(),
+                            &run,
+                            reason_of(&reason),
+                            &text,
+                        )
+                        .await?;
+                        crate::reviewq::file_notice(&ctx.hub, &run, &reason, &text).await?;
+                        // a launch without an answer may never have opened: the next hello sends that
+                        // one again, and gives up one that opened and died
+                        let undecided = reason == SPAWN_FAILED
+                            && ctx
+                                .store
+                                .list_launches(run.id)
+                                .await?
+                                .iter()
+                                .any(|l| l.id == at.launch_id && unanswered(l));
+                        // any other reason, as of a launch that only waits there, leaves the run as
+                        // it is
+                        if !undecided && (is_gone(&reason) || is_failed(&reason)) {
+                            give_up(ctx, &run, &at, &reason, text).await?;
+                        }
                     }
                 }
                 SignalBody::Exited { tokens: None }
                 | SignalBody::Spool { .. }
                 | SignalBody::Launched { .. } => {}
             }
+            // takes the work run's lock: the review's is let go first
+            drop(held);
+            if let Some((work, head)) = moved {
+                take_work_head(ctx, work, host, &head).await?;
+            }
             ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
             Ok(None)
         }
     }
+}
+
+/// The moved head a host named for `launch` while it was in its call.
+fn moved_key(launch: &str) -> String {
+    format!("launch_moved:{launch}")
+}
+
+/// Book the news kept for `launch`, now that `run` is running: the work run and the head to
+/// write on its row.
+pub(crate) async fn heard_moved(
+    ctx: &SpawnCtx,
+    run: RunId,
+    host: &str,
+    launch: &str,
+) -> Result<Option<(RunId, String)>> {
+    let key = moved_key(launch);
+    let Some(head) = ctx.store.meta_get(&key).await?.filter(|h| !h.is_empty()) else {
+        return Ok(None);
+    };
+    let run = ctx.store.get_run(run).await?;
+    let work = review_moved(ctx, &run, host, &head).await?;
+    ctx.store.meta_delete(&key).await?;
+    Ok(work.map(|w| (w, head)))
+}
+
+/// The host did not start its dead reviewer again: the head moved under it. The review goes
+/// back to the queue for a launch that reads `head`. Returns the work run to book it on.
+async fn review_moved(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    host: &str,
+    head: &str,
+) -> Result<Option<RunId>> {
+    match run.state {
+        RunState::Running | RunState::Blocked => {
+            ctx.store
+                .transition(run.id, RunState::Failed, Cause::Worker, None)
+                .await?;
+        }
+        // a replay after a crash between the two steps
+        RunState::Failed => {}
+        _ => return Ok(None),
+    }
+    let now = ctx.clock.now().as_second();
+    if !ctx.store.requeue_with_params(run.id, "{}", now).await? {
+        return Ok(None);
+    }
+    let refusal = RebaseRefusal::Moved(head.to_string());
+    let why = wait_for_rebase(ctx, run, host, refusal).await?;
+    ctx.store.set_waiting_reason(run.id, Some(why)).await?;
+    Ok(run.parent_run)
 }
 
 /// A launch never opened, or the host could not start its dead worker again.
@@ -878,6 +951,9 @@ async fn adopt(
                 claude_home: None,
                 host: Some(host.to_string()),
             };
+            if run.kind == RunKind::Review && run.state != RunState::Closed {
+                crate::review::name_adopted(&*ctx.store, &launches, old, &at.launch_id).await?;
+            }
             ctx.store.insert_adopted_launch(launch, at.launch_n).await?;
         }
         _ => return Ok(refused(host, at, Fence::Stale)),
@@ -919,6 +995,9 @@ async fn adopt(
     ctx.store
         .meta_delete(&crate::spawn::from_review_key(run.id))
         .await?;
+    if run.kind == RunKind::Review {
+        crate::review::adopted(ctx, &run, &at.launch_id).await?;
+    }
     let state = ctx.store.get_run(run.id).await?.state;
     if state == RunState::Failed {
         ctx.store
@@ -1027,7 +1106,7 @@ fn is_branch(s: &str) -> bool {
     !s.starts_with('-') && !s.contains("..") && !s.contains(char::is_whitespace)
 }
 
-fn is_sha(s: &str) -> bool {
+pub(crate) fn is_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

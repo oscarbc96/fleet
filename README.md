@@ -31,6 +31,11 @@ Queued runs start by explicit priority, then reviews (a review run, or a run wit
 
 When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
 
+### Upgrading to the next release
+
+- Hub mode: upgrade the hub first, then the worker hosts, unlike earlier releases. An older hub with a newer host keeps naming the old commit after a reviewed worktree moved in a rebase, so every relaunch is refused until the review is closed.
+- A reviewer that a hub sent to a worker host before the upgrade has no record of the commit it read: its pass does not count, and the review is asked for once more.
+
 ### Upgrading to 0.6.5
 
 - From 0.6.4: no database migration and no config change, and nothing to do beyond the upgrade and the daemon restart. From an older version, read the notes below first.

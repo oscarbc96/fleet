@@ -64,6 +64,25 @@ pub fn bare(t: &Path, slug: &str) {
     );
 }
 
+/// Leave `cwd` detached in the middle of a rebase of its branch.
+pub fn stop_rebase(cwd: &Path) {
+    git(cwd, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(["rebase", "-f", "-x", "false", "HEAD~1"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the rebase did not stop: {out:?}");
+    git(
+        cwd,
+        &["commit", "-q", "--amend", "--allow-empty", "-m", "half"],
+    );
+}
+
 pub struct Fx {
     pub dir: TempDir,
     pub exec: Executor,

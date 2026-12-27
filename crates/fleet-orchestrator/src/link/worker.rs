@@ -309,9 +309,16 @@ fn repo_name(url: &str) -> Option<String> {
 
 /// Repository, branch and head of the run's working directory, as far as git knows them.
 pub(crate) async fn git_facts(store: &dyn Store, link: &LinkLaunch) -> Result<Option<GitFacts>> {
-    let Some(dir) = store.get_run(link.local_run).await?.cwd else {
+    let run = store.get_run(link.local_run).await?;
+    let Some(dir) = run.cwd.as_deref() else {
         return Ok(None);
     };
+    // the hub is about to hear a head of a half done rebase: its reviewer must not keep it
+    if run.kind == crate::paths::RunKind::Work && crate::review::stopped_rebase(&run) {
+        store
+            .meta_set(&crate::review::rebase_seen_key(run.id), "1")
+            .await?;
+    }
     let dir = PathBuf::from(dir);
     let repo = git_line(&dir, &["remote", "get-url", "origin"])
         .await

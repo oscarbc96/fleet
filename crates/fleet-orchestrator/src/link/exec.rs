@@ -681,6 +681,13 @@ impl Executor {
             return Box::pin(self.spawn_locked(spec)).await;
         }
         self.latest_attempt(&run).await?;
+        if spec.kind == RunKind::Review
+            && let Some(parent) = run.parent_run
+        {
+            let work = self.ctx.store.get_run(parent).await?;
+            let sha = spec.review_sha.as_deref();
+            self.check_reviewed(&work, Some(&run), sha).await?;
+        }
         let cfg = (self.ctx.cfg_for)(&spec.project);
         check_runtime(&spec, &cfg)?;
         let guard = guard(&spec, &cfg);
@@ -750,6 +757,11 @@ impl Executor {
                 .store
                 .set_run_account(id, spec.account.as_deref())
                 .await?;
+        }
+        // the host's own relaunch compares the head with this
+        if spec.kind == RunKind::Review {
+            let sha = spec.review_sha.as_deref();
+            self.ctx.store.set_review_sha(id, sha).await?;
         }
         Ok(run)
     }
@@ -882,6 +894,10 @@ impl Executor {
         let links = ctx.store.link_launches().await?;
         let cfg = (ctx.cfg_for)(&spec.project);
         check_runtime(spec, &cfg)?;
+        let mine = match links.iter().rev().find(|l| l.hub_run == spec.at.run) {
+            Some(l) => Some(ctx.store.get_run(l.local_run).await?),
+            None => None,
+        };
         let reused = match spec.reuse_run {
             Some(hub_run) => {
                 let link = links
@@ -893,6 +909,10 @@ impl Executor {
                 if work.project != spec.project || work.kind != RunKind::Work || work.cwd.is_none()
                 {
                     return Err(err("the run to reuse has no worktree of this project"));
+                }
+                if spec.kind == RunKind::Review {
+                    let sha = spec.review_sha.as_deref();
+                    self.check_reviewed(&work, mine.as_ref(), sha).await?;
                 }
                 Some(work)
             }
@@ -926,10 +946,6 @@ impl Executor {
         let model = spec.model.clone().or_else(|| cfg.defaults.model.clone());
         let exec_host = guard.host.clone();
 
-        let mine = match links.iter().rev().find(|l| l.hub_run == spec.at.run) {
-            Some(l) => Some(ctx.store.get_run(l.local_run).await?),
-            None => None,
-        };
         // text the last local run still had unread goes along to the new attempt
         let mut unread = String::new();
         if let Some(r) = mine.as_ref().filter(|r| r.state == RunState::Closed) {
@@ -1017,6 +1033,45 @@ impl Executor {
                 Ok(run)
             }
         }
+    }
+
+    /// [`crate::review::check_reuse`] for the hub: a refusal for a rebase also says when the
+    /// reviewer it has here, `mine`, is still alive. A silent Rex counts as alive.
+    async fn check_reviewed(
+        &self,
+        work: &RunRow,
+        mine: Option<&RunRow>,
+        sha: Option<&str>,
+    ) -> Result<()> {
+        let Err(e) = crate::review::check_reuse(&*self.ctx.store, work, sha).await else {
+            return Ok(());
+        };
+        if let Some(run) = mine
+            && crate::review::rebase_refusal(&e.to_string()).is_some()
+            && self.may_live(run).await?
+        {
+            return Err(err(format!("{e}{}", crate::review::STILL_RUNS)));
+        }
+        Err(e)
+    }
+
+    /// Whether the run's worker may still run. Unlike [`spawn::live_launch`], a Rex that
+    /// cannot answer is not a dead worker.
+    async fn may_live(&self, run: &RunRow) -> Result<bool> {
+        let cfg = (self.ctx.cfg_for)(&run.project);
+        let Some(session) = run.rex_session.clone().or(cfg.rex_session) else {
+            return Ok(false);
+        };
+        let launches = self.ctx.store.list_launches(run.id).await?;
+        let Some(prev) = crate::link::apply::current_launch(&launches) else {
+            return Ok(false);
+        };
+        let open = prev.on_hub() && prev.ended_at.is_none() && prev.window_id.is_some();
+        let Some(block) = prev.block_id.as_deref().filter(|_| open) else {
+            return Ok(false);
+        };
+        let alive = crate::ops::alive(&self.ctx, &session, block).await;
+        Ok(!matches!(alive, Ok(false)))
     }
 
     /// Open the tab of the local run with the hub's launch id.
@@ -1641,6 +1696,21 @@ async fn relaunch_one(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     if !crate::placement::accepts(&cfg.hub.accept, &run.project) {
         return refuse(ctx, &run).await;
     }
+    // no reviewer in a stopped rebase: no launch is tried, so none is counted
+    if run.kind == RunKind::Review
+        && let Some(parent) = run.parent_run
+    {
+        let work = ctx.store.get_run(parent).await?;
+        let sha = run.review_sha.as_deref();
+        if let Err(e) = crate::review::check_reuse(&*ctx.store, &work, sha).await {
+            let told = match crate::review::rebase_refusal(&e.to_string()) {
+                Some(crate::review::RebaseRefusal::Stopped) => "link_rebase",
+                Some(crate::review::RebaseRefusal::Moved(_)) => "link_moved",
+                None => return Err(e),
+            };
+            return wait_here(ctx, &run, told, format!("waiting: {e}")).await;
+        }
+    }
     // asked first, so that a held run is not claimed and put back on every pass
     if let Err(e) = ctx.term.list_blocks(None).await {
         return ctx.store.set_waiting_reason(id, Some(e.to_string())).await;
@@ -1660,9 +1730,14 @@ async fn relaunch_one(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     Ok(())
 }
 
-/// The host no longer accepts the run's project: it waits, and the hub is told once per launch.
+/// The host no longer accepts the run's project.
 async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
     let text = format!("this host does not accept {}", run.project);
+    wait_here(ctx, run, "link_refused", text).await
+}
+
+/// A linked run that is not launched waits with `text`, and the hub is told once per launch.
+async fn wait_here(ctx: &SpawnCtx, run: &RunRow, told: &str, text: String) -> Result<()> {
     ctx.store
         .set_waiting_reason(run.id, Some(text.clone()))
         .await?;
@@ -1670,7 +1745,7 @@ async fn refuse(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
     let Some(link) = last_known(&*ctx.store, &links).await? else {
         return Ok(());
     };
-    let key = format!("link_refused:{}", link.launch_id);
+    let key = format!("{told}:{}", link.launch_id);
     if ctx.store.meta_get(&key).await?.is_some() {
         return Ok(());
     }
