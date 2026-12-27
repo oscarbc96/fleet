@@ -1446,7 +1446,12 @@ async fn capacity_now(store: &TursoStore, paths: &Paths) -> crate::Result<Capaci
         })
         .await?;
     let (live, light_live) = queue::live_counts(&open);
-    let sample = LastNetSampler.sample(&std::env::current_dir().unwrap_or_else(|_| "/".into()))?;
+    // off the runtime: a hung `pmset` must not stall the other RPCs
+    let sample = tokio::task::spawn_blocking(|| {
+        LastNetSampler.sample(&std::env::current_dir().unwrap_or_else(|_| "/".into()))
+    })
+    .await
+    .map_err(|e| crate::Error::Other(e.to_string()))??;
     let remote = queue::remote_live(&open);
     let mut capacity =
         capacity::compute_remote(&sample, &cfg.capacity, live, light_live, remote, 0, 0);
@@ -1730,11 +1735,7 @@ impl Sched {
         }
         let cfg_for = |name: &str| per_project.get(name).unwrap_or(&self.global).clone();
         let workers = self.worker_hosts().await;
-        // the pass samples on a runtime thread, where a hung `route` would stall RPCs: wait for
-        // it here, off the runtime, and let the sample take the answer
-        let _ =
-            tokio::task::spawn_blocking(|| crate::power::network_up(&crate::power::route_bin()))
-                .await;
+        self.probe_for_pass().await;
         let outcome = queue::pass_placed(
             &*self.store,
             &LastNetSampler,
@@ -1762,6 +1763,31 @@ impl Sched {
         }
         self.sync_caffeinate().await;
         outcome
+    }
+
+    /// The pass samples on a runtime thread, where a hung `route` or `pmset` would stall RPCs:
+    /// wait for both here, off the runtime, and let the sample take the answers. Nothing is
+    /// probed when nothing is queued (the pass then takes no sample).
+    async fn probe_for_pass(&self) {
+        let queued = self
+            .store
+            .list_runs(RunFilter {
+                state: Some(RunState::Queued),
+                ..Default::default()
+            })
+            .await;
+        // on an error the pass reports it itself
+        if queued.is_ok_and(|q| q.is_empty()) {
+            return;
+        }
+        let _ =
+            tokio::task::spawn_blocking(|| crate::power::network_up(&crate::power::route_bin()))
+                .await;
+        crate::power::read_power_bounded(
+            crate::power::pmset_bin(),
+            crate::power::POWER_READ_TIMEOUT,
+        )
+        .await;
     }
 
     /// The worker hosts with their load by now; none unless this machine is a coordinator.

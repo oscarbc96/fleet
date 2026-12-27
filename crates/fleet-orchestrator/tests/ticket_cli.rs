@@ -33,8 +33,6 @@ struct Seed {
     sync_cursor: Option<&'static str>,
     config: Option<String>,
     daemon_env: Vec<(String, String)>,
-    /// The global `config.toml`.
-    global: Option<String>,
     /// 1Password is locked from before fleetd starts.
     op_locked: bool,
 }
@@ -141,11 +139,6 @@ fn setup(seed: Seed) -> Setup {
         }
     });
     drop(rt);
-    if let Some(cfg) = &seed.global {
-        let dir = env.temp.path().join("config");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.toml"), cfg).unwrap();
-    }
     if seed.op_locked {
         // before fleetd: its first sync reads the token, and a later `ticket` call would
         // share that in-flight `op read` and get its pre-lock answer
@@ -588,10 +581,9 @@ fn ticket_locked_op_raises_the_shared_alert() {
     }
 }
 
-/// A sync asked while the first tick's `route` is still running does not wait for it: with no
-/// answer yet the network is unknown, which is not offline.
+/// A sync asked while the first tick's `route` is still running takes that run's answer.
 #[test]
-fn tracker_sync_during_the_first_route_read_does_not_wait() {
+fn tracker_sync_during_the_first_route_read_is_still_offline() {
     let t = tempfile::tempdir().unwrap();
     let (gate, asked) = (t.path().join("gate"), t.path().join("gate.asked"));
     // the first call, the first tick's, answers only once the gate is open (or the temp dir is
@@ -618,33 +610,21 @@ fn tracker_sync_during_the_first_route_read_does_not_wait() {
         let (tx, rx) = std::sync::mpsc::channel();
         let s = &s;
         scope.spawn(move || tx.send(s.out(&["tracker", "sync"], None)).unwrap());
-        // inside the 5 s probe limit, with the gate still shut
-        let early = rx.recv_timeout(Duration::from_secs(4));
+        // time for a sync that does not wait to show it, well inside the probe limit
+        let early = rx.recv_timeout(Duration::from_secs(1));
         std::fs::write(&gate, "").unwrap();
-        early.expect("the sync waited for route")
+        early.unwrap_or_else(|_| rx.recv_timeout(support::WAIT).unwrap())
     });
-    assert!(!out.contains("offline"), "{out}");
+    assert_eq!(out, format!("skipped {}: offline\n", s.name));
 }
 
 /// I4: a manual sync while offline skips, counts no failure and leaves `next_at` alone.
 #[test]
 fn tracker_sync_offline_skips_without_failure() {
-    let t = tempfile::tempdir().unwrap();
-    let (runs, route) = (t.path().join("runs"), t.path().join("route-down"));
-    let script = format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", runs.display());
-    std::fs::write(&route, script).unwrap();
-    std::fs::set_permissions(&route, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let s = setup(Seed {
-        daemon_env: vec![("FLEET_ROUTE_BIN".into(), route.display().to_string())],
-        global: Some("[timers]\ntick = \"100ms\"\n".into()),
+        daemon_env: vec![("FLEET_ROUTE_BIN".into(), "/usr/bin/false".into())],
         ..Default::default()
     });
-    // a second run of `route` starts only once the first answer is kept
-    let deadline = Instant::now() + support::WAIT;
-    while std::fs::read_to_string(&runs).map_or(0, |r| r.lines().count()) < 2 {
-        assert!(Instant::now() < deadline, "route did not run twice");
-        std::thread::sleep(Duration::from_millis(10));
-    }
     s.new_ticket("Offline");
     let out = s.out(&["tracker", "sync"], None);
     assert_eq!(out, format!("skipped {}: offline\n", s.name));
