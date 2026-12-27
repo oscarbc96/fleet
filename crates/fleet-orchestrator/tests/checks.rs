@@ -251,6 +251,12 @@ impl Fx {
         checks::tick(&self.ctx, &self.forge).await.unwrap()
     }
 
+    /// One pass of the daemon's runner. Only for a config that reaches no forge: checks off or
+    /// [`no_forge`].
+    async fn pass(&self) {
+        checks::Runner::new().run_once(&self.ctx).await;
+    }
+
     async fn run(&self, id: RunId) -> RunRow {
         self.store.get_run(id).await.unwrap()
     }
@@ -1360,31 +1366,95 @@ async fn a_second_waiting_carry_over_is_told_again() {
     assert_eq!(fx.events("NEEDS_OWNER").await.len(), 2);
 }
 
-/// A review that waits with no PR to poll is told too, and its slot is cleared on the way out.
-#[tokio::test]
-async fn a_waiting_review_tells_the_owner_once() {
-    let fx = Fx::new().await;
+/// A token reference that is not one: no forge, and nothing is run to find a token.
+fn no_forge(cfg: &mut Config) {
+    cfg.github.token = Some("not-a-reference".into());
+}
+
+fn checks_off(cfg: &mut Config) {
+    cfg.checks.enabled = false;
+}
+
+async fn waiting_review_without_a_poll(edit: fn(&mut Config)) {
+    let fx = Fx::with("git@github.com:demo/side.git", edit).await;
     let work = fx.work().await;
     let root = fx.project.root.clone();
     stop_in_rebase(&root, "fleet/T-1", false);
     fx.set(&work, WorkerState::Review).await;
-    fx.tick().await;
-    fx.tick().await;
-    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
-    assert!(
+    let told = async || {
         fx.store
             .was_notified(work.id, "worktree_elsewhere")
             .await
             .unwrap()
-    );
+    };
+    for _ in 0..3 {
+        fx.pass().await;
+    }
+    assert!(fx.review_runs().await.is_empty());
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    assert!(told().await);
     git(&root, &["rebase", "--abort"]);
-    fx.tick().await;
-    assert!(
-        !fx.store
-            .was_notified(work.id, "worktree_elsewhere")
-            .await
-            .unwrap()
-    );
+    for _ in 0..3 {
+        fx.pass().await;
+    }
+    let reviews = fx.review_runs().await;
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].review_sha.as_deref(), Some(fx.head().as_str()));
+    assert!(!told().await, "the next wait is told again");
+}
+
+#[tokio::test]
+async fn a_waiting_review_starts_with_checks_off() {
+    waiting_review_without_a_poll(checks_off).await;
+}
+
+#[tokio::test]
+async fn a_waiting_review_starts_without_a_forge() {
+    waiting_review_without_a_poll(no_forge).await;
+}
+
+/// The carry over is the PR poll's to finish, whatever the size of the fix.
+#[tokio::test]
+async fn a_waiting_carry_over_is_not_resumed_without_the_poll() {
+    let fx = Fx::with("git@github.com:demo/side.git", no_forge).await;
+    let work = fx.work().await;
+    fx.passed(&work).await;
+    review::mark_ci_fix(&fx.ctx, work.id).await.unwrap();
+    commit_lines(&fx, 30);
+    let root = fx.project.root.clone();
+    stop_in_rebase(&root, "fleet/T-1", false);
+    fx.set(&work, WorkerState::Review).await;
+    git(&root, &["rebase", "--abort"]);
+    fx.pass().await;
+    assert!(fx.review_runs().await.is_empty());
+}
+
+/// A rebase of another branch in the run's own worktree is reviewed as any detached HEAD.
+#[tokio::test]
+async fn a_rebase_of_another_branch_does_not_hold_the_review() {
+    let fx = Fx::new().await;
+    let work = fx.work_in(Some("feat/1-first")).await;
+    let wt = PathBuf::from(work.cwd.as_deref().unwrap());
+    git(&wt, &["branch", "feat/2-second"]);
+    stop_in_rebase(&wt, "feat/2-second", false);
+    fx.set(&work, WorkerState::Review).await;
+    assert_eq!(fx.review_runs().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_waiting_review_wants_the_runs_own_branch_back() {
+    let fx = Fx::with("git@github.com:demo/side.git", no_forge).await;
+    let work = fx.work_in(Some("feat/1-first")).await;
+    let wt = PathBuf::from(work.cwd.as_deref().unwrap());
+    stop_in_rebase(&wt, "feat/1-first", false);
+    fx.set(&work, WorkerState::Review).await;
+    git(&wt, &["rebase", "--abort"]);
+    git(&wt, &["checkout", "-q", "-b", "feat/2-second"]);
+    fx.pass().await;
+    assert!(fx.review_runs().await.is_empty());
+    git(&wt, &["checkout", "-q", "feat/1-first"]);
+    fx.pass().await;
+    assert_eq!(fx.review_runs().await.len(), 1);
 }
 
 #[tokio::test]
@@ -1404,24 +1474,24 @@ async fn a_waiting_review_adds_nothing_to_a_taken_slot() {
 /// also with no PR to poll.
 #[tokio::test]
 async fn a_review_waits_out_a_stopped_rebase() {
-    let fx = Fx::new().await;
+    let fx = Fx::with("git@github.com:demo/side.git", no_forge).await;
     let work = fx.work().await;
     let root = fx.project.root.clone();
     stop_in_rebase(&root, "fleet/T-1", false);
     fx.set(&work, WorkerState::Review).await;
-    fx.tick().await;
+    fx.pass().await;
     assert!(fx.review_runs().await.is_empty());
     git(&root, &["rebase", "--abort"]);
     // off the branch is not back on it
     git(&root, &["checkout", "-q", "--detach"]);
-    fx.tick().await;
+    fx.pass().await;
     assert!(fx.review_runs().await.is_empty());
     git(&root, &["checkout", "-q", "fleet/T-1"]);
-    fx.tick().await;
+    fx.pass().await;
     let reviews = fx.review_runs().await;
     assert_eq!(reviews.len(), 1);
     assert_eq!(reviews[0].review_sha.as_deref(), Some(fx.head().as_str()));
-    fx.tick().await;
+    fx.pass().await;
     assert_eq!(fx.review_runs().await.len(), 1);
 }
 

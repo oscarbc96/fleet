@@ -119,9 +119,6 @@ impl Checker {
                 continue;
             }
             let cfg = (ctx.cfg_for)(&run.project);
-            if let Err(e) = review::resume_deferred(ctx, &cfg, &run).await {
-                tracing::warn!(ticket = %run.ticket, error = %e, "resuming a waiting review failed");
-            }
             if !cfg.checks.enabled {
                 continue;
             }
@@ -1092,6 +1089,13 @@ impl Runner {
                 return;
             }
         };
+        // a review that waited for a rebase needs neither checks nor a forge
+        for run in runs.iter().filter(|r| r.merged_at.is_none()) {
+            let cfg = (ctx.cfg_for)(&run.project);
+            if let Err(e) = review::resume_deferred(ctx, &cfg, run).await {
+                tracing::warn!(ticket = %run.ticket, error = %e, "resuming a waiting review failed");
+            }
+        }
         let first = runs.iter().find(|r| {
             matches!(
                 r.state,

@@ -361,7 +361,8 @@ pub async fn on_worker_review(
             }
             return Ok(None);
         }
-        // the reviewer reads the worktree: never a half rebased one
+        // the reviewer reads the worktree: not while a rebase of the run's branch is stopped
+        // there (any other detached HEAD is reviewed as it is)
         Carry::No if stopped_rebase(&work) => {
             ctx.store.meta_set(&pending_key(work.id), "").await?;
             ctx.store.meta_set(&wait_key(work.id), "1").await?;
