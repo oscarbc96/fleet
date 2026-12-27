@@ -1305,6 +1305,7 @@ async fn launch_locked_inner(
     };
     // undoing a failed launch can panic too: what is left is undone by the same record
     let left = progress.left();
+    let started = matches!(launched, Ok(None));
     let settle = async move {
         match launched {
             Ok(Some(reason)) => {
@@ -1402,6 +1403,11 @@ async fn launch_locked_inner(
         Err(_) => {
             let why = "the launch panicked".to_owned();
             let run = ctx.store.get_run(id).await?;
+            // the worker runs: only clean-up was left, and a live run is not failed for that
+            if started && run.state == RunState::Running {
+                tracing::warn!(run = id, "panic after the launch started");
+                return Ok(None);
+            }
             // failed already: the panic was inside `fail_launch`, which is safe to run again
             if matches!(run.state, RunState::Spawning | RunState::Failed) {
                 fail_launch(ctx, &run, left, why.clone()).await?;
@@ -1674,7 +1680,15 @@ async fn fail_launch(
     // before the tab closes: Rex reports that as an event, which would fail the run first with
     // "window closed" as the reason
     let failed = record_failure(ctx, run, &text).await;
-    undo_launch(ctx, run, &progress).await;
+    // a panic here would cost the notice below: by the next call the run is `failed` and says
+    // nothing. Tried once more, as the hub must hear only of a closed tab
+    for _ in 0..2 {
+        let undo = undo_launch(ctx, run, &progress);
+        if AssertUnwindSafe(undo).catch_unwind().await.is_ok() {
+            break;
+        }
+        tracing::warn!(ticket = %run.ticket, "undoing the failed launch panicked");
+    }
     // the worker never started: its messages wait for the launch that does, also when Rex's
     // event failed the run first. The run's lock keeps the next launch out until then. A worker
     // that did read them may get them twice, which is better than never
@@ -2222,12 +2236,20 @@ async fn launch_inner(
     ctx.store
         .transition(id, RunState::Running, Cause::SpawnOk, None)
         .await?;
-    write_meta(run, &launch_id, &started, Some((&w.window_id, &w.block_id)))?;
-    // a launch this host started itself; the liveness pass tries again when this fails
-    if o.launch_id.is_none()
-        && let Err(e) = crate::link::exec::announce(ctx, id).await
-    {
-        tracing::warn!(error = %e, ticket = %run.ticket, "telling the hub about the launch failed");
+    // the worker runs from here on: a panic in what is left must not fail it
+    let bookkeeping = async {
+        write_meta(run, &launch_id, &started, Some((&w.window_id, &w.block_id)))?;
+        // a launch this host started itself; the liveness pass tries again when this fails
+        if o.launch_id.is_none()
+            && let Err(e) = crate::link::exec::announce(ctx, id).await
+        {
+            tracing::warn!(error = %e, ticket = %run.ticket, "telling the hub about the launch failed");
+        }
+        Ok::<_, Error>(())
+    };
+    match AssertUnwindSafe(bookkeeping).catch_unwind().await {
+        Ok(res) => res?,
+        Err(_) => tracing::warn!(ticket = %run.ticket, "panic after the launch started"),
     }
     // the queue pass must not wait for the trust prompt: watch it in its own task
     let (term, poll) = (ctx.term.clone(), ctx.trust_poll);

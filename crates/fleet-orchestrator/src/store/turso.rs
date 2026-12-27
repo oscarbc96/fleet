@@ -3803,6 +3803,18 @@ impl Store for TursoStore {
         self.set_run_col(run, "switch_to", v).await
     }
 
+    async fn clear_switch_to(&self, run: RunId, account: &str) -> Result<()> {
+        let c = self.begin().await?;
+        let r = exec(
+            &c,
+            "UPDATE runs SET switch_to=NULL WHERE id=?1 AND switch_to=?2",
+            vec![Value::Integer(run), Value::Text(account.into())],
+        )
+        .await
+        .map(|_| ());
+        finish(&c, r).await
+    }
+
     async fn runs_with_switch(&self) -> Result<Vec<RunRow>> {
         let c = self.lock().await?;
         all(
