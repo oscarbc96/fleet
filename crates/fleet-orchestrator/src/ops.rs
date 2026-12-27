@@ -694,7 +694,7 @@ pub(crate) fn no_draft(screen: &str) -> bool {
 
 /// The prompt row has text after its marker. A plain capture cannot tell a grey suggestion
 /// from a draft, so it is never typed over.
-fn prompt_holds_text(screen: &str) -> bool {
+pub(crate) fn prompt_holds_text(screen: &str) -> bool {
     !prompt_is_empty(screen) && prompt_row(screen).is_some_and(|l| l.starts_with(['\u{276f}', '>']))
 }
 

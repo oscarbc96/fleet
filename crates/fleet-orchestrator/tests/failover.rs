@@ -195,6 +195,7 @@ async fn a_network_continue_that_is_not_typed_is_tried_again() {
     fs::remove_file(fx.down_flag()).unwrap();
     fx.run_for(30, &none()).await;
     assert_eq!(fx.said("continue"), 0);
+    assert_eq!(fx.row(1).await.stalled_at, None, "busy is not stalled");
     assert!(fx.events("NUDGE").await.is_empty());
     let inbox = fs::read_to_string(fx.run_dir("T-1").join("inbox.md")).unwrap_or_default();
     assert!(inbox.is_empty(), "{inbox}");
@@ -262,6 +263,110 @@ async fn an_opencode_continue_that_cannot_be_typed_tells_the_owner() {
     assert_eq!(fx.said("continue"), before);
     assert!(fx.row(id).await.limited_until.is_some(), "wait kept");
     assert_eq!(fx.rec.raised.lock().unwrap().as_slice(), ["stalled"]);
+}
+
+fn set_status(fx: &Fx, state: &str) {
+    let status = format!(r#"{{"records":[{{"state":"{state}"}}]}}"#);
+    fs::write(fx.dir.path().join("rex/status/b1.json"), status).unwrap();
+}
+
+/// A network outage that ends while the worker is busy in the way `busy` sets up.
+async fn busy_at_network_back(busy: impl FnOnce(&Fx)) {
+    let mut fx = Fx::new().await;
+    let route = route_fake(&fx);
+    fx.live = Liveness::with_ps_bin(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/host-fakes/ps"),
+    )
+    .with_route_bin(route);
+    let run = fx.spawn("T-1").await;
+    fx.pass(&none()).await;
+    fs::write(fx.down_flag(), "").unwrap();
+    fx.run_for(120, &none()).await;
+    busy(&fx);
+    fs::remove_file(fx.down_flag()).unwrap();
+    fx.run_for(5 * 60, &none()).await;
+    assert_eq!(fx.said("continue"), 0);
+    assert_eq!(fx.row(run.id).await.stalled_at, None);
+    assert!(fx.rec.raised.lock().unwrap().is_empty());
+    let _ = fs::remove_file(fx.run_dir("T-1").join("tool"));
+    let _ = fs::remove_file(fx.dir.path().join("rex/screen.b1"));
+    set_status(&fx, "idle");
+    fx.run_for(30, &none()).await;
+    assert_eq!(fx.said("continue"), 1);
+}
+
+#[tokio::test]
+async fn a_worker_in_a_long_command_is_not_flagged_after_an_outage() {
+    busy_at_network_back(|fx| {
+        let marker = format!("{} cargo build", fx.now());
+        fs::write(fx.run_dir("T-1").join("tool"), marker).unwrap();
+        // the owner types ahead while the command runs
+        fs::write(
+            fx.dir.path().join("rex/screen.b1"),
+            "some output\n\u{276f} half a draft\n",
+        )
+        .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_thinking_worker_is_not_flagged_after_an_outage() {
+    busy_at_network_back(|fx| {
+        set_status(fx, "working");
+        fs::write(
+            fx.dir.path().join("rex/screen.b1"),
+            "\u{273b} Working\u{2026}\n",
+        )
+        .unwrap();
+    })
+    .await;
+}
+
+async fn limited_behind_a_draft() -> (Fx, i64, std::path::PathBuf) {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.pass(&none()).await;
+    let row = error_status(&fx, &run, "rate_limit").await;
+    failover::on_status(&fx.ctx, &row, "error", Some("rate_limit"))
+        .await
+        .unwrap();
+    let screen = fx.dir.path().join("rex/screen.b1");
+    fs::write(&screen, "some output\n\u{276f} half a draft\n").unwrap();
+    (fx, run.id, screen)
+}
+
+#[tokio::test]
+async fn a_worker_busy_after_the_limit_is_not_flagged() {
+    let (fx, id, screen) = limited_behind_a_draft().await;
+    set_status(&fx, "working");
+    fx.run_for(35 * 60, &none()).await;
+    assert_eq!(fx.said("continue"), 0);
+    let row = fx.row(id).await;
+    assert!(row.limited_until.is_some(), "wait kept");
+    assert_eq!(row.stalled_at, None);
+    assert!(fx.rec.raised.lock().unwrap().is_empty());
+    fs::remove_file(&screen).unwrap();
+    set_status(&fx, "idle");
+    fx.run_for(2 * 60, &none()).await;
+    assert_eq!(fx.said("continue"), 1);
+    assert_eq!(fx.row(id).await.limited_until, None);
+}
+
+#[tokio::test]
+async fn one_error_after_a_long_draft_wait_does_not_drop_the_continue() {
+    let (fx, id, screen) = limited_behind_a_draft().await;
+    fx.run_for(35 * 60, &none()).await;
+    let fail = fx.dir.path().join("rex/fail");
+    fs::write(&fail, "").unwrap();
+    fx.run_for(TICK, &none()).await;
+    fs::remove_file(&fail).unwrap();
+    assert!(fx.row(id).await.limited_until.is_some(), "wait kept");
+    fs::remove_file(&screen).unwrap();
+    fx.run_for(2 * 60, &none()).await;
+    assert_eq!(fx.said("continue"), 1);
+    let row = fx.row(id).await;
+    assert_eq!((row.limited_until, row.stalled_at), (None, None));
 }
 
 #[tokio::test]
