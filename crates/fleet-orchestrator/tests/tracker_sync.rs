@@ -16,15 +16,17 @@ use fleet_orchestrator::clock::FakeClock;
 use fleet_orchestrator::config::{self, Config, TrackerBackend, TrackerCfg};
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::Project;
+use fleet_orchestrator::protocol::SpawnParams;
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::secrets::{LockSink, SecretError, SecretSource};
-use fleet_orchestrator::spawn::SpawnCtx;
-use fleet_orchestrator::state::RunState;
+use fleet_orchestrator::spawn::{self, SpawnCtx};
+use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{NewRun, Store};
+use fleet_orchestrator::store::{NewRun, RunRow, Store};
 use fleet_orchestrator::tracker::sync::{OpLockAlert, RealOpener, SyncRunner};
 use fleet_orchestrator::tracker::{
-    FakeTracker, Ticket, TicketState, Tracker, TrackerError, TrackerOpener,
+    Changed, Cursor, FakeTracker, NewTicket, Ticket, TicketState, Tracker, TrackerError,
+    TrackerOpener,
 };
 
 fn ticket(id: &str, state: TicketState) -> Ticket {
@@ -277,6 +279,7 @@ async fn ticket_with_open_run_no_new_issue() {
         .push_change(ticket("GH-1", TicketState::Ready));
     assert!(fx.pass().await.new_issues.is_empty());
     assert!(fx.events("NEW_ISSUE").await.is_empty());
+    assert!(fx.held_issues().await.is_empty());
 }
 
 #[tokio::test]
@@ -847,4 +850,418 @@ async fn a_lock_means_op_is_there_again() {
     fx.alert.flush().await;
     assert_eq!(meta(&fx, "tracker.op_missing").await.as_deref(), Some(""));
     assert_eq!(meta(&fx, "tracker.op_locked").await.as_deref(), Some("1"));
+}
+
+/// The tracker a spawn reads: `get` parks until the test answers it, so a sync runs inside
+/// the spawn.
+#[derive(Default)]
+struct HeldRead {
+    entered: tokio::sync::Notify,
+    answer: tokio::sync::Notify,
+    fail: AtomicBool,
+}
+
+struct HeldOpener(Arc<HeldRead>);
+
+#[async_trait]
+impl TrackerOpener for HeldOpener {
+    async fn open(&self, _: &TrackerCfg, _: &Path) -> Result<Arc<dyn Tracker>, TrackerError> {
+        Ok(self.0.clone())
+    }
+
+    fn invalidate(&self, _: &Path) {}
+}
+
+#[async_trait]
+impl Tracker for HeldRead {
+    fn backend(&self) -> TrackerBackend {
+        TrackerBackend::Github
+    }
+
+    async fn list_changed(&self, _: &Cursor) -> Result<Changed, TrackerError> {
+        unimplemented!()
+    }
+
+    async fn list(&self, _: Option<TicketState>) -> Result<Vec<Ticket>, TrackerError> {
+        unimplemented!()
+    }
+
+    async fn get(&self, id: &str) -> Result<Ticket, TrackerError> {
+        self.entered.notify_one();
+        self.answer.notified().await;
+        if self.fail.load(SeqCst) {
+            return Err(TrackerError::Locked);
+        }
+        Ok(ticket(id, TicketState::Ready))
+    }
+
+    async fn set_state(&self, _: &str, _: TicketState) -> Result<(), TrackerError> {
+        unimplemented!()
+    }
+
+    async fn comment(&self, _: &str, _: &str) -> Result<(), TrackerError> {
+        unimplemented!()
+    }
+
+    async fn create(&self, _: NewTicket) -> Result<Ticket, TrackerError> {
+        unimplemented!()
+    }
+
+    async fn link_pr(&self, _: &str, _: &str) -> Result<(), TrackerError> {
+        unimplemented!()
+    }
+
+    fn url(&self, _: &str) -> String {
+        unimplemented!()
+    }
+}
+
+type Spawning = tokio::task::JoinHandle<fleet_orchestrator::Result<RunRow>>;
+
+impl Fx {
+    /// A spawn of `ticket` in `demo`, parked between its registration and its run row.
+    async fn held_spawn(&self, ticket: &str) -> (Arc<HeldRead>, Spawning) {
+        let held = Arc::new(HeldRead::default());
+        // one spawn per fixture: the opener is set once
+        assert!(
+            self.ctx
+                .tracker_opener
+                .set(Arc::new(HeldOpener(held.clone())))
+                .is_ok()
+        );
+        let root = self._dir.path().join("demo");
+        let params: SpawnParams =
+            serde_json::from_value(serde_json::json!({"project_root": root, "ticket": ticket}))
+                .unwrap();
+        std::fs::create_dir_all(root.join(".fleet/tickets")).unwrap();
+        std::fs::write(
+            root.join(format!(".fleet/tickets/{ticket}.md")),
+            format!("---\nid: {ticket}\ntitle: {ticket}\nstate: ready\n---\n# brief\n"),
+        )
+        .unwrap();
+        let ctx = self.ctx.clone();
+        let mut cfg = (ctx.cfg_for)("demo");
+        // remote: an unreadable ticket refuses the spawn
+        cfg.tracker.backend = TrackerBackend::Github;
+        let project = Project {
+            name: "demo".into(),
+            root,
+        };
+        let task =
+            tokio::spawn(async move { spawn::prepare_run(&ctx, &project, &cfg, &params).await });
+        held.entered.notified().await;
+        (held, task)
+    }
+
+    async fn announced(&self) -> Vec<(Option<String>, String)> {
+        self.events("NEW_ISSUE")
+            .await
+            .into_iter()
+            .map(|e| {
+                let detail = e.payload.as_ref().unwrap()["detail"].as_str().unwrap();
+                let id = detail.split(' ').next().unwrap().to_string();
+                (e.project, id)
+            })
+            .collect()
+    }
+}
+
+fn of(project: &str, id: &str) -> (Option<String>, String) {
+    (Some(project.into()), id.into())
+}
+
+#[tokio::test]
+async fn no_new_issue_for_a_ticket_being_spawned() {
+    let fx = Fx::new(&["demo", "other"]).await;
+    let (held, task) = fx.held_spawn("GH-1").await;
+    let tr = fx.opener.tracker("demo");
+    tr.push_change(ticket("GH-1", TicketState::Ready));
+    tr.push_change(ticket("GH-2", TicketState::Ready));
+    fx.opener
+        .tracker("other")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    // the unrelated ticket and the same id elsewhere are announced
+    let others = [of("demo", "GH-2"), of("other", "GH-1")];
+    assert_eq!(fx.announced().await, others);
+
+    held.answer.notify_one();
+    task.await.unwrap().unwrap();
+    fx.advance(61);
+    fx.pass().await;
+    assert_eq!(fx.announced().await, others);
+}
+
+#[tokio::test]
+async fn failed_spawn_announces_its_ticket_once() {
+    let fx = Fx::new(&["demo"]).await;
+    let (held, task) = fx.held_spawn("GH-1").await;
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    assert!(fx.pass().await.new_issues.is_empty());
+    // still spawning at the next pass
+    fx.advance(61);
+    assert!(fx.pass().await.new_issues.is_empty());
+
+    held.fail.store(true, SeqCst);
+    held.answer.notify_one();
+    assert!(task.await.unwrap().is_err());
+    // the tracker lists nothing new from here on
+    assert_eq!(fx.pass().await.new_issues, ["GH-1"]);
+    fx.advance(61);
+    assert!(fx.pass().await.new_issues.is_empty());
+    assert_eq!(fx.announced().await, [of("demo", "GH-1")]);
+}
+
+#[tokio::test]
+async fn cancelled_spawn_announces_its_ticket() {
+    let fx = Fx::new(&["demo"]).await;
+    let (_held, task) = fx.held_spawn("GH-1").await;
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    fx.pass().await;
+    assert_eq!(fx.announced().await, [of("demo", "GH-1")]);
+}
+
+#[tokio::test]
+async fn restart_during_a_spawn_keeps_the_new_issue() {
+    let mut fx = Fx::new(&["demo"]).await;
+    let (_held, task) = fx.held_spawn("GH-1").await;
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    assert!(fx.announced().await.is_empty());
+    // a new daemon has nothing in memory
+    fx.ctx.run_locks = Default::default();
+    fx.pass().await;
+    assert_eq!(fx.announced().await, [of("demo", "GH-1")]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_refused_second_spawn_leaves_the_first_one_covered() {
+    let fx = Fx::new(&["demo"]).await;
+    let (held, task) = fx.held_spawn("GH-1").await;
+    // the second one is refused: a run of the ticket is open
+    let run = fx.open_run("demo", "GH-1").await;
+    let root = fx._dir.path().join("demo");
+    let params: SpawnParams =
+        serde_json::from_value(serde_json::json!({"project_root": root, "ticket": "GH-1"}))
+            .unwrap();
+    let project = Project {
+        name: "demo".into(),
+        root,
+    };
+    let cfg = (fx.ctx.cfg_for)("demo");
+    assert!(
+        spawn::prepare_run(&fx.ctx, &project, &cfg, &params)
+            .await
+            .is_err()
+    );
+    fx.store
+        .transition(run, RunState::Closed, Cause::Cancel, None)
+        .await
+        .unwrap();
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    assert!(fx.announced().await.is_empty());
+    held.answer.notify_one();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn spawned_run_closed_before_the_next_pass_raises_nothing() {
+    let fx = Fx::new(&["demo"]).await;
+    let (held, task) = fx.held_spawn("GH-1").await;
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    held.answer.notify_one();
+    let run = task.await.unwrap().unwrap();
+    fx.store
+        .transition(run.id, RunState::Closed, Cause::Cancel, None)
+        .await
+        .unwrap();
+    fx.advance(61);
+    fx.pass().await;
+    assert!(fx.announced().await.is_empty());
+}
+
+/// The sync lists the ticket between the run row and a failed write of the run dir, which
+/// waits on a FIFO.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spawn_failing_after_its_run_row_announces_once() {
+    let fx = Fx::new(&["demo"]).await;
+    let (held, task) = fx.held_spawn("GH-1").await;
+    let dir = fx.ctx.paths.run_dir("demo", "GH-1", RunKind::Work, 1);
+    std::fs::create_dir_all(dir.join("status")).unwrap();
+    let fifo = dir.join("brief.md");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    held.answer.notify_one();
+    while fx
+        .store
+        .find_run("demo", "GH-1", RunKind::Work)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    assert!(fx.announced().await.is_empty());
+    std::fs::read_to_string(&fifo).unwrap();
+    assert!(task.await.unwrap().is_err());
+    let run = fx
+        .store
+        .find_run("demo", "GH-1", RunKind::Work)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, RunState::Closed);
+    for _ in 0..3 {
+        fx.advance(61);
+        fx.pass().await;
+    }
+    assert_eq!(fx.announced().await, [of("demo", "GH-1")]);
+}
+
+/// A second spawn begins inside the resolve: `cfg_for` runs there after the first check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spawn_starting_while_a_held_issue_resolves_keeps_it() {
+    let mut fx = Fx::new(&["demo"]).await;
+    let (held, task) = fx.held_spawn("GH-1").await;
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    held.fail.store(true, SeqCst);
+    held.answer.notify_one();
+    assert!(task.await.unwrap().is_err());
+
+    let second: Arc<Mutex<Option<Spawning>>> = Default::default();
+    let calls = AtomicUsize::new(0);
+    let old = fx.ctx.cfg_for.clone();
+    let (ctx, slot, h) = (fx.ctx.clone(), second.clone(), held.clone());
+    let root = fx._dir.path().join("demo");
+    fx.ctx.cfg_for = Arc::new(move |p| {
+        let mut cfg = old(p);
+        // 1: the due check, 2: announce_held
+        if calls.fetch_add(1, SeqCst) == 1 {
+            let (ctx, root) = (ctx.clone(), root.clone());
+            let mut c = cfg.clone();
+            c.tracker.backend = TrackerBackend::Github;
+            *slot.lock().unwrap() = Some(tokio::spawn(async move {
+                let params: SpawnParams = serde_json::from_value(
+                    serde_json::json!({"project_root": root, "ticket": "GH-1"}),
+                )
+                .unwrap();
+                let project = Project {
+                    name: "demo".into(),
+                    root,
+                };
+                spawn::prepare_run(&ctx, &project, &c, &params).await
+            }));
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(h.entered.notified())
+            });
+        }
+        cfg.tracker.poll = Duration::from_secs(60);
+        cfg
+    });
+    fx.pass().await;
+    assert!(fx.announced().await.is_empty());
+    let t = second.lock().unwrap().take().expect("hook ran");
+    held.answer.notify_one();
+    assert!(t.await.unwrap().is_err());
+    fx.pass().await;
+    assert_eq!(fx.announced().await, [of("demo", "GH-1")]);
+}
+
+/// A held ticket that closed on the tracker is forgotten.
+#[tokio::test]
+async fn held_new_issue_of_a_closed_ticket_is_dropped() {
+    let fx = Fx::new(&["demo"]).await;
+    let (_held, task) = fx.held_spawn("GH-1").await;
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    task.abort();
+    let _ = task.await;
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Done));
+    fx.advance(61);
+    fx.pass().await;
+    assert!(fx.announced().await.is_empty());
+    assert!(
+        fx.store
+            .meta_keys("tracker.new_issue_held/")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The fixture's spawn holds a NEW_ISSUE for `GH-1` and ends without a run.
+async fn held_then_aborted(fx: &Fx) {
+    let (_held, task) = fx.held_spawn("GH-1").await;
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+impl Fx {
+    async fn held_issues(&self) -> Vec<String> {
+        self.store
+            .meta_keys("tracker.new_issue_held/")
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn held_new_issue_with_an_open_run_is_dropped() {
+    let fx = Fx::new(&["demo"]).await;
+    held_then_aborted(&fx).await;
+    fx.open_run("demo", "GH-1").await;
+    fx.pass().await;
+    assert!(fx.announced().await.is_empty());
+    assert!(fx.held_issues().await.is_empty());
+}
+
+#[tokio::test]
+async fn held_new_issue_is_dropped_once_auto_start_is_on() {
+    let mut fx = Fx::new(&["demo"]).await;
+    held_then_aborted(&fx).await;
+    let old = fx.ctx.cfg_for.clone();
+    fx.ctx.cfg_for = Arc::new(move |p| {
+        let mut cfg = old(p);
+        cfg.auto_start.enabled = true;
+        cfg
+    });
+    fx.pass().await;
+    assert!(fx.announced().await.is_empty());
+    assert!(fx.held_issues().await.is_empty());
 }

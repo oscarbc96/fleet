@@ -951,6 +951,9 @@ impl Handler for DaemonHandler {
                         .await
                         .map_err(internal)?
                         .map_err(bad)?;
+                // from here the sync may meet the ticket; dropped when the run row exists or
+                // the spawn fails
+                let _spawning = self.spawn.run_locks.spawn_guard(&project.name, &p.ticket);
                 self.store
                     .upsert_project(&project)
                     .await
