@@ -6,9 +6,11 @@ mod opencode_db;
 
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use accounts_fx::{AccFx, NOW};
+use fleet_orchestrator::clock::{Clock, FakeClock};
 use fleet_orchestrator::config::{self, OnLimit};
 use fleet_orchestrator::failover::{self, Class};
 use fleet_orchestrator::liveness::Liveness;
@@ -502,6 +504,52 @@ async fn manual_relaunch_after_a_deferral_clears_the_retry() {
         launches
     );
     assert_eq!(retry_of(&fx, run.id).await, None);
+}
+
+/// A clock that notes, at each reading, whether the run's lock was held.
+struct LockProbe {
+    clock: Arc<FakeClock>,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    held: Mutex<Vec<bool>>,
+}
+
+impl Clock for LockProbe {
+    fn now(&self) -> jiff::Timestamp {
+        let held = self.lock.try_lock().is_err();
+        self.held.lock().unwrap().push(held);
+        self.clock.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.clock.monotonic()
+    }
+
+    fn boot_time(&self) -> jiff::Timestamp {
+        self.clock.boot_time()
+    }
+}
+
+/// The retry's time is read between the deferred launch and the write of the retry key: whoever
+/// gets the run's lock next must find the key already there.
+#[tokio::test]
+async fn a_deferred_relaunch_schedules_its_retry_under_the_run_lock() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    rex_down(&fx, true);
+    let probe = Arc::new(LockProbe {
+        clock: fx.clock.clone(),
+        lock: fx.ctx.run_locks.lock_for(run.id),
+        held: Mutex::default(),
+    });
+    let mut ctx = (*fx.ctx).clone();
+    ctx.clock = probe.clone();
+    let o = fleet_orchestrator::protocol::SpawnOverrides::default();
+    ops::relaunch_or_fail(&ctx, &fx.rref("T-1"), &o)
+        .await
+        .unwrap();
+    assert!(retry_of(&fx, run.id).await.is_some(), "retry scheduled");
+    let held = probe.held.lock().unwrap().clone();
+    assert!(!held.is_empty() && held.iter().all(|h| *h), "{held:?}");
 }
 
 #[tokio::test]
