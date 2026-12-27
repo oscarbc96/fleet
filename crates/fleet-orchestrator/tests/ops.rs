@@ -423,7 +423,18 @@ async fn say_busy_goes_to_inbox() {
 }
 
 const BUSY_SCREEN: &str = "\u{273b} Working\u{2026}\n";
-const EMPTY_SCREEN: &str = "some output\n\u{276f} \n";
+const EMPTY_SCREEN: &str = "some output\n\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} \n\
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n";
+
+/// [`EMPTY_SCREEN`] with `from` replaced by `to`.
+fn screen_with(from: &str, to: &str) -> String {
+    let screen = EMPTY_SCREEN.replacen(from, to, 1);
+    assert_ne!(screen, EMPTY_SCREEN);
+    screen
+}
 
 impl Fx {
     /// What Rex reports for the program in block b1.
@@ -518,7 +529,7 @@ async fn no_status_record_or_a_dialog_is_not_idle() {
 #[tokio::test]
 async fn an_owner_draft_holds_the_message_until_the_box_is_empty() {
     let (fx, _) = Fx::idle_with_mail().await;
-    fx.screen("b1", "some output\n\u{276f} half a draft\n");
+    fx.screen("b1", &screen_with("\u{276f} ", "\u{276f} half a draft"));
     fx.pass().await;
     assert!(fx.sent().is_empty(), "{}", fx.sent());
     assert!(fx.inbox().contains("kept words"));
@@ -526,6 +537,77 @@ async fn an_owner_draft_holds_the_message_until_the_box_is_empty() {
     fx.pass().await;
     assert!(fx.sent().contains("kept words"), "{}", fx.sent());
     assert!(fx.inbox().is_empty());
+}
+
+/// ctrl+s sets a draft aside: the prompt row is empty, the draft is still there.
+#[tokio::test]
+async fn a_stashed_draft_holds_the_message() {
+    let (fx, _) = Fx::idle_with_mail().await;
+    let notice = "some output\n  draft stashed (ctrl+s to restore)\n";
+    fx.screen("b1", &screen_with("some output\n\n", notice));
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert!(fx.inbox().contains("kept words"));
+}
+
+/// The owner starts to type between the first look and the paste.
+#[tokio::test]
+async fn the_pass_looks_at_the_input_box_again_before_the_paste() {
+    let (fx, _) = Fx::idle_with_mail().await;
+    let draft = screen_with("\u{276f} ", "\u{276f} half a draft");
+    fs::write(fx.rex().join("screen.b1.next"), draft).unwrap();
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert!(fx.inbox().contains("kept words"));
+}
+
+/// The goal wait of `say` stops at the first screen Rex does not give.
+#[tokio::test]
+async fn a_hung_rex_is_not_polled_for_the_goal() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.to(&run, RunState::Blocked).await;
+    fs::write(fx.rex().join("fail_capture_after_goal"), "").unwrap();
+    ops::say(&fx.ctx, &fx.r("T-1"), "use option b")
+        .await
+        .unwrap();
+    let failed = fs::read_to_string(fx.rex().join("failed.captures")).unwrap();
+    assert_eq!(failed.lines().count(), 1, "{failed}");
+}
+
+/// The goal is set outside the run's lock: a relaunch meanwhile gets the message instead.
+#[tokio::test]
+async fn a_relaunch_during_the_goal_wait_of_a_say_gets_the_message_once() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.to(&run, RunState::Blocked).await;
+    fs::write(fx.rex().join("hold_after_goal"), "").unwrap();
+    let r = fx.r("T-1");
+    let relaunch = async {
+        let held = fx.rex().join("held.capture");
+        while !held.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let o = Default::default();
+        let launch = ops::relaunch(&fx.ctx, &r, true, false, &o);
+        let release = async {
+            while fx.launches(&run).await < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            fs::remove_file(fx.rex().join("hold_after_goal")).unwrap();
+            fs::remove_file(fx.rex().join("hold.capture")).unwrap();
+        };
+        let (launched, ()) = tokio::join!(launch, release);
+        if let Some(t) = launched.unwrap() {
+            t.await.unwrap();
+        }
+    };
+    let (said, ()) = tokio::join!(ops::say(&fx.ctx, &r, "use option b"), relaunch);
+    said.unwrap();
+    let told = fs::read_to_string(fx.run_dir().join("inbox.delivered.md")).unwrap_or_default();
+    assert_eq!(told.matches("use option b").count(), 1, "{told}");
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l.messages, 1, "the new worker got it");
 }
 
 #[tokio::test]

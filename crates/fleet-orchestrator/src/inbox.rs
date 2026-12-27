@@ -63,9 +63,11 @@ async fn flush(ctx: &SpawnCtx, id: RunId) -> Result<()> {
         return Ok(());
     }
     let is_oc = run.runtime.as_deref() == Some("opencode");
-    // opencode: a running worker gets its mail from `on_idle`; an interrupted one waits
-    if is_oc && (run.state == RunState::Running || run.prog_kind.as_deref() == Some("interrupted"))
-    {
+    // opencode: a running worker gets its mail from `on_idle`, which a turn that ended in an
+    // error never calls; an interrupted one waits
+    let on_idle_comes =
+        run.state == RunState::Running && run.prog_state.as_deref() != Some("error");
+    if is_oc && (on_idle_comes || run.prog_kind.as_deref() == Some("interrupted")) {
         return Ok(());
     }
     let Some((session, launch)) = ops::target(ctx, &run).await? else {
@@ -82,6 +84,10 @@ async fn flush(ctx: &SpawnCtx, id: RunId) -> Result<()> {
         return Ok(());
     };
     ops::reset_goal(ctx, &run, &session, block, &screen).await?;
+    // the owner may have started to type meanwhile
+    if empty_box(ctx, &run, &session, block).await?.is_none() {
+        return Ok(());
+    }
     if !ops::paste_inbox(ctx, &run, &session, &launch, None, false).await? {
         return Ok(());
     }
@@ -101,10 +107,10 @@ async fn idle_screen(
 ) -> Result<Option<String>> {
     let term = |e: crate::rex::RexError| Error::Terminal(e.to_string());
     if run.runtime.as_deref() == Some("opencode") {
-        if !matches!(run.prog_state.as_deref(), Some("idle" | "done")) {
+        if !matches!(run.prog_state.as_deref(), Some("idle" | "done" | "error")) {
             return Ok(None);
         }
-        return empty_composer(ctx, session, block).await;
+        return empty_box(ctx, run, session, block).await;
     }
     let status = ctx
         .term
@@ -114,8 +120,22 @@ async fn idle_screen(
     if !says_idle(&status) {
         return Ok(None);
     }
-    let screen = ctx.term.capture(session, block, 60).await.map_err(term)?;
-    Ok(ops::prompt_is_empty(&screen).then_some(screen))
+    empty_box(ctx, run, session, block).await
+}
+
+/// The screen of a tab whose input box is empty, with no draft set aside; `None` otherwise.
+async fn empty_box(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    session: &str,
+    block: &str,
+) -> Result<Option<String>> {
+    if run.runtime.as_deref() == Some("opencode") {
+        return empty_composer(ctx, session, block).await;
+    }
+    let screen = ctx.term.capture(session, block, 60).await;
+    let screen = screen.map_err(|e| Error::Terminal(e.to_string()))?;
+    Ok(ops::no_draft(&screen).then_some(screen))
 }
 
 /// The screen of an opencode tab whose input box is empty; `None` otherwise.

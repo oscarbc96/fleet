@@ -567,6 +567,11 @@ async fn ci_note(ctx: &SpawnCtx, run: i64) -> Result<Option<CiNote>> {
 async fn leave_ci_note(ctx: &SpawnCtx, run: &RunRow, sha: &str, text: &str) -> Result<()> {
     let lock = ctx.run_locks.lock_for(run.id);
     let _guard = lock.lock().await;
+    write_ci_note(ctx, run, sha, text).await
+}
+
+/// [`leave_ci_note`] for a caller that holds the run's lock.
+async fn write_ci_note(ctx: &SpawnCtx, run: &RunRow, sha: &str, text: &str) -> Result<()> {
     let mut note = ci_note(ctx, run.id)
         .await?
         .filter(|n| n.sha == sha)
@@ -823,21 +828,25 @@ async fn red(
             Err(e) => undelivered = Some(e),
         }
     }
+    // a review run is relaunched below: held from the first note to the launch, so the inbox
+    // pass cannot hand the note to the old worker
+    let held = match run.state {
+        RunState::Review => Some(ctx.run_locks.lock_for(run.id).lock_owned().await),
+        _ => None,
+    };
     if relaunching {
         leave_ci_note(ctx, run, &pr.head_sha, &message).await?;
     }
     if !placed {
-        leave_ci_note(
-            ctx,
-            run,
-            &pr.head_sha,
-            &format!(
-                "CI is red on {}: see {}",
-                sha7(&pr.head_sha),
-                file.display()
-            ),
-        )
-        .await?;
+        let see = format!(
+            "CI is red on {}: see {}",
+            sha7(&pr.head_sha),
+            file.display()
+        );
+        match held {
+            Some(_) => write_ci_note(ctx, run, &pr.head_sha, &see).await?,
+            None => leave_ci_note(ctx, run, &pr.head_sha, &see).await?,
+        }
     }
     let round = if paid {
         ctx.store.meta_delete(&ci_paid_key(run.id)).await?;
@@ -889,13 +898,8 @@ async fn red(
                 .transition(run.id, RunState::Running, Cause::ChangesAsked, None)
                 .await?;
             review::on_changes_asked(ctx, run.id).await?;
-            leave_ci_note(ctx, run, &pr.head_sha, &message).await?;
-            ops::relaunch_or_fail(
-                ctx,
-                &run_ref(run),
-                &crate::protocol::SpawnOverrides::default(),
-            )
-            .await?;
+            write_ci_note(ctx, run, &pr.head_sha, &message).await?;
+            ops::relaunch_or_fail_locked(ctx, run).await?;
         }
         _ => {}
     }

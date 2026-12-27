@@ -31,7 +31,6 @@ States: `working`, `blocked`, `review`, `done`, `failed`. Set it with
 4. Run every acceptance check. A check you did not run is not passed.
 5. Finish.
 
-Read `$FLEET_RUN/inbox.md` before you set `review` or `blocked`: a message may wait there.
 A message may arrive twice; act on it once.
 
 ## Blocked: ask

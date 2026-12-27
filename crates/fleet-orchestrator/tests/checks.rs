@@ -448,6 +448,38 @@ async fn red_in_review_relaunches() {
     assert!(now.contains("ci-failure.md"), "{now}");
 }
 
+/// An inbox pass while the reviewer tab closes, before the relaunch, leaves the note to it.
+#[tokio::test]
+async fn an_inbox_pass_before_the_relaunch_leaves_the_ci_note_to_it() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review).await;
+    let rv = fx.review_runs().await[0].clone();
+    fx.start(rv.id).await;
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_log(12, "boom");
+    // the old worker is idle at an empty prompt
+    fs::create_dir_all(fx.rex().join("status")).unwrap();
+    let status = r#"{"records":[{"state":"done"}]}"#;
+    fs::write(fx.rex().join("status/b1.json"), status).unwrap();
+    let hold = fx.rex().join("hold.session.close_window");
+    fs::write(&hold, "").unwrap();
+    let pass = async {
+        let held = fx.rex().join("held.session.close_window");
+        while !held.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+        fs::remove_file(&hold).unwrap();
+    };
+    tokio::join!(fx.tick(), pass);
+    let now = fs::read_to_string(PathBuf::from(&work.run_dir).join("inbox.now.md")).unwrap();
+    assert_eq!(now.matches("then set review again").count(), 1, "{now}");
+    assert_eq!(now.matches("see ").count(), 1, "{now}");
+}
+
 #[tokio::test]
 async fn red_check_wakes_a_parked_worker() {
     let fx = Fx::new().await;

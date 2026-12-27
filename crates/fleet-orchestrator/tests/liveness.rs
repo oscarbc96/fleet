@@ -421,17 +421,17 @@ async fn a_nudge_to_a_busy_worker_is_not_kept() {
     fx.run_for(TICK, &none()).await;
     let inbox = fs::read_to_string(fx.run_dir("T-1").join("inbox.md")).unwrap_or_default();
     assert!(inbox.is_empty(), "{inbox}");
-    // a nudge nobody got is neither counted nor told
+    // a nudge nobody got is an attempt, but no event
     let nudges = async || {
         let all = fake_store::all_events(&fx.store).await;
         all.iter().filter(|e| e.kind == "NUDGE").count()
     };
     let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
-    assert_eq!((l.nudges, nudges().await), (0, 0));
-    fs::remove_file(rex.join("screen.b1")).unwrap();
-    fx.run_for(TICK, &none()).await;
-    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
-    assert_eq!((l.nudges, nudges().await), (1, 1));
+    assert_eq!((l.nudges, nudges().await), (1, 0));
+    // a worker that hangs while busy still ends as stalled
+    fx.run_for(11 * 60, &none()).await;
+    assert!(fx.row(run.id).await.stalled_at.is_some());
+    assert_eq!(*fx.rec.raised.lock().unwrap(), vec!["stalled".to_string()]);
 }
 
 #[tokio::test(flavor = "current_thread")]

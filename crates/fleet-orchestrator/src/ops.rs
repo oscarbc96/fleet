@@ -891,11 +891,8 @@ async fn say_once(
     };
     let block = launch.block_id.clone().unwrap_or_default();
     let is_oc = run.runtime.as_deref() == Some("opencode");
-    // a usage limit ends an opencode turn in `error`, and no `idle` follows: the continue is
-    // typed there too
-    let at_rest = |state: Option<&str>| {
-        state == Some("idle") || (!keep && text == CONTINUE && state == Some("error"))
-    };
+    // a turn that ends in `error` (a usage limit does that) is followed by no `idle`
+    let at_rest = |state: Option<&str>| matches!(state, Some("idle" | "error"));
     let (idle, screen) = if is_oc {
         // the plugin reports the end of every turn: no screen to read, but after an error the
         // owner may have left text in the box
@@ -1051,8 +1048,11 @@ pub(crate) async fn reset_goal(
     ctx.term.key(session, block, "enter").await.map_err(rex)?;
     for _ in 0..30 {
         tokio::time::sleep(ctx.trust_poll / 2).await;
-        let now = ctx.term.capture(session, block, 60).await;
-        if sets(&now.unwrap_or_default()) > before {
+        // a Rex that hangs once is not asked thirty times
+        let Ok(now) = ctx.term.capture(session, block, 60).await else {
+            break;
+        };
+        if sets(&now) > before {
             break;
         }
     }
@@ -1758,6 +1758,21 @@ async fn relaunch_or_fail_inner(
         opened: None,
     };
     relaunch_or_fail_held(ctx, o, &run, seen, mode).await
+}
+
+/// [`relaunch_or_fail`] for a caller that holds the run's lock since before it wrote what the
+/// launch takes along.
+pub(crate) async fn relaunch_or_fail_locked(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+    let seen = latest(ctx, run).await?.map(|l| l.id);
+    let mode = Mode {
+        defer: true,
+        opened: None,
+    };
+    let o = SpawnOverrides::default();
+    // the detached trust watcher of a started launch needs nothing here
+    Box::pin(relaunch_or_fail_held(ctx, &o, run, seen, mode))
+        .await
+        .map(drop)
 }
 
 /// [`relaunch_or_fail`] for a caller that must not wait for the launch: `guard` is the run's

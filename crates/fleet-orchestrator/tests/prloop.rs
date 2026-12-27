@@ -1477,6 +1477,52 @@ async fn review_run_is_relaunched_with_the_feedback_before_followed() {
     assert_eq!(fx.forge.count("merge"), 0);
 }
 
+/// An inbox pass while the reviewer tab closes, before the relaunch, leaves the feedback alone.
+#[tokio::test]
+async fn an_inbox_pass_before_the_relaunch_leaves_the_feedback_to_it() {
+    use fleet_orchestrator::state::{Cause, RunState};
+    let fx = Fx::pr_fx(|_| {}).await;
+    let work = fx.work().await;
+    fx.store
+        .transition(work.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    let cfg = (fx.ctx.cfg_for)(&work.project);
+    let run = fx.store.get_run(work.id).await.unwrap();
+    fleet_orchestrator::review::on_worker_review(&fx.ctx, &cfg, run.id)
+        .await
+        .unwrap();
+    let rv = fx
+        .store
+        .find_run(
+            &work.project,
+            &work.ticket,
+            fleet_orchestrator::paths::RunKind::Review,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    fx.start(rv.id).await;
+    fx.forge.push_note(&repo(), 7, ic(1, "alice", "one"));
+    // the old worker is idle at an empty prompt
+    fs::create_dir_all(fx.rex().join("status")).unwrap();
+    let status = r#"{"records":[{"state":"done"}]}"#;
+    fs::write(fx.rex().join("status/b1.json"), status).unwrap();
+    let hold = fx.rex().join("hold.session.close_window");
+    fs::write(&hold, "").unwrap();
+    let pass = async {
+        let held = fx.rex().join("held.session.close_window");
+        while !held.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+        fs::remove_file(&hold).unwrap();
+    };
+    tokio::join!(fx.tick(), pass);
+    let now = fs::read_to_string(PathBuf::from(&work.run_dir).join("inbox.now.md")).unwrap();
+    assert!(now.contains("pr-feedback-1.md"), "{now}");
+}
+
 /// The feedback file and the stored row keep the text the owner followed.
 async fn edited_after_follow(fx: &Fx, run: &RunRow) {
     fx.forge

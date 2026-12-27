@@ -902,6 +902,11 @@ async fn in_call(ctx: &SpawnCtx, run: &RunRow, f: &Flight) -> bool {
 async fn note_flight(ctx: &SpawnCtx, run: &RunRow, f: &mut Flight, text: &str) -> Result<()> {
     let lock = ctx.run_locks.lock_for(run.id);
     let _g = lock.lock().await;
+    write_note(ctx, run, f, text)
+}
+
+/// [`note_flight`] for a caller that holds the run's lock.
+fn write_note(ctx: &SpawnCtx, run: &RunRow, f: &mut Flight, text: &str) -> Result<()> {
     let dir = Path::new(&run.run_dir);
     let inbox = || std::fs::read_to_string(dir.join("inbox.md")).unwrap_or_default();
     let now = inbox();
@@ -1082,7 +1087,16 @@ async fn fix_round_inner(
         }
         return say_placed(ctx, run, f, &text).await;
     }
-    note_flight(ctx, run, &mut f, &text).await?;
+    // a run that is not running is relaunched below: held from the note to the launch, so the
+    // inbox pass cannot hand the note to the old worker
+    let held = match run.state {
+        RunState::Running => None,
+        _ => Some(ctx.run_locks.lock_for(run.id).lock_owned().await),
+    };
+    match held {
+        Some(_) => write_note(ctx, run, &mut f, &text)?,
+        None => note_flight(ctx, run, &mut f, &text).await?,
+    }
     store_flight(ctx, run.id, &f).await?;
     ctx.store.bump_pr_round(run.id).await?;
     let typed = if run.state == RunState::Running {
@@ -1095,14 +1109,11 @@ async fn fix_round_inner(
                 .await?;
             review::on_changes_asked(ctx, run.id).await?;
         }
-        ops::relaunch_or_fail(
-            ctx,
-            &run_ref(run),
-            &crate::protocol::SpawnOverrides::default(),
-        )
-        .await?;
+        ops::relaunch_or_fail_locked(ctx, run).await?;
         false
     };
+    // `launched_with` takes the lock again
+    drop(held);
     if typed || launched_with(ctx, run.id, &f).await? {
         delivered(ctx, run, &f).await?;
     }

@@ -1168,6 +1168,60 @@ async fn the_inbox_pass_leaves_running_and_interrupted_opencode_alone() {
     assert_eq!(fx.sent(), before);
 }
 
+/// A turn that ended in an error is followed by no `idle`: the kept text must not wait for one.
+#[tokio::test]
+async fn an_errored_opencode_at_an_empty_composer_gets_its_mail() {
+    for state in [RunState::Running, RunState::Blocked, RunState::Review] {
+        let (fx, run) = opencode_with_mail(state).await;
+        fx.store
+            .set_program_status(run.id, Some("error"), None, None)
+            .await
+            .unwrap();
+        fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+        let sent = fx.sent();
+        assert_eq!(sent.matches("kept words").count(), 1, "{state:?}: {sent}");
+    }
+    let fx = Fx::new().await;
+    let run = fx.spawn(Some(3)).await;
+    fx.store
+        .set_program_status(run.id, Some("error"), None, None)
+        .await
+        .unwrap();
+    let out = ops::say(&fx.ctx, &fx.r(), "use the old API").await.unwrap();
+    assert_eq!(out.outcome, fleet_orchestrator::ops::SayOutcome::Typed);
+    assert!(fx.sent().contains("use the old API"), "{}", fx.sent());
+}
+
+#[tokio::test]
+async fn an_opencode_draft_or_dialog_holds_the_mail() {
+    // the cursor stands elsewhere for a draft, and a dialog hides it
+    for cursor in ["2;9", "hidden 2;6"] {
+        let (fx, run) = opencode_with_mail(RunState::Blocked).await;
+        let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+        let block = l.block_id.unwrap();
+        fs::write(fx.rex().join(format!("cursor.{block}")), cursor).unwrap();
+        let before = fx.sent();
+        fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+        assert!(
+            !fx.sent()[before.len()..].contains("kept words"),
+            "{cursor}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_opencode_still_working_in_review_or_blocked_keeps_its_mail() {
+    for state in [RunState::Review, RunState::Blocked] {
+        let (fx, run) = opencode_with_mail(state).await;
+        fx.store
+            .set_program_status(run.id, Some("working"), None, None)
+            .await
+            .unwrap();
+        fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+        assert!(!fx.sent().contains("kept words"), "{state:?}");
+    }
+}
+
 #[tokio::test]
 async fn say_races_set_review_never_reverts() {
     // one fixture, one run per interleaving; 35 covers every pair of the two yield counts

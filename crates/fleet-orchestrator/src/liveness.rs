@@ -1265,12 +1265,14 @@ impl Liveness {
                     kind: run.kind,
                 };
                 let sent = crate::ops::say_retry(ctx, &r, &nudge::text(quiet / 60, &why)).await;
-                match &sent {
-                    Err(e) => tracing::warn!(error = %e, ticket = %run.ticket, "nudge failed"),
-                    // nobody got it: it neither counts nor shows
-                    Ok(s) if s.outcome == crate::ops::SayOutcome::Inboxed => return Ok(()),
-                    Ok(_) => {}
+                if let Err(e) = &sent {
+                    tracing::warn!(error = %e, ticket = %run.ticket, "nudge failed");
                 }
+                // a nudge nobody got still counts, so a worker that hangs while busy or behind
+                // a draft ends as stalled; it is not told as one
+                let typed = sent
+                    .as_ref()
+                    .is_ok_and(|s| s.outcome != crate::ops::SayOutcome::Inboxed);
                 // the first nudge of a count records the signature later nudges compare to
                 let keep = if n == 1 || reset {
                     Some(sig.as_str())
@@ -1280,7 +1282,7 @@ impl Liveness {
                 ctx.store
                     .set_launch_nudge(&launch.id, n, now_s, keep.or(Some(&sig)))
                     .await?;
-                if sent.is_ok() {
+                if typed {
                     ctx.hub
                         .emit(EventKind::Nudge.new_event(
                             Some(&run.project),
