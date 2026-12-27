@@ -34,6 +34,53 @@ pub const EXIT_RESTART: i32 = 75;
 /// a deliberate stop goes through the service manager, which does not restart it.
 pub const EXIT_SIGTERM: i32 = 143;
 
+/// What shutdown waits for: `shared` for the passes under way, then `launches` more for the
+/// launches they left waiting for opencode.
+#[derive(Debug, PartialEq)]
+struct Grace {
+    shared: Duration,
+    launches: Duration,
+}
+
+/// The grace of a shutdown that ends in exit `code`. Only a SIGTERM runs against the clock of
+/// the service manager. launchd kills after 5 s here (`launchctl print`: exit timeout = 5), so
+/// 4 s leaves 1 s to abort, remove the socket, give blocking work [`blocking_grace`] and exit.
+/// systemd's documented default is 90 s (not measured). `RESTART_WAIT` of the client is longer
+/// than the whole of a restart, 17 s.
+fn shutdown_grace(code: i32, macos: bool) -> Grace {
+    let (shared, launches) = if code == EXIT_SIGTERM && macos {
+        (3, 1)
+    } else {
+        (10, 5)
+    };
+    Grace {
+        shared: Duration::from_secs(shared),
+        launches: Duration::from_secs(launches),
+    }
+}
+
+/// How long fleetd, once [`run`] returned `code`, waits for blocking work (a janitor run) before
+/// it leaves it behind.
+pub fn blocking_grace(code: i32, macos: bool) -> Duration {
+    if code == EXIT_SIGTERM && macos {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(2)
+    }
+}
+
+/// `FLEET_TEST_SHUTDOWN_GRACE_MS=shared,launches` shortens the grace, in debug builds only.
+fn test_grace() -> Option<Grace> {
+    let v = std::env::var("FLEET_TEST_SHUTDOWN_GRACE_MS").ok();
+    let v = v.filter(|_| cfg!(debug_assertions))?;
+    let (shared, launches) = v.split_once(',')?;
+    let ms = |s: &str| s.parse().ok().map(Duration::from_millis);
+    Some(Grace {
+        shared: ms(shared)?,
+        launches: ms(launches)?,
+    })
+}
+
 /// Send tracing output to `<state>/fleetd.log`.
 pub fn init_logging(paths: &Paths) -> anyhow::Result<()> {
     std::fs::create_dir_all(&paths.state_dir)?;
@@ -2369,16 +2416,18 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     spawn_ctx.run_locks.stop_launches();
     let _ = stop_tx.send(true);
     // Let a pass that is mid-spawn finish (a tab opened but not recorded is what startup then
-    // has to untangle), and the launches a pass left waiting for opencode. One grace for all:
-    // whatever is stuck beyond it is dropped.
-    let grace = tokio::time::Instant::now() + Duration::from_secs(10);
+    // has to untangle), then the launches left waiting for opencode: whatever is stuck beyond
+    // that is dropped.
+    let grace = test_grace().unwrap_or_else(|| shutdown_grace(code, cfg!(target_os = "macos")));
+    let shared = tokio::time::Instant::now() + grace.shared;
     for t in [replay_task, tick_task, backfill_task] {
         let abort = t.abort_handle();
-        if tokio::time::timeout_at(grace, t).await.is_err() {
+        if tokio::time::timeout_at(shared, t).await.is_err() {
             abort.abort();
         }
     }
-    let _ = tokio::time::timeout_at(grace, spawn_ctx.run_locks.launches.wait()).await;
+    let launches = spawn_ctx.run_locks.launches.wait();
+    let _ = tokio::time::timeout_at(shared + grace.launches, launches).await;
     server_task.abort();
     let _ = std::fs::remove_file(&paths.socket_path);
     tracing::info!(code, cause = %cause, "fleetd exiting");
@@ -2497,6 +2546,38 @@ mod hook_migration_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn secs(g: Grace) -> (u64, u64) {
+        (g.shared.as_secs(), g.launches.as_secs())
+    }
+
+    #[test]
+    fn the_shutdown_grace_depends_on_who_asked_and_where() {
+        for macos in [true, false] {
+            // `shutdown` with and without restart (SIGINT exits 0 too)
+            assert_eq!(secs(shutdown_grace(EXIT_RESTART, macos)), (10, 5));
+            assert_eq!(secs(shutdown_grace(0, macos)), (10, 5));
+        }
+        assert_eq!(secs(shutdown_grace(EXIT_SIGTERM, true)), (3, 1));
+        assert_eq!(secs(shutdown_grace(EXIT_SIGTERM, false)), (10, 5));
+    }
+
+    #[test]
+    fn blocking_work_fits_under_the_launchd_kill() {
+        let g = shutdown_grace(EXIT_SIGTERM, true);
+        let whole = g.shared + g.launches + blocking_grace(EXIT_SIGTERM, true);
+        assert!(whole < Duration::from_secs(5), "{whole:?}");
+        for (code, macos) in [(EXIT_SIGTERM, false), (EXIT_RESTART, true), (0, true)] {
+            assert_eq!(blocking_grace(code, macos), Duration::from_secs(2));
+        }
+    }
+
+    #[test]
+    fn a_client_outwaits_the_shutdown_of_the_daemon_it_replaces() {
+        let g = shutdown_grace(EXIT_RESTART, true);
+        let whole = g.shared + g.launches + blocking_grace(EXIT_RESTART, true);
+        assert!(crate::rpc::client::RESTART_WAIT > whole);
+    }
 
     #[test]
     fn host_errors_have_their_own_codes() {

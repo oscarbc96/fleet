@@ -1378,6 +1378,7 @@ impl Terminal for FailPaste {
             !self.panic_process.swap(false, Ordering::SeqCst),
             "injected panic"
         );
+        self.pass_gate("process").await;
         self.inner.process(s, b).await
     }
     async fn resume_records(&self, s: &str, b: &str) -> RexResult<Vec<ResumeRecord>> {
@@ -1740,10 +1741,12 @@ async fn no_launch_starts_once_shutdown_began() {
     assert_eq!(fx.windows(), 0);
 }
 
-/// The daemon gives a launch it left behind the same grace as its own tick before it exits.
-#[tokio::test(flavor = "multi_thread")]
-async fn shutdown_waits_for_a_detached_launch() {
-    let env = TestEnv::new();
+/// A daemon whose opencode launch waits for its first message until the returned file is
+/// removed. `grace` shortens the shutdown budget: `shared,launches` in milliseconds.
+async fn daemon_with_a_launch_waiting(
+    env: &TestEnv,
+    grace: Option<&str>,
+) -> (support::Fleetd, std::path::PathBuf) {
     let t = env.temp.path().to_path_buf();
     let rex = t.join("rexdir");
     for d in [&rex, &t.join("home"), &t.join("bash"), &t.join("config")] {
@@ -1813,7 +1816,10 @@ async fn shutdown_waits_for_a_detached_launch() {
     ];
     let mut cmd = env.fleetd_command();
     cmd.envs(extra.iter().map(|(k, v)| (k, v)));
-    let mut daemon = support::start_daemon(cmd, env.socket_path(), support::WAIT);
+    if let Some(grace) = grace {
+        cmd.env("FLEET_TEST_SHUTDOWN_GRACE_MS", grace);
+    }
+    let daemon = support::start_daemon(cmd, env.socket_path(), support::WAIT);
     let cli = |args: &[&str]| {
         let mut c = env.fleet(args);
         c.current_dir(&repo);
@@ -1839,20 +1845,136 @@ async fn shutdown_waits_for_a_detached_launch() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
+    (daemon, knob)
+}
+
+/// SIGTERM the daemon, make opencode ready `after` if given, and read how the run ended.
+async fn stopped(
+    env: &TestEnv,
+    mut daemon: support::Fleetd,
+    ready: Option<(std::path::PathBuf, Duration)>,
+) -> (RunState, i64) {
     let ready = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
-        fs::remove_file(knob).unwrap();
+        if let Some((knob, after)) = ready {
+            std::thread::sleep(after);
+            fs::remove_file(knob).unwrap();
+        }
     });
     daemon.stop();
     ready.join().unwrap();
 
-    let store =
-        fleet_orchestrator::store::turso::TursoStore::open_read_only(&t.join("state/fleet.db"))
-            .await
-            .unwrap();
+    let db = env.temp.path().join("state/fleet.db");
+    let store = fleet_orchestrator::store::turso::TursoStore::open_read_only(&db)
+        .await
+        .unwrap();
     let run = store.list_runs(Default::default()).await.unwrap().remove(0);
     let launch = store.latest_launch(run.id).await.unwrap().unwrap();
-    assert_eq!((run.state, launch.round), (RunState::Running, 1));
+    (run.state, launch.round.into())
+}
+
+/// A daemon whose shutdown begins between the queue's claim and the launch.
+struct StopsAtStart<'a>(&'a spawn::SpawnCtx);
+
+#[async_trait]
+impl fleet_orchestrator::queue::Spawner for StopsAtStart<'_> {
+    async fn start(&self, run: i64) -> fleet_orchestrator::Result<()> {
+        self.0.run_locks.stop_launches();
+        fleet_orchestrator::queue::Spawner::start(self.0, run).await
+    }
+
+    fn stopping(&self) -> bool {
+        fleet_orchestrator::queue::Spawner::stopping(self.0)
+    }
+}
+
+#[tokio::test]
+async fn a_run_queued_again_by_shutdown_is_not_reported_started() {
+    let fx = Fx::new().await;
+    let run = queue_run(&fx, "T-1", "claude").await;
+    let cfg = fx.cfg.clone();
+    let report = pass_with(
+        &*fx.store,
+        &Roomy,
+        &move |_| cfg.clone(),
+        &*fx.clock,
+        &StopsAtStart(&fx.ctx),
+        &fx.cfg.capacity,
+        &RecentSpawns::default(),
+        &NoHosts,
+        &|_| None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Queued);
+    assert!(report.started.is_empty() && report.failed.is_empty());
+    let kinds: Vec<_> = report.decisions.iter().map(|d| d.kind.as_str()).collect();
+    assert!(!kinds.contains(&"STARTED"), "{kinds:?}");
+}
+
+/// The daemon waits for a launch it left behind before it exits.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_waits_for_a_detached_launch() {
+    let env = TestEnv::new();
+    let (daemon, knob) = daemon_with_a_launch_waiting(&env, None).await;
+    let ready = Some((knob, Duration::from_millis(500)));
+    assert_eq!(stopped(&env, daemon, ready).await, (RunState::Running, 1));
+}
+
+/// The launches have a grace of their own: what the passes use up is not taken from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_ready_after_the_shared_deadline_still_runs() {
+    let env = TestEnv::new();
+    let (daemon, knob) = daemon_with_a_launch_waiting(&env, Some("100,8000")).await;
+    let ready = Some((knob, Duration::from_millis(600)));
+    assert_eq!(stopped(&env, daemon, ready).await, (RunState::Running, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_leaves_a_launch_that_never_gets_ready() {
+    let env = TestEnv::new();
+    let (daemon, _knob) = daemon_with_a_launch_waiting(&env, Some("200,300")).await;
+    let began = std::time::Instant::now();
+    let (state, _) = stopped(&env, daemon, None).await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(4), "shutdown took {took:?}");
+    assert_eq!(state, RunState::Spawning);
+}
+
+/// A tick already past its own look at shutdown starts nothing either.
+#[tokio::test]
+async fn a_liveness_retry_overtaken_by_shutdown_starts_nothing() {
+    let mut fx = Fx::new().await;
+    let run = fx.spawn(None).await;
+    retry_due(&fx, &run).await;
+    let gate = Gate::at("process");
+    fx.ctx.term = Arc::new(FailPaste {
+        gate: Some(gate.clone()),
+        ..FailPaste::new(fx.ctx.term.clone())
+    });
+    let live = Liveness::with_ps_bin(host_fake("ps"));
+    let locks = HashSet::new();
+    let (passed, ()) = tokio::join!(live.pass(&fx.ctx, &locks), async {
+        gate.reached().await;
+        fx.ctx.run_locks.stop_launches();
+        gate.go.notify_one();
+    });
+    passed.unwrap();
+    relaunch_over(&fx, &run).await;
+    assert_eq!(fx.windows(), 1);
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_eq!(retry_key(&fx, &run).await.as_deref(), Some("1:0"));
+}
+
+/// The queue claimed the run and shutdown began before its launch: it is queued again.
+#[tokio::test]
+async fn a_claimed_run_overtaken_by_shutdown_is_queued_again() {
+    let fx = Fx::new().await;
+    let run = queue_run(&fx, "T-1", "claude").await;
+    assert!(fx.store.claim_queued(run.id).await.unwrap());
+    fx.ctx.run_locks.stop_launches();
+    spawn::start_detached(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(fx.windows(), 0);
+    assert_eq!(fx.state(&run).await, RunState::Queued);
 }
 
 /// A running run whose tab died and whose deferred relaunch is due.

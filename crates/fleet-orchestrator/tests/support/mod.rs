@@ -227,7 +227,7 @@ impl Fleetd {
     }
 
     pub fn wait_exit(&mut self) -> ExitStatus {
-        // Not WAIT: on SIGTERM the daemon gives a stuck loop 10 s before it aborts it, so a
+        // Not WAIT: on SIGTERM the daemon gives a stuck loop 10 s at most before it aborts it, so a
         // longer limit here would hide a loop that ignores `stop`.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
