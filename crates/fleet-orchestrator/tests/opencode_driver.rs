@@ -21,13 +21,14 @@ use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::opencode;
 use fleet_orchestrator::ops::{self};
 use fleet_orchestrator::probe::{Pressure, Sampler, SystemSample, Thermal};
-use fleet_orchestrator::protocol::{SetParams, SpawnOverrides};
+use fleet_orchestrator::protocol::{SetParams, SpawnOverrides, SwitchParams};
 use fleet_orchestrator::queue::{RecentSpawns, pass_with};
 use fleet_orchestrator::reconcile;
 use fleet_orchestrator::remote::hostcache::NoHosts;
 use fleet_orchestrator::spawn;
 use fleet_orchestrator::state::{Cause, RunState, WorkerState};
 use fleet_orchestrator::store::{ReviewFilter, RunRow, SpoolOp, Store, Verdict};
+use fleet_orchestrator::switch;
 use uuid::Uuid;
 
 use opencode_fx::{Fx, host_fake, split_window};
@@ -2163,4 +2164,317 @@ async fn a_panic_before_the_claim_counts_as_an_attempt() {
     assert_eq!(fx.state(&run).await, RunState::Running);
     let key = retry_key(&fx, &run).await.expect("retry scheduled");
     assert!(key.starts_with("2:"), "{key}");
+}
+
+/// Two opencode accounts; `T-1` runs idle on `oc` and a switch to `oc2` is pending.
+async fn switch_fx(wait: Option<Duration>) -> (Fx, RunRow) {
+    let fx = Fx::with("opencode", |cfg| {
+        for (name, priority) in [("oc", 1), ("oc2", 2)] {
+            cfg.accounts.insert(
+                name.into(),
+                fleet_orchestrator::config::AccountCfg {
+                    runtime: "opencode".into(),
+                    integration: Some("anthropic".into()),
+                    credential: Some("work".into()),
+                    priority,
+                    ..Default::default()
+                },
+            );
+        }
+        if let Some(wait) = wait {
+            cfg.opencode.plugin_wait = wait;
+        }
+    })
+    .await;
+    let run = fx.spawn(None).await;
+    fx.store
+        .set_program_status(run.id, Some("idle"), None, None)
+        .await
+        .unwrap();
+    fx.store.set_switch_to(run.id, Some("oc2")).await.unwrap();
+    (fx, run)
+}
+
+/// One switch tick, which must not wait for a launch or for anyone.
+async fn switch_tick(fx: &Fx) {
+    tokio::time::timeout(support::WAIT, switch::tick(&fx.ctx))
+        .await
+        .expect("the tick waited")
+        .unwrap();
+}
+
+/// (run's account, pending switch, number of `SWITCHED` events)
+async fn switched(fx: &Fx, run: &RunRow) -> (Option<String>, Option<String>, usize) {
+    let row = fx.store.get_run(run.id).await.unwrap();
+    let events = fake_store::all_events(&fx.store).await;
+    let n = events.iter().filter(|e| e.kind == "SWITCHED").count();
+    (row.account, row.switch_to, n)
+}
+
+fn account(name: &str) -> Option<String> {
+    Some(name.to_owned())
+}
+
+#[tokio::test]
+async fn a_switch_does_not_hold_the_tick() {
+    let (fx, run) = switch_fx(None).await;
+    let knob = fx.rex().join("oc.notready");
+    fs::write(&knob, "").unwrap();
+
+    switch_tick(&fx).await;
+    assert_eq!(fx.state(&run).await, RunState::Spawning);
+    assert_eq!(
+        switched(&fx, &run).await,
+        (account("oc2"), account("oc2"), 0)
+    );
+    // during the launch
+    switch_tick(&fx).await;
+    assert_eq!(fx.windows(), 2);
+
+    fs::remove_file(&knob).unwrap();
+    reaches(&fx, &run, RunState::Running).await;
+    relaunch_over(&fx, &run).await;
+    assert_eq!(switched(&fx, &run).await, (account("oc2"), None, 1));
+}
+
+#[tokio::test]
+async fn the_tick_does_not_wait_for_a_switch_now_request() {
+    let (fx, run) = switch_fx(None).await;
+    let knob = fx.rex().join("oc.notready");
+    fs::write(&knob, "").unwrap();
+    let p = SwitchParams {
+        run: "T-1".into(),
+        account: "oc2".into(),
+        now: true,
+        project: None,
+    };
+    let (view, ()) = tokio::join!(switch::request(&fx.ctx, p), async {
+        reaches(&fx, &run, RunState::Spawning).await;
+        switch_tick(&fx).await;
+        fs::remove_file(&knob).unwrap();
+    });
+    assert!(!view.unwrap().pending);
+    assert_eq!(switched(&fx, &run).await, (account("oc2"), None, 1));
+    assert_eq!(fx.windows(), 2);
+}
+
+#[tokio::test]
+async fn a_switch_skips_a_run_that_is_busy() {
+    let (fx, run) = switch_fx(None).await;
+    let busy = fx.ctx.run_locks.lock_for(run.id).lock_owned().await;
+    switch_tick(&fx).await;
+    assert_eq!(fx.windows(), 1);
+    assert_eq!(switched(&fx, &run).await, (None, account("oc2"), 0));
+    drop(busy);
+    switch_tick(&fx).await;
+    relaunch_over(&fx, &run).await;
+    assert_eq!(switched(&fx, &run).await, (account("oc2"), None, 1));
+}
+
+#[tokio::test]
+async fn no_switch_starts_once_shutdown_began() {
+    let (fx, run) = switch_fx(None).await;
+    fx.ctx.run_locks.stop_launches();
+    switch_tick(&fx).await;
+    assert_eq!(fx.windows(), 1);
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_eq!(switched(&fx, &run).await, (None, account("oc2"), 0));
+}
+
+/// The pass lists the runs once: one that changed by the time its turn comes is read again.
+#[tokio::test]
+async fn a_switch_reads_the_run_again_under_its_lock() {
+    let (mut fx, one) = switch_fx(None).await;
+    let two = queue_run(&fx, "T-2", "opencode").await;
+    if let Some(t) = spawn::start(&fx.ctx, two.id).await.unwrap() {
+        t.await.unwrap();
+    }
+    fx.store
+        .set_program_status(two.id, Some("idle"), None, None)
+        .await
+        .unwrap();
+    fx.store.set_switch_to(two.id, Some("oc2")).await.unwrap();
+    let gate = Gate::at("open");
+    fx.ctx.term = Arc::new(FailPaste {
+        gate: Some(gate.clone()),
+        ..FailPaste::new(fx.ctx.term.clone())
+    });
+
+    tokio::join!(switch_tick(&fx), async {
+        gate.reached().await;
+        fx.store
+            .transition(two.id, RunState::Blocked, Cause::Worker, None)
+            .await
+            .unwrap();
+        gate.go.notify_one();
+    });
+    relaunch_over(&fx, &one).await;
+    relaunch_over(&fx, &two).await;
+    assert_eq!(fx.windows(), 3);
+    assert_eq!(fx.state(&two).await, RunState::Blocked);
+    let row = fx.store.get_run(two.id).await.unwrap();
+    assert_eq!(row.switch_to, account("oc2"));
+}
+
+#[tokio::test]
+async fn a_switch_deferred_after_the_tick_is_finished_by_the_liveness_retry() {
+    let (mut fx, run) = switch_fx(None).await;
+    let fail = Arc::new(AtomicBool::new(true));
+    fx.ctx.term = Arc::new(FailPaste {
+        fail: fail.clone(),
+        ..FailPaste::new(fx.ctx.term.clone())
+    });
+    switch_tick(&fx).await;
+    relaunch_over(&fx, &run).await;
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_eq!(
+        switched(&fx, &run).await,
+        (account("oc2"), account("oc2"), 0)
+    );
+    assert!(retry_key(&fx, &run).await.is_some());
+
+    fail.store(false, Ordering::SeqCst);
+    fx.clock.advance(Duration::from_secs(61));
+    liveness_pass(&fx).await;
+    relaunch_over(&fx, &run).await;
+    switch_tick(&fx).await;
+    assert_eq!(switched(&fx, &run).await, (account("oc2"), None, 1));
+}
+
+#[tokio::test]
+async fn a_switch_that_never_gets_ready_fails_the_run() {
+    let (fx, run) = switch_fx(Some(Duration::from_millis(1500))).await;
+    fs::write(fx.rex().join("oc.notready"), "").unwrap();
+    switch_tick(&fx).await;
+    assert_eq!(fx.state(&run).await, RunState::Spawning);
+    reaches(&fx, &run, RunState::Failed).await;
+    relaunch_over(&fx, &run).await;
+    assert_eq!(switched(&fx, &run).await, (account("oc2"), None, 0));
+    let events = fake_store::events(&fx.store).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+}
+
+/// A request that arrives while the switch launches stays, whether that launch works or not.
+#[tokio::test]
+async fn a_newer_switch_request_survives_the_end_of_an_older_switch() {
+    for ready in [true, false] {
+        let (fx, run) = switch_fx(Some(Duration::from_secs(5))).await;
+        let knob = fx.rex().join("oc.notready");
+        fs::write(&knob, "").unwrap();
+        tokio::join!(switch_tick(&fx), async {
+            reaches(&fx, &run, RunState::Spawning).await;
+            fx.store.set_switch_to(run.id, Some("oc3")).await.unwrap();
+            if ready {
+                fs::remove_file(&knob).unwrap();
+            }
+        });
+        let end = if ready {
+            RunState::Running
+        } else {
+            RunState::Failed
+        };
+        reaches(&fx, &run, end).await;
+        relaunch_over(&fx, &run).await;
+        let want = match ready {
+            true => (account("oc2"), account("oc3"), 1),
+            false => (account("oc2"), account("oc3"), 0),
+        };
+        assert_eq!(switched(&fx, &run).await, want, "{ready}");
+    }
+}
+
+/// fleetd stopped between the confirmed first message and the end of the switch.
+#[tokio::test]
+async fn a_switch_cut_off_after_its_launch_is_finished_once() {
+    let (fx, run) = switch_fx(None).await;
+    let o = SpawnOverrides {
+        account: account("oc2"),
+        ..Default::default()
+    };
+    ops::relaunch_or_fail(&fx.ctx, &fx.r(), &o).await.unwrap();
+    switch_tick(&fx).await;
+    switch_tick(&fx).await;
+    assert_eq!(fx.windows(), 2);
+    assert_eq!(switched(&fx, &run).await, (account("oc2"), None, 1));
+}
+
+/// The launch failed for good and closing its tab panicked: the owner still hears of it, once.
+#[tokio::test]
+async fn a_panic_while_a_failed_launch_is_undone_still_tells_the_owner() {
+    let mut fx = short_wait().await;
+    fs::write(fx.rex().join("oc.notready"), "").unwrap();
+    fx.ctx.term = Arc::new(FailPaste {
+        panic_close: Some(AtomicBool::new(true)),
+        ..FailPaste::new(fx.ctx.term.clone())
+    });
+    let run = queue_run(&fx, "T-1", "opencode").await;
+    spawn::start_detached(&fx.ctx, run.id).await.ok();
+    reaches(&fx, &run, RunState::Failed).await;
+    relaunch_over(&fx, &run).await;
+    let events = fake_store::events(&fx.store).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert!(l.ended_at.is_some(), "the launch stays open");
+}
+
+/// Panics at the store transaction that follows the first `DELETE FROM meta` seen once armed:
+/// a panic among the key deletes of a launch that started.
+#[derive(Clone, Default)]
+struct PanicAfterDelete {
+    armed: Arc<AtomicBool>,
+    deleted: Arc<AtomicBool>,
+    fired: Arc<AtomicBool>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PanicAfterDelete {
+    fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if !self.armed.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut text = Text(String::new());
+        e.record(&mut text);
+        if text.0.contains("DELETE FROM meta") {
+            self.deleted.store(true, Ordering::SeqCst);
+        } else if text.0.contains("BEGIN IMMEDIATE") && self.deleted.load(Ordering::SeqCst) {
+            self.armed.store(false, Ordering::SeqCst);
+            self.fired.store(true, Ordering::SeqCst);
+            panic!("injected panic");
+        }
+    }
+}
+
+struct Text(String);
+
+impl tracing::field::Visit for Text {
+    fn record_debug(&mut self, _: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+        self.0 += &format!("{v:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_panic_after_a_started_retry_leaves_the_live_run_running() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let mut fx = Fx::new().await;
+    let run = fx.spawn(None).await;
+    retry_due(&fx, &run).await;
+    let gate = Gate::at("paste");
+    fx.ctx.term = Arc::new(FailPaste {
+        gate: Some(gate.clone()),
+        ..FailPaste::new(fx.ctx.term.clone())
+    });
+    let panics = PanicAfterDelete::default();
+    let subscriber = tracing_subscriber::registry().with(panics.clone());
+    let _on = tracing::subscriber::set_default(subscriber);
+
+    liveness_pass(&fx).await;
+    gate.reached().await;
+    panics.armed.store(true, Ordering::SeqCst);
+    gate.go.notify_one();
+    relaunch_over(&fx, &run).await;
+
+    assert!(panics.fired.load(Ordering::SeqCst), "nothing panicked");
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_eq!(retry_key(&fx, &run).await, None);
+    let events = fake_store::events(&fx.store).await;
+    assert!(events.is_empty(), "{events:?}");
 }

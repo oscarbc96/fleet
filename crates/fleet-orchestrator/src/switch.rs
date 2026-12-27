@@ -7,10 +7,10 @@ use crate::accounts::{self, Pick};
 use crate::config::{ClaudeSwitch, Config};
 use crate::events::EventKind;
 use crate::ops;
-use crate::protocol::{RunRef, SpawnOverrides, SwitchParams, SwitchView};
-use crate::spawn::SpawnCtx;
+use crate::protocol::{SpawnOverrides, SwitchParams, SwitchView};
+use crate::spawn::{self, Mode, SpawnCtx};
 use crate::state::RunState;
-use crate::store::{LaunchRow, RunRow, Verdict};
+use crate::store::{LaunchRow, RunId, RunRow, Verdict};
 use crate::{Error, Result};
 
 const HANDOFF: &str = include_str!("../templates/handoff.md");
@@ -23,7 +23,7 @@ fn runtime_of<'a>(cfg: &'a Config, run: &'a RunRow) -> &'a str {
 }
 
 /// How a run of `runtime` moves: opencode keeps its session and only switches auth.
-fn mode(cfg: &Config, runtime: &str) -> &'static str {
+fn how(cfg: &Config, runtime: &str) -> &'static str {
     match (runtime, cfg.switch.claude) {
         ("opencode", _) => "auth",
         (_, ClaudeSwitch::Resume) => "resume",
@@ -82,7 +82,7 @@ pub(crate) fn overrides(
         account: Some(to.to_owned()),
         ..Default::default()
     };
-    match (mode(cfg, runtime_of(cfg, run)), latest) {
+    match (how(cfg, runtime_of(cfg, run)), latest) {
         ("auth", _) => {}
         ("resume", Some(l)) => o.resume_session = Some(accounts::launch_session(l).to_owned()),
         _ => {
@@ -142,7 +142,7 @@ async fn finish(
     mode: &str,
 ) -> Result<()> {
     ctx.store.set_run_account(run.id, Some(to)).await?;
-    ctx.store.set_switch_to(run.id, None).await?;
+    ctx.store.clear_switch_to(run.id, to).await?;
     let text = format!("{} -> {to} ({mode})", from.unwrap_or("default"));
     ctx.hub
         .emit(EventKind::Switched.new_event(
@@ -155,21 +155,18 @@ async fn finish(
     Ok(())
 }
 
-/// Relaunch `run` on `to`. `false`: the relaunch was deferred, the switch is still pending.
-async fn act(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, to: &str) -> Result<bool> {
+/// Relaunch `run` on `to`, then finish or roll back the switch. `false`: the relaunch was
+/// deferred, the switch is still pending. The caller holds the run's lock and read `run` under it.
+async fn act(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, to: &str, mode: Mode) -> Result<bool> {
     let launches = ctx.store.list_launches(run.id).await?;
     let latest = launches.last();
     let ran = source(&launches);
     let from = current_account(run, ran).map(str::to_owned);
     let o = overrides(ctx, cfg, run, ran, to)?;
-    let r = RunRef {
-        project: run.project.clone(),
-        ticket: run.ticket.clone(),
-        kind: run.kind,
-    };
+    let seen = latest.map(|l| l.id.clone());
     // the trust watcher runs detached
-    if let Err(e) = ops::relaunch_or_fail(ctx, &r, &o).await {
-        ctx.store.set_switch_to(run.id, None).await?;
+    if let Err(e) = Box::pin(ops::relaunch_or_fail_held(ctx, &o, run, seen, mode)).await {
+        ctx.store.clear_switch_to(run.id, to).await?;
         return Err(e);
     }
     let after = ctx.store.latest_launch(run.id).await?;
@@ -186,7 +183,7 @@ async fn act(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, to: &str) -> Result<boo
             run,
             from.as_deref(),
             to,
-            mode(cfg, runtime_of(cfg, run)),
+            how(cfg, runtime_of(cfg, run)),
         )
         .await?;
         return Ok(true);
@@ -194,21 +191,37 @@ async fn act(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, to: &str) -> Result<boo
     Ok(false)
 }
 
-/// `switch`: validate, then act at once (`now`) or when the worker is next idle.
-pub async fn request(ctx: &SpawnCtx, p: SwitchParams) -> Result<SwitchView> {
-    let _one = SWITCHING.lock().await;
-    let run = crate::prloop::work_run(ctx, p.project.as_deref(), &p.run).await?;
-    if ops::routed(&run).is_some() {
-        return Err(Error::Other(
-            "switch is not available for runs on a worker host yet".into(),
-        ));
-    }
+/// Only a live run can switch.
+fn live(run: &RunRow) -> Result<()> {
     if !matches!(run.state, RunState::Running | RunState::Blocked) {
         return Err(Error::Other(format!(
             "{} is {}: only a live run can switch",
             run.ticket,
             run.state.as_str()
         )));
+    }
+    Ok(())
+}
+
+/// `switch`: validate, then act at once (`now`) or when the worker is next idle.
+pub async fn request(ctx: &SpawnCtx, p: SwitchParams) -> Result<SwitchView> {
+    let _one = SWITCHING.lock().await;
+    let mut run = crate::prloop::work_run(ctx, p.project.as_deref(), &p.run).await?;
+    if ops::routed(&run).is_some() {
+        return Err(Error::Other(
+            "switch is not available for runs on a worker host yet".into(),
+        ));
+    }
+    live(&run)?;
+    // `--now` waits for the run and holds it until the switch is over
+    let _guard = match p.now {
+        true => Some(ctx.run_locks.lock_for(run.id).lock_owned().await),
+        false => None,
+    };
+    if p.now {
+        // what was read before the lock may be over
+        run = ctx.store.get_run(run.id).await?;
+        live(&run)?;
     }
     let cfg = (ctx.cfg_for)(&run.project);
     check(ctx, &cfg, &run, &p.account).await?;
@@ -217,11 +230,15 @@ pub async fn request(ctx: &SpawnCtx, p: SwitchParams) -> Result<SwitchView> {
         run: run.ticket.clone(),
         from: current_account(&run, source(&launches)).map(str::to_owned),
         to: p.account.clone(),
-        mode: mode(&cfg, runtime_of(&cfg, &run)).to_owned(),
+        mode: how(&cfg, runtime_of(&cfg, &run)).to_owned(),
         pending: true,
     };
+    let waiting = Mode {
+        defer: true,
+        opened: None,
+    };
     // a blocked worker waits on the owner: a relaunch would drop its question
-    if p.now && run.state == RunState::Running && act(ctx, &cfg, &run, &p.account).await? {
+    if p.now && run.state == RunState::Running && act(ctx, &cfg, &run, &p.account, waiting).await? {
         view.pending = false;
     } else {
         ctx.store.set_switch_to(run.id, Some(&p.account)).await?;
@@ -229,22 +246,32 @@ pub async fn request(ctx: &SpawnCtx, p: SwitchParams) -> Result<SwitchView> {
     Ok(view)
 }
 
-/// Act on the pending switches whose worker is idle.
+/// Act on the pending switches whose worker is idle. Never waits for a launch: a relaunch goes
+/// on in its own task, and what is busy is looked at next time.
 pub async fn tick(ctx: &SpawnCtx) -> Result<()> {
-    let _one = SWITCHING.lock().await;
+    let Ok(_one) = SWITCHING.try_lock() else {
+        tracing::debug!("busy: the pending switches wait");
+        return Ok(());
+    };
     for run in ctx.store.runs_with_switch().await? {
-        if let Err(e) = step(ctx, &run).await {
+        if let Err(e) = step(ctx, run.id).await {
             tracing::warn!(ticket = %run.ticket, error = %e, "account switch failed");
         }
     }
     Ok(())
 }
 
-async fn step(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
-    let Some(to) = run.switch_to.as_deref() else {
+async fn step(ctx: &SpawnCtx, id: RunId) -> Result<()> {
+    let Ok(guard) = ctx.run_locks.lock_for(id).try_lock_owned() else {
+        tracing::debug!(run = id, "busy: the switch waits");
         return Ok(());
     };
-    if ops::routed(run).is_some() {
+    // read under the lock: what the pass listed may be over
+    let run = ctx.store.get_run(id).await?;
+    let Some(to) = run.switch_to.clone() else {
+        return Ok(());
+    };
+    if ops::routed(&run).is_some() {
         return ctx.store.set_switch_to(run.id, None).await;
     }
     match run.state {
@@ -260,10 +287,10 @@ async fn step(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
     // a deferred relaunch or a failover already got there
     if let Some((l, before)) = launches.split_last()
         && l.ended_at.is_none()
-        && l.account.as_deref() == Some(to)
+        && l.account.as_deref() == Some(to.as_str())
     {
         let from = source(before).and_then(|l| l.account.as_deref());
-        return finish(ctx, run, from, to, mode(&cfg, runtime_of(&cfg, run))).await;
+        return finish(ctx, &run, from, &to, how(&cfg, runtime_of(&cfg, &run))).await;
     }
     // the question stays until it is answered; the switch stays pending
     if run.state == RunState::Blocked || run.prog_state.as_deref() != Some("idle") {
@@ -278,12 +305,12 @@ async fn step(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
     {
         return Ok(());
     }
-    if let Err(e) = check(ctx, &cfg, run, to).await {
+    if let Err(e) = check(ctx, &cfg, &run, &to).await {
         // an account gone from the config, or of another runtime, never becomes valid
         if cfg
             .accounts
-            .get(to)
-            .is_none_or(|a| a.runtime != runtime_of(&cfg, run))
+            .get(&to)
+            .is_none_or(|a| a.runtime != runtime_of(&cfg, &run))
         {
             ctx.store.set_switch_to(run.id, None).await?;
             return Err(e);
@@ -291,5 +318,18 @@ async fn step(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
         tracing::debug!(ticket = %run.ticket, error = %e, "switch waits");
         return Ok(());
     }
-    act(ctx, &cfg, run, to).await.map(|_| ())
+    // shutting down: the switch stays pending for the next daemon
+    if ctx.run_locks.launches.is_closed() {
+        return Ok(());
+    }
+    let work = move |ctx: SpawnCtx, opened| async move {
+        let mode = Mode {
+            defer: true,
+            opened: Some(opened),
+        };
+        act(&ctx, &cfg, &run, &to, mode).await.map(drop)
+    };
+    // the task logs its own failure
+    let _ = spawn::detach(ctx, id, guard, "account switch failed", work).await;
+    Ok(())
 }

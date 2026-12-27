@@ -1305,6 +1305,7 @@ async fn launch_locked_inner(
     };
     // undoing a failed launch can panic too: what is left is undone by the same record
     let left = progress.left();
+    let started = matches!(launched, Ok(None));
     let settle = async move {
         match launched {
             Ok(Some(reason)) => {
@@ -1402,6 +1403,11 @@ async fn launch_locked_inner(
         Err(_) => {
             let why = "the launch panicked".to_owned();
             let run = ctx.store.get_run(id).await?;
+            // the worker runs: only clean-up was left, and a live run is not failed for that
+            if started && run.state == RunState::Running {
+                tracing::warn!(run = id, "panic after the launch started");
+                return Ok(None);
+            }
             // failed already: the panic was inside `fail_launch`, which is safe to run again
             if matches!(run.state, RunState::Spawning | RunState::Failed) {
                 fail_launch(ctx, &run, left, why.clone()).await?;
@@ -1674,6 +1680,13 @@ async fn fail_launch(
     // before the tab closes: Rex reports that as an event, which would fail the run first with
     // "window closed" as the reason
     let failed = record_failure(ctx, run, &text).await;
+    // told before the tab closes too: a panic there brings the launch back here, and by then
+    // the run is `failed` and says nothing
+    let told = match failed {
+        Ok(Some(failed)) => tell_failed(ctx, &failed, &text).await,
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
     undo_launch(ctx, run, &progress).await;
     // the worker never started: its messages wait for the launch that does, also when Rex's
     // event failed the run first. The run's lock keeps the next launch out until then. A worker
@@ -1683,18 +1696,20 @@ async fn fail_launch(
     {
         tracing::warn!(ticket = %run.ticket, "messages not put back in the inbox: {e}");
     }
-    let Some(failed) = failed? else {
-        return Ok(());
-    };
+    told
+}
+
+/// NEEDS_OWNER and the review item of a launch that failed `run`.
+async fn tell_failed(ctx: &SpawnCtx, failed: &RunRow, text: &str) -> Result<()> {
     // a run of the hub tells the hub and nobody here; the reason stays on this host, as it can
     // name local paths
     let (notifier, text): (&dyn Notifier, &str) =
-        if crate::link::exec::is_linked(ctx, run.id).await? {
+        if crate::link::exec::is_linked(ctx, failed.id).await? {
             (&Quiet, LINKED_FAILED)
         } else {
-            (ctx.notifier.as_ref(), &text)
+            (ctx.notifier.as_ref(), text)
         };
-    raise_needs_owner(&ctx.hub, notifier, &failed, "spawn_failed", text).await
+    raise_needs_owner(&ctx.hub, notifier, failed, "spawn_failed", text).await
 }
 
 /// The `/goal <condition>` line a worker needs typed again after a blocked or review wait:

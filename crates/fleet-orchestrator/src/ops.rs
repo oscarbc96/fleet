@@ -1661,7 +1661,7 @@ pub(crate) async fn relaunch_or_fail_detached(
 
 /// [`relaunch_or_fail`] with the run's lock already held: the launch and what it leaves behind
 /// (retry key, `failed`, items) are one step under it.
-async fn relaunch_or_fail_held(
+pub(crate) async fn relaunch_or_fail_held(
     ctx: &SpawnCtx,
     o: &SpawnOverrides,
     run: &RunRow,
