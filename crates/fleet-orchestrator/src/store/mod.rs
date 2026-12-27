@@ -1012,6 +1012,8 @@ pub trait Store: Send + Sync {
     /// Replace the run's own `requires` gates.
     async fn set_run_gates(&self, run: RunId, gates: &[RunGate]) -> Result<()>;
     async fn set_switch_to(&self, run: RunId, account: Option<&str>) -> Result<()>;
+    /// Drop the pending switch only while it still names `account`: a newer request stays.
+    async fn clear_switch_to(&self, run: RunId, account: &str) -> Result<()>;
     /// Runs with a pending switch, by id.
     async fn runs_with_switch(&self) -> Result<Vec<RunRow>>;
     async fn set_launch_session(&self, launch: &LaunchId, session_id: &str) -> Result<()>;
