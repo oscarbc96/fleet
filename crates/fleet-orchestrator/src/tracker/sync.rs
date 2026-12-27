@@ -45,6 +45,16 @@ const MISSING: Alert = Alert {
     reason: crate::reviewq::Reason::OpMissing.as_str(),
     text: crate::secrets::OP_NOT_FOUND,
 };
+/// Meta key of a NEW_ISSUE held back while the ticket's spawn ran. It is stored because the
+/// tracker lists a ticket only when it changes.
+pub(crate) fn deferred_key(project: &str, ticket: &str) -> String {
+    // a project name is a directory name: it has no `/`
+    format!("{}{ticket}", deferred_prefix(project))
+}
+
+fn deferred_prefix(project: &str) -> String {
+    format!("tracker.new_issue_held/{project}/")
+}
 /// Longest backoff after errors.
 const MAX_BACKOFF_SECS: i64 = 30 * 60;
 
@@ -371,7 +381,7 @@ impl SyncRunner {
         }
         // why `op` cannot be used, once a project has met it
         let mut stopped: Option<&str> = None;
-        for p in projects {
+        for p in &projects {
             let row = ctx.store.get_sync(&p.name).await?.unwrap_or(SyncRow {
                 project: p.name.clone(),
                 ..Default::default()
@@ -384,21 +394,21 @@ impl SyncRunner {
                         ..row
                     })
                     .await?;
-                rep.skipped.push((p.name, why.into()));
+                rep.skipped.push((p.name.clone(), why.into()));
                 continue;
             }
             let cfg = (ctx.cfg_for)(&p.name);
             if force.is_none() && row.next_at.unwrap_or(0) > now {
-                rep.skipped.push((p.name, "not due".into()));
+                rep.skipped.push((p.name.clone(), "not due".into()));
                 continue;
             }
             let poll = (cfg.tracker.poll.as_secs() as i64).max(1);
             match self
-                .sync_one(ctx, opener, &p, &cfg, row.clone(), now, &mut rep)
+                .sync_one(ctx, opener, p, &cfg, row.clone(), now, &mut rep)
                 .await?
             {
                 Outcome::Done => {
-                    rep.synced.push(p.name);
+                    rep.synced.push(p.name.clone());
                 }
                 outcome @ (Outcome::Locked | Outcome::OpMissing) => {
                     let why = if matches!(outcome, Outcome::Locked) {
@@ -416,9 +426,9 @@ impl SyncRunner {
                             ..row
                         })
                         .await?;
-                    rep.skipped.push((p.name, why.into()));
+                    rep.skipped.push((p.name.clone(), why.into()));
                 }
-                Outcome::Limited => rep.skipped.push((p.name, "rate limited".into())),
+                Outcome::Limited => rep.skipped.push((p.name.clone(), "rate limited".into())),
                 Outcome::Failed(msg) => {
                     let failures = row.failures.saturating_add(1);
                     let wait = poll
@@ -432,11 +442,74 @@ impl SyncRunner {
                             ..row
                         })
                         .await?;
-                    rep.skipped.push((p.name, format!("error: {msg}")));
+                    rep.skipped.push((p.name.clone(), format!("error: {msg}")));
                 }
             }
         }
+        // after the listings, so the mirror is as fresh as this pass makes it
+        for p in &projects {
+            self.announce_held(ctx, &p.name, &mut rep).await?;
+        }
         Ok(rep)
+    }
+
+    /// Raise, or forget, the NEW_ISSUE of each ticket whose spawn has ended.
+    async fn announce_held(
+        &self,
+        ctx: &SpawnCtx,
+        project: &str,
+        rep: &mut SyncReport,
+    ) -> Result<()> {
+        let prefix = deferred_prefix(project);
+        for key in ctx.store.meta_keys(&prefix).await? {
+            let Some(id) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            if ctx.run_locks.spawning(project, id) {
+                continue;
+            }
+            let cfg = (ctx.cfg_for)(project);
+            if let Some(t) = ctx.store.get_mirror(project, id).await?
+                && TicketState::parse(&t.state) == Some(TicketState::Ready)
+                && !cfg.auto_start.enabled
+            {
+                self.announce(ctx, project, id, &t.title, rep).await?;
+            }
+            // `announce` may have held it again for a spawn that just began
+            if !ctx.run_locks.spawning(project, id) {
+                ctx.store.meta_delete(&key).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// NEW_ISSUE for a ready ticket, once: not while it is being spawned (held for a later
+    /// pass) and not when it has an open run.
+    async fn announce(
+        &self,
+        ctx: &SpawnCtx,
+        project: &str,
+        id: &str,
+        title: &str,
+        rep: &mut SyncReport,
+    ) -> Result<()> {
+        if ctx.run_locks.spawning(project, id) {
+            return ctx.store.meta_set(&deferred_key(project, id), "1").await;
+        }
+        // read after the check above: a spawn that has ended has its run row by now
+        let run = ctx.store.find_run(project, id, RunKind::Work).await?;
+        let now = ctx.clock.now().as_second();
+        if run.is_some_and(|r| r.state != RunState::Closed)
+            || !ctx.store.mark_new_issue(project, id, now).await?
+        {
+            return Ok(());
+        }
+        let detail = format!("{id} {title}");
+        ctx.hub
+            .emit(EventKind::NewIssue.new_event(Some(project), None, Some(id), &detail))
+            .await?;
+        rep.new_issues.push(id.to_string());
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -559,16 +632,8 @@ impl SyncRunner {
         }
         let run_state = open_tickets.get(&t.id).copied();
         let has_run = run_state.is_some();
-        if is_ready(t, &cfg.tracker.ready_label)
-            && !has_run
-            && !cfg.auto_start.enabled
-            && ctx.store.mark_new_issue(project, &t.id, now).await?
-        {
-            let detail = format!("{} {}", t.id, t.title);
-            ctx.hub
-                .emit(EventKind::NewIssue.new_event(Some(project), None, Some(&t.id), &detail))
-                .await?;
-            rep.new_issues.push(t.id.clone());
+        if is_ready(t, &cfg.tracker.ready_label) && !has_run && !cfg.auto_start.enabled {
+            self.announce(ctx, project, &t.id, &t.title, rep).await?;
         }
         if let MirrorChange::Changed { old_state } = change
             && t.state.is_closed()

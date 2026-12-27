@@ -98,6 +98,8 @@ impl SpawnCtx {
 pub struct RunLocks {
     map: Arc<std::sync::Mutex<std::collections::HashMap<RunId, Arc<tokio::sync::Mutex<()>>>>>,
     calls: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// `(project, ticket)` of the spawns under way, with how many hold each.
+    spawning: Arc<std::sync::Mutex<HashMap<(String, String), usize>>>,
     /// The launches [`start_detached`] left behind; closed once the daemon shuts down.
     pub(crate) launches: tokio_util::task::TaskTracker,
 }
@@ -115,6 +117,23 @@ impl RunLocks {
         m.entry(run).or_default().clone()
     }
 
+    /// A spawn of the ticket is under way until the guard is dropped: the tracker sync holds
+    /// its NEW_ISSUE back. Kept in memory only: after a restart no spawn is under way.
+    pub(crate) fn spawn_guard(&self, project: &str, ticket: &str) -> SpawnGuard {
+        let key = (project.to_owned(), ticket.to_owned());
+        let mut m = self.spawning.lock().expect("spawning");
+        *m.entry(key.clone()).or_default() += 1;
+        SpawnGuard {
+            spawning: self.spawning.clone(),
+            key,
+        }
+    }
+
+    pub(crate) fn spawning(&self, project: &str, ticket: &str) -> bool {
+        let key = (project.to_owned(), ticket.to_owned());
+        self.spawning.lock().expect("spawning").contains_key(&key)
+    }
+
     /// The call of this launch to its host was sent by this process and has no answer yet.
     /// Kept in memory only: after a restart nobody waits for the answer.
     pub(crate) fn call_open(&self, launch: &str) -> bool {
@@ -127,6 +146,24 @@ impl RunLocks {
             calls.insert(launch.to_owned());
         } else {
             calls.remove(launch);
+        }
+    }
+}
+
+/// See [`RunLocks::spawn_guard`].
+pub(crate) struct SpawnGuard {
+    spawning: Arc<std::sync::Mutex<HashMap<(String, String), usize>>>,
+    key: (String, String),
+}
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        let mut m = self.spawning.lock().expect("spawning");
+        if let Some(n) = m.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.key);
+            }
         }
     }
 }
@@ -337,6 +374,7 @@ pub async fn prepare_run_warned(
     let requested = p.manager.as_deref().map(manager::parse).transpose()?;
     let manager = requested.flatten();
     validate_ticket(ticket)?;
+    let _spawning = ctx.run_locks.spawn_guard(&project.name, ticket);
     let prev = ctx
         .store
         .find_run(&project.name, ticket, RunKind::Work)
@@ -515,6 +553,11 @@ pub async fn prepare_run_warned(
         }
         Err(e) => return Err(e),
     };
+    // the ticket has its run: a NEW_ISSUE the sync held back is not owed any more
+    let held = crate::tracker::sync::deferred_key(&project.name, ticket);
+    if let Err(e) = ctx.store.meta_delete(&held).await {
+        tracing::warn!(ticket, error = %e, "held NEW_ISSUE not dropped");
+    }
     // the requested account is the run's own from the start: a held run keeps asking for it
     if let Some(account) = &p.account {
         ctx.store.set_run_account(run.id, Some(account)).await?;
