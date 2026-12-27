@@ -1599,6 +1599,10 @@ pub(crate) async fn relaunch_linked(ctx: &SpawnCtx) -> Result<()> {
         runs.entry(l.local_run).or_default().push(l);
     }
     for (id, links) in runs {
+        // shutting down: the next daemon takes what is left
+        if ctx.run_locks.launches.is_closed() {
+            break;
+        }
         let Some(link) = newest(&*ctx.store, &links).await? else {
             continue;
         };
@@ -1654,6 +1658,10 @@ async fn relaunch_one(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     }
     let lock = ctx.run_locks.lock_for(id);
     let _g = lock.lock().await;
+    // shutdown may have begun while Rex and the accounts were asked
+    if ctx.run_locks.launches.is_closed() {
+        return Ok(());
+    }
     // deferring: a transient failure holds the run for the next pass. The detached trust
     // watcher needs nothing here
     spawn::launch_locked(ctx, id, Cause::Scheduler, true, &Default::default()).await?;

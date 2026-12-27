@@ -44,9 +44,9 @@ struct Grace {
 
 /// The grace of a shutdown that ends in exit `code`. Only a SIGTERM runs against the clock of
 /// the service manager. launchd kills after 5 s here (`launchctl print`: exit timeout = 5), so
-/// 4 s leaves 1 s to abort, remove the socket and exit; blocking work still running then dies
-/// with the kill. systemd's documented default is 90 s (not measured). `RESTART_WAIT` of the
-/// client is longer than the 15 s total.
+/// 4 s leaves 1 s to abort, remove the socket, give blocking work [`blocking_grace`] and exit.
+/// systemd's documented default is 90 s (not measured). `RESTART_WAIT` of the client is longer
+/// than the whole of a restart, 17 s.
 fn shutdown_grace(code: i32, macos: bool) -> Grace {
     let (shared, launches) = if code == EXIT_SIGTERM && macos {
         (3, 1)
@@ -56,6 +56,16 @@ fn shutdown_grace(code: i32, macos: bool) -> Grace {
     Grace {
         shared: Duration::from_secs(shared),
         launches: Duration::from_secs(launches),
+    }
+}
+
+/// How long fleetd, once [`run`] returned `code`, waits for blocking work (a janitor run) before
+/// it leaves it behind.
+pub fn blocking_grace(code: i32, macos: bool) -> Duration {
+    if code == EXIT_SIGTERM && macos {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(2)
     }
 }
 
@@ -2522,9 +2532,20 @@ mod tests {
     }
 
     #[test]
+    fn blocking_work_fits_under_the_launchd_kill() {
+        let g = shutdown_grace(EXIT_SIGTERM, true);
+        let whole = g.shared + g.launches + blocking_grace(EXIT_SIGTERM, true);
+        assert!(whole < Duration::from_secs(5), "{whole:?}");
+        for (code, macos) in [(EXIT_SIGTERM, false), (EXIT_RESTART, true), (0, true)] {
+            assert_eq!(blocking_grace(code, macos), Duration::from_secs(2));
+        }
+    }
+
+    #[test]
     fn a_client_outwaits_the_shutdown_of_the_daemon_it_replaces() {
         let g = shutdown_grace(EXIT_RESTART, true);
-        assert!(crate::rpc::client::RESTART_WAIT > g.shared + g.launches);
+        let whole = g.shared + g.launches + blocking_grace(EXIT_RESTART, true);
+        assert!(crate::rpc::client::RESTART_WAIT > whole);
     }
 
     #[test]

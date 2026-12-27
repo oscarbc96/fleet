@@ -1872,6 +1872,45 @@ async fn stopped(
     (run.state, launch.round.into())
 }
 
+/// A daemon whose shutdown begins between the queue's claim and the launch.
+struct StopsAtStart<'a>(&'a spawn::SpawnCtx);
+
+#[async_trait]
+impl fleet_orchestrator::queue::Spawner for StopsAtStart<'_> {
+    async fn start(&self, run: i64) -> fleet_orchestrator::Result<()> {
+        self.0.run_locks.stop_launches();
+        fleet_orchestrator::queue::Spawner::start(self.0, run).await
+    }
+
+    fn stopping(&self) -> bool {
+        fleet_orchestrator::queue::Spawner::stopping(self.0)
+    }
+}
+
+#[tokio::test]
+async fn a_run_queued_again_by_shutdown_is_not_reported_started() {
+    let fx = Fx::new().await;
+    let run = queue_run(&fx, "T-1", "claude").await;
+    let cfg = fx.cfg.clone();
+    let report = pass_with(
+        &*fx.store,
+        &Roomy,
+        &move |_| cfg.clone(),
+        &*fx.clock,
+        &StopsAtStart(&fx.ctx),
+        &fx.cfg.capacity,
+        &RecentSpawns::default(),
+        &NoHosts,
+        &|_| None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Queued);
+    assert!(report.started.is_empty() && report.failed.is_empty());
+    let kinds: Vec<_> = report.decisions.iter().map(|d| d.kind.as_str()).collect();
+    assert!(!kinds.contains(&"STARTED"), "{kinds:?}");
+}
+
 /// The daemon waits for a launch it left behind before it exits.
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_waits_for_a_detached_launch() {

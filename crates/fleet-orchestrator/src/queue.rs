@@ -976,6 +976,10 @@ pub async fn pass_placed(
         };
         match spawner.start(run.id).await {
             Ok(()) => {
+                // shutdown may have taken the claim back: nothing was started
+                if spawner.stopping() && store.get_run(run.id).await?.state == RunState::Queued {
+                    continue;
+                }
                 report.decisions.push(decision(
                     "STARTED",
                     match &on {

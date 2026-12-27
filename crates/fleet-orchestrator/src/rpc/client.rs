@@ -191,8 +191,9 @@ impl Client {
 pub const NO_AUTO_RESTART_ENV: &str = "FLEET_NO_AUTO_RESTART";
 
 /// How long to wait for the service manager to bring fleetd back after a restart: the old one
-/// may take 15 s to shut down (`daemon::shutdown_grace`), then the new one has to start.
-pub const RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// may take 17 s to shut down (`daemon::shutdown_grace` and `blocking_grace`), then the new one
+/// has to start.
+pub const RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// Parse `major.minor.patch`, ignoring any `-pre` or `+build` suffix.
 fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
