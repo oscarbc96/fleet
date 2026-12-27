@@ -90,6 +90,41 @@ async fn queued(store: &MemStore, project: &str, ticket: &str) -> i64 {
         .await
 }
 
+struct Stopping;
+
+#[async_trait::async_trait]
+impl Spawner for Stopping {
+    async fn start(&self, _: RunId) -> fleet_orchestrator::Result<()> {
+        panic!("started during a stop")
+    }
+
+    fn stopping(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_placed_once_a_stop_has_begun() {
+    let store = MemStore::new().await;
+    let id = queued(&store, "side-app", "T-1").await;
+    pass_placed(
+        &store.s,
+        &FakeSampler(sample(1.0, 0.0)),
+        &listing(&["vm"]),
+        &clock(),
+        &Stopping,
+        &cfg().capacity,
+        &RecentSpawns::default(),
+        &NoHosts,
+        &|_| None,
+        &[vm()],
+    )
+    .await
+    .unwrap();
+    let r = store.get(id).await;
+    assert_eq!((r.state, r.host), (RunState::Queued, None));
+}
+
 #[tokio::test]
 async fn placed_run_starts_when_hub_is_full() {
     let store = MemStore::new().await;
