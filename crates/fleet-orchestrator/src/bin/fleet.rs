@@ -2598,7 +2598,7 @@ fn capacity(json: bool) -> anyhow::Result<()> {
 ///
 /// `lenient` treats a broken socket like a stopped fleetd (read the file) instead of exiting.
 fn capacity_render(json: bool, lenient: bool) -> anyhow::Result<String> {
-    use fleet_orchestrator::probe::MacSampler;
+    use fleet_orchestrator::probe::LastNetSampler;
     let paths = paths_from_env();
     let (cfg, _) = fleet_orchestrator::config::load(&paths, None, &toml::Table::new())?;
     let disk = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -2624,7 +2624,8 @@ fn capacity_render(json: bool, lenient: bool) -> anyhow::Result<String> {
         }
     };
     let out = fleet_orchestrator::capacity::cli_output_power(
-        &MacSampler,
+        // the capacity view shows no network state: never wait for `route` here
+        &LastNetSampler,
         &cfg.capacity,
         Some(&cfg.power),
         &disk,
