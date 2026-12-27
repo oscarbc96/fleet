@@ -2417,28 +2417,41 @@ async fn a_panic_while_a_failed_launch_is_undone_still_tells_the_owner() {
     assert!(l.ended_at.is_some(), "the launch stays open");
 }
 
-/// Panics at the store transaction that follows the first `DELETE FROM meta` seen once armed:
-/// a panic among the key deletes of a launch that started.
-#[derive(Clone, Default)]
-struct PanicAfterDelete {
+/// Once armed, panics at the first statement holding `at` that follows one holding `after`.
+#[derive(Clone)]
+struct PanicAt {
+    after: &'static str,
+    at: &'static str,
     armed: Arc<AtomicBool>,
-    deleted: Arc<AtomicBool>,
+    seen: Arc<AtomicBool>,
     fired: Arc<AtomicBool>,
 }
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PanicAfterDelete {
+impl PanicAt {
+    fn new(after: &'static str, at: &'static str) -> PanicAt {
+        PanicAt {
+            after,
+            at,
+            armed: Default::default(),
+            seen: Default::default(),
+            fired: Default::default(),
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PanicAt {
     fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
         if !self.armed.load(Ordering::SeqCst) {
             return;
         }
         let mut text = Text(String::new());
         e.record(&mut text);
-        if text.0.contains("DELETE FROM meta") {
-            self.deleted.store(true, Ordering::SeqCst);
-        } else if text.0.contains("BEGIN IMMEDIATE") && self.deleted.load(Ordering::SeqCst) {
+        if self.seen.load(Ordering::SeqCst) && text.0.contains(self.at) {
             self.armed.store(false, Ordering::SeqCst);
             self.fired.store(true, Ordering::SeqCst);
             panic!("injected panic");
+        } else if text.0.contains(self.after) {
+            self.seen.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -2451,8 +2464,9 @@ impl tracing::field::Visit for Text {
     }
 }
 
-#[tokio::test]
-async fn a_panic_after_a_started_retry_leaves_the_live_run_running() {
+/// A due retry whose launch panics where `panics` says, armed at the first message: the run is
+/// left running and nobody is told of a failure.
+async fn panic_after_a_started_retry(panics: PanicAt) {
     use tracing_subscriber::layer::SubscriberExt;
     let mut fx = Fx::new().await;
     let run = fx.spawn(None).await;
@@ -2462,7 +2476,6 @@ async fn a_panic_after_a_started_retry_leaves_the_live_run_running() {
         gate: Some(gate.clone()),
         ..FailPaste::new(fx.ctx.term.clone())
     });
-    let panics = PanicAfterDelete::default();
     let subscriber = tracing_subscriber::registry().with(panics.clone());
     let _on = tracing::subscriber::set_default(subscriber);
 
@@ -2477,4 +2490,18 @@ async fn a_panic_after_a_started_retry_leaves_the_live_run_running() {
     assert_eq!(retry_key(&fx, &run).await, None);
     let events = fake_store::events(&fx.store).await;
     assert!(events.is_empty(), "{events:?}");
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l.ended_at, None);
+    assert!(fx.rex().join("alive/b2").exists(), "the tab was closed");
+}
+
+#[tokio::test]
+async fn a_panic_after_a_started_retry_leaves_the_live_run_running() {
+    panic_after_a_started_retry(PanicAt::new("DELETE FROM meta", "BEGIN IMMEDIATE")).await;
+}
+
+/// The same while the launch still has bookkeeping to do: telling the hub reads the link rows.
+#[tokio::test]
+async fn a_panic_in_the_bookkeeping_of_a_started_launch_leaves_it_running() {
+    panic_after_a_started_retry(PanicAt::new("UPDATE runs SET state", "FROM link_launches")).await;
 }

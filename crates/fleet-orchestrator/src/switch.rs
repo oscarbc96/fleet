@@ -191,8 +191,13 @@ async fn act(ctx: &SpawnCtx, cfg: &Config, run: &RunRow, to: &str, mode: Mode) -
     Ok(false)
 }
 
-/// Only a live run can switch.
-fn live(run: &RunRow) -> Result<()> {
+/// Only a live run of this machine can switch.
+fn switchable(run: &RunRow) -> Result<()> {
+    if ops::routed(run).is_some() {
+        return Err(Error::Other(
+            "switch is not available for runs on a worker host yet".into(),
+        ));
+    }
     if !matches!(run.state, RunState::Running | RunState::Blocked) {
         return Err(Error::Other(format!(
             "{} is {}: only a live run can switch",
@@ -207,12 +212,7 @@ fn live(run: &RunRow) -> Result<()> {
 pub async fn request(ctx: &SpawnCtx, p: SwitchParams) -> Result<SwitchView> {
     let _one = SWITCHING.lock().await;
     let mut run = crate::prloop::work_run(ctx, p.project.as_deref(), &p.run).await?;
-    if ops::routed(&run).is_some() {
-        return Err(Error::Other(
-            "switch is not available for runs on a worker host yet".into(),
-        ));
-    }
-    live(&run)?;
+    switchable(&run)?;
     // `--now` waits for the run and holds it until the switch is over
     let _guard = match p.now {
         true => Some(ctx.run_locks.lock_for(run.id).lock_owned().await),
@@ -221,7 +221,7 @@ pub async fn request(ctx: &SpawnCtx, p: SwitchParams) -> Result<SwitchView> {
     if p.now {
         // what was read before the lock may be over
         run = ctx.store.get_run(run.id).await?;
-        live(&run)?;
+        switchable(&run)?;
     }
     let cfg = (ctx.cfg_for)(&run.project);
     check(ctx, &cfg, &run, &p.account).await?;
@@ -238,8 +238,17 @@ pub async fn request(ctx: &SpawnCtx, p: SwitchParams) -> Result<SwitchView> {
         opened: None,
     };
     // a blocked worker waits on the owner: a relaunch would drop its question
-    if p.now && run.state == RunState::Running && act(ctx, &cfg, &run, &p.account, waiting).await? {
-        view.pending = false;
+    if p.now && run.state == RunState::Running {
+        // stored before the launch: an older pending switch must not outlive this one
+        ctx.store.set_switch_to(run.id, Some(&p.account)).await?;
+        match act(ctx, &cfg, &run, &p.account, waiting).await {
+            Ok(done) => view.pending = !done,
+            // the operator hears of the failure: nothing goes on behind their back
+            Err(e) => {
+                ctx.store.clear_switch_to(run.id, &p.account).await?;
+                return Err(e);
+            }
+        }
     } else {
         ctx.store.set_switch_to(run.id, Some(&p.account)).await?;
     }

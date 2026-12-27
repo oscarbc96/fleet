@@ -2236,12 +2236,20 @@ async fn launch_inner(
     ctx.store
         .transition(id, RunState::Running, Cause::SpawnOk, None)
         .await?;
-    write_meta(run, &launch_id, &started, Some((&w.window_id, &w.block_id)))?;
-    // a launch this host started itself; the liveness pass tries again when this fails
-    if o.launch_id.is_none()
-        && let Err(e) = crate::link::exec::announce(ctx, id).await
-    {
-        tracing::warn!(error = %e, ticket = %run.ticket, "telling the hub about the launch failed");
+    // the worker runs from here on: a panic in what is left must not fail it
+    let bookkeeping = async {
+        write_meta(run, &launch_id, &started, Some((&w.window_id, &w.block_id)))?;
+        // a launch this host started itself; the liveness pass tries again when this fails
+        if o.launch_id.is_none()
+            && let Err(e) = crate::link::exec::announce(ctx, id).await
+        {
+            tracing::warn!(error = %e, ticket = %run.ticket, "telling the hub about the launch failed");
+        }
+        Ok::<_, Error>(())
+    };
+    match AssertUnwindSafe(bookkeeping).catch_unwind().await {
+        Ok(res) => res?,
+        Err(_) => tracing::warn!(ticket = %run.ticket, "panic after the launch started"),
     }
     // the queue pass must not wait for the trust prompt: watch it in its own task
     let (term, poll) = (ctx.term.clone(), ctx.trust_poll);
