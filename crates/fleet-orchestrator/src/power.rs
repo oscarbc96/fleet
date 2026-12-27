@@ -178,6 +178,8 @@ struct CacheState<T> {
     in_flight: bool,
     /// Reads that ended, so a waiter can tell its read from the next one.
     ended: u64,
+    /// Callers that went to wait for another's read.
+    joins: u64,
     hung_at: Option<Instant>,
 }
 
@@ -215,6 +217,7 @@ impl<T: Copy + Default> ProbeCache<T> {
                 last: None,
                 in_flight: false,
                 ended: 0,
+                joins: 0,
                 hung_at: None,
             }),
             read_over: Condvar::new(),
@@ -224,6 +227,12 @@ impl<T: Copy + Default> ProbeCache<T> {
     /// Change how long a reading stays good.
     pub fn set_ttl(&self, ttl: Duration) {
         self.ttl_ms.store(millis(ttl), Ordering::Relaxed);
+    }
+
+    /// How many callers went to wait for another's read. Once one is counted it is waiting:
+    /// the count and the wait are under one lock.
+    fn joins(&self) -> u64 {
+        self.state.lock().expect("probe cache lock").joins
     }
 
     /// The last reading, however old (the default before the first).
@@ -254,6 +263,7 @@ impl<T: Copy + Default> ProbeCache<T> {
             let backing_off = g.hung_at.is_some_and(|at| at.elapsed() < probe_backoff());
             if !fresh && !backing_off && g.in_flight && self.join {
                 let joined = g.ended;
+                g.joins += 1;
                 g = self
                     .read_over
                     .wait_timeout_while(g, probe_limit() + JOIN_MARGIN, |s| s.ended == joined)
@@ -337,6 +347,12 @@ fn probe_route(route_bin: &Path) -> Option<Option<bool>> {
     }
 }
 
+/// How many [`network_up`] calls waited for another's `route` run (for tests).
+#[doc(hidden)]
+pub fn route_joins() -> u64 {
+    ROUTE.joins()
+}
+
 /// `route -n get default` exit 0 means a default route exists. `None` when `route` cannot run.
 /// A call made while `route` runs waits for that run. After a hang the last answer stands, so it
 /// is not seen as a network change.
@@ -414,13 +430,15 @@ mod tests {
 
     #[test]
     fn a_joined_read_that_panics_wakes_the_waiter() {
-        // wide: only the wake up, not the bound, may end the wait in time
-        set_probe_limit(Duration::from_secs(600));
+        // wide: only the wake up, not the bound, may end the wait before `recv_timeout` does
+        set_probe_limit(Duration::from_secs(60));
         let cache: ProbeCache<Option<bool>> = ProbeCache::joining(Duration::ZERO);
         let now = Instant::now();
         let (started, has_started) = channel();
         let (release, released) = channel::<()>();
         std::thread::scope(|s| {
+            // owned here: a failed assert drops it, which ends the reader before the scope joins
+            let release = release;
             let shared = &cache;
             let reader = s.spawn(move || {
                 shared.get_at(now, || {
@@ -433,9 +451,13 @@ mod tests {
             let (tx, rx) = channel();
             let cache = &cache;
             s.spawn(move || tx.send(cache.get_at(now, || Some(true))).unwrap());
-            // time for the second caller to start waiting
-            let early = rx.recv_timeout(Duration::from_millis(500));
-            assert!(early.is_err(), "did not wait: {early:?}");
+            let t0 = Instant::now();
+            while cache.joins() == 0 {
+                let early = rx.try_recv();
+                assert!(early.is_err(), "did not wait: {early:?}");
+                assert!(t0.elapsed() < Duration::from_secs(30), "never joined");
+                std::thread::yield_now();
+            }
             release.send(()).unwrap();
             assert_eq!(rx.recv_timeout(Duration::from_secs(30)), Ok(None));
             assert!(reader.join().is_err());

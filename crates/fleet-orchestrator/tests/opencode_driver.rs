@@ -1608,9 +1608,13 @@ async fn close_or_stop_during_a_detached_launch_ends_it() {
                 .unwrap();
         }
         let lock = fx.ctx.run_locks.lock_for(run.id);
-        tokio::time::timeout(Duration::from_secs(10), lock.lock_owned())
+        let t0 = std::time::Instant::now();
+        tokio::time::timeout(support::WAIT, lock.lock_owned())
             .await
             .expect("the launch still holds the run's lock");
+        // the launch gives up by itself after 45 s, which must not pass for the close
+        let took = t0.elapsed();
+        assert!(took < support::WAIT / 2, "stop: {stop}: {took:?}");
         assert_eq!(fx.state(&run).await, RunState::Closed, "stop: {stop}");
         assert!(!fx.rex().join("alive/b1").exists(), "the tab stays open");
         assert_eq!(fx.sent().matches("enter").count(), 0, "stop: {stop}");
@@ -1636,6 +1640,7 @@ async fn relaunch_during_a_detached_launch_waits() {
     let (r, o) = (fx.r(), SpawnOverrides::default());
     let mut second = Box::pin(ops::relaunch(&fx.ctx, &r, false, false, &o));
     // the first launch may end and let the second in, but never beside it
+    assert!(futures_util::poll!(&mut second).is_pending());
     assert_eq!(fx.windows(), 1);
     fs::remove_file(&knob).unwrap();
     (&mut second).await.unwrap();
