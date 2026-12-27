@@ -143,13 +143,19 @@ async fn a_continue_that_is_not_typed_keeps_its_wait() {
         .unwrap();
     let screen = fx.dir.path().join("rex/screen.b1");
     fs::write(&screen, "some output\n\u{276f} half a draft\n").unwrap();
-    fx.run_for(35 * 60, &none()).await;
+    let rs = fx.run_for(35 * 60, &none()).await;
     assert_eq!(fx.said("continue"), 0);
-    assert!(fx.row(run.id).await.limited_until.is_some(), "wait kept");
+    let row = fx.row(run.id).await;
+    assert!(row.limited_until.is_some(), "wait kept");
+    assert!(row.stalled_at.is_some(), "flagged stalled");
+    assert_eq!(rs.iter().map(|r| r.stalled.len()).sum::<usize>(), 1);
+    assert_eq!(fx.rec.raised.lock().unwrap().as_slice(), ["stalled"]);
     fs::remove_file(&screen).unwrap();
     fx.run_for(2 * 60, &none()).await;
     assert_eq!(fx.said("continue"), 1);
-    assert_eq!(fx.row(run.id).await.limited_until, None);
+    let row = fx.row(run.id).await;
+    assert_eq!((row.limited_until, row.stalled_at), (None, None));
+    assert_eq!(fx.rec.raised.lock().unwrap().len(), 1, "told once");
 }
 
 #[tokio::test]
@@ -198,6 +204,31 @@ async fn a_network_continue_that_is_not_typed_is_tried_again() {
     assert_eq!(fx.events("NUDGE").await.len(), 1);
 }
 
+#[tokio::test]
+async fn a_network_continue_behind_a_draft_tells_the_owner_once() {
+    let mut fx = Fx::new().await;
+    let route = route_fake(&fx);
+    fx.live = Liveness::with_ps_bin(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/host-fakes/ps"),
+    )
+    .with_route_bin(route);
+    let run = fx.spawn("T-1").await;
+    fx.pass(&none()).await;
+    fs::write(fx.down_flag(), "").unwrap();
+    fx.run_for(120, &none()).await;
+    let screen = fx.dir.path().join("rex/screen.b1");
+    fs::write(&screen, "some output\n\u{276f} half a draft\n").unwrap();
+    fs::remove_file(fx.down_flag()).unwrap();
+    fx.run_for(5 * 60, &none()).await;
+    assert_eq!(fx.said("continue"), 0);
+    assert!(fx.row(run.id).await.stalled_at.is_some());
+    assert_eq!(fx.rec.raised.lock().unwrap().as_slice(), ["stalled"]);
+    fs::remove_file(&screen).unwrap();
+    fx.run_for(30, &none()).await;
+    assert_eq!(fx.said("continue"), 1);
+    assert_eq!(fx.row(run.id).await.stalled_at, None);
+}
+
 /// An opencode run a usage limit stopped: its turn failed, so it stays in `error`.
 async fn limited_opencode() -> (Fx, i64) {
     let fx = Fx::with(|cfg| cfg.defaults.runtime = "opencode".into()).await;
@@ -229,7 +260,7 @@ async fn an_opencode_continue_that_cannot_be_typed_tells_the_owner() {
     let before = fx.said("continue");
     fx.run_for(35 * 60, &none()).await;
     assert_eq!(fx.said("continue"), before);
-    assert_eq!(fx.row(id).await.limited_until, None, "stops waiting");
+    assert!(fx.row(id).await.limited_until.is_some(), "wait kept");
     assert_eq!(fx.rec.raised.lock().unwrap().as_slice(), ["stalled"]);
 }
 

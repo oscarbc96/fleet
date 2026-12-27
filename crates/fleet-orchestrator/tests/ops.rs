@@ -2479,20 +2479,22 @@ async fn the_pass_leaves_the_inbox_of_a_placed_run() {
     let fx = Fx::new().await;
     let run = fx.queue("T-1").await;
     let st = &fx.store;
-    assert!(st.place_run(run.id, Some("vm")).await.unwrap());
-    assert!(st.claim_queued(run.id).await.unwrap());
+    // a launch with a tab here, so that only the run's host keeps the pass away
     st.insert_launch(NewLaunch {
         id: "v1".into(),
         run_id: run.id,
-        host: Some("vm".into()),
         ..Default::default()
     })
     .await
     .unwrap();
+    assert!(st.place_run(run.id, Some("vm")).await.unwrap());
+    assert!(st.claim_queued(run.id).await.unwrap());
     st.set_launch_rex("v1", Some("w1"), "b1").await.unwrap();
     st.transition(run.id, RunState::Running, Cause::SpawnOk, None)
         .await
         .unwrap();
+    fs::create_dir_all(fx.rex().join("alive")).unwrap();
+    fs::write(fx.rex().join("alive/b1"), "").unwrap();
     fs::create_dir_all(fx.run_dir()).unwrap();
     let mail = "\n## t manager\nkept words\n";
     fs::write(fx.run_dir().join("inbox.md"), mail).unwrap();

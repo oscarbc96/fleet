@@ -45,8 +45,9 @@ pub struct Liveness {
     net: NetProbe,
     /// When the network went down; set while liveness is paused for the outage.
     down_since: Mutex<Option<i64>>,
-    /// Runs still to be told that the network is back, with the start of the outage.
-    net_due: Mutex<std::collections::HashMap<i64, i64>>,
+    /// Runs still to be told that the network is back, with the start of the outage and the
+    /// attempts that typed nothing.
+    net_due: Mutex<std::collections::HashMap<i64, (i64, u32)>>,
     /// A status file that disagrees with its run, as last seen.
     status_seen: Mutex<std::collections::HashMap<i64, StatusSeen>>,
 }
@@ -765,7 +766,7 @@ impl Liveness {
             })
             .await?;
         self.prune(&open.iter().map(|r| r.id).collect());
-        for run in open {
+        for mut run in open {
             let cfg = (ctx.cfg_for)(&run.project).liveness;
             if (run.state != RunState::Running || run.host.is_some()) && run.stalled_at.is_some() {
                 ctx.store.set_stalled(run.id, None).await?;
@@ -867,16 +868,21 @@ impl Liveness {
                             };
                             match crate::ops::say_retry(ctx, &r, crate::ops::CONTINUE).await {
                                 Ok(s) if s.outcome == crate::ops::SayOutcome::Inboxed => {
-                                    // an opencode turn that failed reports nothing more: count
-                                    // it, so that the owner is told after a bound
-                                    if run.runtime.as_deref() == Some("opencode")
-                                        && run.prog_state.as_deref() == Some("error")
-                                    {
-                                        said = false;
-                                    } else {
-                                        // not typed: the wait stays, the next pass tries again
-                                        continue;
+                                    let n = {
+                                        let mut m = self.say_fails.lock().expect("say_fails lock");
+                                        let n = m.entry(run.id).or_insert(0);
+                                        *n = n.saturating_add(1);
+                                        *n
+                                    };
+                                    // not typed: the wait stays and the next pass tries again;
+                                    // after the bound the owner is told, once
+                                    if n == CONTINUE_ATTEMPTS && run.stalled_at.is_none() {
+                                        let why = format!(
+                                            "could not send continue after the limit ({n} attempts)"
+                                        );
+                                        flag_stalled(ctx, &run, now_s, &mut report, why).await?;
                                     }
+                                    continue;
                                 }
                                 Ok(_) => {
                                     let at = std::time::UNIX_EPOCH
@@ -895,6 +901,9 @@ impl Liveness {
                                 .expect("say_fails lock")
                                 .remove(&run.id);
                             ctx.store.set_limited_until(run.id, None).await?;
+                            if run.stalled_at.is_some() {
+                                unflag_stalled(ctx, &run, &mut report).await?;
+                            }
                         } else {
                             let n = {
                                 let mut m = self.say_fails.lock().expect("say_fails lock");
@@ -935,15 +944,33 @@ impl Liveness {
                     let due = {
                         let mut due = self.net_due.lock().expect("net_due lock");
                         if let Some(since) = net_back {
-                            due.insert(run.id, since);
+                            due.insert(run.id, (since, 0));
                         }
                         due.get(&run.id).copied()
                     };
                     // done once typed, or once the run moved on by itself
-                    if let Some(since) = due
-                        && (active > since || self.network_back_nudge(ctx, &run).await)
-                    {
-                        self.net_due.lock().expect("net_due lock").remove(&run.id);
+                    if let Some((since, missed)) = due {
+                        let typed = active <= since && self.network_back_nudge(ctx, &run).await;
+                        if typed || active > since {
+                            self.net_due.lock().expect("net_due lock").remove(&run.id);
+                            if typed && run.stalled_at.is_some() {
+                                unflag_stalled(ctx, &run, &mut report).await?;
+                                run.stalled_at = None;
+                            }
+                        } else {
+                            let n = missed.saturating_add(1);
+                            self.net_due
+                                .lock()
+                                .expect("net_due lock")
+                                .insert(run.id, (since, n));
+                            if n == CONTINUE_ATTEMPTS && run.stalled_at.is_none() {
+                                let why = format!(
+                                    "could not send continue after the network came back ({n} attempts)"
+                                );
+                                flag_stalled(ctx, &run, now_s, &mut report, why).await?;
+                                run.stalled_at = Some(now_s);
+                            }
+                        }
                     }
                     let hooks = {
                         let full = (ctx.cfg_for)(&run.project);
@@ -1355,6 +1382,17 @@ impl Liveness {
         }
         Ok(())
     }
+}
+
+async fn unflag_stalled(ctx: &SpawnCtx, run: &RunRow, report: &mut PassReport) -> Result<()> {
+    ctx.store.set_stalled(run.id, None).await?;
+    clear_needs_owner(
+        ctx.notifier.as_ref(),
+        run,
+        crate::reviewq::Reason::Stalled.as_str(),
+    );
+    report.cleared.push(run.id);
+    Ok(())
 }
 
 async fn flag_stalled(

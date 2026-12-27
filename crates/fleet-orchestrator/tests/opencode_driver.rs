@@ -1193,6 +1193,22 @@ async fn an_errored_opencode_at_an_empty_composer_gets_its_mail() {
 }
 
 #[tokio::test]
+async fn a_say_does_not_type_over_a_draft_of_an_errored_opencode() {
+    let fx = Fx::new().await;
+    let run = fx.spawn(Some(3)).await;
+    fx.store
+        .set_program_status(run.id, Some("error"), None, None)
+        .await
+        .unwrap();
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    let block = l.block_id.unwrap();
+    fs::write(fx.rex().join(format!("cursor.{block}")), "2;9").unwrap();
+    let out = ops::say(&fx.ctx, &fx.r(), "use the old API").await.unwrap();
+    assert_eq!(out.outcome, fleet_orchestrator::ops::SayOutcome::Inboxed);
+    assert!(!fx.sent().contains("use the old API"), "{}", fx.sent());
+}
+
+#[tokio::test]
 async fn an_opencode_draft_or_dialog_holds_the_mail() {
     // the cursor stands elsewhere for a draft, and a dialog hides it
     for cursor in ["2;9", "hidden 2;6"] {

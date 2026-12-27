@@ -752,6 +752,16 @@ async fn a_resumed_signal_books_the_delivery_once() {
 }
 
 #[tokio::test]
+async fn a_long_resumed_text_is_recorded_whole() {
+    let fx = Fx::new().await;
+    let text = "x".repeat(10_000);
+    let body = SignalBody::Resumed { text: text.clone() };
+    fx.send(vec![signal(fx.at(L1, 1), body)]).await;
+    let delivered = fs::read_to_string(fx.run_dir().join("inbox.delivered.md")).unwrap();
+    assert_eq!(delivered, text);
+}
+
+#[tokio::test]
 async fn a_late_resumed_signal_reopens_nothing() {
     let fx = Fx::new().await;
     fx.store
