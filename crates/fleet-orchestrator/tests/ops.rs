@@ -8,6 +8,7 @@ use std::sync::Arc;
 use fleet_orchestrator::clock::{FakeClock, SystemClock};
 use fleet_orchestrator::config::{self, Config, ExecLevel};
 use fleet_orchestrator::dash::Model;
+use fleet_orchestrator::inbox;
 use fleet_orchestrator::ops::{self, SayOutcome};
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::Project;
@@ -410,12 +411,209 @@ async fn say_busy_goes_to_inbox() {
         .await
         .unwrap();
     assert_eq!(out.outcome, SayOutcome::Inboxed);
-    assert_eq!(out.message, "busy: message saved to inbox");
+    assert_eq!(
+        out.message,
+        "busy: saved, delivered when the worker is idle"
+    );
     assert!(fx.sent().is_empty(), "nothing typed: {}", fx.sent());
     let inbox = fs::read_to_string(fx.run_dir().join("inbox.md")).unwrap();
     assert!(inbox.contains("later please"));
     let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
     assert_eq!(l.messages, 0);
+}
+
+const BUSY_SCREEN: &str = "\u{273b} Working\u{2026}\n";
+const EMPTY_SCREEN: &str = "some output\n\u{276f} \n";
+
+impl Fx {
+    /// What Rex reports for the program in block b1.
+    fn program(&self, state: &str) {
+        fs::create_dir_all(self.rex().join("status")).unwrap();
+        fs::write(
+            self.rex().join("status/b1.json"),
+            format!(r#"{{"records":[{{"state":"{state}"}}]}}"#),
+        )
+        .unwrap();
+    }
+
+    fn inbox(&self) -> String {
+        fs::read_to_string(self.run_dir().join("inbox.md")).unwrap_or_default()
+    }
+
+    async fn pass(&self) {
+        inbox::pass(&self.ctx).await.unwrap();
+    }
+
+    /// A running worker that is idle at an empty prompt, with `kept words` in its inbox.
+    async fn idle_with_mail() -> (Fx, RunRow) {
+        let fx = Fx::new().await;
+        let run = fx.spawn("T-1").await;
+        fs::write(
+            fx.run_dir().join("inbox.md"),
+            "\n## t manager\nkept words\n",
+        )
+        .unwrap();
+        fx.screen("b1", EMPTY_SCREEN);
+        fx.program("idle");
+        (fx, run)
+    }
+
+    async fn launches(&self, run: &RunRow) -> usize {
+        self.store.list_launches(run.id).await.unwrap().len()
+    }
+
+    async fn to(&self, run: &RunRow, state: RunState) {
+        self.store
+            .transition(run.id, state, Cause::Worker, None)
+            .await
+            .unwrap();
+    }
+}
+
+/// Issue #147: what was kept while the worker was busy reaches it once it is idle.
+#[tokio::test]
+async fn a_kept_message_reaches_the_idle_worker_once() {
+    for state in [RunState::Running, RunState::Blocked, RunState::Review] {
+        let fx = Fx::new().await;
+        let run = fx.spawn("T-1").await;
+        if state != RunState::Running {
+            fx.to(&run, state).await;
+        }
+        fx.screen("b1", BUSY_SCREEN);
+        fx.program("working");
+        let out = ops::say(&fx.ctx, &fx.r("T-1"), "kept words").await.unwrap();
+        assert_eq!(out.outcome, SayOutcome::Inboxed, "{state:?}");
+        fx.pass().await;
+        assert!(fx.sent().is_empty(), "{state:?}: {}", fx.sent());
+        fx.screen("b1", EMPTY_SCREEN);
+        fx.program("done");
+        fx.pass().await;
+        fx.pass().await;
+        let sent = fx.sent();
+        assert_eq!(sent.matches("kept words").count(), 1, "{state:?}: {sent}");
+        assert!(fx.inbox().is_empty(), "{state:?}");
+        let done = fs::read_to_string(fx.run_dir().join("inbox.delivered.md")).unwrap();
+        assert_eq!(done.matches("kept words").count(), 1, "{state:?}: {done}");
+        assert_eq!(fx.state(&run).await, RunState::Running, "{state:?}");
+        let goal = sent.contains("/goal");
+        assert_eq!(goal, state != RunState::Running, "{state:?}: {sent}");
+    }
+}
+
+#[tokio::test]
+async fn no_status_record_or_a_dialog_is_not_idle() {
+    let (fx, _) = Fx::idle_with_mail().await;
+    fs::remove_file(fx.rex().join("status/b1.json")).unwrap();
+    fx.pass().await;
+    // a permission dialog
+    fx.program("blocked");
+    fx.pass().await;
+    fx.program("idle");
+    fx.screen("b1", "Do you want to proceed?\n\u{276f} 1. Yes\n  2. No\n");
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert!(fx.inbox().contains("kept words"));
+}
+
+#[tokio::test]
+async fn an_owner_draft_holds_the_message_until_the_box_is_empty() {
+    let (fx, _) = Fx::idle_with_mail().await;
+    fx.screen("b1", "some output\n\u{276f} half a draft\n");
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert!(fx.inbox().contains("kept words"));
+    fx.screen("b1", EMPTY_SCREEN);
+    fx.pass().await;
+    assert!(fx.sent().contains("kept words"), "{}", fx.sent());
+    assert!(fx.inbox().is_empty());
+}
+
+#[tokio::test]
+async fn a_dead_worker_is_not_relaunched_for_its_inbox() {
+    let (fx, run) = Fx::idle_with_mail().await;
+    fs::remove_file(fx.rex().join("alive/b1")).unwrap();
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert_eq!(fx.launches(&run).await, 1);
+    assert!(fx.inbox().contains("kept words"));
+}
+
+#[tokio::test]
+async fn a_failed_paste_keeps_the_inbox() {
+    let (fx, _) = Fx::idle_with_mail().await;
+    fs::write(fx.rex().join("fail_paste"), "").unwrap();
+    fx.pass().await;
+    assert!(fx.inbox().contains("kept words"));
+    assert!(!fx.run_dir().join("inbox.delivered.md").exists());
+    fs::remove_file(fx.rex().join("fail_paste")).unwrap();
+    fx.pass().await;
+    assert!(fx.sent().contains("kept words"), "{}", fx.sent());
+}
+
+#[tokio::test]
+async fn a_pending_switch_or_relaunch_keeps_the_inbox_for_the_next_launch() {
+    for pending in ["switch", "relaunch"] {
+        let (fx, run) = Fx::idle_with_mail().await;
+        match pending {
+            "switch" => fx.store.set_switch_to(run.id, Some("b")).await.unwrap(),
+            _ => fx
+                .store
+                .meta_set(&ops::relaunch_retry_key(run.id), "1 0")
+                .await
+                .unwrap(),
+        }
+        fx.pass().await;
+        let out = ops::say(&fx.ctx, &fx.r("T-1"), "typed words")
+            .await
+            .unwrap();
+        assert_eq!(out.outcome, SayOutcome::Inboxed, "{pending}");
+        assert!(fx.sent().is_empty(), "{pending}: {}", fx.sent());
+        let inbox = fx.inbox();
+        assert!(
+            inbox.contains("kept words") && inbox.contains("typed words"),
+            "{pending}: {inbox}"
+        );
+    }
+}
+
+/// The switch of a blocked run waits for its answer: holding the answer would hold both.
+#[tokio::test]
+async fn a_blocked_run_with_a_pending_switch_still_gets_its_answer() {
+    let (fx, run) = Fx::idle_with_mail().await;
+    fx.to(&run, RunState::Blocked).await;
+    fx.store.set_switch_to(run.id, Some("b")).await.unwrap();
+    fx.pass().await;
+    assert!(fx.sent().contains("kept words"), "{}", fx.sent());
+}
+
+#[tokio::test]
+async fn a_usage_limited_run_is_skipped() {
+    let (fx, run) = Fx::idle_with_mail().await;
+    let later = fx.ctx.clock.now().as_second() + 600;
+    fx.store
+        .set_limited_until(run.id, Some(later))
+        .await
+        .unwrap();
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+}
+
+/// A CI note that the move to review did not take out does not reopen the review.
+#[tokio::test]
+async fn a_left_over_ci_note_never_reopens_a_review() {
+    let (fx, run) = Fx::idle_with_mail().await;
+    let note = "\n## t manager\nCI is red\n";
+    fs::write(fx.run_dir().join("inbox.md"), note).unwrap();
+    let value = serde_json::json!({ "sha": "abc", "entries": [note] }).to_string();
+    fx.store
+        .meta_set(&format!("ci_note:{}", run.id), &value)
+        .await
+        .unwrap();
+    fx.to(&run, RunState::Review).await;
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert_eq!(fx.state(&run).await, RunState::Review);
+    assert!(fx.inbox().is_empty(), "{}", fx.inbox());
 }
 
 #[tokio::test]
@@ -501,7 +699,10 @@ async fn say_in_a_turn_says_busy_even_with_text_in_box() {
     let out = ops::say(&fx.ctx, &fx.r("T-1"), "later please")
         .await
         .unwrap();
-    assert_eq!(out.message, "busy: message saved to inbox");
+    assert_eq!(
+        out.message,
+        "busy: saved, delivered when the worker is idle"
+    );
     assert!(fx.sent().is_empty(), "nothing typed: {}", fx.sent());
 }
 

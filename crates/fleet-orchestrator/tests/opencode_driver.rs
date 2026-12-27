@@ -1119,6 +1119,55 @@ async fn idle_after_terminal_status_types_nothing() {
     assert!(!fx.sent().contains("Continue ticket"), "{}", fx.sent());
 }
 
+async fn opencode_with_mail(state: RunState) -> (Fx, RunRow) {
+    let fx = Fx::new().await;
+    let run = fx.spawn(Some(3)).await;
+    if state != RunState::Running {
+        fx.store
+            .transition(run.id, state, Cause::Worker, None)
+            .await
+            .unwrap();
+    }
+    fx.store
+        .set_program_status(run.id, Some("idle"), None, None)
+        .await
+        .unwrap();
+    fs::write(fx.run_dir().join("inbox.md"), "kept words\n").unwrap();
+    (fx, run)
+}
+
+/// Issue #147: a message kept while busy is delivered at idle also when that turn set review.
+#[tokio::test]
+async fn idle_in_review_delivers_the_kept_message() {
+    for state in [RunState::Review, RunState::Blocked] {
+        let (fx, run) = opencode_with_mail(state).await;
+        fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+        fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+        let sent = fx.sent();
+        assert_eq!(sent.matches("kept words").count(), 1, "{state:?}: {sent}");
+        let now = fx.store.get_run(run.id).await.unwrap();
+        assert_eq!(now.state, RunState::Running, "{state:?}");
+    }
+}
+
+/// Running is `on_idle`'s; an interrupted turn waits for the owner.
+#[tokio::test]
+async fn the_inbox_pass_leaves_running_and_interrupted_opencode_alone() {
+    let (fx, _) = opencode_with_mail(RunState::Running).await;
+    let before = fx.sent();
+    fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+    assert_eq!(fx.sent(), before);
+
+    let (fx, run) = opencode_with_mail(RunState::Blocked).await;
+    fx.store
+        .set_program_status(run.id, Some("idle"), Some("interrupted"), None)
+        .await
+        .unwrap();
+    let before = fx.sent();
+    fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+    assert_eq!(fx.sent(), before);
+}
+
 #[tokio::test]
 async fn say_races_set_review_never_reverts() {
     // one fixture, one run per interleaving; 35 covers every pair of the two yield counts

@@ -133,6 +133,26 @@ async fn rate_limit_waits_and_continues() {
 }
 
 #[tokio::test]
+async fn a_continue_that_is_not_typed_keeps_its_wait() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.pass(&none()).await;
+    let row = error_status(&fx, &run, "rate_limit").await;
+    failover::on_status(&fx.ctx, &row, "error", Some("rate_limit"))
+        .await
+        .unwrap();
+    let screen = fx.dir.path().join("rex/screen.b1");
+    fs::write(&screen, "some output\n\u{276f} half a draft\n").unwrap();
+    fx.run_for(35 * 60, &none()).await;
+    assert_eq!(fx.said("continue"), 0);
+    assert!(fx.row(run.id).await.limited_until.is_some(), "wait kept");
+    fs::remove_file(&screen).unwrap();
+    fx.run_for(2 * 60, &none()).await;
+    assert_eq!(fx.said("continue"), 1);
+    assert_eq!(fx.row(run.id).await.limited_until, None);
+}
+
+#[tokio::test]
 async fn failing_continue_flags_stalled_after_three_attempts() {
     let fx = Fx::new().await;
     let run = fx.spawn("T-1").await;

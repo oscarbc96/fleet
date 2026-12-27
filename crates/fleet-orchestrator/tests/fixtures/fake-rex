@@ -308,7 +308,9 @@ case "$cmd" in
         ;;
       client.perform|block.event)
         b=$(field block_id "$args")
-        if [ "$method" = block.event ] && [ ! -e "$d/alive/$b" ]; then
+        # `fail_paste`: only pastes fail
+[ "$method" = block.event ] && [ -e "$d/fail_paste" ] && { echo "Error: cannot reach the Rex server" >&2; exit 4; }
+if [ "$method" = block.event ] && [ ! -e "$d/alive/$b" ]; then
           echo 'Error: stream response "control-1" failed: block not found (status=404 code=not_found)' >&2
           exit 3
         fi

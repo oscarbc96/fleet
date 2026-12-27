@@ -859,13 +859,18 @@ impl Liveness {
                                 ticket: run.ticket.clone(),
                                 kind: run.kind,
                             };
-                            if let Err(e) = crate::ops::say_retry(ctx, &r, "continue").await {
-                                tracing::warn!(error = %e, ticket = %run.ticket, "continue after the limit failed");
-                                said = false;
-                            } else {
-                                let at = std::time::UNIX_EPOCH
-                                    + std::time::Duration::from_secs(now_s as u64);
-                                let _ = crate::hooks::touch(Path::new(&run.run_dir), at);
+                            match crate::ops::say_retry(ctx, &r, "continue").await {
+                                // not typed: the wait stays, the next pass tries again
+                                Ok(s) if s.outcome == crate::ops::SayOutcome::Inboxed => continue,
+                                Ok(_) => {
+                                    let at = std::time::UNIX_EPOCH
+                                        + std::time::Duration::from_secs(now_s as u64);
+                                    let _ = crate::hooks::touch(Path::new(&run.run_dir), at);
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, ticket = %run.ticket, "continue after the limit failed");
+                                    said = false;
+                                }
                             }
                         }
                         if said {

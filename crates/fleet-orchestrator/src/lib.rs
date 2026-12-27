@@ -28,6 +28,7 @@ pub mod health;
 pub mod hooks;
 pub mod hosts;
 pub mod import;
+pub mod inbox;
 pub mod init;
 pub mod janitor;
 pub mod link;

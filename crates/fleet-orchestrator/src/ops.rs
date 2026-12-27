@@ -665,7 +665,7 @@ fn prompt_row(screen: &str) -> Option<String> {
         })
 }
 
-fn prompt_is_empty(screen: &str) -> bool {
+pub(crate) fn prompt_is_empty(screen: &str) -> bool {
     prompt_row(screen).is_some_and(|l| l == "\u{276f}" || l == ">")
 }
 
@@ -943,40 +943,18 @@ async fn say_once(
             append(&dir.join("inbox.md"), &entry(ctx, text))?;
         }
         let why = if idle && prompt_holds_text(&screen) {
-            format!("the input box holds text (see `fleet peek {}`)", run.ticket)
+            format!(
+                "the input box holds text (see `fleet peek {}`): message saved to inbox",
+                run.ticket
+            )
         } else {
-            "busy".into()
+            BUSY_KEPT.into()
         };
-        return Ok(res(
-            SayOutcome::Inboxed,
-            format!("{why}: message saved to inbox"),
-        ));
+        return Ok(res(SayOutcome::Inboxed, why));
     }
-    // the answer ends the wait: blocked -> running (spec "answered"); review -> running
-    let resume = match run.state {
-        RunState::Blocked => Some((Cause::Answered, "blocked")),
-        RunState::Review => Some((Cause::ChangesAsked, "review")),
-        _ => None,
-    };
-    if resume.is_some() && !is_oc {
-        // the worker's /goal cleared itself on blocked or review: set it again FIRST, while the
-        // worker is idle, so it is not queued behind the message and run a second time
-        let goal = spawn::goal_command(ctx, &run)?;
-        let sets = |s: &str| s.matches("Goal set").count();
-        let before = sets(&screen);
-        ctx.term.paste(&session, &block, &goal).await.map_err(rex)?;
-        ctx.term.key(&session, &block, "enter").await.map_err(rex)?;
-        for _ in 0..30 {
-            tokio::time::sleep(ctx.trust_poll / 2).await;
-            let now = ctx
-                .term
-                .capture(&session, &block, 60)
-                .await
-                .unwrap_or_default();
-            if sets(&now) > before {
-                break;
-            }
-        }
+    let block = launch.block_id.clone().unwrap_or_default();
+    if !relaunch_pending(ctx, &run).await? {
+        reset_goal(ctx, &run, &session, &block, &screen).await?;
     }
     {
         // The paste and its enter are one step under the run's lock, so an opencode `idle`
@@ -984,48 +962,111 @@ async fn say_once(
         // resume below, which takes the lock again.
         let lock = ctx.run_locks.lock_for(run.id);
         let guard = lock.lock().await;
-        let (moved, now_idle) = {
-            let now = ctx.store.get_run(run.id).await?;
-            let idle = now.prog_state.as_deref() == Some("idle");
-            (routed(&now).is_some(), idle)
-        };
-        if moved {
+        let now = ctx.store.get_run(run.id).await?;
+        let newer = target(ctx, &now)
+            .await?
+            .is_some_and(|(_, l)| l.id != launch.id);
+        if routed(&now).is_some() || newer {
             drop(guard);
             return say_again(ctx, r, text, keep, resent, may_relaunch).await;
         }
+        let pending = relaunch_pending(ctx, &now).await?;
         // a continue may have started the next turn while this waited for the lock
-        if is_oc && !now_idle {
+        if pending || (is_oc && now.prog_state.as_deref() != Some("idle")) {
             if keep {
                 append(&dir.join("inbox.md"), &entry(ctx, text))?;
             }
-            return Ok(res(
-                SayOutcome::Inboxed,
-                "busy: message saved to inbox".into(),
-            ));
+            let why = if pending {
+                "a relaunch is pending: message saved to inbox"
+            } else {
+                BUSY_KEPT
+            };
+            return Ok(res(SayOutcome::Inboxed, why.into()));
         }
         paste_inbox(ctx, &run, &session, &launch, Some(text)).await?;
     }
-    if let Some((cause, reason)) = resume {
-        // Under the run's lock, with the store first: a worker `set` (it takes the same lock)
-        // either landed before and the run is no longer in the state this answer was for (left
-        // alone), or lands after and moves a run that is `working` again (#17).
+    if answer_of(&run).is_some() {
         let lock = ctx.run_locks.lock_for(run.id);
         let _guard = lock.lock().await;
-        if ctx.store.get_run(run.id).await?.state == run.state {
-            if run.state == RunState::Review {
-                resume_from_review(ctx, &run).await?;
-            } else {
-                ctx.store
-                    .transition(run.id, RunState::Running, cause, None)
-                    .await?;
-            }
-            // the hook badge reads this word: without it Rex keeps showing the old blocked state
-            set_status_word(&run, "working");
-        }
-        // also when the worker already moved on: nothing else clears the owner's alert
-        clear_needs_owner(ctx.notifier.as_ref(), &run, reason);
+        resume_answered(ctx, &run).await?;
     }
     Ok(res(SayOutcome::Typed, format!("sent to {}", run.ticket)))
+}
+
+/// The reply for a message kept because the worker is in a turn.
+const BUSY_KEPT: &str = "busy: saved, delivered when the worker is idle";
+
+/// A relaunch of this running worker waits (an account switch, or a deferred one): the inbox,
+/// with its handoff note, belongs to that launch. A blocked or review run is not held: its
+/// switch waits for the very answer that would be kept.
+pub(crate) async fn relaunch_pending(ctx: &SpawnCtx, run: &RunRow) -> Result<bool> {
+    if run.state != RunState::Running {
+        return Ok(false);
+    }
+    let retry = relaunch_retry_key(run.id);
+    Ok(run.switch_to.is_some() || ctx.store.meta_get(&retry).await?.is_some())
+}
+
+/// What a message to `run` answers: blocked -> running (spec "answered"); review -> running.
+fn answer_of(run: &RunRow) -> Option<(Cause, &'static str)> {
+    match run.state {
+        RunState::Blocked => Some((Cause::Answered, "blocked")),
+        RunState::Review => Some((Cause::ChangesAsked, "review")),
+        _ => None,
+    }
+}
+
+/// Before a message to a blocked or review Claude worker: its /goal cleared itself there, so it is
+/// set again FIRST, while the worker is idle, not queued behind the message and run a second time.
+/// `screen`: the empty prompt the caller saw.
+pub(crate) async fn reset_goal(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    session: &str,
+    block: &str,
+    screen: &str,
+) -> Result<()> {
+    if answer_of(run).is_none() || run.runtime.as_deref() == Some("opencode") {
+        return Ok(());
+    }
+    let goal = spawn::goal_command(ctx, run)?;
+    let sets = |s: &str| s.matches("Goal set").count();
+    let before = sets(screen);
+    ctx.term.paste(session, block, &goal).await.map_err(rex)?;
+    ctx.term.key(session, block, "enter").await.map_err(rex)?;
+    for _ in 0..30 {
+        tokio::time::sleep(ctx.trust_poll / 2).await;
+        let now = ctx.term.capture(session, block, 60).await;
+        if sets(&now.unwrap_or_default()) > before {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// After the message was typed: the blocked or review run is back to work. `run` is as the caller
+/// first saw it; the caller holds the run's lock.
+pub(crate) async fn resume_answered(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+    let Some((cause, reason)) = answer_of(run) else {
+        return Ok(());
+    };
+    // With the store first: a worker `set` (it takes the same lock) either landed before and the
+    // run is no longer in the state this answer was for (left alone), or lands after and moves a
+    // run that is `working` again (#17).
+    if ctx.store.get_run(run.id).await?.state == run.state {
+        if run.state == RunState::Review {
+            resume_from_review(ctx, run).await?;
+        } else {
+            ctx.store
+                .transition(run.id, RunState::Running, cause, None)
+                .await?;
+        }
+        // the hook badge reads this word: without it Rex keeps showing the old blocked state
+        set_status_word(run, "working");
+    }
+    // also when the worker already moved on: nothing else clears the owner's alert
+    clear_needs_owner(ctx.notifier.as_ref(), run, reason);
+    Ok(())
 }
 
 /// Type what the inbox of `run` keeps, then `new`, into the tab of `launch` as one paste, and
@@ -1096,7 +1137,7 @@ pub(crate) async fn keep_while_launching(
     append(&Path::new(&run.run_dir).join("inbox.md"), &entry(ctx, text))?;
     Ok(Some(SayResult {
         outcome: SayOutcome::Inboxed,
-        message: "busy: message saved to inbox".into(),
+        message: BUSY_KEPT.into(),
     }))
 }
 
