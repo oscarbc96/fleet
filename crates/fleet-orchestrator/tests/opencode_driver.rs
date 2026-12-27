@@ -1291,8 +1291,56 @@ struct FailPaste {
     append: Option<std::path::PathBuf>,
     /// Panic instead of failing.
     panic: bool,
-    /// Panic on the close of a window, once something was pasted.
+    /// Panic on the next close of a window while set; a paste sets it.
     panic_close: Option<AtomicBool>,
+    /// Panic on the next look at a tab's process.
+    panic_process: AtomicBool,
+    /// Holds one call until the test lets it go.
+    gate: Option<Arc<Gate>>,
+}
+
+/// A stop in the call named `at`: it tells `reached` and waits for `go`.
+struct Gate {
+    at: &'static str,
+    reached: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+impl Gate {
+    fn at(at: &'static str) -> Arc<Gate> {
+        Arc::new(Gate {
+            at,
+            reached: Default::default(),
+            go: Default::default(),
+        })
+    }
+
+    async fn reached(&self) {
+        tokio::time::timeout(support::WAIT, self.reached.notified())
+            .await
+            .expect("the call was never made");
+    }
+}
+
+impl FailPaste {
+    fn new(inner: Arc<dyn Terminal>) -> FailPaste {
+        FailPaste {
+            inner,
+            fail: Arc::new(AtomicBool::new(false)),
+            append: None,
+            panic: false,
+            panic_close: None,
+            panic_process: AtomicBool::new(false),
+            gate: None,
+        }
+    }
+
+    async fn pass_gate(&self, at: &str) {
+        if let Some(g) = self.gate.as_ref().filter(|g| g.at == at) {
+            g.reached.notify_one();
+            g.go.notified().await;
+        }
+    }
 }
 
 #[async_trait]
@@ -1304,6 +1352,7 @@ impl Terminal for FailPaste {
         self.inner.whoami().await
     }
     async fn open_window(&self, w: OpenWindow) -> RexResult<WindowRef> {
+        self.pass_gate("open").await;
         self.inner.open_window(w).await
     }
     async fn set_label(&self, s: &str, w: &str, l: &str) -> RexResult<()> {
@@ -1312,7 +1361,7 @@ impl Terminal for FailPaste {
     async fn close_window(&self, s: &str, w: &str) -> RexResult<()> {
         let armed = self.panic_close.as_ref();
         assert!(
-            !armed.is_some_and(|p| p.load(Ordering::SeqCst)),
+            !armed.is_some_and(|p| p.swap(false, Ordering::SeqCst)),
             "injected panic"
         );
         self.inner.close_window(s, w).await
@@ -1324,6 +1373,10 @@ impl Terminal for FailPaste {
         self.inner.list_blocks(s).await
     }
     async fn process(&self, s: &str, b: &str) -> RexResult<ProcState> {
+        assert!(
+            !self.panic_process.swap(false, Ordering::SeqCst),
+            "injected panic"
+        );
         self.inner.process(s, b).await
     }
     async fn resume_records(&self, s: &str, b: &str) -> RexResult<Vec<ResumeRecord>> {
@@ -1339,6 +1392,7 @@ impl Terminal for FailPaste {
         self.inner.cursor(s, b).await
     }
     async fn paste(&self, s: &str, b: &str, t: &str) -> RexResult<()> {
+        self.pass_gate("paste").await;
         assert!(!self.panic, "injected panic");
         if let Some(p) = &self.panic_close {
             p.store(true, Ordering::SeqCst);
@@ -1374,11 +1428,8 @@ async fn failed_paste_keeps_inbox_and_round_then_retries() {
     fs::write(dir.join("inbox.md"), "rebase on main\n").unwrap();
     let fail = Arc::new(AtomicBool::new(true));
     fx.ctx.term = Arc::new(FailPaste {
-        inner: fx.ctx.term.clone(),
         fail: fail.clone(),
-        append: None,
-        panic: false,
-        panic_close: None,
+        ..FailPaste::new(fx.ctx.term.clone())
     });
     opencode::driver::on_idle(&fx.ctx, &fx.idle(&run, &l.id)).await;
     assert_eq!(
@@ -1409,11 +1460,9 @@ async fn note_appended_during_paste_survives_for_next_idle() {
     fs::write(dir.join("status"), "working\n").unwrap();
     fs::write(dir.join("inbox.md"), "first note\n").unwrap();
     fx.ctx.term = Arc::new(FailPaste {
-        inner: fx.ctx.term.clone(),
         fail: Arc::new(AtomicBool::new(false)),
         append: Some(dir.join("inbox.md")),
-        panic: false,
-        panic_close: None,
+        ..FailPaste::new(fx.ctx.term.clone())
     });
     opencode::driver::on_idle(&fx.ctx, &fx.idle(&run, &l.id)).await;
     assert_eq!(
@@ -1666,11 +1715,9 @@ async fn relaunch_during_a_detached_launch_waits() {
 async fn panic_in_a_detached_launch_fails_the_run() {
     let mut fx = Fx::new().await;
     fx.ctx.term = Arc::new(FailPaste {
-        inner: fx.ctx.term.clone(),
         fail: Arc::new(AtomicBool::new(false)),
-        append: None,
         panic: true,
-        panic_close: None,
+        ..FailPaste::new(fx.ctx.term.clone())
     });
     let run = queue_run(&fx, "T-1", "opencode").await;
     ops::say(&fx.ctx, &fx.r(), "use the old API").await.unwrap();
@@ -1906,11 +1953,8 @@ async fn a_paste_failure_after_the_pass_defers_the_retry_again() {
     tab_dies(&fx, &run).await;
     fx.clock.advance(Duration::from_secs(61));
     fx.ctx.term = Arc::new(FailPaste {
-        inner: fx.ctx.term.clone(),
         fail: Arc::new(AtomicBool::new(true)),
-        append: None,
-        panic: false,
-        panic_close: None,
+        ..FailPaste::new(fx.ctx.term.clone())
     });
 
     liveness_pass(&fx).await;
@@ -1979,15 +2023,144 @@ async fn a_panic_while_a_retry_is_undone_fails_the_run() {
     let run = fx.spawn(None).await;
     retry_due(&fx, &run).await;
     fx.ctx.term = Arc::new(FailPaste {
-        inner: fx.ctx.term.clone(),
         fail: Arc::new(AtomicBool::new(true)),
-        append: None,
-        panic: false,
         panic_close: Some(AtomicBool::new(false)),
+        ..FailPaste::new(fx.ctx.term.clone())
     });
 
+    let inbox = fx.run_dir().join("inbox.md");
+    fs::write(&inbox, "use the old API\n").unwrap();
     liveness_pass(&fx).await;
     relaunch_over(&fx, &run).await;
     assert_eq!(fx.state(&run).await, RunState::Failed);
     assert_eq!(retry_key(&fx, &run).await, None);
+    let text = fs::read_to_string(&inbox).unwrap_or_default();
+    assert!(text.contains("use the old API"), "{text:?}");
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert!(l.ended_at.is_some(), "the launch stays open");
+    assert!(!fx.rex().join("alive/b2").exists(), "the tab stays open");
+}
+
+/// The retry of a run that was closed meanwhile must not touch the ticket's next run.
+#[tokio::test]
+async fn a_retry_of_a_closed_run_leaves_the_next_run_alone() {
+    for permanent in [true, false] {
+        let mut fx = Fx::new().await;
+        let old = fx.spawn(None).await;
+        retry_due(&fx, &old).await;
+        let gate = Gate::at("paste");
+        let term = fx.ctx.term.clone();
+        // a panic in the launch is a permanent failure, a paste error a transient one
+        fx.ctx.term = Arc::new(FailPaste {
+            fail: Arc::new(AtomicBool::new(true)),
+            panic: permanent,
+            gate: Some(gate.clone()),
+            ..FailPaste::new(term.clone())
+        });
+        liveness_pass(&fx).await;
+        gate.reached().await;
+
+        fx.ctx.term = term;
+        ops::close(&fx.ctx, &fx.r(), Verdict::Abandoned, None)
+            .await
+            .unwrap();
+        let next = fx.spawn(None).await;
+        assert_ne!(next.id, old.id);
+        gate.go.notify_one();
+        relaunch_over(&fx, &old).await;
+
+        assert_eq!(fx.state(&next).await, RunState::Running, "{permanent}");
+        assert_eq!(retry_key(&fx, &next).await, None, "{permanent}");
+        assert_eq!(retry_key(&fx, &old).await, None, "{permanent}");
+        let events = fake_store::events(&fx.store).await;
+        assert!(
+            events.iter().all(|e| e.kind != "NEEDS_OWNER"),
+            "{permanent}: {events:?}"
+        );
+        let items = fx
+            .store
+            .list_review_items(Default::default())
+            .await
+            .unwrap();
+        // only the note of the close itself
+        assert!(
+            items.iter().all(|i| i.reason == "closed"),
+            "{permanent}: {items:?}"
+        );
+    }
+}
+
+/// The pass lists the runs once: one that changed by the time its turn comes is read again.
+#[tokio::test]
+async fn a_liveness_retry_reads_the_run_again_under_its_lock() {
+    let mut fx = Fx::new().await;
+    let one = fx.spawn(None).await;
+    let two = queue_run(&fx, "T-2", "opencode").await;
+    if let Some(t) = spawn::start(&fx.ctx, two.id).await.unwrap() {
+        t.await.unwrap();
+    }
+    for run in [&one, &two] {
+        retry_due(&fx, run).await;
+    }
+    let gate = Gate::at("open");
+    fx.ctx.term = Arc::new(FailPaste {
+        gate: Some(gate.clone()),
+        ..FailPaste::new(fx.ctx.term.clone())
+    });
+
+    tokio::join!(liveness_pass(&fx), async {
+        gate.reached().await;
+        fx.store
+            .transition(two.id, RunState::Blocked, Cause::Worker, None)
+            .await
+            .unwrap();
+        gate.go.notify_one();
+    });
+    relaunch_over(&fx, &one).await;
+    relaunch_over(&fx, &two).await;
+    assert_eq!(fx.windows(), 3);
+    assert_eq!(fx.state(&two).await, RunState::Blocked);
+    assert_eq!(retry_key(&fx, &two).await.as_deref(), Some("1:0"));
+}
+
+/// The adoption of a live tab panicked: the worker is there, so liveness adopts it.
+#[tokio::test]
+async fn a_panic_beside_a_live_tab_leaves_the_run_to_liveness() {
+    let mut fx = Fx::new().await;
+    let run = fx.spawn(None).await;
+    fx.store
+        .transition(run.id, RunState::Spawning, Cause::RelaunchReplace, None)
+        .await
+        .unwrap();
+    let term = FailPaste::new(fx.ctx.term.clone());
+    term.panic_process.store(true, Ordering::SeqCst);
+    fx.ctx.term = Arc::new(term);
+
+    spawn::start_detached(&fx.ctx, run.id)
+        .await
+        .expect_err("the launch panicked");
+    assert_eq!(fx.state(&run).await, RunState::Spawning);
+
+    fx.clock.advance(Duration::from_secs(6 * 60));
+    liveness_pass(&fx).await;
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_eq!(fx.windows(), 1);
+}
+
+/// A panic before the run was claimed counts like any failed try, or it repeats every tick.
+#[tokio::test]
+async fn a_panic_before_the_claim_counts_as_an_attempt() {
+    let mut fx = Fx::new().await;
+    let run = fx.spawn(None).await;
+    retry_due(&fx, &run).await;
+    fx.ctx.term = Arc::new(FailPaste {
+        panic_close: Some(AtomicBool::new(true)),
+        ..FailPaste::new(fx.ctx.term.clone())
+    });
+
+    liveness_pass(&fx).await;
+    relaunch_over(&fx, &run).await;
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    let key = retry_key(&fx, &run).await.expect("retry scheduled");
+    assert!(key.starts_with("2:"), "{key}");
 }

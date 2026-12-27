@@ -3,10 +3,12 @@
 //! the tests call them directly.
 
 use std::io::Write;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::Pick;
@@ -1626,7 +1628,7 @@ async fn relaunch_or_fail_inner(
         defer: true,
         opened: None,
     };
-    relaunch_or_fail_held(ctx, r, o, &run, seen, mode).await
+    relaunch_or_fail_held(ctx, o, &run, seen, mode).await
 }
 
 /// [`relaunch_or_fail`] for a caller that must not wait for the launch: `guard` is the run's
@@ -1638,12 +1640,11 @@ pub(crate) async fn relaunch_or_fail_detached(
     o: SpawnOverrides,
     guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<()> {
-    let seen = latest(ctx, run).await?.map(|l| l.id);
-    let r = RunRef {
-        project: run.project.clone(),
-        ticket: run.ticket.clone(),
-        kind: run.kind,
-    };
+    // the pass drops what this returns, and no task logs it before one is started
+    let seen = latest(ctx, run)
+        .await
+        .inspect_err(|e| tracing::warn!(run = run.id, error = %e, "relaunch retry not started"))?
+        .map(|l| l.id);
     let (id, run) = (run.id, run.clone());
     let work = move |ctx: SpawnCtx, opened| async move {
         let mode = Mode {
@@ -1651,7 +1652,7 @@ pub(crate) async fn relaunch_or_fail_detached(
             opened: Some(opened),
         };
         // the detached trust watcher of a started launch needs nothing here
-        Box::pin(relaunch_or_fail_held(&ctx, &r, &o, &run, seen, mode))
+        Box::pin(relaunch_or_fail_held(&ctx, &o, &run, seen, mode))
             .await
             .map(drop)
     };
@@ -1662,24 +1663,39 @@ pub(crate) async fn relaunch_or_fail_detached(
 /// (retry key, `failed`, items) are one step under it.
 async fn relaunch_or_fail_held(
     ctx: &SpawnCtx,
-    r: &RunRef,
     o: &SpawnOverrides,
     run: &RunRow,
     seen: Option<String>,
     mode: Mode,
 ) -> Result<Option<TrustTask>> {
-    let e = match relaunch_held(ctx, r, run, seen, true, true, o, mode, None).await {
-        Ok(v) => {
-            if let Some(run) = ctx.store.find_run(&r.project, &r.ticket, r.kind).await? {
-                ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
+    let id = run.id;
+    let detached = mode.opened.is_some();
+    let launch = relaunch_held(ctx, run, seen, true, true, o, mode, None);
+    let launched = match detached {
+        false => launch.await,
+        true => match AssertUnwindSafe(launch).catch_unwind().await {
+            Ok(res) => res,
+            Err(panic) => {
+                // the payload is not `Sync`: it must not be borrowed across the read
+                let panic = std::sync::Mutex::new(panic);
+                // before the run was claimed it is a failed try like any other, or the due
+                // key would start it again at every tick
+                if ctx.store.get_run(id).await?.state == RunState::Spawning {
+                    resume_unwind(panic.into_inner().unwrap_or_else(|p| p.into_inner()));
+                }
+                Err(Error::Terminal("the launch panicked".to_owned()))
             }
+        },
+    };
+    // by id: a run closed meanwhile may have been followed by another one of the ticket
+    let e = match launched {
+        Ok(v) => {
+            ctx.store.meta_delete(&relaunch_retry_key(id)).await?;
             return Ok(v);
         }
         Err(e) => e,
     };
-    let Some(run) = ctx.store.find_run(&r.project, &r.ticket, r.kind).await? else {
-        return Err(e);
-    };
+    let run = ctx.store.get_run(id).await?;
     if !matches!(
         run.state,
         RunState::Running | RunState::Blocked | RunState::Review
@@ -1891,7 +1907,7 @@ async fn relaunch_inner(
         defer,
         opened: None,
     };
-    relaunch_held(ctx, r, &run, seen, replace, if_open, o, mode, to).await
+    relaunch_held(ctx, &run, seen, replace, if_open, o, mode, to).await
 }
 
 /// [`relaunch_inner`] with the run's lock already held. `run` and `seen`, its latest launch,
@@ -1899,7 +1915,6 @@ async fn relaunch_inner(
 #[allow(clippy::too_many_arguments)]
 async fn relaunch_held(
     ctx: &SpawnCtx,
-    r: &RunRef,
     run: &RunRow,
     seen: Option<String>,
     replace: bool,
@@ -1925,7 +1940,8 @@ async fn relaunch_held(
             return Ok(None);
         }
     }
-    let run = find(ctx, r).await?;
+    // the run the lock is for: the ticket may have a newer one by now
+    let run = ctx.store.get_run(run.id).await?;
     if run.state == RunState::Closed {
         if if_open {
             return Ok(None);
