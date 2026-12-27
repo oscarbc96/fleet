@@ -2472,3 +2472,34 @@ async fn idle_reviews_counts_review_runs_with_a_live_worker() {
     fs::create_dir_all(fx.rex().join("alive")).unwrap();
     assert_eq!(count().await, 0);
 }
+
+/// The worker host of a placed run types its own inbox; this machine's copy stays.
+#[tokio::test]
+async fn the_pass_leaves_the_inbox_of_a_placed_run() {
+    let fx = Fx::new().await;
+    let run = fx.queue("T-1").await;
+    let st = &fx.store;
+    assert!(st.place_run(run.id, Some("vm")).await.unwrap());
+    assert!(st.claim_queued(run.id).await.unwrap());
+    st.insert_launch(NewLaunch {
+        id: "v1".into(),
+        run_id: run.id,
+        host: Some("vm".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    st.set_launch_rex("v1", Some("w1"), "b1").await.unwrap();
+    st.transition(run.id, RunState::Running, Cause::SpawnOk, None)
+        .await
+        .unwrap();
+    fs::create_dir_all(fx.run_dir()).unwrap();
+    let mail = "\n## t manager\nkept words\n";
+    fs::write(fx.run_dir().join("inbox.md"), mail).unwrap();
+    fx.screen("b1", EMPTY_SCREEN);
+    fx.program("idle");
+    fx.pass().await;
+    assert_eq!(fx.inbox(), mail);
+    let calls = fs::read_to_string(fx.rex().join("calls.log")).unwrap_or_default();
+    assert!(!calls.contains("paste"), "{calls}");
+}

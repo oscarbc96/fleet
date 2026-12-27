@@ -224,6 +224,16 @@ pub async fn hub_notice(
     push_signal_once(store, &link, key, body).await.map(Some)
 }
 
+/// Tell the hub that its `run` was answered from the inbox of this host. Nothing for a local run.
+pub(crate) async fn hub_resumed(store: &dyn Store, run: RunId, delivered: &str) -> Result<()> {
+    let links = links_of(store, run).await?;
+    let Some(link) = last_known(store, &links).await? else {
+        return Ok(());
+    };
+    let text = signal_text(delivered);
+    push_signal(store, &link, SignalBody::Resumed { text }).await
+}
+
 /// Tell the hub that its `run` was ended by hand on this host. Nothing for a local run.
 pub(crate) async fn hub_closed(
     store: &dyn Store,

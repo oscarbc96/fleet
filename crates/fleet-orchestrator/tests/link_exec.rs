@@ -1390,3 +1390,42 @@ async fn a_cloned_project_waits_for_no_other_clone() {
         took = ready => assert!(took < Duration::from_secs(15), "{took:?}"),
     }
 }
+
+#[tokio::test]
+async fn an_inbox_flush_that_resumes_a_run_tells_the_hub() {
+    for state in [RunState::Review, RunState::Blocked, RunState::Running] {
+        let fx = Fx::new().await;
+        fx.spawn(spec(7, 1)).await.unwrap();
+        let run = fx.runs().await[0].clone();
+        if state != RunState::Running {
+            fx.store
+                .transition(run.id, state, Cause::Worker, None)
+                .await
+                .unwrap();
+        }
+        let dir = Path::new(&run.run_dir);
+        fs::write(dir.join("inbox.md"), "\n## t manager\nkept words\n").unwrap();
+        let rule = "\u{2500}".repeat(60);
+        let screen = format!("some output\n\n{rule}\n\u{276f} \n{rule}\n");
+        fs::write(fx.t().join("rex/screen.b1"), screen).unwrap();
+        fs::create_dir_all(fx.t().join("rex/status")).unwrap();
+        let idle = r#"{"records":[{"state":"idle"}]}"#;
+        fs::write(fx.t().join("rex/status/b1.json"), idle).unwrap();
+        fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+        assert_eq!(fs::read_to_string(dir.join("inbox.md")).unwrap(), "");
+        let told: Vec<_> = fx
+            .store
+            .link_outbox_head(100, usize::MAX)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.body.contains(r#""kind":"resumed""#))
+            .map(|e| (e.launch_id.clone(), e.body.contains("kept words")))
+            .collect();
+        let want = match state {
+            RunState::Running => Vec::new(),
+            _ => vec![(at(7, 1).launch_id, true)],
+        };
+        assert_eq!(told, want, "{state:?}");
+    }
+}

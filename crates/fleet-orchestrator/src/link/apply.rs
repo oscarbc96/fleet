@@ -602,6 +602,10 @@ async fn apply_one(
                         }
                     }
                 }
+                SignalBody::Resumed { text } => {
+                    let text = clean(&text, TEXT_MAX, true);
+                    crate::ops::book_delivery(ctx, &run, &at.launch_id, &text).await?;
+                }
                 SignalBody::Exited { tokens: None }
                 | SignalBody::Spool { .. }
                 | SignalBody::Launched { .. } => {}

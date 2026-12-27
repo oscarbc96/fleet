@@ -1087,8 +1087,8 @@ pub(crate) async fn resume_answered(ctx: &SpawnCtx, run: &RunRow) -> Result<()> 
 /// Type what the inbox of `run` keeps, then `new`, into the tab of `launch` as one paste, and
 /// move what was typed to `inbox.delivered.md`; text added to the inbox meanwhile stays. A
 /// `retry` whose `new` is an entry of the inbox types it once. A `new` slash command is typed
-/// alone, since text around it would become its argument. Returns whether there was anything to
-/// type.
+/// alone, since text around it would become its argument. Returns what was recorded as delivered,
+/// `None` when there was nothing to type.
 ///
 /// The caller holds the run's lock and has seen an idle worker with an empty input box.
 pub(crate) async fn paste_inbox(
@@ -1098,7 +1098,7 @@ pub(crate) async fn paste_inbox(
     launch: &LaunchRow,
     new: Option<&str>,
     retry: bool,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let dir = Path::new(&run.run_dir);
     let inbox = dir.join("inbox.md");
     // the command goes first: the kept text waits for the inbox pass
@@ -1112,7 +1112,7 @@ pub(crate) async fn paste_inbox(
         .flatten()
         .collect();
     if parts.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let block = launch.block_id.as_deref().unwrap_or_default();
     ctx.term
@@ -1140,7 +1140,7 @@ pub(crate) async fn paste_inbox(
         }
     }
     ctx.store.bump_launch_messages(&launch.id, 1).await?;
-    Ok(true)
+    Ok(Some(done))
 }
 
 /// Is `text` the whole text of one entry of `inbox`, not only its start?
@@ -1313,7 +1313,7 @@ async fn say_placed(
             tracing::warn!(ticket = %run.ticket, error = %e, "the message was sent but not recorded");
         }
     }
-    if typed && let Err(e) = book_said(ctx, &run, &launch, text).await {
+    if typed && let Err(e) = book_delivery(ctx, &run, &launch.id, &entry(ctx, text)).await {
         // the host has the message: a failure here must not get it sent again
         tracing::warn!(ticket = %run.ticket, error = %e, "the message was sent but not recorded");
     }
@@ -1381,8 +1381,14 @@ async fn left_host(
         && (now.host != seen.host || now.state != RunState::Closed && retired()))
 }
 
-/// The hub's own record of a message a worker host took. The caller holds the run's lock.
-async fn book_said(ctx: &SpawnCtx, run: &RunRow, launch: &LaunchRow, text: &str) -> Result<()> {
+/// The hub's own record of a message a worker host took: `delivered` are its inbox entries. The
+/// caller holds the run's lock.
+pub(crate) async fn book_delivery(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    launch: &str,
+    delivered: &str,
+) -> Result<()> {
     let resume = match run.state {
         RunState::Blocked => Some("blocked"),
         RunState::Review => Some("review"),
@@ -1418,9 +1424,9 @@ async fn book_said(ctx: &SpawnCtx, run: &RunRow, launch: &LaunchRow, text: &str)
     }
     append(
         &Path::new(&run.run_dir).join("inbox.delivered.md"),
-        &entry(ctx, text),
+        delivered,
     )?;
-    ctx.store.bump_launch_messages(&launch.id, 1).await
+    ctx.store.bump_launch_messages(launch, 1).await
 }
 
 /// A message about to be submitted ends the worker's idle turn: until it reports idle again it

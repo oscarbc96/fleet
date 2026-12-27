@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use crate::link::worker;
 use crate::rex::{ProgStatus, ProgramStatus};
 use crate::spawn::SpawnCtx;
 use crate::state::RunState;
@@ -88,12 +89,15 @@ async fn flush(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     if empty_box(ctx, &run, &session, block).await?.is_none() {
         return Ok(());
     }
-    if !ops::paste_inbox(ctx, &run, &session, &launch, None, false).await? {
+    let typed = ops::paste_inbox(ctx, &run, &session, &launch, None, false).await?;
+    let Some(delivered) = typed else {
         return Ok(());
-    }
+    };
     ops::resume_answered(ctx, &run).await?;
-    // Task 3: on a worker host this leaves the hub's state stale: tell it here, to be booked
-    // there like `ops::book_said`.
+    // on a worker host the hub's run waits as well
+    if matches!(run.state, RunState::Blocked | RunState::Review) {
+        worker::hub_resumed(&*ctx.store, run.id, &delivered).await?;
+    }
     Ok(())
 }
 
