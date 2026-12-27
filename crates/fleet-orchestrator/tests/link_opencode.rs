@@ -307,6 +307,72 @@ async fn persona_model_and_effort_of_the_hub_reach_opencode() {
     }
 }
 
+/// A pass of the daemon that comes after the one shutting down.
+async fn next_daemon_pass(fx: &Fx) {
+    let mut next = (*fx.ctx).clone();
+    next.run_locks = Default::default();
+    let live = Liveness::new();
+    live.pass(&next, &HashSet::new()).await.unwrap();
+}
+
+/// The run waits as it was: no tab, no retry spent, nobody told.
+async fn untouched(fx: &Fx) {
+    let run = fx.runs().await.remove(0);
+    assert_eq!((run.state, fx.tabs()), (RunState::Queued, 1));
+    assert_eq!(run.waiting_reason, None);
+    let key = fleet_orchestrator::ops::relaunch_retry_key(run.id);
+    assert_eq!(fx.store.meta_get(&key).await.unwrap(), None);
+    assert!(signals(fx).await.is_empty());
+    assert_eq!(local_notices(fx), 0);
+}
+
+#[tokio::test]
+async fn no_own_relaunch_starts_once_shutdown_began() {
+    let fx = host(LONG).await;
+    fx.spawn(oc(7, 1)).await.unwrap();
+    die(&fx).await;
+    fx.ctx.run_locks.stop_launches();
+    pass(&fx).await;
+    untouched(&fx).await;
+    next_daemon_pass(&fx).await;
+    let state = fx.runs().await[0].state;
+    assert_eq!((state, fx.tabs()), (RunState::Running, 2));
+}
+
+/// The pass does not even look at the run: it would tell the hub that it waits.
+#[tokio::test]
+async fn a_daemon_shutting_down_refuses_no_linked_run() {
+    let mut fx = host(LONG).await;
+    fx.spawn(oc(7, 1)).await.unwrap();
+    die(&fx).await;
+    fx.revoke();
+    fx.ctx.run_locks.stop_launches();
+    pass(&fx).await;
+    untouched(&fx).await;
+}
+
+/// Shutdown that begins while the relaunch asks Rex, after the pass looked for it.
+#[tokio::test]
+async fn an_own_relaunch_overtaken_by_shutdown_opens_no_tab() {
+    let fx = host(LONG).await;
+    fx.spawn(oc(7, 1)).await.unwrap();
+    die(&fx).await;
+    fx.rex("hold.session.list_blocks", true);
+    let held = fx.t().join("rex/held.session.list_blocks");
+    {
+        let mut own = Box::pin(pass(&fx));
+        drive_until(&mut own, || held.exists()).await;
+        assert_eq!(fx.runs().await[0].state, RunState::Queued);
+        fx.ctx.run_locks.stop_launches();
+        fx.rex("hold.session.list_blocks", false);
+        own.await;
+    }
+    untouched(&fx).await;
+    next_daemon_pass(&fx).await;
+    let state = fx.runs().await[0].state;
+    assert_eq!((state, fx.tabs()), (RunState::Running, 2));
+}
+
 /// The hub gives a say 15 s, a launch takes up to a minute.
 #[tokio::test]
 async fn a_say_during_an_own_relaunch_does_not_wait_for_it() {

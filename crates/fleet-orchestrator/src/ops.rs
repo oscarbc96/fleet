@@ -1656,7 +1656,9 @@ pub(crate) async fn relaunch_or_fail_detached(
             .await
             .map(drop)
     };
-    spawn::detach(ctx, id, guard, "relaunch retry failed", work).await
+    spawn::detach(ctx, id, guard, "relaunch retry failed", work)
+        .await
+        .map(drop)
 }
 
 /// [`relaunch_or_fail`] with the run's lock already held: the launch and what it leaves behind
