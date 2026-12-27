@@ -2922,6 +2922,21 @@ impl Sent {
                 }
                 Ok(())
             }
+            // no reviewer in a stopped rebase: it goes back to the queue, not failed
+            Err(Error::HostRefused(ref why))
+                if current
+                    && run.kind == RunKind::Review
+                    && !self.has_worker(&launches)
+                    && let Some(refusal) = crate::review::rebase_refusal(why) =>
+            {
+                ctx.store
+                    .end_launch(&self.at.launch_id, Verdict::Abandoned, None)
+                    .await?;
+                redeliver_inbox(&run_dir)?;
+                let why = crate::review::wait_for_rebase(ctx, run, &self.host, refusal).await?;
+                hold_launch(ctx, run, why).await?;
+                crate::ops::clear_owed_stop(ctx, &self.at.launch_id).await
+            }
             Err(e) if self.resend || matches!(e, Error::HostRefused(_)) => {
                 let why = match e {
                     Error::HostRefused(why) => why,
@@ -2944,6 +2959,16 @@ impl Sent {
             Err(_) => crate::ops::clear_owed_stop(ctx, &self.at.launch_id).await,
             Ok(_) => Ok(()),
         }
+    }
+
+    /// Whether an earlier launch of the run may still have a worker on this host.
+    fn has_worker(&self, launches: &[LaunchRow]) -> bool {
+        launches.iter().any(|l| {
+            l.id != self.at.launch_id
+                && l.host.as_deref() == Some(self.host.as_str())
+                && l.block_id.is_some()
+                && l.ended_at.is_none()
+        })
     }
 
     /// The text waiting on the hub, now inside a call: before the lock goes, so that a crash
@@ -3014,6 +3039,7 @@ impl Sent {
                 updated_at: ctx.clock.now().as_second(),
             })
             .await?;
+        crate::review::rebase_over(ctx, run).await?;
         // the worker has its text
         carry_now(Path::new(&run.run_dir))?;
         let unbooked = unbooked_launches(ctx, id).await?;

@@ -775,7 +775,11 @@ pub async fn pass_placed(
         // a run with a launch open on a host goes only there: its worktree and unpushed work
         // live there, and its worker may still run
         let mut parked_here = false;
-        let open_on = if run.host.is_none() && workers.is_empty() {
+        // a reviewer that waits for a rebase goes only to the host of that worktree
+        let rebase = crate::review::rebase_wait(store, &run).await?;
+        let open_on = if let Some(w) = &rebase {
+            Some((w.host.clone(), false))
+        } else if run.host.is_none() && workers.is_empty() {
             None
         } else {
             let launches = store.list_launches(run.id).await?;
@@ -802,7 +806,11 @@ pub async fn pass_placed(
                 _ => Some(format!("waiting: host {host} down")),
             }
         });
-        let target = if let Some(why) = held {
+        let not_yet = rebase.is_some_and(|w| w.not_before > now.as_second());
+        let target = if not_yet {
+            let host = open_on.as_ref().map_or("", |(h, _)| h);
+            Place::Wait(crate::review::rebase_reason(host))
+        } else if let Some(why) = held {
             Place::Wait(why)
         } else if live_here.is_none() && tabbed.iter().any(|r| r.id == run.id) {
             Place::Wait("waiting: the tab of the last launch cannot be checked".into())

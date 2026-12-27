@@ -13,7 +13,7 @@ use crate::paths::RunKind;
 use crate::protocol::{SetParams, WorktreeReq};
 use crate::spawn::{SpawnCtx, SpawnFile, enqueue_run};
 use crate::state::{Cause, RunState, WorkerState};
-use crate::store::{LaunchRow, NewRun, Outcome, RunGate, RunId, RunRow, Verdict};
+use crate::store::{LaunchRow, NewRun, Outcome, RunGate, RunId, RunRow, Store, Verdict};
 use crate::{Error, Result};
 
 const TEMPLATE: &str = include_str!("../templates/review-brief.md");
@@ -281,7 +281,7 @@ fn head_branch(work: &RunRow) -> Option<Option<String>> {
 }
 
 /// Whether the work run's worktree is stopped in a rebase of the run's own branch.
-fn stopped_rebase(work: &RunRow) -> bool {
+pub(crate) fn stopped_rebase(work: &RunRow) -> bool {
     let (Some(None), Some(cwd)) = (head_branch(work), work.cwd.as_deref()) else {
         return false;
     };
@@ -295,6 +295,163 @@ fn on_own_branch(work: &RunRow) -> bool {
     head_branch(work)
         .flatten()
         .is_some_and(|b| own.is_none_or(|o| o == b))
+}
+
+/// A worker host's refusal to open a reviewer in a stopped rebase, as the end of its error.
+pub(crate) const REBASING: &str = "the worktree is stopped in a rebase of its branch";
+/// The same after the rebase, for a review of another commit: followed by the worktree's head.
+pub(crate) const MOVED: &str = "the worktree is now at ";
+
+/// Meta key on a worker host: the hub may hold a commit of a half done rebase of this work run.
+pub(crate) fn rebase_seen_key(local_run: RunId) -> String {
+    format!("rebase_seen:{local_run}")
+}
+
+/// Meta key on the hub: a reviewer waits for a rebase on its host, `<asks>:<not before>`.
+pub(crate) fn rebase_retry_key(review_run: RunId) -> String {
+    format!("rebase_retry:{review_run}")
+}
+
+/// On a worker host, before a reviewer is opened in the worktree of `work`: refused while a
+/// rebase of the run's branch is stopped there, and once after it when `sha` is not the head.
+pub(crate) async fn check_reuse(store: &dyn Store, work: &RunRow, sha: Option<&str>) -> Result<()> {
+    let key = rebase_seen_key(work.id);
+    if stopped_rebase(work) {
+        store.meta_set(&key, "1").await?;
+        return Err(Error::Other(REBASING.into()));
+    }
+    let seen = store.meta_get(&key).await?.is_some_and(|v| !v.is_empty());
+    if let Some(cwd) = work.cwd.as_deref().filter(|_| seen && on_own_branch(work)) {
+        let head = head_sha(cwd).await?;
+        if sha != Some(head.as_str()) {
+            return Err(Error::Other(format!("{MOVED}{head}")));
+        }
+        store.meta_delete(&key).await?;
+    }
+    Ok(())
+}
+
+/// The host of a placed reviewer's worktree while it waits for a rebase there.
+pub(crate) struct RebaseWait {
+    pub host: String,
+    /// Unix seconds: the host is not asked before.
+    pub not_before: i64,
+}
+
+pub(crate) async fn rebase_wait(store: &dyn Store, run: &RunRow) -> Result<Option<RebaseWait>> {
+    let (RunKind::Review, Some(parent)) = (run.kind, run.parent_run) else {
+        return Ok(None);
+    };
+    let Some(v) = store.meta_get(&rebase_retry_key(run.id)).await? else {
+        return Ok(None);
+    };
+    let Some((_, not_before)) = crate::ops::parse_relaunch_retry(&v) else {
+        return Ok(None);
+    };
+    let host = store.get_run(parent).await?.host;
+    Ok(host.map(|host| RebaseWait { host, not_before }))
+}
+
+pub(crate) fn rebase_reason(host: &str) -> String {
+    format!("waiting: the worktree on {host} is stopped in a rebase")
+}
+
+/// What a host said when it refused a reviewer because of a rebase in the worktree it reads.
+pub(crate) enum RebaseRefusal {
+    Stopped,
+    /// The rebase is over, on another head than the review names.
+    Moved(String),
+}
+
+pub(crate) fn rebase_refusal(why: &str) -> Option<RebaseRefusal> {
+    if why.ends_with(REBASING) {
+        return Some(RebaseRefusal::Stopped);
+    }
+    let (_, head) = why.rsplit_once(MOVED)?;
+    crate::link::apply::is_sha(head).then(|| RebaseRefusal::Moved(head.to_string()))
+}
+
+/// Book a refusal of a placed reviewer before it goes back to the queue. A stopped rebase is
+/// asked about again after 1, 2, 4, then every 5 minutes, and the owner hears of it once; a
+/// moved head is taken into the review and sent at the next pass. Returns why the run waits.
+pub(crate) async fn wait_for_rebase(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    host: &str,
+    refusal: RebaseRefusal,
+) -> Result<String> {
+    let parent = run
+        .parent_run
+        .ok_or_else(|| err(format!("{}: the review has no work run", run.ticket)))?;
+    let work = ctx.store.get_run(parent).await?;
+    let key = rebase_retry_key(run.id);
+    let asked = ctx
+        .store
+        .meta_get(&key)
+        .await?
+        .and_then(|v| crate::ops::parse_relaunch_retry(&v))
+        .map_or(0, |(n, _)| n);
+    let now = ctx.clock.now().as_second();
+    let (asked, not_before) = match refusal {
+        RebaseRefusal::Moved(head) => {
+            take_head(ctx, &work, run, host, &head).await?;
+            (asked, now)
+        }
+        RebaseRefusal::Stopped => {
+            let delay = (60_i64 << asked.min(3)).min(300);
+            (asked.saturating_add(1), now + delay)
+        }
+    };
+    ctx.store
+        .meta_set(&key, &format!("{asked}:{not_before}"))
+        .await?;
+    if asked == 1 && not_before > now {
+        let text = format!(
+            "{} is in review but its worktree on {host} has a stopped rebase: the review waits \
+             for it to end",
+            work.ticket
+        );
+        let notifier = ctx.notifier.as_ref();
+        raise_needs_owner(&ctx.hub, notifier, &work, crate::checks::ELSEWHERE, &text).await?;
+    }
+    Ok(rebase_reason(host))
+}
+
+/// Make the waiting review name `head`, in its row and its brief.
+async fn take_head(
+    ctx: &SpawnCtx,
+    work: &RunRow,
+    review: &RunRow,
+    host: &str,
+    head: &str,
+) -> Result<()> {
+    if let Some(mut row) = crate::placed::row(&*ctx.store, work).await? {
+        row.host = host.to_string();
+        row.head_sha = Some(head.to_string());
+        row.updated_at = ctx.clock.now().as_second();
+        ctx.store.upsert_placed(&row).await?;
+    }
+    if let Some(old) = review.review_sha.as_deref().filter(|s| !s.is_empty()) {
+        let path = Path::new(&review.run_dir).join("brief.md");
+        let brief = read(&path).replace(old, head);
+        crate::worker::atomic_write(&path, brief.as_bytes())?;
+    }
+    ctx.store.set_review_sha(review.id, Some(head)).await
+}
+
+/// The reviewer opened: its wait is over, and a later rebase is told again.
+pub(crate) async fn rebase_over(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+    let (RunKind::Review, Some(parent)) = (run.kind, run.parent_run) else {
+        return Ok(());
+    };
+    let key = rebase_retry_key(run.id);
+    if ctx.store.meta_get(&key).await?.is_none() {
+        return Ok(());
+    }
+    ctx.store
+        .clear_notified(parent, crate::checks::ELSEWHERE)
+        .await?;
+    ctx.store.meta_delete(&key).await
 }
 
 /// The owner hears of a review that waits for a rebase: once, until the branch is back.

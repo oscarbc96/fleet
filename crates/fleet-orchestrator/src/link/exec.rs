@@ -894,6 +894,10 @@ impl Executor {
                 {
                     return Err(err("the run to reuse has no worktree of this project"));
                 }
+                if spec.kind == RunKind::Review {
+                    let sha = spec.review_sha.as_deref();
+                    crate::review::check_reuse(&*ctx.store, &work, sha).await?;
+                }
                 Some(work)
             }
             None => None,

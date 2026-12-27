@@ -1027,7 +1027,7 @@ fn is_branch(s: &str) -> bool {
     !s.starts_with('-') && !s.contains("..") && !s.contains(char::is_whitespace)
 }
 
-fn is_sha(s: &str) -> bool {
+pub(crate) fn is_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

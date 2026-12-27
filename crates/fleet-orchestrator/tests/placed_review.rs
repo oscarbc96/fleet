@@ -2,21 +2,27 @@
 
 mod fake_store;
 mod placed_fx;
+mod queue_fx;
 mod support;
 
 use std::fs;
 use std::time::Duration;
 
 use fleet_orchestrator::checks;
+use fleet_orchestrator::config::HostRole;
 use fleet_orchestrator::forge::{CheckRun, CheckState, PrInfo};
 use fleet_orchestrator::link::apply::apply_batch;
+use fleet_orchestrator::link::wire::{Beat, OpState};
 use fleet_orchestrator::link::wire::{
-    HostCall, HostReply, LaunchRef, Signal, SignalBody, SignalEnvelope, Spawned,
+    HostCall, HostReply, LaunchRef, Signal, SignalBody, SignalEnvelope, SpawnSpec, Spawned,
 };
 use fleet_orchestrator::ops::{self, SayOutcome, SayResult};
 use fleet_orchestrator::paths::RunKind;
+use fleet_orchestrator::placement::{HostState as WorkerState, WorkerHost};
 use fleet_orchestrator::prloop;
 use fleet_orchestrator::protocol::{PrCommentParams, RunRef, SpawnOverrides};
+use fleet_orchestrator::queue::{RecentSpawns, pass_placed};
+use fleet_orchestrator::remote::hostcache::NoHosts;
 use fleet_orchestrator::review;
 use fleet_orchestrator::reviewq;
 use fleet_orchestrator::state::{Cause, RunState};
@@ -1947,4 +1953,177 @@ async fn a_note_of_a_run_that_moved_to_the_hub_is_still_kept_in_step() {
     assert_eq!((times(&doc, A), times(&doc, B)), (0, 1), "{doc}");
     prloop::dismiss(&fx.ctx, &params("ic:2")).await.unwrap();
     assert_eq!(times(&inbox(&fx, &run), pointer), 0);
+}
+
+const REBASING: &str = "the worktree is stopped in a rebase of its branch";
+const NEW_HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+fn refuse(why: &str) -> Result<HostReply, Error> {
+    Err(Error::HostRefused(format!("host vm: {why}")))
+}
+
+/// A queue pass with `vm` in `state`; the hub is allowed too and has room.
+async fn pass(fx: &Fx, state: WorkerState) {
+    let mut vm = queue_fx::vm_cfg(Some(4));
+    vm.role = HostRole::Worker;
+    vm.accept = vec!["demo".into()];
+    let mut load = queue_fx::sample(64.0, 0.0);
+    load.ncpu = 16;
+    let workers = [WorkerHost {
+        cfg: vm,
+        state,
+        draining: false,
+        beat: Some(Beat {
+            sample: load.clone(),
+            live: vec![],
+            lock_used: 0,
+            lock_total: 2,
+            op: OpState::Unlocked,
+            accounts: vec![],
+            runtimes: vec!["claude".into()],
+            version: "0.6.0".into(),
+            link: (1, 0),
+        }),
+        live: 0,
+        light_live: 0,
+        placed_since_beat: 0,
+    }];
+    let cfg = fx.cfg.clone();
+    let cfg_for = move |_: &str| {
+        let mut c = cfg.clone();
+        c.requires.hosts = Some(vec!["vm".into(), "mac".into()]);
+        c.machine.name = Some("mac".into());
+        c
+    };
+    pass_placed(
+        &*fx.store,
+        &queue_fx::FakeSampler(queue_fx::sample(64.0, 0.0)),
+        &cfg_for,
+        &*fx.clock,
+        &fx.ctx,
+        &fx.cfg.capacity,
+        &RecentSpawns::default(),
+        &NoHosts,
+        &|_| None,
+        &workers,
+    )
+    .await
+    .unwrap();
+}
+
+fn specs(fx: &Fx) -> Vec<SpawnSpec> {
+    fx.link
+        .calls()
+        .into_iter()
+        .filter_map(|(_, c)| match c {
+            HostCall::Spawn(s) => Some(*s),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A placed work run in review whose reviewer was just refused for a stopped rebase.
+async fn refused_reviewer(fx: &Fx) -> (RunRow, i64) {
+    let work = fx.placed("T-1").await;
+    let work = fx.to_review(&work).await;
+    let rv = review::on_worker_review(&fx.ctx, &fx.cfg, work.id)
+        .await
+        .unwrap()
+        .expect("a review run");
+    fx.spawnable(&work);
+    fx.link.answer("spawn", refuse(REBASING));
+    pass(fx, WorkerState::Up).await;
+    eventually!(
+        "the reviewer waits",
+        fx.run(rv).await.state == RunState::Queued && !owner_events(fx).await.is_empty()
+    );
+    (work, rv)
+}
+
+fn wait(fx: &Fx) {
+    fx.clock.advance(Duration::from_secs(301));
+}
+
+#[tokio::test]
+async fn a_reviewer_refused_for_a_rebase_waits_and_starts_by_itself() {
+    let mut fx = Fx::new().await;
+    let (work, rv) = refused_reviewer(&fx).await;
+    let row = fx.run(rv).await;
+    assert_eq!(
+        row.waiting_reason.as_deref(),
+        Some("waiting: the worktree on vm is stopped in a rebase")
+    );
+    assert!(fx.store.list_outcomes(rv).await.unwrap().is_empty());
+    let told = owner_events(&fx).await;
+    assert!(told[0].contains("stopped rebase"), "{told:?}");
+
+    // not again at once
+    pass(&fx, WorkerState::Up).await;
+    assert_eq!(specs(&fx).len(), 1);
+
+    // the hub restarts, the host is away: the reviewer goes nowhere else
+    restart(&mut fx);
+    wait(&fx);
+    pass(&fx, WorkerState::Down).await;
+    assert_eq!(specs(&fx).len(), 1);
+    assert_eq!(fx.run(rv).await.state, RunState::Queued);
+
+    fx.link.answer("spawn", refuse(REBASING));
+    pass(&fx, WorkerState::Up).await;
+    eventually!(
+        "asked again",
+        specs(&fx).len() == 2 && fx.run(rv).await.state == RunState::Queued
+    );
+    assert_eq!(owner_events(&fx).await.len(), 1);
+
+    wait(&fx);
+    fx.link.answer("spawn", opened());
+    pass(&fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    assert_eq!(specs(&fx)[2].reuse_run, Some(work.id));
+    let slot = fx.store.was_notified(work.id, "worktree_elsewhere").await;
+    assert!(!slot.unwrap());
+    assert_eq!(owner_events(&fx).await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_waiting_reviewer_takes_the_head_the_rebase_left() {
+    let fx = Fx::new().await;
+    let (work, rv) = refused_reviewer(&fx).await;
+    wait(&fx);
+    let moved = format!("the worktree is now at {NEW_HEAD}");
+    fx.link.answer("spawn", refuse(&moved));
+    pass(&fx, WorkerState::Up).await;
+    eventually!(
+        "the new head is taken",
+        fx.run(rv).await.review_sha.as_deref() == Some(NEW_HEAD)
+    );
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    let placed = fx.store.placed(work.id).await.unwrap().unwrap();
+    assert_eq!(placed.head_sha.as_deref(), Some(NEW_HEAD));
+    fx.link.answer("spawn", opened());
+    pass(&fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    let sent = &specs(&fx)[2];
+    assert_eq!(sent.review_sha.as_deref(), Some(NEW_HEAD));
+    assert!(sent.brief.contains(NEW_HEAD), "{}", sent.brief);
+    assert!(!sent.brief.contains(HEAD), "{}", sent.brief);
+}
+
+#[tokio::test]
+async fn a_close_while_the_reviewer_waits_leaves_nothing_to_start() {
+    let fx = Fx::new().await;
+    let (work, rv) = refused_reviewer(&fx).await;
+    // the worker only: the reviewer was never opened
+    fx.link.answer("stop", stopped());
+    let r = RunRef {
+        project: work.project.clone(),
+        ticket: work.ticket.clone(),
+        kind: work.kind,
+    };
+    ops::close(&fx.ctx, &r, Verdict::Pass, None).await.unwrap();
+    assert_eq!(fx.run(rv).await.state, RunState::Closed);
+    wait(&fx);
+    pass(&fx, WorkerState::Up).await;
+    assert_eq!(specs(&fx).len(), 1);
 }

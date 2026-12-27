@@ -481,6 +481,26 @@ async fn set_reaches_hub_with_same_uuid() {
     h.wait("a beat", |h| !h.calls("host.beat").is_empty()).await;
 }
 
+/// The hub hears the head of a half done rebase: the host notes it for the run's reviewer.
+#[tokio::test]
+async fn a_set_from_a_stopped_rebase_is_noted() {
+    let fx = Fx::new().await;
+    let work = fx.t().join("work");
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&work)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(["rebase", "-f", "--root", "-x", "false"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the rebase did not stop: {out:?}");
+    assert_eq!(fx.set(WorkerState::Working, 1).await, ApplyResult::Applied);
+    let key = format!("rebase_seen:{}", fx.run);
+    assert_eq!(fx.store.meta_get(&key).await.unwrap().as_deref(), Some("1"));
+}
+
 #[tokio::test]
 async fn the_first_beat_does_not_wait_for_the_interval() {
     let fx = Fx::new().await;

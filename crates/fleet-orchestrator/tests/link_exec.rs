@@ -371,6 +371,72 @@ async fn review_reuses_worktree() {
     assert!(rev.parent_run.is_some());
 }
 
+/// Stop the rebase of the branch of `cwd` after its last commit: a detached HEAD on a half
+/// rebased commit.
+fn stop_rebase(cwd: &Path) {
+    git(cwd, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(["rebase", "-f", "-x", "false", "HEAD~1"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the rebase did not stop: {out:?}");
+    git(
+        cwd,
+        &["commit", "-q", "--amend", "--allow-empty", "-m", "half"],
+    );
+}
+
+fn reuse(run: i64, work: i64, sha: &str) -> SpawnSpec {
+    SpawnSpec {
+        worktree: None,
+        reuse_run: Some(work),
+        ..review(run, sha)
+    }
+}
+
+#[tokio::test]
+async fn no_reviewer_in_a_stopped_rebase_and_the_new_head_is_named_after_it() {
+    let fx = Fx::new().await;
+    let work = fx.spawn(spec(7, 1)).await.unwrap();
+    let cwd = Path::new(&work.cwd);
+    stop_rebase(cwd);
+    let half = git(cwd, &["rev-parse", "HEAD"]);
+    let e = fx.err(reuse(9, 7, &half)).await;
+    assert!(
+        e.ends_with("the worktree is stopped in a rebase of its branch"),
+        "{e}"
+    );
+    assert_eq!(fx.tabs(), 1);
+    assert_eq!(fx.runs().await.len(), 1);
+
+    git(cwd, &["commit", "-q", "--allow-empty", "-m", "rest"]);
+    git(cwd, &["rebase", "--continue"]);
+    let head = git(cwd, &["rev-parse", "HEAD"]);
+    let e = fx.err(reuse(9, 7, &half)).await;
+    assert!(
+        e.ends_with(&format!("the worktree is now at {head}")),
+        "{e}"
+    );
+    assert_eq!(fx.tabs(), 1);
+
+    fx.spawn(reuse(9, 7, &head)).await.unwrap();
+    assert_eq!(fx.tabs(), 2);
+}
+
+#[tokio::test]
+async fn a_reviewer_reads_any_other_detached_head() {
+    let fx = Fx::new().await;
+    let work = fx.spawn(spec(7, 1)).await.unwrap();
+    git(Path::new(&work.cwd), &["checkout", "-q", "--detach"]);
+    fx.spawn(reuse(9, 7, &"a".repeat(40))).await.unwrap();
+    assert_eq!(fx.tabs(), 2);
+}
+
 #[tokio::test]
 async fn review_worktree_checks_sha() {
     let fx = Fx::new().await;
