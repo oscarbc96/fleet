@@ -297,6 +297,15 @@ fn on_own_branch(work: &RunRow) -> bool {
         .is_some_and(|b| own.is_none_or(|o| o == b))
 }
 
+/// The owner hears of a review that waits for a rebase: once, until the branch is back.
+async fn tell_waiting(ctx: &SpawnCtx, work: &RunRow) -> Result<()> {
+    let text = format!(
+        "{} is in review but its worktree has a stopped rebase: the review waits for it to end",
+        work.ticket
+    );
+    crate::checks::tell_detour(ctx, work, &text).await
+}
+
 /// Queue the reviewer that waited for a rebase to end. A carry over that waits is finished by
 /// the PR poll instead.
 pub(crate) async fn resume_deferred(ctx: &SpawnCtx, cfg: &Config, work: &RunRow) -> Result<()> {
@@ -307,6 +316,9 @@ pub(crate) async fn resume_deferred(ctx: &SpawnCtx, cfg: &Config, work: &RunRow)
     if pending.is_some_and(|v| !v.is_empty()) || !on_own_branch(work) {
         return Ok(());
     }
+    ctx.store
+        .clear_notified(work.id, crate::checks::ELSEWHERE)
+        .await?;
     queue_or_tell(ctx, cfg, work).await
 }
 
@@ -344,12 +356,16 @@ pub async fn on_worker_review(
         Carry::Done(_) => return Ok(None),
         Carry::Wait => {
             ctx.store.meta_set(&wait_key(work.id), "1").await?;
+            if stopped_rebase(&work) {
+                tell_waiting(ctx, &work).await?;
+            }
             return Ok(None);
         }
         // the reviewer reads the worktree: never a half rebased one
         Carry::No if stopped_rebase(&work) => {
             ctx.store.meta_set(&pending_key(work.id), "").await?;
             ctx.store.meta_set(&wait_key(work.id), "1").await?;
+            tell_waiting(ctx, &work).await?;
             return Ok(None);
         }
         Carry::No => {

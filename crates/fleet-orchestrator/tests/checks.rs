@@ -1313,6 +1313,93 @@ async fn carry_over_waits_out_a_stopped_rebase() {
     assert_eq!(run.review_sha.as_deref(), Some(fx.head().as_str()));
 }
 
+/// A passed T-1 after a CI fix round, back in review with its own rebase stopped.
+async fn carry_stopped(fx: &Fx) -> RunRow {
+    let work = fx.work().await;
+    fx.passed(&work).await;
+    review::mark_ci_fix(&fx.ctx, work.id).await.unwrap();
+    commit_lines(fx, 4);
+    stop_in_rebase(&fx.project.root, "fleet/T-1", false);
+    // the fix is the PR's head, and the round of its sha is spent
+    let sha = git(&fx.project.root, &["rev-parse", "fleet/T-1"]);
+    fx.pr(&sha);
+    fx.forge
+        .set_checks(vec![cr(1, "build", "in_progress", None)]);
+    fx.set(&work, WorkerState::Review).await;
+    work
+}
+
+#[tokio::test]
+async fn a_waiting_carry_over_tells_the_owner_once() {
+    let fx = Fx::new().await;
+    carry_stopped(&fx).await;
+    for _ in 0..3 {
+        fx.tick().await;
+    }
+    let owner = fx.events("NEEDS_OWNER").await;
+    assert_eq!(owner.len(), 1, "{owner:?}");
+    assert!(owner[0].contains("worktree_elsewhere"), "{owner:?}");
+    assert!(owner[0].contains("stopped rebase"), "{owner:?}");
+}
+
+/// The slot is cleared once the branch is back, so a second wait is told again.
+#[tokio::test]
+async fn a_second_waiting_carry_over_is_told_again() {
+    let fx = Fx::new().await;
+    let work = carry_stopped(&fx).await;
+    let root = fx.project.root.clone();
+    git(&root, &["rebase", "--abort"]);
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    fx.set(&work, WorkerState::Working).await;
+    review::mark_ci_fix(&fx.ctx, work.id).await.unwrap();
+    git(&root, &["branch", "-q", "-D", "up"]);
+    git(&root, &["reset", "-q", "--hard", "HEAD~1"]);
+    stop_in_rebase(&root, "fleet/T-1", false);
+    fx.set(&work, WorkerState::Review).await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 2);
+}
+
+/// A review that waits with no PR to poll is told too, and its slot is cleared on the way out.
+#[tokio::test]
+async fn a_waiting_review_tells_the_owner_once() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    let root = fx.project.root.clone();
+    stop_in_rebase(&root, "fleet/T-1", false);
+    fx.set(&work, WorkerState::Review).await;
+    fx.tick().await;
+    fx.tick().await;
+    assert_eq!(fx.events("NEEDS_OWNER").await.len(), 1);
+    assert!(
+        fx.store
+            .was_notified(work.id, "worktree_elsewhere")
+            .await
+            .unwrap()
+    );
+    git(&root, &["rebase", "--abort"]);
+    fx.tick().await;
+    assert!(
+        !fx.store
+            .was_notified(work.id, "worktree_elsewhere")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_waiting_review_adds_nothing_to_a_taken_slot() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    stop_in_rebase(&fx.project.root, "fleet/T-1", false);
+    fx.store
+        .notify_once(work.id, "worktree_elsewhere")
+        .await
+        .unwrap();
+    fx.set(&work, WorkerState::Review).await;
+    assert!(fx.events("NEEDS_OWNER").await.is_empty());
+}
+
 /// The reviewer reads the worktree: a half rebased one is not reviewed until the rebase is over,
 /// also with no PR to poll.
 #[tokio::test]

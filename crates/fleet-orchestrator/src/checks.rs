@@ -181,7 +181,7 @@ struct Located {
 }
 
 /// The `needs_owner` reason, and dedupe slot, of a worktree that left its run's branch.
-const ELSEWHERE: &str = "worktree_elsewhere";
+pub(crate) const ELSEWHERE: &str = "worktree_elsewhere";
 
 /// What the run's worktree is on when that is not the run's branch.
 pub(crate) async fn elsewhere(ctx: &SpawnCtx, run: &RunRow) -> Option<String> {
@@ -263,7 +263,7 @@ pub(crate) async fn tell_elsewhere(
 }
 
 /// Told once per detour: `watch` clears the slot when the branch is back.
-async fn tell_detour(ctx: &SpawnCtx, run: &RunRow, text: &str) -> Result<()> {
+pub(crate) async fn tell_detour(ctx: &SpawnCtx, run: &RunRow, text: &str) -> Result<()> {
     if ctx.store.was_notified(run.id, ELSEWHERE).await? {
         return Ok(());
     }
