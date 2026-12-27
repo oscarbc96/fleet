@@ -1629,6 +1629,35 @@ async fn relaunch_or_fail_inner(
     relaunch_or_fail_held(ctx, r, o, &run, seen, mode).await
 }
 
+/// [`relaunch_or_fail`] for a caller that must not wait for the launch: `guard` is the run's
+/// lock, taken by the caller, and it moves into the task that does the whole of it (see
+/// [`spawn::detach`]). Returns once only opencode's first message is left to wait for.
+pub(crate) async fn relaunch_or_fail_detached(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    o: SpawnOverrides,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<()> {
+    let seen = latest(ctx, run).await?.map(|l| l.id);
+    let r = RunRef {
+        project: run.project.clone(),
+        ticket: run.ticket.clone(),
+        kind: run.kind,
+    };
+    let (id, run) = (run.id, run.clone());
+    let work = move |ctx: SpawnCtx, opened| async move {
+        let mode = Mode {
+            defer: true,
+            opened: Some(opened),
+        };
+        // the detached trust watcher of a started launch needs nothing here
+        Box::pin(relaunch_or_fail_held(&ctx, &r, &o, &run, seen, mode))
+            .await
+            .map(drop)
+    };
+    spawn::detach(ctx, id, guard, "relaunch retry failed", work).await
+}
+
 /// [`relaunch_or_fail`] with the run's lock already held: the launch and what it leaves behind
 /// (retry key, `failed`, items) are one step under it.
 async fn relaunch_or_fail_held(
