@@ -1680,14 +1680,15 @@ async fn fail_launch(
     // before the tab closes: Rex reports that as an event, which would fail the run first with
     // "window closed" as the reason
     let failed = record_failure(ctx, run, &text).await;
-    // told before the tab closes too: a panic there brings the launch back here, and by then
-    // the run is `failed` and says nothing
-    let told = match failed {
-        Ok(Some(failed)) => tell_failed(ctx, &failed, &text).await,
-        Ok(None) => Ok(()),
-        Err(e) => Err(e),
-    };
-    undo_launch(ctx, run, &progress).await;
+    // a panic here would cost the notice below: by the next call the run is `failed` and says
+    // nothing. Tried once more, as the hub must hear only of a closed tab
+    for _ in 0..2 {
+        let undo = undo_launch(ctx, run, &progress);
+        if AssertUnwindSafe(undo).catch_unwind().await.is_ok() {
+            break;
+        }
+        tracing::warn!(ticket = %run.ticket, "undoing the failed launch panicked");
+    }
     // the worker never started: its messages wait for the launch that does, also when Rex's
     // event failed the run first. The run's lock keeps the next launch out until then. A worker
     // that did read them may get them twice, which is better than never
@@ -1696,20 +1697,18 @@ async fn fail_launch(
     {
         tracing::warn!(ticket = %run.ticket, "messages not put back in the inbox: {e}");
     }
-    told
-}
-
-/// NEEDS_OWNER and the review item of a launch that failed `run`.
-async fn tell_failed(ctx: &SpawnCtx, failed: &RunRow, text: &str) -> Result<()> {
+    let Some(failed) = failed? else {
+        return Ok(());
+    };
     // a run of the hub tells the hub and nobody here; the reason stays on this host, as it can
     // name local paths
     let (notifier, text): (&dyn Notifier, &str) =
-        if crate::link::exec::is_linked(ctx, failed.id).await? {
+        if crate::link::exec::is_linked(ctx, run.id).await? {
             (&Quiet, LINKED_FAILED)
         } else {
-            (ctx.notifier.as_ref(), text)
+            (ctx.notifier.as_ref(), &text)
         };
-    raise_needs_owner(&ctx.hub, notifier, failed, "spawn_failed", text).await
+    raise_needs_owner(&ctx.hub, notifier, &failed, "spawn_failed", text).await
 }
 
 /// The `/goal <condition>` line a worker needs typed again after a blocked or review wait:
