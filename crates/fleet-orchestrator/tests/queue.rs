@@ -1242,10 +1242,10 @@ async fn slow_idle_count_is_cut_off() {
     assert!(began.elapsed() < std::time::Duration::from_secs(20));
 }
 
-/// Counts the parks a pass asks for; parks the first run in review. The second field: a stop
-/// has begun.
+/// Counts the parks a pass asks for; parks the first run in review. The second field, when set:
+/// how often `stopping` still answers no before a stop begins.
 #[derive(Default)]
-struct ParkSpawner(std::sync::Mutex<u32>, bool);
+struct ParkSpawner(std::sync::Mutex<u32>, std::sync::Mutex<Option<u32>>);
 
 #[async_trait::async_trait]
 impl Spawner for ParkSpawner {
@@ -1254,7 +1254,15 @@ impl Spawner for ParkSpawner {
     }
 
     fn stopping(&self) -> bool {
-        self.1
+        let mut left = self.1.lock().unwrap();
+        match left.as_mut() {
+            None => false,
+            Some(0) => true,
+            Some(n) => {
+                *n -= 1;
+                false
+            }
+        }
     }
 
     async fn park_one(&self, open: &[RunRow]) -> fleet_orchestrator::Result<Option<RunId>> {
@@ -1322,9 +1330,10 @@ async fn memory_wait_parks_one_worker_per_ten_seconds() {
 }
 
 #[tokio::test]
-async fn nothing_is_parked_once_a_stop_has_begun() {
-    let mut fx = ParkFx::new(true).await;
-    fx.spawner.1 = true;
+async fn nothing_is_parked_when_a_stop_begins_during_the_pass() {
+    let fx = ParkFx::new(true).await;
+    // after the one queued run was looked at
+    *fx.spawner.1.lock().unwrap() = Some(1);
     assert_eq!(fx.pass(sample(1.0, 0.0)).await, 0);
 }
 
