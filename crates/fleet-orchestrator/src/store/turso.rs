@@ -517,6 +517,17 @@ async fn transition_on(
     state::check(cur.state, to, cause)?;
     if to == RunState::Closed {
         end_rebase_wait_on(c, id).await?;
+        // what the hub kept about its launches, and the review it owed this run: no verdict
+        // is read after the close
+        exec(
+            c,
+            "DELETE FROM meta WHERE key IN \
+             (SELECT k||id FROM launches, \
+              (SELECT 'launch_sha:' AS k UNION ALL SELECT 'launch_moved:') \
+              WHERE run_id=?1) OR key='review_owed:'||?1",
+            vec![Value::Integer(id)],
+        )
+        .await?;
     }
     exec(
         c,
@@ -2027,6 +2038,29 @@ impl Store for TursoStore {
         let c = self.begin().await?;
         let now = self.now();
         let r = transition_on(&c, (now, self.now_ms()), id, to, cause, note, None).await;
+        let r = finish(&c, r).await;
+        drop(c);
+        #[cfg(feature = "test-hooks")]
+        self.stalled().await;
+        r
+    }
+
+    async fn close_owing(&self, id: RunId, cause: Cause, key: &str) -> Result<RunRow> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let at = (now, self.now_ms());
+        let r = async {
+            let row = transition_on(&c, at, id, RunState::Closed, cause, None, None).await?;
+            exec(
+                &c,
+                "INSERT INTO meta(key, value) VALUES (?1,'1') \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                vec![Value::Text(key.into())],
+            )
+            .await?;
+            Ok(row)
+        }
+        .await;
         let r = finish(&c, r).await;
         drop(c);
         #[cfg(feature = "test-hooks")]

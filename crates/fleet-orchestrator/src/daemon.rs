@@ -393,9 +393,12 @@ mod hook_link_tests {
 
     /// The start itself never waits for the host.
     async fn start(ctx: &Arc<SpawnCtx>, wait: Duration) {
-        tokio::time::timeout(Duration::from_secs(5), settle_left_over(ctx, wait))
-            .await
-            .expect("the start waited for the host");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            Box::pin(settle_left_over(ctx, wait)),
+        )
+        .await
+        .expect("the start waited for the host");
     }
 
     #[tokio::test]
@@ -478,6 +481,27 @@ mod hook_link_tests {
     }
 
     #[tokio::test]
+    async fn a_start_queues_the_review_left_owed() {
+        let (dir, hook) = fx().await;
+        let (work, rv) = pair(dir.path(), &hook).await;
+        let ctx = hook.ctx.clone();
+        let owed = format!("review_owed:{}", work.id);
+        ctx.store
+            .close_owing(rv.id, Cause::Stop, &owed)
+            .await
+            .unwrap();
+        settle_left_over(&ctx, Duration::from_millis(1)).await;
+        let next = ctx
+            .store
+            .find_run("demo", "T-1", RunKind::Review)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(next.id, rv.id);
+        assert_eq!(ctx.store.meta_get(&owed).await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn review_hook_never_waits_on_the_link_for_a_verdict() {
         for verdict in [crate::store::Verdict::Pass, crate::store::Verdict::Fail] {
             let (dir, hook) = fx().await;
@@ -512,6 +536,7 @@ fn is_worker(cfg: &Config) -> bool {
 async fn settle_left_over(ctx: &Arc<SpawnCtx>, wait: Duration) {
     // first: the stop of a reviewer closed here is one of those owed
     finish_closing_reviews(ctx).await;
+    Box::pin(crate::review::on_start(ctx)).await;
     let owing = ctx.clone();
     tokio::spawn(async move {
         if let Err(e) = crate::ops::send_owed_stops(&owing, wait).await {
@@ -2228,7 +2253,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                     }
                     {
                         let (r, c) = (checks_runner.clone(), ctx.clone());
-                        tokio::spawn(async move { r.run_once(&c).await });
+                        tokio::spawn(async move { Box::pin(r.run_once(&c)).await });
                     }
                     {
                         let (r, c, o) = (sync_runner.clone(), ctx.clone(), tracker_opener.clone());

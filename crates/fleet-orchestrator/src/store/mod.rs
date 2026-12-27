@@ -672,6 +672,8 @@ pub trait Store: Send + Sync {
         cause: Cause,
         note: Option<String>,
     ) -> Result<RunRow>;
+    /// Close the run and set `key`, a `meta` record of what is owed for it, in one transaction.
+    async fn close_owing(&self, id: RunId, cause: Cause, key: &str) -> Result<RunRow>;
     /// Several transitions in one transaction: all apply or none does, so a crash never
     /// leaves the run on an intermediate state. Each step is validated like `transition`.
     async fn transition_chain(

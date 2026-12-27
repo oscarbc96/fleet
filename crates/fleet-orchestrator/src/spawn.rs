@@ -2816,6 +2816,10 @@ async fn fail_placed(
         &text,
     )
     .await?;
+    // a moved head said of the kept launch while the refused one was in its call
+    if run.kind == RunKind::Review {
+        crate::review::take_kept_head(ctx, run.id, host, &kept.id).await?;
+    }
     crate::link::apply::settle_kept(ctx, run.id);
     Ok(())
 }

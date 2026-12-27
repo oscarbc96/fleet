@@ -1079,6 +1079,7 @@ async fn close_reviewer(
     let commit = verdict_commit(&*ctx.store, &run).await?;
     // a pass of an unknown commit is no pass: the review is asked for again
     let unread = verdict == Verdict::Pass && commit.is_none();
+    let owed = run.parent_run.filter(|_| unread);
     if let Some(parent) = run.parent_run.filter(|_| !unread) {
         // a verdict never lands on a work run that was closed or sent back to work meanwhile
         let parent_row = ctx.store.get_run(parent).await?;
@@ -1090,11 +1091,17 @@ async fn close_reviewer(
                 .await?;
         }
     }
-    let note = if unread {
-        Some("not counted: the commit its reviewer read is not known; reviewing again")
-    } else {
-        note
-    };
+    let uncounted = unread.then(|| {
+        let mut text = "not counted: the commit its reviewer read is not known".to_string();
+        if (ctx.cfg_for)(&run.project).review.auto {
+            text.push_str("; reviewing again");
+        }
+        if let Some(own) = note.map(str::trim).filter(|n| !n.is_empty()) {
+            text.push_str(&format!(" (reviewer: {own})"));
+        }
+        text
+    });
+    let note = uncounted.as_deref().or(note);
     let detail = match note.map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) => format!("{} {n}", verdict.as_str()),
         None => verdict.as_str().to_string(),
@@ -1113,19 +1120,97 @@ async fn close_reviewer(
         Cause::Stop
     };
     let stops = owe_stops(ctx, &run, verdict).await?;
-    let closed = ctx
-        .store
-        .transition(run.id, RunState::Closed, cause, None)
-        .await;
+    let closed = match owed {
+        Some(work) => ctx.store.close_owing(run.id, cause, &owed_key(work)).await,
+        None => {
+            ctx.store
+                .transition(run.id, RunState::Closed, cause, None)
+                .await
+        }
+    };
     let run = closed_or_undo(ctx, &stops, closed).await?;
     let closed = book_launches(ctx, run, verdict, note, stops).await;
-    if let Some(parent) = closed.run.parent_run.filter(|_| unread) {
-        let cfg = (ctx.cfg_for)(&closed.run.project);
-        if let Err(e) = on_worker_review(ctx, &cfg, parent).await {
-            tracing::warn!(run = parent, error = %e, "the review was not asked again");
-        }
+    if let Some(work) = owed
+        && let Err(e) = fulfil_owed(ctx, work).await
+    {
+        // still owed: the daemon's pass tries again
+        tracing::warn!(run = work, error = %e, "the review was not asked again");
     }
     Ok(Some(closed))
+}
+
+/// Set with the close of a reviewer whose pass did not count, until its work run got another.
+fn owed_key(work: RunId) -> String {
+    format!("review_owed:{work}")
+}
+
+/// Queue the review owed to `work`, or say why there is none. Once: the record goes only after.
+pub(crate) async fn fulfil_owed(ctx: &SpawnCtx, work: RunId) -> Result<()> {
+    // the close that owes it and the daemon's pass must not both queue it
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    let key = owed_key(work);
+    if ctx.store.meta_get(&key).await?.is_none() {
+        return Ok(());
+    }
+    let work = ctx.store.get_run(work).await?;
+    let cfg = (ctx.cfg_for)(&work.project);
+    if cfg.review.auto {
+        queue_or_tell(ctx, &cfg, &work).await?;
+    } else if work.state == RunState::Review {
+        let text = "the reviewer's pass did not count: the commit it read is not known. \
+                    review.auto is off, so no review is queued";
+        raise_needs_owner(&ctx.hub, ctx.notifier.as_ref(), &work, "review", text).await?;
+    }
+    ctx.store.meta_delete(&key).await
+}
+
+/// Book the moved head kept for `launch`, outside its call. The work run's row is written by a
+/// task of its own, as that takes the work run's lock.
+pub(crate) async fn take_kept_head(
+    ctx: &SpawnCtx,
+    run: RunId,
+    host: &str,
+    launch: &str,
+) -> Result<()> {
+    if let Some((work, head)) = crate::link::apply::heard_moved(ctx, run, host, launch).await? {
+        let (ctx, host) = (ctx.clone(), host.to_string());
+        tokio::spawn(async move {
+            if let Err(e) = take_work_head(&ctx, work, &host, &head).await {
+                tracing::warn!(error = %e, run = work, "the moved head was not written");
+            }
+        });
+    }
+    Ok(())
+}
+
+/// What a fleetd before this one left of the reviews.
+pub async fn on_start(ctx: &SpawnCtx) {
+    if let Err(e) = settle_left_reviews(ctx).await {
+        tracing::warn!(error = %e, "could not settle the reviews left over");
+    }
+}
+
+async fn settle_left_reviews(ctx: &SpawnCtx) -> Result<()> {
+    let filter = crate::store::RunFilter {
+        open_only: true,
+        ..Default::default()
+    };
+    for run in ctx.store.list_runs(filter).await? {
+        match (run.kind, run.host.as_deref()) {
+            (RunKind::Work, _) => fulfil_owed(ctx, run.id).await?,
+            // it died between the reply that opened the launch and the news kept for it
+            (RunKind::Review, Some(host)) if run.state == RunState::Running => {
+                let _one = ctx.run_locks.lock_for(run.id).lock_owned().await;
+                let launches = ctx.store.list_launches(run.id).await?;
+                if let Some(l) = crate::link::apply::current_launch(&launches) {
+                    take_kept_head(ctx, run.id, host, &l.id).await?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The work run left `review` for work (changes asked): round N's verdict and pinned sha are

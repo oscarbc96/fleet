@@ -951,7 +951,7 @@ async fn adopt(
                 claude_home: None,
                 host: Some(host.to_string()),
             };
-            if run.kind == RunKind::Review {
+            if run.kind == RunKind::Review && run.state != RunState::Closed {
                 crate::review::name_adopted(&*ctx.store, &launches, old, &at.launch_id).await?;
             }
             ctx.store.insert_adopted_launch(launch, at.launch_n).await?;
