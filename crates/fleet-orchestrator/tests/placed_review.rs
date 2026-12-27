@@ -2116,16 +2116,15 @@ async fn the_waiting_reviewer_takes_the_head_the_rebase_left() {
     let moved = format!("the worktree is now at {NEW_HEAD}");
     fx.link.answer("spawn", refuse(&moved));
     pass(&fx, WorkerState::Up).await;
-    eventually!(
-        "the new head is taken",
-        fx.run(rv).await.review_sha.as_deref() == Some(NEW_HEAD)
-    );
     eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    // named once the launch that reads it opened
+    assert_eq!(fx.run(rv).await.review_sha.as_deref(), Some(HEAD));
     let placed = fx.store.placed(work.id).await.unwrap().unwrap();
     assert_eq!(placed.head_sha.as_deref(), Some(NEW_HEAD));
     fx.link.answer("spawn", opened());
     pass(&fx, WorkerState::Up).await;
     eventually!("running", fx.run(rv).await.state == RunState::Running);
+    assert_eq!(fx.run(rv).await.review_sha.as_deref(), Some(NEW_HEAD));
     let sent = &specs(&fx)[2];
     assert_eq!(sent.review_sha.as_deref(), Some(NEW_HEAD));
     assert!(sent.brief.contains(NEW_HEAD), "{}", sent.brief);
@@ -2215,6 +2214,111 @@ async fn a_refused_relaunch_of_a_live_reviewer_keeps_it() {
     assert_eq!(retry_key(&fx, rv).await, None);
 }
 
+/// The first reviewer is running, on `HEAD`.
+async fn running_reviewer(fx: &Fx) -> (RunRow, i64) {
+    let (work, rv) = refused_reviewer(fx).await;
+    wait(fx);
+    fx.link.answer("spawn", opened());
+    pass(fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    (work, rv)
+}
+
+/// The host judged the reviewer dead and named the new head, then refused the relaunch for
+/// another reason: the old launch stays, and its verdict is of the commit it read.
+#[tokio::test]
+async fn a_verdict_of_the_old_launch_names_the_commit_it_read() {
+    let fx = Fx::new().await;
+    let (work, rv) = running_reviewer(&fx).await;
+    let moved = format!("the worktree is now at {NEW_HEAD}");
+    fx.link.answer("relaunch", refuse(&moved));
+    relaunch(&fx, &fx.run(rv).await).await;
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    fx.link
+        .answer("relaunch", refuse("not relaunched: no account"));
+    pass(&fx, WorkerState::Up).await;
+    eventually!("the old launch stays", {
+        relaunches(&fx) == 2 && fx.run(rv).await.state == RunState::Running
+    });
+    review::on_reviewer_done(&fx.ctx, rv, Verdict::Pass, None)
+        .await
+        .unwrap();
+    assert_eq!(fx.run(work.id).await.review_sha.as_deref(), Some(HEAD));
+}
+
+/// What the host sends when its own relaunch of the reviewer finds another head.
+#[tokio::test]
+async fn a_head_the_host_reports_is_taken_and_relaunched() {
+    let fx = Fx::new().await;
+    let (_, rv) = running_reviewer(&fx).await;
+    let l = fx.store.latest_launch(rv).await.unwrap().unwrap();
+    let news = SignalEnvelope::try_from(Signal {
+        uuid: uuid::Uuid::new_v4().to_string(),
+        at: LaunchRef {
+            run: rv,
+            launch_id: l.id.clone(),
+            launch_n: l.n,
+        },
+        ts_ms: 1_766_138_400_000,
+        body: SignalBody::NeedsOwner {
+            reason: "launch_waits".into(),
+            text: format!("waiting: the worktree is now at {NEW_HEAD}"),
+        },
+    })
+    .unwrap();
+    let before = owner_events(&fx).await.len();
+    apply_batch(&fx.ctx, None, Some(&fx.ctx), "vm", vec![news])
+        .await
+        .unwrap();
+    assert_eq!(fx.run(rv).await.state, RunState::Queued);
+    assert_eq!(owner_events(&fx).await.len(), before);
+    assert_eq!(fx.run(rv).await.review_sha.as_deref(), Some(HEAD));
+    fx.link.answer("relaunch", opened());
+    pass(&fx, WorkerState::Up).await;
+    eventually!("running", fx.run(rv).await.state == RunState::Running);
+    assert_eq!(fx.run(rv).await.review_sha.as_deref(), Some(NEW_HEAD));
+}
+
+/// A work run that left the host just before the row is written keeps its own row.
+#[tokio::test]
+async fn the_moved_head_leaves_a_moved_work_run_alone() {
+    let fx = Fx::new().await;
+    let (work, rv) = refused_reviewer(&fx).await;
+    wait(&fx);
+    let moved = format!("the worktree is now at {NEW_HEAD}");
+    fx.link.answer("spawn", refuse(&moved));
+    let lock = fx.ctx.run_locks.lock_for(work.id);
+    let guard = lock.lock().await;
+    pass(&fx, WorkerState::Up).await;
+    eventually!("queued", fx.run(rv).await.state == RunState::Queued);
+    for l in fx.store.list_launches(work.id).await.unwrap() {
+        fx.store
+            .end_launch(&l.id, Verdict::Relaunched, None)
+            .await
+            .unwrap();
+    }
+    assert!(fx.store.place_run(work.id, Some("vm2")).await.unwrap());
+    fx.row(&work, "vm2", Some(HEAD)).await;
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let row = fx.store.placed(work.id).await.unwrap().unwrap();
+    assert_eq!(
+        (row.host.as_str(), row.head_sha.as_deref()),
+        ("vm2", Some(HEAD))
+    );
+}
+
+#[tokio::test]
+async fn a_closed_reviewer_no_longer_waits_for_the_rebase() {
+    let fx = Fx::new().await;
+    let (work, rv) = refused_reviewer(&fx).await;
+    assert!(told_of_rebase(&fx, work.id).await);
+    review::on_changes_asked(&fx.ctx, work.id).await.unwrap();
+    assert_eq!(fx.run(rv).await.state, RunState::Closed);
+    assert_eq!(retry_key(&fx, rv).await, None);
+    assert!(!told_of_rebase(&fx, work.id).await);
+}
+
 #[tokio::test]
 async fn a_move_ends_the_rebase_wait() {
     for of_work in [false, true] {
@@ -2284,9 +2388,10 @@ async fn the_moved_head_is_taken_under_the_work_runs_lock() {
     let lock = fx.ctx.run_locks.lock_for(work.id);
     let guard = lock.lock().await;
     pass(&fx, WorkerState::Up).await;
+    let key = format!("rebase_head:{rv}");
     eventually!(
-        "the review names the new head",
-        fx.run(rv).await.review_sha.as_deref() == Some(NEW_HEAD)
+        "the new head is kept",
+        fx.store.meta_get(&key).await.unwrap().as_deref() == Some(NEW_HEAD)
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
     let head = || async { fx.store.placed(work.id).await.unwrap().unwrap().head_sha };

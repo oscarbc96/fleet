@@ -758,6 +758,11 @@ impl Executor {
                 .set_run_account(id, spec.account.as_deref())
                 .await?;
         }
+        // the host's own relaunch compares the head with this
+        if spec.kind == RunKind::Review {
+            let sha = spec.review_sha.as_deref();
+            self.ctx.store.set_review_sha(id, sha).await?;
+        }
         Ok(run)
     }
 
@@ -1030,8 +1035,8 @@ impl Executor {
         }
     }
 
-    /// [`crate::review::check_reuse`] for the hub: the refusal for a stopped rebase also says
-    /// when the reviewer it has here, `mine`, is still alive. A silent Rex counts as alive.
+    /// [`crate::review::check_reuse`] for the hub: a refusal for a rebase also says when the
+    /// reviewer it has here, `mine`, is still alive. A silent Rex counts as alive.
     async fn check_reviewed(
         &self,
         work: &RunRow,
@@ -1042,12 +1047,31 @@ impl Executor {
             return Ok(());
         };
         if let Some(run) = mine
-            && e.to_string().ends_with(crate::review::REBASING)
-            && !matches!(spawn::live_launch(&self.ctx, run).await, Ok(None))
+            && crate::review::rebase_refusal(&e.to_string()).is_some()
+            && self.may_live(run).await?
         {
             return Err(err(format!("{e}{}", crate::review::STILL_RUNS)));
         }
         Err(e)
+    }
+
+    /// Whether the run's worker may still run. Unlike [`spawn::live_launch`], a Rex that
+    /// cannot answer is not a dead worker.
+    async fn may_live(&self, run: &RunRow) -> Result<bool> {
+        let cfg = (self.ctx.cfg_for)(&run.project);
+        let Some(session) = run.rex_session.clone().or(cfg.rex_session) else {
+            return Ok(false);
+        };
+        let launches = self.ctx.store.list_launches(run.id).await?;
+        let Some(prev) = crate::link::apply::current_launch(&launches) else {
+            return Ok(false);
+        };
+        let open = prev.on_hub() && prev.ended_at.is_none() && prev.window_id.is_some();
+        let Some(block) = prev.block_id.as_deref().filter(|_| open) else {
+            return Ok(false);
+        };
+        let alive = crate::ops::alive(&self.ctx, &session, block).await;
+        Ok(!matches!(alive, Ok(false)))
     }
 
     /// Open the tab of the local run with the hub's launch id.
@@ -1675,10 +1699,17 @@ async fn relaunch_one(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     // no reviewer in a stopped rebase: no launch is tried, so none is counted
     if run.kind == RunKind::Review
         && let Some(parent) = run.parent_run
-        && crate::review::stopped_rebase(&ctx.store.get_run(parent).await?)
     {
-        let text = format!("waiting: {}", crate::review::REBASING);
-        return wait_here(ctx, &run, "link_rebase", text).await;
+        let work = ctx.store.get_run(parent).await?;
+        let sha = run.review_sha.as_deref();
+        if let Err(e) = crate::review::check_reuse(&*ctx.store, &work, sha).await {
+            let told = match crate::review::rebase_refusal(&e.to_string()) {
+                Some(crate::review::RebaseRefusal::Stopped) => "link_rebase",
+                Some(crate::review::RebaseRefusal::Moved(_)) => "link_moved",
+                None => return Err(e),
+            };
+            return wait_here(ctx, &run, told, format!("waiting: {e}")).await;
+        }
     }
     // asked first, so that a held run is not claimed and put back on every pass
     if let Err(e) = ctx.term.list_blocks(None).await {

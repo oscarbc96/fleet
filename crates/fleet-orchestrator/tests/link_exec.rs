@@ -371,8 +371,6 @@ async fn review_reuses_worktree() {
     assert!(rev.parent_run.is_some());
 }
 
-/// Stop the rebase of the branch of `cwd` after its last commit: a detached HEAD on a half
-/// rebased commit.
 fn reuse(run: i64, work: i64, sha: &str) -> SpawnSpec {
     SpawnSpec {
         worktree: None,

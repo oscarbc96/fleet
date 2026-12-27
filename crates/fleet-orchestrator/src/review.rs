@@ -299,8 +299,8 @@ fn on_own_branch(work: &RunRow) -> bool {
 
 /// A worker host's refusal to open a reviewer in a stopped rebase, as the end of its error.
 pub(crate) const REBASING: &str = "the worktree is stopped in a rebase of its branch";
-/// After [`REBASING`] when the run's reviewer on the host is still alive: the hub leaves the run
-/// with it, and does not make it wait.
+/// After [`REBASING`] or [`MOVED`]'s head when the run's reviewer on the host is still alive: the
+/// hub leaves the run with it, and does not make it wait.
 pub(crate) const STILL_RUNS: &str = "; its worker still runs";
 /// The same after the rebase, for a review of another commit: followed by the worktree's head.
 pub(crate) const MOVED: &str = "the worktree is now at ";
@@ -397,7 +397,7 @@ pub(crate) async fn wait_for_rebase(
     let now = ctx.clock.now().as_second();
     let (asked, not_before) = match refusal {
         RebaseRefusal::Moved(head) => {
-            take_head(ctx, run, &head).await?;
+            ctx.store.meta_set(&rebase_head_key(run.id), &head).await?;
             (asked, now)
         }
         RebaseRefusal::Stopped => {
@@ -421,14 +421,26 @@ pub(crate) async fn wait_for_rebase(
     Ok(rebase_reason(host))
 }
 
-/// Make the waiting review name `head`, in its row and its brief.
-async fn take_head(ctx: &SpawnCtx, review: &RunRow, head: &str) -> Result<()> {
-    if let Some(old) = review.review_sha.as_deref().filter(|s| !s.is_empty()) {
-        let path = Path::new(&review.run_dir).join("brief.md");
-        let brief = read(&path).replace(old, head);
-        crate::worker::atomic_write(&path, brief.as_bytes())?;
-    }
-    ctx.store.set_review_sha(review.id, Some(head)).await
+/// The head the next launch of a waiting review reads. The row and the brief keep the old one
+/// until that launch opened: the old launch can still report until then.
+fn rebase_head_key(review: RunId) -> String {
+    format!("rebase_head:{review}")
+}
+
+/// The commit and the brief the next launch of `review` gets.
+pub(crate) async fn next_review(
+    store: &dyn Store,
+    review: &RunRow,
+    brief: String,
+) -> Result<(Option<String>, String)> {
+    let Some(head) = store.meta_get(&rebase_head_key(review.id)).await? else {
+        return Ok((review.review_sha.clone(), brief));
+    };
+    let brief = match review.review_sha.as_deref().filter(|s| !s.is_empty()) {
+        Some(old) => brief.replace(old, &head),
+        None => brief,
+    };
+    Ok((Some(head), brief))
 }
 
 /// The same for the work run's placed row. Takes that run's lock: the caller holds none.
@@ -441,6 +453,10 @@ pub(crate) async fn take_work_head(
     let lock = ctx.run_locks.lock_for(work);
     let _guard = lock.lock().await;
     let work = ctx.store.get_run(work).await?;
+    // moved since the refusal: the row is another host's
+    if work.host.as_deref() != Some(host) {
+        return Ok(());
+    }
     let Some(mut row) = crate::placed::row(&*ctx.store, &work).await? else {
         return Ok(());
     };
@@ -455,6 +471,15 @@ pub(crate) async fn rebase_over(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
     let (RunKind::Review, Some(parent)) = (run.kind, run.parent_run) else {
         return Ok(());
     };
+    // the new launch opened: the review now names the head it reads
+    let head_key = rebase_head_key(run.id);
+    if ctx.store.meta_get(&head_key).await?.is_some() {
+        let path = Path::new(&run.run_dir).join("brief.md");
+        let (head, brief) = next_review(&*ctx.store, run, read(&path)).await?;
+        crate::worker::atomic_write(&path, brief.as_bytes())?;
+        ctx.store.set_review_sha(run.id, head.as_deref()).await?;
+        ctx.store.meta_delete(&head_key).await?;
+    }
     let key = rebase_retry_key(run.id);
     if ctx.store.meta_get(&key).await?.is_none() {
         return Ok(());

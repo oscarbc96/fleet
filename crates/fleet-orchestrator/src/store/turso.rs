@@ -492,7 +492,9 @@ async fn end_rebase_wait_on(c: &Conn, id: RunId) -> Result<()> {
     exec(
         c,
         "DELETE FROM meta WHERE key IN \
-         (SELECT 'rebase_retry:'||id FROM runs WHERE id=?1 OR parent_run=?1)",
+         (SELECT k||id FROM runs, \
+          (SELECT 'rebase_retry:' AS k UNION ALL SELECT 'rebase_head:') \
+          WHERE id=?1 OR parent_run=?1)",
         vec![Value::Integer(id)],
     )
     .await?;

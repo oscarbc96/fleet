@@ -20,8 +20,10 @@ use crate::link::wire::{
     GitFacts, LaunchRef, ReportParams, SignalBody, SignalEnvelope, SignalReply, Spawned,
 };
 use crate::opencode::events::OcAction;
+use crate::paths::RunKind;
 use crate::placed::is_repo;
 use crate::redact::redact;
+use crate::review::{RebaseRefusal, rebase_refusal, take_work_head, wait_for_rebase};
 use crate::spawn::{RunLocks, SpawnCtx};
 use crate::spool::{ApplyGate, SetHook, SpoolOp, apply_op_ordered, hook_mark};
 use crate::state::{Cause, RunState, WorkerState};
@@ -540,7 +542,7 @@ async fn apply_one(
             Ok(stop)
         }
         body => {
-            let _held = hold(ctx, gate, at.run).await?;
+            let held = hold(ctx, gate, at.run).await?;
             let run = match current(ctx, host, &at).await? {
                 Ok(run) => run,
                 Err(why) => return Ok(refused(host, &at, why)),
@@ -548,6 +550,7 @@ async fn apply_one(
             if seen {
                 return Ok(None);
             }
+            let mut moved = None;
             match body {
                 SignalBody::Exited { tokens: Some(t) } => {
                     ctx.store
@@ -561,38 +564,79 @@ async fn apply_one(
                 }
                 SignalBody::NeedsOwner { reason, text } => {
                     let text = clean(&text, TEXT_MAX, true);
-                    raise_needs_owner(
-                        &ctx.hub,
-                        ctx.notifier.as_ref(),
-                        &run,
-                        reason_of(&reason),
-                        &text,
-                    )
-                    .await?;
-                    crate::reviewq::file_notice(&ctx.hub, &run, &reason, &text).await?;
-                    // a launch without an answer may never have opened: the next hello sends that
-                    // one again, and gives up one that opened and died
-                    let undecided = reason == SPAWN_FAILED
-                        && ctx
-                            .store
-                            .list_launches(run.id)
+                    if run.kind == RunKind::Review
+                        && let Some(RebaseRefusal::Moved(head)) = rebase_refusal(&text)
+                    {
+                        moved = review_moved(ctx, &run, host, &head)
                             .await?
-                            .iter()
-                            .any(|l| l.id == at.launch_id && unanswered(l));
-                    // any other reason, as of a launch that only waits there, leaves the run as
-                    // it is
-                    if !undecided && (is_gone(&reason) || is_failed(&reason)) {
-                        give_up(ctx, &run, &at, &reason, text).await?;
+                            .map(|w| (w, head));
+                    } else {
+                        raise_needs_owner(
+                            &ctx.hub,
+                            ctx.notifier.as_ref(),
+                            &run,
+                            reason_of(&reason),
+                            &text,
+                        )
+                        .await?;
+                        crate::reviewq::file_notice(&ctx.hub, &run, &reason, &text).await?;
+                        // a launch without an answer may never have opened: the next hello sends that
+                        // one again, and gives up one that opened and died
+                        let undecided = reason == SPAWN_FAILED
+                            && ctx
+                                .store
+                                .list_launches(run.id)
+                                .await?
+                                .iter()
+                                .any(|l| l.id == at.launch_id && unanswered(l));
+                        // any other reason, as of a launch that only waits there, leaves the run as
+                        // it is
+                        if !undecided && (is_gone(&reason) || is_failed(&reason)) {
+                            give_up(ctx, &run, &at, &reason, text).await?;
+                        }
                     }
                 }
                 SignalBody::Exited { tokens: None }
                 | SignalBody::Spool { .. }
                 | SignalBody::Launched { .. } => {}
             }
+            // takes the work run's lock: the review's is let go first
+            drop(held);
+            if let Some((work, head)) = moved {
+                take_work_head(ctx, work, host, &head).await?;
+            }
             ctx.store.meta_set(&mark, &ts_ms.to_string()).await?;
             Ok(None)
         }
     }
+}
+
+/// The host did not start its dead reviewer again: the head moved under it. The review goes
+/// back to the queue for a launch that reads `head`. Returns the work run to book it on.
+async fn review_moved(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    host: &str,
+    head: &str,
+) -> Result<Option<RunId>> {
+    match run.state {
+        RunState::Running | RunState::Blocked => {
+            ctx.store
+                .transition(run.id, RunState::Failed, Cause::Worker, None)
+                .await?;
+        }
+        // a replay after a crash between the two steps
+        RunState::Failed => {}
+        _ => return Ok(None),
+    }
+    let now = ctx.clock.now().as_second();
+    if !ctx.store.requeue_with_params(run.id, "{}", now).await? {
+        return Ok(None);
+    }
+    let refusal = RebaseRefusal::Moved(head.to_string());
+    let why = wait_for_rebase(ctx, run, host, refusal).await?;
+    ctx.store.set_waiting_reason(run.id, Some(why)).await?;
+    Ok(run.parent_run)
 }
 
 /// A launch never opened, or the host could not start its dead worker again.

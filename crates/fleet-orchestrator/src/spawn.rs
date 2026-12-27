@@ -2756,7 +2756,7 @@ pub(crate) async fn placed_spec(
         })?
         .to_string();
     let brief_path = run_dir.join("brief.md");
-    let brief = std::fs::read_to_string(&brief_path).map_err(|e| io(&brief_path, e))?;
+    let mut brief = std::fs::read_to_string(&brief_path).map_err(|e| io(&brief_path, e))?;
     let guard = crate::guard::read_spec(&run_dir)
         .ok_or_else(|| err(format!("{}: the run has no guard file", run.ticket)))?;
     let (mut worktree, mut reuse_run, mut review_sha, mut goal) = (None, None, None, None);
@@ -2768,7 +2768,7 @@ pub(crate) async fn placed_spec(
                 return Err(err(format!("{}: the work run is on the hub", run.ticket)));
             }
         }
-        review_sha = run.review_sha.clone();
+        (review_sha, brief) = crate::review::next_review(&*ctx.store, run, brief).await?;
     } else {
         worktree = sf.worktree.clone();
         goal = sf.goal.clone();
