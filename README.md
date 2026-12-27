@@ -33,6 +33,7 @@ When queued work waits only for memory, fleet parks an idle worker in review: it
 
 ### Upgrading to the next release
 
+- Hub mode: a worker host's own relaunch of a queued opencode run no longer holds its tick while opencode gets ready, and the pass no longer waits for a hub call that is under way: what is busy is looked at next time. Upgrade the worker hosts to get this.
 - Hub mode: upgrade the hub first, then the worker hosts, unlike earlier releases. An older hub with a newer host keeps naming the old commit after a reviewed worktree moved in a rebase, so every relaunch is refused until the review is closed.
 - A reviewer that a hub sent to a worker host before the upgrade has no record of the commit it read: its pass does not count, and the review is asked for once more.
 
