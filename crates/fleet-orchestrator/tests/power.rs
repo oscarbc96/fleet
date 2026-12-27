@@ -66,9 +66,11 @@ fn network_probe_uses_route_exit_status() {
     let up = script(t.path(), "route-up", "exit 0");
     let down = script(t.path(), "route-down", "exit 1");
     fleet_orchestrator::power::set_probe_limit(support::WAIT);
+    // unknown until there is an answer; after one, a route that cannot start keeps it
+    assert_eq!(network_up(&t.path().join("missing")), None);
     assert_eq!(network_up(&up), Some(true));
     assert_eq!(network_up(&down), Some(false));
-    assert_eq!(network_up(&t.path().join("missing")), None);
+    assert_eq!(network_up(&t.path().join("missing")), Some(false));
 }
 
 #[test]

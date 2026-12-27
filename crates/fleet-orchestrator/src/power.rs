@@ -122,6 +122,8 @@ impl HangLog {
 
 static PMSET_HANG: HangLog = HangLog::new("pmset");
 static ROUTE_HANG: HangLog = HangLog::new("route");
+/// Set from the first `route` run that failed until one starts again.
+static ROUTE_FAILING: AtomicBool = AtomicBool::new(false);
 
 /// One `pmset -g batt`; `None` when it hung and was killed.
 fn probe_power(pmset: &Path) -> Option<PowerReading> {
@@ -178,6 +180,8 @@ struct CacheState<T> {
     in_flight: bool,
     /// Reads that ended, so a waiter can tell its read from the next one.
     ended: u64,
+    /// Callers that went to wait for another's read.
+    joins: u64,
     hung_at: Option<Instant>,
 }
 
@@ -215,6 +219,7 @@ impl<T: Copy + Default> ProbeCache<T> {
                 last: None,
                 in_flight: false,
                 ended: 0,
+                joins: 0,
                 hung_at: None,
             }),
             read_over: Condvar::new(),
@@ -224,6 +229,12 @@ impl<T: Copy + Default> ProbeCache<T> {
     /// Change how long a reading stays good.
     pub fn set_ttl(&self, ttl: Duration) {
         self.ttl_ms.store(millis(ttl), Ordering::Relaxed);
+    }
+
+    /// How many callers went to wait for another's read. Once one is counted it is waiting:
+    /// the count and the wait are under one lock.
+    fn joins(&self) -> u64 {
+        self.state.lock().expect("probe cache lock").joins
     }
 
     /// The last reading, however old (the default before the first).
@@ -254,6 +265,7 @@ impl<T: Copy + Default> ProbeCache<T> {
             let backing_off = g.hung_at.is_some_and(|at| at.elapsed() < probe_backoff());
             if !fresh && !backing_off && g.in_flight && self.join {
                 let joined = g.ended;
+                g.joins += 1;
                 g = self
                     .read_over
                     .wait_timeout_while(g, probe_limit() + JOIN_MARGIN, |s| s.ended == joined)
@@ -318,28 +330,51 @@ pub async fn read_power_bounded(
 }
 
 /// `route` answers, never cached between calls: callers during a run wait for its answer, and the
-/// last one is kept when it hangs.
+/// last one is kept when it hangs or cannot be started.
 static ROUTE: ProbeCache<Option<bool>> = ProbeCache::joining(Duration::ZERO);
 
-/// One `route -n get default`; `None` when it hung and was killed.
+/// One `route -n get default`; `None` when it hung and was killed. A run that failed otherwise
+/// repeats the last answer, with no back off.
 fn probe_route(route_bin: &Path) -> Option<Option<bool>> {
     let mut cmd = Command::new(route_bin);
     cmd.args(["-n", "get", "default"]);
     match run_limited(cmd, probe_limit()) {
         Err(e) if e.kind() == ErrorKind::TimedOut => {
+            ROUTE_FAILING.store(false, Ordering::Relaxed);
             ROUTE_HANG.timed_out();
             None
         }
-        r => {
+        Err(e) => {
+            let last = ROUTE.peek();
+            // once a streak: a kept "offline" can hold the queue and must be visible
+            if !ROUTE_FAILING.swap(true, Ordering::Relaxed) {
+                let kept = match last {
+                    Some(true) => "online",
+                    Some(false) => "offline",
+                    None => "unknown",
+                };
+                tracing::warn!(error = %e, "route cannot be run, keeping the last answer: {kept}");
+            }
+            Some(last)
+        }
+        Ok((status, _)) => {
+            ROUTE_FAILING.store(false, Ordering::Relaxed);
             ROUTE_HANG.answered();
-            Some(r.ok().map(|(status, _)| status.success()))
+            Some(Some(status.success()))
         }
     }
 }
 
-/// `route -n get default` exit 0 means a default route exists. `None` when `route` cannot run.
-/// A call made while `route` runs waits for that run. After a hang the last answer stands, so it
-/// is not seen as a network change.
+/// How many [`network_up`] calls waited for another's `route` run (for tests).
+#[doc(hidden)]
+pub fn route_joins() -> u64 {
+    ROUTE.joins()
+}
+
+/// `route -n get default` exit 0 means a default route exists. A call made while `route` runs
+/// waits for that run. After a hang, when `route` cannot be started, or when reading it fails
+/// after its start (a `try_wait` error), the last answer stands, so it is not seen as a network
+/// change. `None` when there was never an answer.
 pub fn network_up(route_bin: &Path) -> Option<bool> {
     ROUTE.refresh_at(Instant::now(), || probe_route(route_bin))
 }
@@ -414,13 +449,15 @@ mod tests {
 
     #[test]
     fn a_joined_read_that_panics_wakes_the_waiter() {
-        // wide: only the wake up, not the bound, may end the wait in time
-        set_probe_limit(Duration::from_secs(600));
+        // wide: only the wake up, not the bound, may end the wait before `recv_timeout` does
+        set_probe_limit(Duration::from_secs(60));
         let cache: ProbeCache<Option<bool>> = ProbeCache::joining(Duration::ZERO);
         let now = Instant::now();
         let (started, has_started) = channel();
         let (release, released) = channel::<()>();
         std::thread::scope(|s| {
+            // owned here: a failed assert drops it, which ends the reader before the scope joins
+            let release = release;
             let shared = &cache;
             let reader = s.spawn(move || {
                 shared.get_at(now, || {
@@ -433,9 +470,13 @@ mod tests {
             let (tx, rx) = channel();
             let cache = &cache;
             s.spawn(move || tx.send(cache.get_at(now, || Some(true))).unwrap());
-            // time for the second caller to start waiting
-            let early = rx.recv_timeout(Duration::from_millis(500));
-            assert!(early.is_err(), "did not wait: {early:?}");
+            let t0 = Instant::now();
+            while cache.joins() == 0 {
+                let early = rx.try_recv();
+                assert!(early.is_err(), "did not wait: {early:?}");
+                assert!(t0.elapsed() < Duration::from_secs(30), "never joined");
+                std::thread::yield_now();
+            }
             release.send(()).unwrap();
             assert_eq!(rx.recv_timeout(Duration::from_secs(30)), Ok(None));
             assert!(reader.join().is_err());

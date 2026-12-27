@@ -681,7 +681,8 @@ pub async fn pass_placed(
     let mut remaining = queued;
     // a run that would start if there were more free memory
     let mut wants_memory = false;
-    while !remaining.is_empty() {
+    // a stop ends the pass here: nothing more is placed, claimed or started
+    while !remaining.is_empty() && !spawner.stopping() {
         let share = |r: &crate::store::RunRow| -> f64 {
             let live = f64::from(per_project.get(&r.project).copied().unwrap_or(0));
             live / weights[&r.project]
@@ -992,7 +993,7 @@ pub async fn pass_placed(
             }
         }
     }
-    if wants_memory && machine.park_idle_review && recent.park_due(now) {
+    if wants_memory && !spawner.stopping() && machine.park_idle_review && recent.park_due(now) {
         // the memory comes back a moment later: the next pass measures it and starts the run
         match spawner.park_one(&open).await {
             Ok(Some(id)) => {

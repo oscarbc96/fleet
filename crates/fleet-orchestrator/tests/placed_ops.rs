@@ -3687,7 +3687,8 @@ async fn random_run(seed: u64) -> Result<(bool, bool), String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn no_worker_outlives_its_run_unnoticed() {
     let mut runs = tokio::task::JoinSet::new();
-    for seed in 1..=32 {
+    // 38, 62 and 64 close with a reply held, as only 25 does below them
+    for seed in (1..=32).chain([38, 62, 64]) {
         runs.spawn(random_run(seed));
     }
     let mut bad = Vec::new();

@@ -1242,14 +1242,27 @@ async fn slow_idle_count_is_cut_off() {
     assert!(began.elapsed() < std::time::Duration::from_secs(20));
 }
 
-/// Counts the parks a pass asks for; parks the first run in review.
+/// Counts the parks a pass asks for; parks the first run in review. The second field, when set:
+/// how often `stopping` still answers no before a stop begins.
 #[derive(Default)]
-struct ParkSpawner(std::sync::Mutex<u32>);
+struct ParkSpawner(std::sync::Mutex<u32>, std::sync::Mutex<Option<u32>>);
 
 #[async_trait::async_trait]
 impl Spawner for ParkSpawner {
     async fn start(&self, _: RunId) -> fleet_orchestrator::Result<()> {
         Ok(())
+    }
+
+    fn stopping(&self) -> bool {
+        let mut left = self.1.lock().unwrap();
+        match left.as_mut() {
+            None => false,
+            Some(0) => true,
+            Some(n) => {
+                *n -= 1;
+                false
+            }
+        }
     }
 
     async fn park_one(&self, open: &[RunRow]) -> fleet_orchestrator::Result<Option<RunId>> {
@@ -1314,6 +1327,25 @@ async fn memory_wait_parks_one_worker_per_ten_seconds() {
     assert_eq!(fx.pass(sample(1.0, 0.0)).await, 0);
     fx.clock.advance(std::time::Duration::from_secs(10));
     assert_eq!(fx.pass(sample(1.0, 0.0)).await, 1);
+}
+
+#[tokio::test]
+async fn nothing_is_parked_when_a_stop_begins_during_the_pass() {
+    let fx = ParkFx::new(true).await;
+    // after the one queued run was looked at
+    *fx.spawner.1.lock().unwrap() = Some(1);
+    assert_eq!(fx.pass(sample(1.0, 0.0)).await, 0);
+}
+
+#[tokio::test]
+async fn nothing_is_claimed_when_a_stop_begins_while_a_run_is_placed() {
+    let fx = ParkFx::new(true).await;
+    // after the pass looked at the one queued run, before its claim
+    *fx.spawner.1.lock().unwrap() = Some(1);
+    fx.pass(sample(64.0, 0.0)).await;
+    let runs = fx.store.s.list_runs(Default::default()).await.unwrap();
+    let run = runs.iter().find(|r| r.ticket == "T-1").unwrap();
+    assert_eq!(run.state, RunState::Queued);
 }
 
 #[tokio::test]

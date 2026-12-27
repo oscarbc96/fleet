@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use fleet_orchestrator::notify::{Notifier, Osascript};
 use fleet_orchestrator::power::{
-    PowerCache, network_up, read_power_bounded, read_power_cached, set_power_ttl,
+    PowerCache, network_up, read_power_bounded, read_power_cached, route_joins, set_power_ttl,
     set_probe_backoff, set_probe_limit,
 };
 
@@ -157,6 +157,30 @@ fn hung_route_backs_off_and_keeps_the_last_answer() {
     assert_eq!(logs.count("route answers again"), 1);
 }
 
+#[test]
+fn a_route_that_cannot_start_keeps_the_last_answer() {
+    let t = tempfile::tempdir().unwrap();
+    let route = fake(t.path(), "exit 1");
+    let missing = t.path().join("missing");
+    let (logs, _g) = Logs::capture();
+    let warned = "route cannot be run, keeping the last answer";
+    set_probe_limit(support::WAIT);
+    // no answer yet: unknown, and nothing backs off the next call
+    assert_eq!(network_up(&missing), None);
+    assert_eq!(logs.count(&format!("{warned}: unknown")), 1);
+    assert_eq!(network_up(&route), Some(false));
+    assert_eq!(network_up(&missing), Some(false));
+    assert_eq!(network_up(&missing), Some(false));
+    assert_eq!(
+        logs.count(&format!("{warned}: offline")),
+        1,
+        "once a streak"
+    );
+    assert_eq!(network_up(&route), Some(false));
+    assert_eq!(calls(t.path()), 2, "a failed start backs nothing off");
+    assert_eq!(logs.count(warned), 2);
+}
+
 /// A fake `route` that, while `<dir>/hold` exists, waits for it to go, then answers: up only
 /// while `<dir>/up` exists.
 fn held_route(dir: &Path) -> PathBuf {
@@ -168,7 +192,7 @@ fn held_route(dir: &Path) -> PathBuf {
 }
 
 /// Starts a `route` read that stays held, then a second caller, and opens the gate once the
-/// second has had time to return on its own. Both answers.
+/// second waits for that read, or has returned without it. Both answers.
 fn join_a_held_route(dir: &Path, route: &Path) -> (Option<bool>, Option<bool>) {
     let asked = calls_or_none(dir) + 1;
     std::fs::write(dir.join("hold"), "").unwrap();
@@ -180,10 +204,18 @@ fn join_a_held_route(dir: &Path, route: &Path) -> (Option<bool>, Option<bool>) {
             std::thread::yield_now();
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let joins = route_joins();
         s.spawn(move || tx.send(network_up(route)).unwrap());
-        let early = rx.recv_timeout(Duration::from_secs(1));
+        let t1 = Instant::now();
+        let mut early = None;
+        while route_joins() == joins && early.is_none() && t1.elapsed() < BOUND {
+            early = rx.try_recv().ok();
+            std::thread::yield_now();
+        }
+        let waited = route_joins() > joins || early.is_some();
         std::fs::remove_file(dir.join("hold")).unwrap();
-        let second = early.unwrap_or_else(|_| rx.recv_timeout(BOUND).unwrap());
+        assert!(waited, "the second caller neither joined nor returned");
+        let second = early.unwrap_or_else(|| rx.recv_timeout(BOUND).unwrap());
         (first.join().unwrap(), second)
     })
 }
