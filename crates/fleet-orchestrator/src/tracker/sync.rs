@@ -55,6 +55,7 @@ pub(crate) fn deferred_key(project: &str, ticket: &str) -> String {
 fn deferred_prefix(project: &str) -> String {
     format!("tracker.new_issue_held/{project}/")
 }
+
 /// Longest backoff after errors.
 const MAX_BACKOFF_SECS: i64 = 30 * 60;
 
@@ -472,19 +473,18 @@ impl SyncRunner {
             if let Some(t) = ctx.store.get_mirror(project, id).await?
                 && TicketState::parse(&t.state) == Some(TicketState::Ready)
                 && !cfg.auto_start.enabled
+                // held again: another spawn of it has just begun
+                && self.announce(ctx, project, id, &t.title, rep).await?
             {
-                self.announce(ctx, project, id, &t.title, rep).await?;
+                continue;
             }
-            // `announce` may have held it again for a spawn that just began
-            if !ctx.run_locks.spawning(project, id) {
-                ctx.store.meta_delete(&key).await?;
-            }
+            ctx.store.meta_delete(&key).await?;
         }
         Ok(())
     }
 
     /// NEW_ISSUE for a ready ticket, once: not while it is being spawned (held for a later
-    /// pass) and not when it has an open run.
+    /// pass, and only then true) and not when it has an open run.
     async fn announce(
         &self,
         ctx: &SpawnCtx,
@@ -492,9 +492,10 @@ impl SyncRunner {
         id: &str,
         title: &str,
         rep: &mut SyncReport,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if ctx.run_locks.spawning(project, id) {
-            return ctx.store.meta_set(&deferred_key(project, id), "1").await;
+            ctx.store.meta_set(&deferred_key(project, id), "1").await?;
+            return Ok(true);
         }
         // read after the check above: a spawn that has ended has its run row by now
         let run = ctx.store.find_run(project, id, RunKind::Work).await?;
@@ -502,14 +503,14 @@ impl SyncRunner {
         if run.is_some_and(|r| r.state != RunState::Closed)
             || !ctx.store.mark_new_issue(project, id, now).await?
         {
-            return Ok(());
+            return Ok(false);
         }
         let detail = format!("{id} {title}");
         ctx.hub
             .emit(EventKind::NewIssue.new_event(Some(project), None, Some(id), &detail))
             .await?;
         rep.new_issues.push(id.to_string());
-        Ok(())
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
