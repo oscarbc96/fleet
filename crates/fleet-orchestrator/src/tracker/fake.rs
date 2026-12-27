@@ -102,7 +102,7 @@ impl FakeTracker {
             .find(|(_, t)| t.id == id)
             .ok_or_else(|| TrackerError::NotFound(id.to_string()))?;
         slot.0 = seq;
-        if reopen || !slot.1.state.is_closed() || s.is_closed() || s == TicketState::Todo {
+        if reopen || !slot.1.state.is_closed() || s.is_closed() {
             slot.1.state = s;
         }
         g.seq = seq;

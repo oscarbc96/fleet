@@ -4,6 +4,8 @@ mod fake_store;
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use accounts_fx::{AccFx, NOW, claude_account};
 use fleet_orchestrator::config::{AccountCfg, ClaudeSwitch};
@@ -12,12 +14,13 @@ use fleet_orchestrator::paths::RunKind;
 use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::{RunRef, SwitchParams, SwitchView};
 use fleet_orchestrator::state::{Cause, RunState};
-use fleet_orchestrator::store::{RunRow, Store};
+use fleet_orchestrator::store::{RunRow, Store, Verdict};
 use fleet_orchestrator::switch;
+use futures_util::poll;
 
 async fn three(resume: bool) -> AccFx {
     AccFx::with(|t, cfg| {
-        for (name, prio) in [("a", 1), ("b", 2)] {
+        for (name, prio) in [("a", 1), ("b", 2), ("c", 3)] {
             cfg.accounts.insert(
                 name.into(),
                 claude_account(Some(t.join(format!("acc-{name}"))), prio),
@@ -339,4 +342,128 @@ async fn failed_inbox_redelivery_still_leaves_the_run_retried() {
     let launches = fx.launches(run.id).await;
     assert_eq!(launches.len(), 3);
     assert_eq!(launches[2].account.as_deref(), Some("b"));
+}
+
+fn demo_run() -> RunRef {
+    RunRef {
+        project: "demo".into(),
+        ticket: "T-1".into(),
+        kind: RunKind::Work,
+    }
+}
+
+async fn accounts_launched(fx: &AccFx, run: &RunRow) -> Vec<String> {
+    let launches = fx.launches(run.id).await;
+    launches.into_iter().filter_map(|l| l.account).collect()
+}
+
+#[tokio::test]
+async fn switch_now_replaces_an_older_pending_switch() {
+    let fx = three(false).await;
+    let run = fx.spawn(None).await;
+    fx.status(run.id, "working", None, None).await;
+    switch::request(&fx.ctx, params("c", false)).await.unwrap();
+    let view = switch::request(&fx.ctx, params("b", true)).await.unwrap();
+    assert!(!view.pending);
+    for _ in 0..3 {
+        fx.status(run.id, "idle", None, None).await;
+        switch::tick(&fx.ctx).await.unwrap();
+    }
+    assert_eq!(accounts_launched(&fx, &run).await, ["a", "b"]);
+    assert_eq!(fx.run(run.id).await.switch_to, None);
+    assert_eq!(fx.events("SWITCHED").await.len(), 1);
+}
+
+/// A `--now` that fails leaves no switch behind, neither its own nor the one it replaced.
+#[tokio::test]
+async fn a_failed_switch_now_leaves_nothing_pending() {
+    let fx = three(false).await;
+    let run = fx.spawn(None).await;
+    fx.status(run.id, "working", None, None).await;
+    switch::request(&fx.ctx, params("c", false)).await.unwrap();
+    // the handoff note cannot be written
+    let inbox = Path::new(&run.run_dir).join("inbox.md");
+    let _ = fs::remove_file(&inbox);
+    fs::create_dir(&inbox).unwrap();
+    switch::request(&fx.ctx, params("b", true))
+        .await
+        .unwrap_err();
+    assert_eq!(fx.run(run.id).await.switch_to, None);
+    assert_eq!(accounts_launched(&fx, &run).await, ["a"]);
+}
+
+/// `switch b --now` while the run's lock is taken: `during` happens before the lock is free.
+async fn switch_now_after<F: Future<Output = ()>>(
+    fx: &AccFx,
+    run: &RunRow,
+    during: F,
+) -> fleet_orchestrator::Result<SwitchView> {
+    let lock = fx.ctx.run_locks.lock_for(run.id);
+    let held = lock.clone().lock_owned().await;
+    let mut request = Box::pin(switch::request(&fx.ctx, params("b", true)));
+    // the waiter holds a handle on the lock: from then on the first read is behind it
+    let before = Arc::strong_count(&lock);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while Arc::strong_count(&lock) == before {
+            assert!(poll!(&mut request).is_pending());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the request never waited for the run");
+    during.await;
+    drop(held);
+    request.await
+}
+
+#[tokio::test]
+async fn switch_now_reads_a_run_that_blocked_while_it_waited() {
+    let fx = three(false).await;
+    let run = fx.spawn(None).await;
+    let view = switch_now_after(&fx, &run, async {
+        fx.store
+            .transition(run.id, RunState::Blocked, Cause::Worker, None)
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(view.pending);
+    assert_eq!(accounts_launched(&fx, &run).await, ["a"]);
+    assert_eq!(fx.run(run.id).await.switch_to.as_deref(), Some("b"));
+}
+
+#[tokio::test]
+async fn switch_now_refuses_a_run_closed_while_it_waited() {
+    let fx = three(false).await;
+    let run = fx.spawn(None).await;
+    let e = switch_now_after(&fx, &run, async {
+        ops::close(&fx.ctx, &demo_run(), Verdict::Abandoned, None)
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("only a live run can switch"), "{e}");
+    assert_eq!(accounts_launched(&fx, &run).await, ["a"]);
+    assert_eq!(fx.run(run.id).await.switch_to, None);
+}
+
+#[tokio::test]
+async fn switch_now_refuses_a_run_moved_to_a_worker_host_while_it_waited() {
+    let fx = three(false).await;
+    let run = fx.spawn(None).await;
+    let e = switch_now_after(&fx, &run, async {
+        let launch = fx.launches(run.id).await[0].id.clone();
+        fx.store
+            .end_launch(&launch, Verdict::Relaunched, None)
+            .await
+            .unwrap();
+        assert!(fx.store.place_run(run.id, Some("vm")).await.unwrap());
+    })
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("switch is not available"), "{e}");
+    assert_eq!(accounts_launched(&fx, &run).await, ["a"]);
+    assert_eq!(fx.run(run.id).await.switch_to, None);
 }

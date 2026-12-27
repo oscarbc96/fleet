@@ -45,6 +45,9 @@ pub enum Error {
     /// Sent to a worker host, outcome unknown.
     #[error("{0}")]
     HostUnclear(String),
+    /// `osascript` ran past its limit and was killed; the banner may have been shown.
+    #[error("osascript did not finish within {0:?}, killed")]
+    NotifyTimedOut(std::time::Duration),
     #[error(transparent)]
     Tracker(#[from] crate::tracker::TrackerError),
     #[error("{0}")]

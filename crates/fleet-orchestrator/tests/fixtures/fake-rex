@@ -3,7 +3,9 @@
 set -u
 d="${FAKE_REX_DIR:?FAKE_REX_DIR not set}"
 mkdir -p "$d/labels" "$d/alive" "$d/resume" "$d/status" "$d/exit"
-printf '%s\n' "$*" >> "$d/calls.log"
+# One record is one write: a shell's printf splits long or multi-line text, and concurrent calls
+# then tear each other's lines. The same holds for every fake that logs its arguments.
+/usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$@" >> "$d/calls.log"
 
 # Remote host mode: a leading `-S <rex>` selects hosts/<rex>/ state.
 if [ "${1:-}" = "-S" ]; then
@@ -301,7 +303,7 @@ case "$cmd" in
         echo '{"revision":1}'
         ;;
       session.focus_window)
-        echo "$method $args" >> "$d/sent.log"
+        /usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$method" "$args" >> "$d/sent.log"
         echo '{"revision":1}'
         ;;
       client.perform|block.event)
@@ -310,7 +312,7 @@ case "$cmd" in
           echo 'Error: stream response "control-1" failed: block not found (status=404 code=not_found)' >&2
           exit 3
         fi
-        echo "$method $args" >> "$d/sent.log"
+        /usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$method" "$args" >> "$d/sent.log"
         if [ "$method" = client.perform ]; then
           echo '{"performed_by":"client:fake"}'
         else
@@ -380,7 +382,7 @@ case "$cmd" in
     ;;
   send-key)
     [ -e "$d/fail_key" ] && { echo "Error: cannot reach the Rex server" >&2; exit 4; }
-    echo "send-key $*" >> "$d/sent.log"
+    /usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- send-key "$*" >> "$d/sent.log"
     b=""
     key="${*: -1}"
     while [ $# -gt 0 ]; do

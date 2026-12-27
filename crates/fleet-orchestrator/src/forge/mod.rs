@@ -183,6 +183,14 @@ pub struct PrNote {
     pub line: Option<u64>,
 }
 
+/// What asking to rerun the failed jobs of a workflow run came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rerun {
+    Started,
+    /// Refused: another job of that workflow run is still going. Nothing was rerun.
+    StillRunning,
+}
+
 #[async_trait]
 pub trait Forge: Send + Sync {
     async fn pr_for_branch(&self, repo: &RepoRef, branch: &str) -> Result<Option<PrInfo>>;
@@ -192,7 +200,7 @@ pub trait Forge: Send + Sync {
     /// counts).
     async fn required(&self, repo: &RepoRef, base: &str) -> Result<Option<Vec<String>>>;
     async fn job_log_tail(&self, repo: &RepoRef, job_id: u64, lines: usize) -> Result<String>;
-    async fn rerun_failed(&self, repo: &RepoRef, workflow_run_id: u64) -> Result<()>;
+    async fn rerun_failed(&self, repo: &RepoRef, workflow_run_id: u64) -> Result<Rerun>;
     /// Squash-merge `pr`; the forge sends `sha` so GitHub refuses a moved head. The head branch
     /// is deleted afterwards unless it is the base.
     async fn merge(&self, repo: &RepoRef, pr: u64, sha: &str) -> Result<()>;

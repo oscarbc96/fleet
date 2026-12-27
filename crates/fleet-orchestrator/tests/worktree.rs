@@ -284,3 +284,94 @@ fn a_hung_fetch_is_killed_at_its_limit() {
     }
     assert!(!alive(), "the transport of git still runs");
 }
+
+/// A worktree of `feat/x` stopped on a conflict in `git rebase` of `branch`.
+fn stopped_in_rebase(c: &Path, branch: &str, how: &str) -> std::path::PathBuf {
+    let dir = worktree::ensure(c, "feat/x", None).unwrap();
+    if branch != "feat/x" {
+        git(&dir, &["checkout", "-q", "-b", branch]);
+    }
+    let commit = |text: &str| {
+        fs::write(dir.join("a.txt"), text).unwrap();
+        git(&dir, &["commit", "-qam", text]);
+    };
+    commit("mine");
+    git(&dir, &["checkout", "-q", "-b", "up", "origin/main"]);
+    commit("theirs");
+    git(&dir, &["checkout", "-q", branch]);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["rebase", how, "up"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    dir
+}
+
+/// HEAD, the index and the files, to see that nothing moved.
+fn snapshot(dir: &Path) -> (String, String, String) {
+    (
+        git(dir, &["rev-parse", "HEAD"]),
+        git(dir, &["status", "--porcelain=v2", "--branch"]),
+        fs::read_to_string(dir.join("a.txt")).unwrap(),
+    )
+}
+
+#[test]
+fn a_stopped_rebase_of_the_branch_is_reused_as_it_is() {
+    for how in ["--merge", "--apply"] {
+        let t = TempDir::new().unwrap();
+        let c = clone(t.path(), &origin(t.path()), "proj");
+        let dir = stopped_in_rebase(&c, "feat/x", how);
+        let before = snapshot(&dir);
+        assert_eq!(worktree::ensure(&c, "feat/x", None).unwrap(), dir, "{how}");
+        assert_eq!(snapshot(&dir), before, "{how}");
+    }
+}
+
+#[test]
+fn other_detached_worktrees_are_refused() {
+    let t = TempDir::new().unwrap();
+    let c = clone(t.path(), &origin(t.path()), "proj");
+    let dir = stopped_in_rebase(&c, "feat/y", "--merge");
+    assert!(
+        worktree::ensure(&c, "feat/x", None).is_err(),
+        "another branch"
+    );
+    let head_name = dir.join(git(
+        &dir,
+        &["rev-parse", "--git-path", "rebase-merge/head-name"],
+    ));
+    for bad in ["", "feat/x", "detached HEAD", "refs/heads/"] {
+        fs::write(&head_name, bad).unwrap();
+        assert!(worktree::ensure(&c, "feat/x", None).is_err(), "{bad:?}");
+    }
+    fs::remove_file(&head_name).unwrap();
+    assert!(worktree::ensure(&c, "feat/x", None).is_err(), "missing");
+    git(&dir, &["rebase", "--quit"]);
+    git(&dir, &["checkout", "-q", "-f", "--detach", "origin/main"]);
+    assert!(worktree::ensure(&c, "feat/x", None).is_err(), "detached");
+}
+
+/// The relaunch on a worker host first brings its copy up to the pushed branch.
+#[test]
+fn catch_up_leaves_a_stopped_rebase_alone() {
+    let t = TempDir::new().unwrap();
+    let o = origin(t.path());
+    let c = clone(t.path(), &o, "proj");
+    let dir = stopped_in_rebase(&c, "feat/x", "--merge");
+    git(&c, &["push", "-q", "origin", "feat/x"]);
+    let before = snapshot(&dir);
+    let wait = std::time::Duration::from_secs(30);
+    worktree::catch_up(&c, "feat/x", wait).unwrap();
+    assert_eq!(snapshot(&dir), before);
+    // newer work was pushed: the branch is not moved under the rebase
+    let tip = git(&c, &["rev-parse", "feat/x"]);
+    git(&o, &["checkout", "-q", "feat/x"]);
+    git(&o, &["commit", "-q", "--allow-empty", "-m", "newer"]);
+    assert!(worktree::catch_up(&c, "feat/x", wait).is_err());
+    assert_eq!(git(&c, &["rev-parse", "feat/x"]), tip);
+    assert_eq!(snapshot(&dir), before);
+}

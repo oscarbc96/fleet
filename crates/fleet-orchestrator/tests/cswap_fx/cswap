@@ -1,7 +1,7 @@
 #!/bin/sh
 # Fake cswap, driven by files next to the symlink it is run through.
 dir=$(dirname "$0")
-echo "$*" >>"$dir/calls"
+/usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$@" >>"$dir/calls"
 [ -f "$dir/hang" ] && exec sleep 3
 if [ -f "$dir/slow" ]; then
   sleep 1

@@ -1394,7 +1394,8 @@ async fn fleetd_settles_the_inboxes_when_it_starts() {
     let text =
         |name: &str| fs::read_to_string(Path::new(&run.run_dir).join(name)).unwrap_or_default();
     for _ in 0..3000 {
-        if text("inbox.md") == "more\n" {
+        // fleetd writes the one before it removes the other
+        if text("inbox.md") == "more\n" && text("inbox.now.md").is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;

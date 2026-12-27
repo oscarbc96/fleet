@@ -39,7 +39,14 @@ pub fn slot_class(exec: ExecLevel) -> SlotClass {
 
 #[async_trait]
 pub trait Spawner: Send + Sync {
+    /// Claimed run: open its tab. Returns once the tab is open; a runtime that is told its
+    /// first message afterwards (opencode) may still be starting.
     async fn start(&self, run: RunId) -> Result<()>;
+
+    /// The daemon is shutting down: nothing more is claimed or started.
+    fn stopping(&self) -> bool {
+        false
+    }
 
     /// Which of these queued runs still have a live tab of their last launch on this machine;
     /// asked once per pass, with worker hosts. An error: the tabs cannot be checked.
@@ -674,7 +681,8 @@ pub async fn pass_placed(
     let mut remaining = queued;
     // a run that would start if there were more free memory
     let mut wants_memory = false;
-    while !remaining.is_empty() {
+    // a stop ends the pass here: nothing more is placed, claimed or started
+    while !remaining.is_empty() && !spawner.stopping() {
         let share = |r: &crate::store::RunRow| -> f64 {
             let live = f64::from(per_project.get(&r.project).copied().unwrap_or(0));
             live / weights[&r.project]
@@ -915,6 +923,9 @@ pub async fn pass_placed(
         if run.host.as_deref() != host && !store.place_run(run.id, host).await? {
             continue;
         }
+        if spawner.stopping() {
+            break;
+        }
         if !store.claim_queued(run.id).await? {
             continue;
         }
@@ -982,7 +993,7 @@ pub async fn pass_placed(
             }
         }
     }
-    if wants_memory && machine.park_idle_review && recent.park_due(now) {
+    if wants_memory && !spawner.stopping() && machine.park_idle_review && recent.park_due(now) {
         // the memory comes back a moment later: the next pass measures it and starts the run
         match spawner.park_one(&open).await {
             Ok(Some(id)) => {

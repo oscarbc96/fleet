@@ -17,7 +17,7 @@ use crate::link::wire::{HostCall, HostReply, LaunchRef};
 use crate::notify::{Notifier, Osascript, Rex};
 use crate::ops;
 use crate::paths::Paths;
-use crate::probe::{MacSampler, Sampler};
+use crate::probe::{LastNetSampler, MacSampler, Sampler};
 use crate::protocol::*;
 use crate::queue::{self, RecentSpawns, Spawner};
 use crate::rex::RexCli;
@@ -951,6 +951,9 @@ impl Handler for DaemonHandler {
                         .await
                         .map_err(internal)?
                         .map_err(bad)?;
+                // from here the sync may meet the ticket; dropped when the run row exists or
+                // the spawn fails
+                let _spawning = self.spawn.run_locks.spawn_guard(&project.name, &p.ticket);
                 self.store
                     .upsert_project(&project)
                     .await
@@ -1443,7 +1446,12 @@ async fn capacity_now(store: &TursoStore, paths: &Paths) -> crate::Result<Capaci
         })
         .await?;
     let (live, light_live) = queue::live_counts(&open);
-    let sample = MacSampler.sample(&std::env::current_dir().unwrap_or_else(|_| "/".into()))?;
+    // off the runtime: a hung `pmset` must not stall the other RPCs
+    let sample = tokio::task::spawn_blocking(|| {
+        LastNetSampler.sample(&std::env::current_dir().unwrap_or_else(|_| "/".into()))
+    })
+    .await
+    .map_err(|e| crate::Error::Other(e.to_string()))??;
     let remote = queue::remote_live(&open);
     let mut capacity =
         capacity::compute_remote(&sample, &cfg.capacity, live, light_live, remote, 0, 0);
@@ -1569,8 +1577,11 @@ impl Spawner for StartSpawner {
     }
 
     async fn start(&self, run: RunId) -> crate::Result<()> {
-        // the trust watcher runs detached
-        spawn::start(&self.0, run).await.map(|_| ())
+        spawn::start_detached(&self.0, run).await
+    }
+
+    fn stopping(&self) -> bool {
+        self.0.stopping()
     }
 
     async fn account_holds(&self, runs: &[RunRow]) -> crate::Result<HashMap<RunId, String>> {
@@ -1724,9 +1735,10 @@ impl Sched {
         }
         let cfg_for = |name: &str| per_project.get(name).unwrap_or(&self.global).clone();
         let workers = self.worker_hosts().await;
+        self.probe_for_pass().await;
         let outcome = queue::pass_placed(
             &*self.store,
-            &MacSampler,
+            &LastNetSampler,
             &cfg_for,
             self.clock.as_ref(),
             &self.spawner,
@@ -1751,6 +1763,31 @@ impl Sched {
         }
         self.sync_caffeinate().await;
         outcome
+    }
+
+    /// The pass samples on a runtime thread, where a hung `route` or `pmset` would stall RPCs:
+    /// wait for both here, off the runtime, and let the sample take the answers. Nothing is
+    /// probed when nothing is queued (the pass then takes no sample).
+    async fn probe_for_pass(&self) {
+        let queued = self
+            .store
+            .list_runs(RunFilter {
+                state: Some(RunState::Queued),
+                ..Default::default()
+            })
+            .await;
+        // on an error the pass reports it itself
+        if queued.is_ok_and(|q| q.is_empty()) {
+            return;
+        }
+        let _ =
+            tokio::task::spawn_blocking(|| crate::power::network_up(&crate::power::route_bin()))
+                .await;
+        crate::power::read_power_bounded(
+            crate::power::pmset_bin(),
+            crate::power::POWER_READ_TIMEOUT,
+        )
+        .await;
     }
 
     /// The worker hosts with their load by now; none unless this machine is a coordinator.
@@ -1781,7 +1818,9 @@ impl Sched {
         .await
         {
             Ok(Some(n)) => {
-                let _ = self.spawner.0.notifier.notify("fleet", &n);
+                if let Err(e) = self.spawner.0.notifier.notify("fleet", &n) {
+                    tracing::warn!(error = %e, "spawn paused notification failed");
+                }
             }
             Ok(None) => {}
             Err(e) => tracing::warn!(error = %e, "power tick failed"),
@@ -2295,18 +2334,20 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     if let Some(t) = &ntfy_task {
         t.abort();
     }
+    // no pass starts another launch from here on
+    spawn_ctx.run_locks.stop_launches();
     let _ = stop_tx.send(true);
     // Let a pass that is mid-spawn finish (a tab opened but not recorded is what startup then
-    // has to untangle); a pass stuck beyond the grace is dropped.
+    // has to untangle), and the launches a pass left waiting for opencode. One grace for all:
+    // whatever is stuck beyond it is dropped.
+    let grace = tokio::time::Instant::now() + Duration::from_secs(10);
     for t in [replay_task, tick_task, backfill_task] {
         let abort = t.abort_handle();
-        if tokio::time::timeout(Duration::from_secs(10), t)
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout_at(grace, t).await.is_err() {
             abort.abort();
         }
     }
+    let _ = tokio::time::timeout_at(grace, spawn_ctx.run_locks.launches.wait()).await;
     server_task.abort();
     let _ = std::fs::remove_file(&paths.socket_path);
     tracing::info!(code, cause = %cause, "fleetd exiting");

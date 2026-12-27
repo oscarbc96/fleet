@@ -31,7 +31,10 @@ impl Fx {
         support::host_tools(&bin, &log);
         script(
             &bin.join("op"),
-            &format!("echo \"op $*\" >> '{}'\n", log.display()),
+            &format!(
+                "/usr/bin/perl -e 'syswrite STDOUT, \"@ARGV\\n\"' -- op \"$*\" >> '{}'\n",
+                log.display()
+            ),
         );
         Fx { env, bin }
     }

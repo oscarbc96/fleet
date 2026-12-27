@@ -3,12 +3,14 @@
 //! `Cause::Scheduler`, relaunch uses the other causes).
 
 use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::{self, Bound, Pick};
@@ -96,14 +98,40 @@ impl SpawnCtx {
 pub struct RunLocks {
     map: Arc<std::sync::Mutex<std::collections::HashMap<RunId, Arc<tokio::sync::Mutex<()>>>>>,
     calls: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// `(project, ticket)` of the spawns under way, with how many hold each.
+    spawning: Arc<std::sync::Mutex<HashMap<(String, String), usize>>>,
+    /// The launches [`start_detached`] left behind; closed once the daemon shuts down.
+    pub(crate) launches: tokio_util::task::TaskTracker,
 }
 
 impl RunLocks {
+    /// Shutdown has begun: the queue starts nothing more.
+    pub fn stop_launches(&self) {
+        self.launches.close();
+    }
+
     /// The run's lock (created on first use). Unused locks of other runs are dropped here.
     pub fn lock_for(&self, run: RunId) -> Arc<tokio::sync::Mutex<()>> {
         let mut m = self.map.lock().expect("run locks map");
         m.retain(|k, v| *k == run || Arc::strong_count(v) > 1);
         m.entry(run).or_default().clone()
+    }
+
+    /// A spawn of the ticket is under way until the guard is dropped: the tracker sync holds
+    /// its NEW_ISSUE back. Kept in memory only: after a restart no spawn is under way.
+    pub(crate) fn spawn_guard(&self, project: &str, ticket: &str) -> SpawnGuard {
+        let key = (project.to_owned(), ticket.to_owned());
+        let mut m = self.spawning.lock().expect("spawning");
+        *m.entry(key.clone()).or_default() += 1;
+        SpawnGuard {
+            spawning: self.spawning.clone(),
+            key,
+        }
+    }
+
+    pub(crate) fn spawning(&self, project: &str, ticket: &str) -> bool {
+        let key = (project.to_owned(), ticket.to_owned());
+        self.spawning.lock().expect("spawning").contains_key(&key)
     }
 
     /// The call of this launch to its host was sent by this process and has no answer yet.
@@ -118,6 +146,24 @@ impl RunLocks {
             calls.insert(launch.to_owned());
         } else {
             calls.remove(launch);
+        }
+    }
+}
+
+/// See [`RunLocks::spawn_guard`].
+pub(crate) struct SpawnGuard {
+    spawning: Arc<std::sync::Mutex<HashMap<(String, String), usize>>>,
+    key: (String, String),
+}
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        let mut m = self.spawning.lock().expect("spawning");
+        if let Some(n) = m.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.key);
+            }
         }
     }
 }
@@ -328,6 +374,7 @@ pub async fn prepare_run_warned(
     let requested = p.manager.as_deref().map(manager::parse).transpose()?;
     let manager = requested.flatten();
     validate_ticket(ticket)?;
+    let _spawning = ctx.run_locks.spawn_guard(&project.name, ticket);
     let prev = ctx
         .store
         .find_run(&project.name, ticket, RunKind::Work)
@@ -506,6 +553,11 @@ pub async fn prepare_run_warned(
         }
         Err(e) => return Err(e),
     };
+    // the ticket has its run: a NEW_ISSUE the sync held back is not owed any more
+    let held = crate::tracker::sync::deferred_key(&project.name, ticket);
+    if let Err(e) = ctx.store.meta_delete(&held).await {
+        tracing::warn!(ticket, error = %e, "held NEW_ISSUE not dropped");
+    }
     // the requested account is the run's own from the start: a held run keeps asking for it
     if let Some(account) = &p.account {
         ctx.store.set_run_account(run.id, Some(account)).await?;
@@ -846,6 +898,88 @@ pub async fn start(ctx: &SpawnCtx, id: RunId) -> Result<Option<TrustTask>> {
     launch(ctx, id, Cause::Scheduler).await
 }
 
+/// [`start`] for the queue pass: returns when the launch ended, or already when its tab is open
+/// and only the wait for opencode's first message is left. That wait goes on in a task of its
+/// own, with the run's lock held and the run `spawning`, so it keeps its slot. A daemon that
+/// shuts down waits for these tasks ([`RunLocks::launches`]).
+pub async fn start_detached(ctx: &SpawnCtx, id: RunId) -> Result<()> {
+    let guard = ctx.run_locks.lock_for(id).lock_owned().await;
+    let work = move |ctx: SpawnCtx, opened| async move {
+        let o = SpawnOverrides::default();
+        let mode = Mode {
+            defer: false,
+            opened: Some(opened),
+        };
+        launch_held(&ctx, id, Cause::Scheduler, mode, &o)
+            .await
+            .map(drop)
+    };
+    detach(ctx, id, guard, "queued launch failed", work).await
+}
+
+/// Runs a launch in a task of [`RunLocks::launches`] that owns `guard` (the run's lock) until
+/// the whole of `work` ended. Returns when `work` tells `opened`, or with its result when it
+/// ends before. Nobody reads the result once the caller went on, so the task logs its own
+/// error, as `what`. A panic in `work` fails a run it left `spawning`.
+pub(crate) async fn detach<G, F, Fut>(
+    ctx: &SpawnCtx,
+    id: RunId,
+    guard: G,
+    what: &'static str,
+    work: F,
+) -> Result<()>
+where
+    G: Send + 'static,
+    F: FnOnce(SpawnCtx, tokio::sync::oneshot::Sender<()>) -> Fut,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    let (opened, on_open) = tokio::sync::oneshot::channel();
+    let owned = ctx.clone();
+    let work = work(ctx.clone(), opened);
+    let mut task = ctx.run_locks.launches.spawn(async move {
+        let _guard = guard;
+        let res = match AssertUnwindSafe(work).catch_unwind().await {
+            Ok(res) => res,
+            Err(_) => Err(fail_panicked(&owned, id).await),
+        };
+        if let Err(e) = &res {
+            tracing::warn!(run = id, error = %e, "{what}");
+        }
+        res
+    });
+    tokio::select! {
+        biased;
+        Ok(()) = on_open => Ok(()),
+        res = &mut task => res.map_err(|e| err(format!("launch task: {e}")))?,
+    }
+}
+
+/// A panic outside the launch itself (which catches its own): no run is left `spawning`
+/// unless its tab is alive, which liveness adopts once the spawn grace is over.
+async fn fail_panicked(ctx: &SpawnCtx, id: RunId) -> Error {
+    let why = "the launch panicked";
+    let failed = async {
+        let run = ctx.store.get_run(id).await?;
+        if run.state == RunState::Spawning && live_launch(ctx, &run).await?.is_none() {
+            fail_launch(ctx, &run, Progress::default(), why.to_owned()).await?;
+        }
+        Ok::<_, Error>(())
+    };
+    if let Err(e) = failed.await {
+        tracing::warn!(run = id, error = %e, "failing the panicked launch failed");
+    }
+    err(why)
+}
+
+/// How a launch behaves towards its caller.
+#[derive(Default)]
+pub(crate) struct Mode {
+    /// A transient failure leaves the run where it can be tried again, see [`launch_locked`].
+    pub(crate) defer: bool,
+    /// Told once the tab is open and only opencode's first message is left to wait for.
+    pub(crate) opened: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
 /// The detached folder-trust watcher of a launch (tests join it; the daemon drops it).
 pub type TrustTask = tokio::task::JoinHandle<()>;
 
@@ -863,6 +997,24 @@ struct Progress {
     /// Rex refused the connection for `window new`: no tab was opened.
     refused: bool,
     trust: Option<TrustTask>,
+    /// Told once the tab is open and only opencode's first message is left to wait for.
+    opened: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Progress {
+    /// What there is to undo, without the tasks and channels of the launch itself.
+    fn left(&self) -> Progress {
+        Progress {
+            launch_id: self.launch_id.clone(),
+            session: self.session.clone(),
+            window: self.window.clone(),
+            delivered: self.delivered,
+            stuck: self.stuck,
+            refused: self.refused,
+            trust: None,
+            opened: None,
+        }
+    }
 }
 
 /// The launch of this run that is still alive: its tab has a running process.
@@ -1022,16 +1174,32 @@ pub(crate) fn launch_locked<'a>(
     defer: bool,
     o: &'a SpawnOverrides,
 ) -> Pin<Box<dyn Future<Output = Result<Option<TrustTask>>> + Send + 'a>> {
-    Box::pin(launch_locked_inner(ctx, id, cause, defer, o))
+    let mode = Mode {
+        defer,
+        opened: None,
+    };
+    launch_held(ctx, id, cause, mode, o)
+}
+
+/// [`launch_locked`] with the whole [`Mode`].
+pub(crate) fn launch_held<'a>(
+    ctx: &'a SpawnCtx,
+    id: RunId,
+    cause: Cause,
+    mode: Mode,
+    o: &'a SpawnOverrides,
+) -> Pin<Box<dyn Future<Output = Result<Option<TrustTask>>> + Send + 'a>> {
+    Box::pin(launch_locked_inner(ctx, id, cause, mode, o))
 }
 
 async fn launch_locked_inner(
     ctx: &SpawnCtx,
     id: RunId,
     cause: Cause,
-    defer: bool,
+    mode: Mode,
     o: &SpawnOverrides,
 ) -> Result<Option<TrustTask>> {
+    let Mode { defer, opened } = mode;
     // checked before anything touches the run: it never launches here instead
     let run = ctx.store.get_run(id).await?;
     if run.host.is_some() {
@@ -1089,7 +1257,12 @@ async fn launch_locked_inner(
             .transition(id, RunState::Spawning, cause, None)
             .await?
     };
-    let mut progress = Progress::default();
+    // a detached launch has no caller to take a panic: it fails the launch instead
+    let detached = opened.is_some();
+    let mut progress = Progress {
+        opened,
+        ..Default::default()
+    };
     // The run is claimed: from here every error must fail the launch, never just return.
     let prepared = async {
         if cause != Cause::Scheduler {
@@ -1120,91 +1293,126 @@ async fn launch_locked_inner(
             return Ok(None);
         }
     };
-    match launch_inner(ctx, &run, cause, o, &unbooked, &mut progress).await {
-        Ok(Some(reason)) => {
-            hold_launch(ctx, &run, reason).await?;
-            Ok(None)
+    let launched = {
+        let launch = launch_inner(ctx, &run, cause, o, &unbooked, &mut progress);
+        match detached {
+            false => launch.await,
+            true => AssertUnwindSafe(launch)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(err("the launch panicked".to_owned()))),
         }
-        Ok(None) => {
-            // any launch that starts ends a deferred-relaunch streak
-            ctx.store
-                .meta_delete(&crate::ops::relaunch_retry_key(id))
-                .await?;
-            ctx.store
-                .meta_delete(&crate::liveness::spawn_recovery_key(id))
-                .await?;
-            ctx.store.meta_delete(&open_unknown_key(id)).await?;
-            Ok(progress.trust.take())
-        }
-        Err(e) if defer && cause != Cause::Scheduler && e.is_transient() => {
-            tracing::warn!(ticket = %run.ticket, error = %e, "relaunch deferred");
-            undo_launch(ctx, &run, &progress).await;
-            // the worker never started: its messages wait for the launch that does
-            // A failure here must not stop the way back: the run would stay `spawning` for good.
-            if progress.delivered
-                && let Err(e) = redeliver_inbox(Path::new(&run.run_dir))
-            {
-                let note = format!("messages not put back in the inbox: {e}");
-                tracing::warn!(ticket = %run.ticket, "{note}");
-                if let Err(e) = ctx
-                    .store
-                    .append_event(EventKind::Failover.new_event(
-                        Some(&run.project),
-                        Some(id),
-                        Some(&run.ticket),
-                        &note,
-                    ))
-                    .await
-                {
-                    tracing::warn!(error = %e, "event failed");
-                }
-                ctx.hub.wake_followers();
-            }
-            // back where it was: a failed run stays failed and a blocked one stays blocked (it
-            // waits on the owner: showing it running would hide the question); any other
-            // relaunchable run was running
-            let (to, why) = match prior {
-                RunState::Failed => (RunState::Failed, Cause::SpawnFailed),
-                RunState::Blocked => (RunState::Blocked, Cause::SpawnAborted),
-                _ => (RunState::Running, Cause::SpawnOk),
-            };
-            if ctx.store.get_run(id).await?.state == RunState::Spawning {
-                ctx.store
-                    .transition(id, to, why, Some(format!("relaunch deferred: {e}")))
-                    .await?;
-            }
-            Err(e)
-        }
-        // no queue retries a linked run's failed launch: a transient error holds it
-        Err(e)
-            if defer
-                && cause == Cause::Scheduler
-                && e.is_transient()
-                && crate::link::exec::is_linked(ctx, id).await? =>
-        {
-            tracing::warn!(ticket = %run.ticket, error = %e, "launch held");
-            undo_launch(ctx, &run, &progress).await;
-            // as above: a failure here must not stop the way back to the queue
-            if progress.delivered
-                && let Err(e) = redeliver_inbox(Path::new(&run.run_dir))
-            {
-                tracing::warn!(ticket = %run.ticket, "messages not put back in the inbox: {e}");
-            }
-            // a refused connection opened nothing and never fails the run
-            let unknown = progress.launch_id.is_some() && !progress.refused;
-            hold_open(ctx, &run, e.to_string(), unknown, progress.stuck).await?;
-            Ok(None)
-        }
-        Err(e) => {
-            let reason = e.to_string();
-            fail_launch(ctx, &run, progress, reason.clone()).await?;
-            // The queue reads the failed run from the store; an operator command (relaunch,
-            // say) must hear about it.
-            if cause == Cause::Scheduler {
+    };
+    // undoing a failed launch can panic too: what is left is undone by the same record
+    let left = progress.left();
+    let started = matches!(launched, Ok(None));
+    let settle = async move {
+        match launched {
+            Ok(Some(reason)) => {
+                hold_launch(ctx, &run, reason).await?;
                 Ok(None)
-            } else {
-                Err(err(format!("spawn failed: {reason}")))
             }
+            Ok(None) => {
+                // any launch that starts ends a deferred-relaunch streak
+                ctx.store
+                    .meta_delete(&crate::ops::relaunch_retry_key(id))
+                    .await?;
+                ctx.store
+                    .meta_delete(&crate::liveness::spawn_recovery_key(id))
+                    .await?;
+                ctx.store.meta_delete(&open_unknown_key(id)).await?;
+                Ok(progress.trust.take())
+            }
+            Err(e) if defer && cause != Cause::Scheduler && e.is_transient() => {
+                tracing::warn!(ticket = %run.ticket, error = %e, "relaunch deferred");
+                undo_launch(ctx, &run, &progress).await;
+                // the worker never started: its messages wait for the launch that does
+                // A failure here must not stop the way back: the run would stay `spawning` for good.
+                if progress.delivered
+                    && let Err(e) = redeliver_inbox(Path::new(&run.run_dir))
+                {
+                    let note = format!("messages not put back in the inbox: {e}");
+                    tracing::warn!(ticket = %run.ticket, "{note}");
+                    if let Err(e) = ctx
+                        .store
+                        .append_event(EventKind::Failover.new_event(
+                            Some(&run.project),
+                            Some(id),
+                            Some(&run.ticket),
+                            &note,
+                        ))
+                        .await
+                    {
+                        tracing::warn!(error = %e, "event failed");
+                    }
+                    ctx.hub.wake_followers();
+                }
+                // back where it was: a failed run stays failed and a blocked one stays blocked (it
+                // waits on the owner: showing it running would hide the question); any other
+                // relaunchable run was running
+                let (to, why) = match prior {
+                    RunState::Failed => (RunState::Failed, Cause::SpawnFailed),
+                    RunState::Blocked => (RunState::Blocked, Cause::SpawnAborted),
+                    _ => (RunState::Running, Cause::SpawnOk),
+                };
+                if ctx.store.get_run(id).await?.state == RunState::Spawning {
+                    ctx.store
+                        .transition(id, to, why, Some(format!("relaunch deferred: {e}")))
+                        .await?;
+                }
+                Err(e)
+            }
+            // no queue retries a linked run's failed launch: a transient error holds it
+            Err(e)
+                if defer
+                    && cause == Cause::Scheduler
+                    && e.is_transient()
+                    && crate::link::exec::is_linked(ctx, id).await? =>
+            {
+                tracing::warn!(ticket = %run.ticket, error = %e, "launch held");
+                undo_launch(ctx, &run, &progress).await;
+                // as above: a failure here must not stop the way back to the queue
+                if progress.delivered
+                    && let Err(e) = redeliver_inbox(Path::new(&run.run_dir))
+                {
+                    tracing::warn!(ticket = %run.ticket, "messages not put back in the inbox: {e}");
+                }
+                // a refused connection opened nothing and never fails the run
+                let unknown = progress.launch_id.is_some() && !progress.refused;
+                hold_open(ctx, &run, e.to_string(), unknown, progress.stuck).await?;
+                Ok(None)
+            }
+            Err(e) => {
+                let reason = e.to_string();
+                fail_launch(ctx, &run, progress, reason.clone()).await?;
+                // The queue reads the failed run from the store; an operator command (relaunch,
+                // say) must hear about it.
+                if cause == Cause::Scheduler {
+                    Ok(None)
+                } else {
+                    Err(err(format!("spawn failed: {reason}")))
+                }
+            }
+        }
+    };
+    if !detached {
+        return settle.await;
+    }
+    match AssertUnwindSafe(settle).catch_unwind().await {
+        Ok(res) => res,
+        Err(_) => {
+            let why = "the launch panicked".to_owned();
+            let run = ctx.store.get_run(id).await?;
+            // the worker runs: only clean-up was left, and a live run is not failed for that
+            if started && run.state == RunState::Running {
+                tracing::warn!(run = id, "panic after the launch started");
+                return Ok(None);
+            }
+            // failed already: the panic was inside `fail_launch`, which is safe to run again
+            if matches!(run.state, RunState::Spawning | RunState::Failed) {
+                fail_launch(ctx, &run, left, why.clone()).await?;
+            }
+            Err(err(why))
         }
     }
 }
@@ -1472,7 +1680,15 @@ async fn fail_launch(
     // before the tab closes: Rex reports that as an event, which would fail the run first with
     // "window closed" as the reason
     let failed = record_failure(ctx, run, &text).await;
-    undo_launch(ctx, run, &progress).await;
+    // a panic here would cost the notice below: by the next call the run is `failed` and says
+    // nothing. Tried once more, as the hub must hear only of a closed tab
+    for _ in 0..2 {
+        let undo = undo_launch(ctx, run, &progress);
+        if AssertUnwindSafe(undo).catch_unwind().await.is_ok() {
+            break;
+        }
+        tracing::warn!(ticket = %run.ticket, "undoing the failed launch panicked");
+    }
     // the worker never started: its messages wait for the launch that does, also when Rex's
     // event failed the run first. The run's lock keeps the next launch out until then. A worker
     // that did read them may get them twice, which is better than never
@@ -1996,6 +2212,9 @@ async fn launch_inner(
         .await?;
     if let Some(first) = first {
         let tab = (session.as_str(), w.block_id.as_str());
+        if let Some(opened) = progress.opened.take() {
+            let _ = opened.send(());
+        }
         crate::opencode::launch::send(ctx, &cfg, run, &launch, first, tab).await?;
         // the session holds the messages now: a late failure must not hand them out again
         progress.delivered = false;
@@ -2017,12 +2236,20 @@ async fn launch_inner(
     ctx.store
         .transition(id, RunState::Running, Cause::SpawnOk, None)
         .await?;
-    write_meta(run, &launch_id, &started, Some((&w.window_id, &w.block_id)))?;
-    // a launch this host started itself; the liveness pass tries again when this fails
-    if o.launch_id.is_none()
-        && let Err(e) = crate::link::exec::announce(ctx, id).await
-    {
-        tracing::warn!(error = %e, ticket = %run.ticket, "telling the hub about the launch failed");
+    // the worker runs from here on: a panic in what is left must not fail it
+    let bookkeeping = async {
+        write_meta(run, &launch_id, &started, Some((&w.window_id, &w.block_id)))?;
+        // a launch this host started itself; the liveness pass tries again when this fails
+        if o.launch_id.is_none()
+            && let Err(e) = crate::link::exec::announce(ctx, id).await
+        {
+            tracing::warn!(error = %e, ticket = %run.ticket, "telling the hub about the launch failed");
+        }
+        Ok::<_, Error>(())
+    };
+    match AssertUnwindSafe(bookkeeping).catch_unwind().await {
+        Ok(res) => res?,
+        Err(_) => tracing::warn!(ticket = %run.ticket, "panic after the launch started"),
     }
     // the queue pass must not wait for the trust prompt: watch it in its own task
     let (term, poll) = (ctx.term.clone(), ctx.trust_poll);
@@ -3324,8 +3551,11 @@ const SAY_TRIES: u32 = 40;
 #[async_trait]
 impl Spawner for SpawnCtx {
     async fn start(&self, run: RunId) -> Result<()> {
-        // the trust watcher keeps running detached; the queue pass does not wait for it
-        start(self, run).await.map(drop)
+        start_detached(self, run).await
+    }
+
+    fn stopping(&self) -> bool {
+        self.run_locks.launches.is_closed()
     }
 
     async fn live_here(&self, runs: &[RunRow]) -> Result<HashSet<RunId>> {

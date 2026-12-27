@@ -272,6 +272,9 @@ fn from_note(n: &PrNote) -> Seen {
 
 /// Read the PR's reviews and comments once and act on the new ones. The returned gate is what
 /// the reviews say this tick; any error (including `RateLimited`) means they were not read.
+///
+/// With `elsewhere` (what the run's worktree is on instead of its branch) nothing is sent to
+/// the worker: the comments stay pending and the owner is told once.
 pub async fn watch(
     ctx: &SpawnCtx,
     forge: &dyn Forge,
@@ -279,6 +282,7 @@ pub async fn watch(
     repo: &RepoRef,
     pr: &PrInfo,
     cfg: &Config,
+    elsewhere: Option<&str>,
 ) -> Result<ReviewGate> {
     let read = async {
         let reviews = forge.reviews(repo, pr.number).await?;
@@ -292,7 +296,7 @@ pub async fn watch(
             unreadable(ctx, run, pr, &e).await?;
             // stored comments do not depend on this read
             let _pr_guard = pr_lock(run.id).await;
-            process_pending(ctx, run, pr, cfg).await?;
+            process_pending(ctx, run, pr, cfg, elsewhere).await?;
             return Err(e);
         }
     };
@@ -358,7 +362,7 @@ pub async fn watch(
             unreadable(ctx, run, pr, &e).await?;
             {
                 let _pr_guard = pr_lock(run.id).await;
-                process_pending(ctx, run, pr, cfg).await?;
+                process_pending(ctx, run, pr, cfg, elsewhere).await?;
             }
             gate.hold = Some("pr comments unreadable");
             return Ok(gate);
@@ -460,19 +464,25 @@ pub async fn watch(
             None | Some(PrPolicy::Ask) => {}
         }
     }
-    process_pending(ctx, run, pr, cfg).await?;
+    process_pending(ctx, run, pr, cfg, elsewhere).await?;
     // a comment the worker has not received holds the merge; the store keeps it
-    if load_flight(ctx, run.id).await?.is_some()
+    let unhandled = load_flight(ctx, run.id).await?.is_some()
         || ctx
             .store
             .pr_comments(run.id, Some("pending"))
             .await?
             .iter()
-            .any(|c| c.author_class == "trusted")
-    {
+            .any(|c| c.author_class == "trusted");
+    if unhandled {
         gate.hold = Some("trusted PR comments unhandled");
     }
-    report_blocked(ctx, run, pr, cfg, &reviews, &viewer).await?;
+    let blocked = report_blocked(ctx, run, pr, cfg, &reviews, &viewer, elsewhere).await?;
+    if let Some(at) = elsewhere
+        && (unhandled || blocked)
+        && !matches!(run.state, RunState::Closing | RunState::Closed)
+    {
+        checks::tell_elsewhere(ctx, run, pr, at).await?;
+    }
     Ok(gate)
 }
 
@@ -493,7 +503,8 @@ async fn report_blocked(
     cfg: &Config,
     reviews: &[Review],
     viewer: &str,
-) -> Result<()> {
+    elsewhere: Option<&str>,
+) -> Result<bool> {
     let rows = ctx.store.pr_comments(run.id, None).await?;
     let mut logins: Vec<&str> = Vec::new();
     let mut details: Vec<String> = Vec::new();
@@ -539,6 +550,7 @@ async fn report_blocked(
         .meta_set(&blocked_key(run.id), &logins.join(","))
         .await?;
     if !logins.is_empty()
+        && elsewhere.is_none()
         && ctx
             .store
             .notify_once(run.id, &format!("pr_blocked:{}", pr.head_sha))
@@ -559,7 +571,7 @@ async fn report_blocked(
         )
         .await?;
     }
-    Ok(())
+    Ok(!logins.is_empty())
 }
 
 /// The whole PR read failed: after [`UNREADABLE_TICKS`] polls the owner is told, once per
@@ -594,7 +606,13 @@ async fn unreadable(ctx: &SpawnCtx, run: &RunRow, pr: &PrInfo, e: &Error) -> Res
 
 /// Act on every stored pending comment, whenever it was stored: deliver the trusted ones (or
 /// the round in flight) and file the owner item for what is left. Needs `pr_lock`.
-async fn process_pending(ctx: &SpawnCtx, run: &RunRow, pr: &PrInfo, cfg: &Config) -> Result<()> {
+async fn process_pending(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    pr: &PrInfo,
+    cfg: &Config,
+    elsewhere: Option<&str>,
+) -> Result<()> {
     let trusted: Vec<PrComment> = ctx
         .store
         .pr_comments(run.id, Some("pending"))
@@ -603,7 +621,9 @@ async fn process_pending(ctx: &SpawnCtx, run: &RunRow, pr: &PrInfo, cfg: &Config
         .filter(|c| c.author_class == "trusted")
         .collect();
     let fresh = ctx.store.get_run(run.id).await?;
-    if let Err(e) = fix_round(ctx, &fresh, &trusted, cfg).await {
+    if elsewhere.is_none()
+        && let Err(e) = fix_round(ctx, &fresh, &trusted, cfg).await
+    {
         tracing::warn!(ticket = %run.ticket, error = %e, "PR feedback not delivered");
     }
     let fresh = ctx.store.get_run(run.id).await?;
@@ -617,7 +637,11 @@ async fn process_pending(ctx: &SpawnCtx, run: &RunRow, pr: &PrInfo, cfg: &Config
         .pr_comments(run.id, Some("pending"))
         .await?
         .into_iter()
-        .find(|c| !in_flight.contains(&c.comment_id));
+        // trusted ones wait for the worktree: `watch` tells the owner once about them
+        .find(|c| {
+            !in_flight.contains(&c.comment_id)
+                && (elsewhere.is_none() || c.author_class != "trusted")
+        });
     if let Some(c) = next
         && !has_item(ctx, &fresh).await?
     {
@@ -1250,6 +1274,13 @@ async fn follow_one(ctx: &SpawnCtx, run: &RunRow, c: PrComment) -> Result<()> {
     let fresh = ctx.store.get_run(run.id).await?;
     if matches!(fresh.state, RunState::Closing | RunState::Closed) {
         return Err(Error::Other(format!("{} is closed", fresh.ticket)));
+    }
+    // the worktree is somebody else's for now: nothing is sent there or recorded
+    if let Some(at) = checks::elsewhere(ctx, &fresh).await {
+        return Err(Error::Other(format!(
+            "the worktree {at}: put it back on the branch of {} and follow again",
+            fresh.ticket
+        )));
     }
     // nothing is recorded for a host that cannot take it: the owner asks again
     if fresh.state == RunState::Review

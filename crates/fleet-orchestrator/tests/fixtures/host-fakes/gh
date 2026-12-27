@@ -3,7 +3,7 @@
 # <dest>/../../remotes/<owner/name>.git and appends the argv to <dest>/../../gh.log.
 # The clone's origin is the github.com URL, rewritten to the bare repository.
 top=$(dirname "$(dirname "$4")")
-echo "$*" >> "$top/gh.log"
+/usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$@" >> "$top/gh.log"
 [ "$1 $2" = "repo clone" ] || exit 2
 export GIT_CONFIG_GLOBAL=/dev/null
 git clone -q "$top/remotes/$3.git" "$4" || exit 1

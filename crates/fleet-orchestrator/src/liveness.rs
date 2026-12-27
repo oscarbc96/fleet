@@ -117,6 +117,17 @@ pub(crate) fn spawn_recovery_key(run: i64) -> String {
     format!("spawn_recovery:{run}")
 }
 
+/// When the run's deferred relaunch is due (unix seconds), if one waits.
+async fn retry_at(ctx: &SpawnCtx, run: i64) -> Result<Option<i64>> {
+    let v = ctx
+        .store
+        .meta_get(&crate::ops::relaunch_retry_key(run))
+        .await?;
+    Ok(v.as_deref()
+        .and_then(crate::ops::parse_relaunch_retry)
+        .map(|(_, next_at)| next_at))
+}
+
 /// Recover a `spawning` run nobody is launching (fleetd restarted mid-claim, a store error,
 /// Rex down at startup): adopt its worker if that is alive, else requeue it, and hand it to the
 /// owner if that happens again. A tab labelled with the ticket that no other run owns may be the
@@ -762,18 +773,30 @@ impl Liveness {
             // A deferred relaunch (a transient failure, see `ops::relaunch_or_fail`) is retried
             // once its backoff is over; until then the run is not judged for its quiet.
             if run.state == RunState::Running
-                && let Some(v) = ctx
-                    .store
-                    .meta_get(&crate::ops::relaunch_retry_key(run.id))
-                    .await?
-                && let Some((_, next_at)) = crate::ops::parse_relaunch_retry(&v)
+                && let Some(next_at) = retry_at(ctx, run.id).await?
             {
                 if next_at > now_s {
                     continue;
                 }
+                // shutting down: the retry stays due for the next daemon
+                if ctx.run_locks.launches.is_closed() {
+                    continue;
+                }
+                // the pass never waits for a run's lock: a busy run is looked at next time
+                let Ok(guard) = ctx.run_locks.lock_for(run.id).try_lock_owned() else {
+                    tracing::debug!(ticket = %run.ticket, "busy: the relaunch retry waits");
+                    continue;
+                };
+                // what was read before the lock may be over
+                let now_run = ctx.store.get_run(run.id).await?;
+                if now_run.state != RunState::Running
+                    || retry_at(ctx, run.id).await?.is_none_or(|at| at > now_s)
+                {
+                    continue;
+                }
                 // a run with a live launch has nothing to retry: the key is stale (a launch
                 // started some other way), so it goes and the run is judged normally
-                let live = match crate::spawn::live_launch(ctx, &run).await {
+                let live = match crate::spawn::live_launch(ctx, &now_run).await {
                     Ok(l) => l.is_some(),
                     // Rex unreachable: leave the key, look again next pass
                     Err(_) => continue,
@@ -782,22 +805,17 @@ impl Liveness {
                     ctx.store
                         .meta_delete(&crate::ops::relaunch_retry_key(run.id))
                         .await?;
+                    // judging the run may take its lock
+                    drop(guard);
                 } else {
-                    let r = RunRef {
-                        project: run.project.clone(),
-                        ticket: run.ticket.clone(),
-                        kind: run.kind,
-                    };
                     let o = ctx
                         .store
                         .meta_get(&crate::ops::relaunch_overrides_key(run.id))
                         .await?
                         .and_then(|v| serde_json::from_str(&v).ok())
                         .unwrap_or_default();
-                    // the detached trust watcher of a started launch needs nothing here
-                    if let Err(e) = crate::ops::relaunch_or_fail(ctx, &r, &o).await {
-                        tracing::warn!(error = %e, ticket = %run.ticket, "relaunch retry failed");
-                    }
+                    // the task logs its own failure
+                    let _ = crate::ops::relaunch_or_fail_detached(ctx, &now_run, o, guard).await;
                     continue;
                 }
             }

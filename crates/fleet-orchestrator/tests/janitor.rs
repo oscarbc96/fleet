@@ -1240,7 +1240,10 @@ mod daemon_side {
         let bin = rx.root.join("mise");
         fs::write(
             &bin,
-            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", calls.display()),
+            format!(
+                "#!/bin/sh\n/usr/bin/perl -e 'syswrite STDOUT, \"@ARGV\\n\"' -- \"$@\" >> '{}'\n",
+                calls.display()
+            ),
         )
         .unwrap();
         fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();

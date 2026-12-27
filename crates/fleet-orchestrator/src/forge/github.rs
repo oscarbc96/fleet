@@ -562,14 +562,17 @@ impl Forge for GithubForge {
             )
             .await?;
         if !(200..300).contains(&r.status) {
-            return Err(status_error("job log", r.status, &r.body));
+            return Err(match status_error("job log", r.status, &r.body) {
+                Error::Other(msg) if matches!(r.status, 404 | 410) => Error::NotFound(msg),
+                e => e,
+            });
         }
         let all: Vec<&str> = r.body.lines().collect();
         let from = all.len().saturating_sub(lines);
         Ok(all[from..].join("\n"))
     }
 
-    async fn rerun_failed(&self, repo: &RepoRef, workflow_run_id: u64) -> Result<()> {
+    async fn rerun_failed(&self, repo: &RepoRef, workflow_run_id: u64) -> Result<super::Rerun> {
         let r = self
             .send(
                 Verb::Post,
@@ -581,8 +584,15 @@ impl Forge for GithubForge {
                 None,
             )
             .await?;
-        if (200..300).contains(&r.status) {
-            Ok(())
+        // GitHub reruns nothing while any job of the workflow run is still going
+        let running = r.status == 403
+            && message_of(&r.body)
+                .to_lowercase()
+                .contains("already running");
+        if running {
+            Ok(super::Rerun::StillRunning)
+        } else if (200..300).contains(&r.status) {
+            Ok(super::Rerun::Started)
         } else {
             Err(status_error("rerun", r.status, &r.body))
         }

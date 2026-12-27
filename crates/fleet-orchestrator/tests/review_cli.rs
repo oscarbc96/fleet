@@ -356,7 +356,10 @@ fn open_calls_rex_open() {
     let rex = env.temp.path().join("rex-fake");
     std::fs::write(
         &rex,
-        format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()),
+        format!(
+            "#!/bin/sh\n/usr/bin/perl -e 'syswrite STDOUT, \"@ARGV\\n\"' -- \"$@\" >> '{}'\n",
+            log.display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&rex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();

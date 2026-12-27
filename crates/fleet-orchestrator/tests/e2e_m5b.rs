@@ -99,7 +99,7 @@ impl Rig {
             fs::write(
                 &p,
                 format!(
-                    "#!/bin/sh\necho \"{tool} $*\" >> '{}'\nexit 1\n",
+                    "#!/bin/sh\n/usr/bin/perl -e 'syswrite STDOUT, \"@ARGV\\n\"' -- {tool} \"$*\" >> '{}'\nexit 1\n",
                     t.join("trapped.log").display()
                 ),
             )
@@ -475,7 +475,7 @@ fn m5b_end_to_end() {
     assert!(
         doctor.lines().any(|l| l.contains("claude-plugin")
             && l.contains("fleet@fleet 0.0.1")
-            && l.contains("fleet is 0.6.3")),
+            && l.contains("fleet is 0.6.5")),
         "{doctor}"
     );
     let proxied = rig

@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::SystemTime;
 
 use crate::config::{self, Config};
@@ -27,11 +27,18 @@ struct Entry {
     warned: Option<String>,
 }
 
+type Slot = Arc<Mutex<Option<Entry>>>;
+type LoadHook = Box<dyn Fn(&str) + Send + Sync>;
+
 pub struct ProjectCfgCache {
     paths: Paths,
     global: Config,
-    entries: Mutex<HashMap<String, Entry>>,
+    /// One slot per project: its lock is held over a load, so callers that miss together share
+    /// it. The map's own lock is only held to find the slot.
+    entries: Mutex<HashMap<String, Slot>>,
     warns: AtomicUsize,
+    joins: AtomicUsize,
+    load_hook: Option<LoadHook>,
 }
 
 impl ProjectCfgCache {
@@ -41,7 +48,23 @@ impl ProjectCfgCache {
             global,
             entries: Mutex::default(),
             warns: AtomicUsize::new(0),
+            joins: AtomicUsize::new(0),
+            load_hook: None,
         }
+    }
+
+    /// Run `hook` with the project name before each load (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_load_hook(mut self, hook: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.load_hook = Some(Box::new(hook));
+        self
+    }
+
+    /// How many calls found their project's load in flight and waited for it (for tests).
+    #[doc(hidden)]
+    pub fn joins(&self) -> usize {
+        self.joins.load(Ordering::Relaxed)
     }
 
     /// Warnings logged so far (for tests).
@@ -55,26 +78,40 @@ impl ProjectCfgCache {
         let Some(root) = root else {
             return self.global.clone();
         };
+        let slot = Arc::clone(
+            self.entries
+                .lock()
+                .expect("cfg cache lock")
+                .entry(name.to_owned())
+                .or_default(),
+        );
+        // a load that panicked left the slot as it was before: keep using it
+        let mut entry = match slot.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.joins.fetch_add(1, Ordering::Relaxed);
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+        };
+        // read under the slot's lock: a caller that waited sees what the load saw
         let stamps = [
             stamp(&self.paths.config_dir.join("config.toml")),
             stamp(&root.join(".fleet.toml")),
             stamp(&self.paths.config_dir.join(format!("projects/{name}.toml"))),
         ];
-        let prev_warned = {
-            let g = self.entries.lock().expect("cfg cache lock");
-            if let Some(e) = g.get(name)
-                && e.root == root
-                && e.stamps == stamps
-            {
-                return e.cfg.clone();
-            }
-            g.get(name).and_then(|e| e.warned.clone())
+        let prev_warned = match entry.as_ref() {
+            Some(e) if e.root == root && e.stamps == stamps => return e.cfg.clone(),
+            e => e.and_then(|e| e.warned.clone()),
         };
-        // the lock is not held while the files are read
         let project = Project {
             name: name.to_owned(),
             root: root.clone(),
         };
+        if let Some(hook) = &self.load_hook {
+            hook(name);
+        }
         let (cfg, warned) = match config::load(&self.paths, Some(&project), &toml::Table::new()) {
             Ok((c, _)) => (c, None),
             Err(e) => {
@@ -86,15 +123,12 @@ impl ProjectCfgCache {
                 (self.global.clone(), Some(text))
             }
         };
-        self.entries.lock().expect("cfg cache lock").insert(
-            name.to_owned(),
-            Entry {
-                root,
-                stamps,
-                cfg: cfg.clone(),
-                warned,
-            },
-        );
+        *entry = Some(Entry {
+            root,
+            stamps,
+            cfg: cfg.clone(),
+            warned,
+        });
         cfg
     }
 }
