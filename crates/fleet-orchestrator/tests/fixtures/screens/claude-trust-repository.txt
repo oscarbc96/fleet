@@ -1,0 +1,13 @@
+────────────────────────────────────────────────────────────────────────────────
+ Trust this repository?
+
+ │ /tmp/proj/demo
+ │ Opened from
+ │ /tmp/proj/demo-wt-x
+
+ Files here can run code without asking. Learn more
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ enter to confirm · esc to cancel
