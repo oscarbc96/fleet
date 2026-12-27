@@ -476,6 +476,48 @@ fn relative_state_dir_gives_absolute_run_env() {
     assert!(get(&env, "ZDOTDIR").unwrap().ends_with("rel/kit/zdot"));
 }
 
+#[test]
+fn env_has_the_owners_gh_config_dir() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path(), &[]);
+    let r = run(t.path(), ExecLevel::Local);
+    let (own, xdg) = (t.path().join("own-gh"), t.path().join("xdg"));
+    let from_home = p.home.join(".config/gh");
+    for d in [&own, &xdg.join("gh"), &from_home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    // SAFETY: one process per test under nextest
+    unsafe {
+        std::env::set_var("GH_CONFIG_DIR", &own);
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        std::env::set_var("GH_TOKEN", "hunter2");
+        std::env::set_var("GITHUB_TOKEN", "hunter2");
+    }
+    let build = || build_env(&p, &cfg(&[]), &r, None, &which_map(&[]));
+    let env = build();
+    assert_eq!(get(&env, "GH_CONFIG_DIR"), own.to_str());
+    // the login comes as a directory, never as a token, and the XDG dirs stay the run's own
+    assert!(env.iter().all(|(_, v)| v != "hunter2"), "{env:?}");
+    for (k, d) in [
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_CACHE_HOME", "cache"),
+    ] {
+        assert_eq!(get(&env, k), Path::new(&r.run_dir).join(d).to_str(), "{k}");
+    }
+    // SAFETY: as above
+    unsafe { std::env::set_var("GH_CONFIG_DIR", "") };
+    assert_eq!(get(&build(), "GH_CONFIG_DIR"), xdg.join("gh").to_str());
+    // SAFETY: as above
+    unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+    assert_eq!(get(&build(), "GH_CONFIG_DIR"), from_home.to_str());
+    // a directory that is not there is left out, without trying the next one
+    // SAFETY: as above
+    unsafe { std::env::set_var("GH_CONFIG_DIR", t.path().join("gone")) };
+    assert_eq!(get(&build(), "GH_CONFIG_DIR"), None);
+}
+
 #[tokio::test]
 async fn seed_env_is_cleared() {
     let t = tempfile::tempdir().unwrap();

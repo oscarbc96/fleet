@@ -390,6 +390,13 @@ fn p21_guard_hook_and_shim_agree() {
 #[tokio::test]
 async fn p23_opencode_isolated_rounds() {
     let fx = Fx::new().await;
+    let gh = fx.ctx.paths.home.join("owner-gh");
+    fs::create_dir_all(&gh).unwrap();
+    // SAFETY: one process per test under nextest
+    unsafe {
+        std::env::set_var("GH_CONFIG_DIR", &gh);
+        std::env::set_var("GH_TOKEN", "hunter2");
+    }
     let run = fx.spawn(None).await;
     assert_eq!(run.state, RunState::Running);
     let win = fs::read_to_string(fx.rex().join("win.w1")).unwrap();
@@ -413,7 +420,13 @@ async fn p23_opencode_isolated_rounds() {
     );
     // the owner's home (fleet, git and ssh need it), but none of the owner's agent or config
     assert_eq!(get("HOME"), Some(fx.ctx.paths.home.display().to_string()));
-    for k in ["SSH_AUTH_SOCK", "OPENCODE_CONFIG", "CARGO_MANIFEST_DIR"] {
+    assert_eq!(get("GH_CONFIG_DIR"), Some(gh.display().to_string()));
+    for k in [
+        "SSH_AUTH_SOCK",
+        "OPENCODE_CONFIG",
+        "CARGO_MANIFEST_DIR",
+        "GH_TOKEN",
+    ] {
         assert_eq!(get(k), None, "{k}");
     }
     let session = run_session(&fx, &run).await;
