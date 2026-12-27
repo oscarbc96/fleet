@@ -161,6 +161,12 @@ impl Fx {
     /// hub's own).
     pub async fn launched(&self, new: NewRun, host: Option<&str>, block: &str) -> RunRow {
         let run = self.store.insert_run(new).await.unwrap();
+        // what the hub keeps for a reviewer it sends to a host
+        if run.kind == RunKind::Review && host.is_some() {
+            let key = format!("launch_sha:l-{}", run.id);
+            let sha = run.review_sha.clone().unwrap_or_default();
+            self.store.meta_set(&key, &sha).await.unwrap();
+        }
         assert!(self.store.place_run(run.id, host).await.unwrap());
         assert!(self.store.claim_queued(run.id).await.unwrap());
         let id = format!("l-{}", run.id);

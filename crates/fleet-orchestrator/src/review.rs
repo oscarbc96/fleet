@@ -421,6 +421,72 @@ pub(crate) async fn wait_for_rebase(
     Ok(rebase_reason(host))
 }
 
+/// The record of a launch whose reviewer may have read one of several commits.
+const UNKNOWN_COMMIT: &str = "?";
+
+/// The commit the brief of one launch of a placed reviewer names: empty when it names none,
+/// `UNKNOWN_COMMIT` when the hub cannot know it. A launch without a record is unknown too.
+fn launch_commit_key(launch: &str) -> String {
+    format!("launch_sha:{launch}")
+}
+
+async fn launch_commit(store: &dyn Store, launch: &str) -> Result<Option<String>> {
+    let v = store.meta_get(&launch_commit_key(launch)).await?;
+    Ok(v.filter(|v| v != UNKNOWN_COMMIT))
+}
+
+/// Keep the commit sent with `launch`, before it is sent. One launch sent with two commits
+/// reads an unknown one: the host may have either.
+pub(crate) async fn name_launch(store: &dyn Store, launch: &str, sha: Option<&str>) -> Result<()> {
+    let key = launch_commit_key(launch);
+    let sha = sha.unwrap_or_default();
+    let v = match store.meta_get(&key).await? {
+        Some(old) if old != sha => UNKNOWN_COMMIT,
+        _ => sha,
+    };
+    store.meta_set(&key, v).await
+}
+
+/// The host opened `launch` by itself in place of `replaces`, with the brief it last stored:
+/// that of `replaces` or of a launch sent since. Known only when all of these name one commit.
+pub(crate) async fn name_adopted(
+    store: &dyn Store,
+    launches: &[LaunchRow],
+    replaces: &LaunchRow,
+    launch: &str,
+) -> Result<()> {
+    let mut named = launch_commit(store, &replaces.id).await?;
+    for l in launches.iter().filter(|l| l.n >= replaces.n) {
+        if launch_commit(store, &l.id).await? != named {
+            named = None;
+        }
+    }
+    let named = named.as_deref().unwrap_or(UNKNOWN_COMMIT);
+    name_launch(store, launch, Some(named)).await
+}
+
+/// The launch the host opened by itself is the run's reviewer. A moved head it read is taken
+/// into the review.
+pub(crate) async fn adopted(ctx: &SpawnCtx, run: &RunRow, launch: &str) -> Result<()> {
+    let pending = ctx.store.meta_get(&rebase_head_key(run.id)).await?;
+    if pending.is_some() && pending != launch_commit(&*ctx.store, launch).await? {
+        return Ok(());
+    }
+    rebase_over(ctx, run).await
+}
+
+/// The commit a verdict of `review` is about: the one the brief of its current launch names.
+/// `None` when a host's reviewer gave it and the hub cannot know which commit that one read.
+async fn verdict_commit(store: &dyn Store, review: &RunRow) -> Result<Option<Option<String>>> {
+    let launches = store.list_launches(review.id).await?;
+    match crate::link::apply::current_launch(&launches).filter(|l| !l.on_hub()) {
+        Some(l) => Ok(launch_commit(store, &l.id)
+            .await?
+            .map(|sha| Some(sha).filter(|s| !s.is_empty()))),
+        None => Ok(Some(review.review_sha.clone())),
+    }
+}
+
 /// The head the next launch of a waiting review reads. The row and the brief keep the old one
 /// until that launch opened: the old launch can still report until then.
 fn rebase_head_key(review: RunId) -> String {
@@ -1010,17 +1076,25 @@ async fn close_reviewer(
     }
     // Verdict and REVIEW_DONE first, the close last: a retry after a crash never loses the event.
     ctx.store.set_run_verdict(run.id, Some(verdict)).await?;
-    if let Some(parent) = run.parent_run {
+    let commit = verdict_commit(&*ctx.store, &run).await?;
+    // a pass of an unknown commit is no pass: the review is asked for again
+    let unread = verdict == Verdict::Pass && commit.is_none();
+    if let Some(parent) = run.parent_run.filter(|_| !unread) {
         // a verdict never lands on a work run that was closed or sent back to work meanwhile
         let parent_row = ctx.store.get_run(parent).await?;
         if matches!(parent_row.state, RunState::Review | RunState::Closing) {
             ctx.store.set_run_verdict(parent, Some(verdict)).await?;
             // the merge guard compares the work run's review_sha with the PR head
             ctx.store
-                .set_review_sha(parent, run.review_sha.as_deref())
+                .set_review_sha(parent, commit.flatten().as_deref())
                 .await?;
         }
     }
+    let note = if unread {
+        Some("not counted: the commit its reviewer read is not known; reviewing again")
+    } else {
+        note
+    };
     let detail = match note.map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) => format!("{} {n}", verdict.as_str()),
         None => verdict.as_str().to_string(),
@@ -1044,7 +1118,14 @@ async fn close_reviewer(
         .transition(run.id, RunState::Closed, cause, None)
         .await;
     let run = closed_or_undo(ctx, &stops, closed).await?;
-    Ok(Some(book_launches(ctx, run, verdict, note, stops).await))
+    let closed = book_launches(ctx, run, verdict, note, stops).await;
+    if let Some(parent) = closed.run.parent_run.filter(|_| unread) {
+        let cfg = (ctx.cfg_for)(&closed.run.project);
+        if let Err(e) = on_worker_review(ctx, &cfg, parent).await {
+            tracing::warn!(run = parent, error = %e, "the review was not asked again");
+        }
+    }
+    Ok(Some(closed))
 }
 
 /// The work run left `review` for work (changes asked): round N's verdict and pinned sha are

@@ -567,9 +567,15 @@ async fn apply_one(
                     if run.kind == RunKind::Review
                         && let Some(RebaseRefusal::Moved(head)) = rebase_refusal(&text)
                     {
-                        moved = review_moved(ctx, &run, host, &head)
-                            .await?
-                            .map(|w| (w, head));
+                        // the launch is still in its call: kept for when it is running
+                        if run.state == RunState::Spawning {
+                            let key = moved_key(&at.launch_id);
+                            ctx.store.meta_set(&key, &head).await?;
+                        } else {
+                            moved = review_moved(ctx, &run, host, &head)
+                                .await?
+                                .map(|w| (w, head));
+                        }
                     } else {
                         raise_needs_owner(
                             &ctx.hub,
@@ -609,6 +615,29 @@ async fn apply_one(
             Ok(None)
         }
     }
+}
+
+/// The moved head a host named for `launch` while it was in its call.
+fn moved_key(launch: &str) -> String {
+    format!("launch_moved:{launch}")
+}
+
+/// Book the news kept for `launch`, now that `run` is running: the work run and the head to
+/// write on its row.
+pub(crate) async fn heard_moved(
+    ctx: &SpawnCtx,
+    run: RunId,
+    host: &str,
+    launch: &str,
+) -> Result<Option<(RunId, String)>> {
+    let key = moved_key(launch);
+    let Some(head) = ctx.store.meta_get(&key).await?.filter(|h| !h.is_empty()) else {
+        return Ok(None);
+    };
+    let run = ctx.store.get_run(run).await?;
+    let work = review_moved(ctx, &run, host, &head).await?;
+    ctx.store.meta_delete(&key).await?;
+    Ok(work.map(|w| (w, head)))
 }
 
 /// The host did not start its dead reviewer again: the head moved under it. The review goes
@@ -922,6 +951,9 @@ async fn adopt(
                 claude_home: None,
                 host: Some(host.to_string()),
             };
+            if run.kind == RunKind::Review {
+                crate::review::name_adopted(&*ctx.store, &launches, old, &at.launch_id).await?;
+            }
             ctx.store.insert_adopted_launch(launch, at.launch_n).await?;
         }
         _ => return Ok(refused(host, at, Fence::Stale)),
@@ -963,6 +995,9 @@ async fn adopt(
     ctx.store
         .meta_delete(&crate::spawn::from_review_key(run.id))
         .await?;
+    if run.kind == RunKind::Review {
+        crate::review::adopted(ctx, &run, &at.launch_id).await?;
+    }
     let state = ctx.store.get_run(run.id).await?.state;
     if state == RunState::Failed {
         ctx.store

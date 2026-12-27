@@ -276,7 +276,8 @@ gap:
 
 ## Upgrade
 
-Upgrade the worker hosts first, then the hub. From the hub:
+Upgrade the worker hosts first, then the hub. The next release is the exception: upgrade the hub
+first (see the upgrade notes in the README). From the hub:
 
 ```sh
 fleet hosts upgrade vm --to <version>

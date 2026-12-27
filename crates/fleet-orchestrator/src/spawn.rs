@@ -2683,6 +2683,7 @@ async fn prepare_placed(
         launch_id,
         launch_n: launch.n,
     };
+    name_review(ctx, &spec).await?;
     stop_elsewhere(ctx, run, Some(host)).await?;
     // only a launch that opened on this host can be relaunched there, unless the host lost it
     let known = match prev {
@@ -2706,6 +2707,15 @@ async fn prepare_placed(
         None => HostCall::Spawn(Box::new(spec)),
     };
     Ok((call, at, repo))
+}
+
+/// Before a reviewer's spec is sent: the commit its brief names.
+async fn name_review(ctx: &SpawnCtx, spec: &SpawnSpec) -> Result<()> {
+    if spec.kind != RunKind::Review {
+        return Ok(());
+    }
+    let sha = spec.review_sha.as_deref();
+    crate::review::name_launch(&*ctx.store, &spec.at.launch_id, sha).await
 }
 
 /// The run is starting somewhere else than the hosts of these launches: book every one still
@@ -2971,7 +2981,7 @@ impl Sent {
     }
 
     async fn apply(&self, run: &RunRow, reply: Result<HostReply>, then: &mut Then) -> Result<()> {
-        let (ctx, id) = (&self.ctx, self.at.run);
+        let (ctx, id, launch) = (&self.ctx, self.at.run, &self.at.launch_id);
         let launches = match again(|| ctx.store.list_launches(id)).await {
             Ok(l) => l,
             Err(e) => {
@@ -3001,7 +3011,11 @@ impl Sent {
                     return Ok(());
                 };
                 self.running(run, &launches, facts, &block).await?;
-                if let Some(text) = self.take_waiting(&run_dir).await? {
+                // said while the launch was in its call: the worker is gone already
+                let news = crate::link::apply::heard_moved(ctx, id, &self.host, launch).await?;
+                if let Some((work, head)) = news {
+                    *then = Then::Head { work, head };
+                } else if let Some(text) = self.take_waiting(&run_dir).await? {
                     *then = Then::Say(text);
                 }
                 Ok(())
@@ -3431,6 +3445,7 @@ pub(crate) async fn resend_placed(ctx: &SpawnCtx, host: &str, at: &LaunchRef) ->
         }
     };
     spec.at = at.clone();
+    name_review(ctx, &spec).await?;
     let launches = ctx.store.list_launches(run.id).await?;
     if launches
         .iter()

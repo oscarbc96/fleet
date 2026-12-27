@@ -236,6 +236,12 @@ mod hook_link_tests {
             })
             .await
             .unwrap();
+        if kind == RunKind::Review {
+            // what the hub keeps for a launch it sends
+            crate::review::name_launch(&*ctx.store, &id, None)
+                .await
+                .unwrap();
+        }
         ctx.store
             .set_launch_rex(&id, Some("w1"), "b1")
             .await
