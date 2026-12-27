@@ -633,7 +633,9 @@ impl SyncRunner {
         }
         let run_state = open_tickets.get(&t.id).copied();
         let has_run = run_state.is_some();
-        if is_ready(t, &cfg.tracker.ready_label) && !has_run && !cfg.auto_start.enabled {
+        // no open-run filter here: a run row whose spawn still holds the guard may yet be cancelled,
+        // and `announce` reads the run itself, after the guard
+        if is_ready(t, &cfg.tracker.ready_label) && !cfg.auto_start.enabled {
             self.announce(ctx, project, &t.id, &t.title, rep).await?;
         }
         if let MirrorChange::Changed { old_state } = change

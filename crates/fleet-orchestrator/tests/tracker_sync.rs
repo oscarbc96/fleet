@@ -279,6 +279,7 @@ async fn ticket_with_open_run_no_new_issue() {
         .push_change(ticket("GH-1", TicketState::Ready));
     assert!(fx.pass().await.new_issues.is_empty());
     assert!(fx.events("NEW_ISSUE").await.is_empty());
+    assert!(fx.held_issues().await.is_empty());
 }
 
 #[tokio::test]
@@ -1093,4 +1094,174 @@ async fn spawned_run_closed_before_the_next_pass_raises_nothing() {
     fx.advance(61);
     fx.pass().await;
     assert!(fx.announced().await.is_empty());
+}
+
+/// The sync lists the ticket between the run row and a failed write of the run dir, which
+/// waits on a FIFO.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spawn_failing_after_its_run_row_announces_once() {
+    let fx = Fx::new(&["demo"]).await;
+    let (held, task) = fx.held_spawn("GH-1").await;
+    let dir = fx.ctx.paths.run_dir("demo", "GH-1", RunKind::Work, 1);
+    std::fs::create_dir_all(dir.join("status")).unwrap();
+    let fifo = dir.join("brief.md");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    held.answer.notify_one();
+    while fx
+        .store
+        .find_run("demo", "GH-1", RunKind::Work)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    assert!(fx.announced().await.is_empty());
+    std::fs::read_to_string(&fifo).unwrap();
+    assert!(task.await.unwrap().is_err());
+    let run = fx
+        .store
+        .find_run("demo", "GH-1", RunKind::Work)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, RunState::Closed);
+    for _ in 0..3 {
+        fx.advance(61);
+        fx.pass().await;
+    }
+    assert_eq!(fx.announced().await, [of("demo", "GH-1")]);
+}
+
+/// A second spawn begins inside the resolve: `cfg_for` runs there after the first check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spawn_starting_while_a_held_issue_resolves_keeps_it() {
+    let mut fx = Fx::new(&["demo"]).await;
+    let (held, task) = fx.held_spawn("GH-1").await;
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    held.fail.store(true, SeqCst);
+    held.answer.notify_one();
+    assert!(task.await.unwrap().is_err());
+
+    let second: Arc<Mutex<Option<Spawning>>> = Default::default();
+    let calls = AtomicUsize::new(0);
+    let old = fx.ctx.cfg_for.clone();
+    let (ctx, slot, h) = (fx.ctx.clone(), second.clone(), held.clone());
+    let root = fx._dir.path().join("demo");
+    fx.ctx.cfg_for = Arc::new(move |p| {
+        let mut cfg = old(p);
+        // 1: the due check, 2: announce_held
+        if calls.fetch_add(1, SeqCst) == 1 {
+            let (ctx, root) = (ctx.clone(), root.clone());
+            let mut c = cfg.clone();
+            c.tracker.backend = TrackerBackend::Github;
+            *slot.lock().unwrap() = Some(tokio::spawn(async move {
+                let params: SpawnParams = serde_json::from_value(
+                    serde_json::json!({"project_root": root, "ticket": "GH-1"}),
+                )
+                .unwrap();
+                let project = Project {
+                    name: "demo".into(),
+                    root,
+                };
+                spawn::prepare_run(&ctx, &project, &c, &params).await
+            }));
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(h.entered.notified())
+            });
+        }
+        cfg.tracker.poll = Duration::from_secs(60);
+        cfg
+    });
+    fx.pass().await;
+    assert!(fx.announced().await.is_empty());
+    let t = second.lock().unwrap().take().expect("hook ran");
+    held.answer.notify_one();
+    assert!(t.await.unwrap().is_err());
+    fx.pass().await;
+    assert_eq!(fx.announced().await, [of("demo", "GH-1")]);
+}
+
+/// A held ticket that closed on the tracker is forgotten.
+#[tokio::test]
+async fn held_new_issue_of_a_closed_ticket_is_dropped() {
+    let fx = Fx::new(&["demo"]).await;
+    let (_held, task) = fx.held_spawn("GH-1").await;
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    task.abort();
+    let _ = task.await;
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Done));
+    fx.advance(61);
+    fx.pass().await;
+    assert!(fx.announced().await.is_empty());
+    assert!(
+        fx.store
+            .meta_keys("tracker.new_issue_held/")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The fixture's spawn holds a NEW_ISSUE for `GH-1` and ends without a run.
+async fn held_then_aborted(fx: &Fx) {
+    let (_held, task) = fx.held_spawn("GH-1").await;
+    fx.opener
+        .tracker("demo")
+        .push_change(ticket("GH-1", TicketState::Ready));
+    fx.pass().await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+impl Fx {
+    async fn held_issues(&self) -> Vec<String> {
+        self.store
+            .meta_keys("tracker.new_issue_held/")
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn held_new_issue_with_an_open_run_is_dropped() {
+    let fx = Fx::new(&["demo"]).await;
+    held_then_aborted(&fx).await;
+    fx.open_run("demo", "GH-1").await;
+    fx.pass().await;
+    assert!(fx.announced().await.is_empty());
+    assert!(fx.held_issues().await.is_empty());
+}
+
+#[tokio::test]
+async fn held_new_issue_is_dropped_once_auto_start_is_on() {
+    let mut fx = Fx::new(&["demo"]).await;
+    held_then_aborted(&fx).await;
+    let old = fx.ctx.cfg_for.clone();
+    fx.ctx.cfg_for = Arc::new(move |p| {
+        let mut cfg = old(p);
+        cfg.auto_start.enabled = true;
+        cfg
+    });
+    fx.pass().await;
+    assert!(fx.announced().await.is_empty());
+    assert!(fx.held_issues().await.is_empty());
 }

@@ -73,7 +73,7 @@ impl Rig {
     }
 
     /// The tick's tracker sync of `demo` is never due. The first tick has no fixed time: a sync
-    /// that meets a ticket while its spawn is under way raises NEW_ISSUE and TRACKER_SYNC.
+    /// that meets a changed ticket raises TRACKER_SYNC (NEW_ISSUE waits while its spawn runs).
     /// `fleet tracker sync` still runs one.
     pub fn no_tick_sync(&self) {
         std::fs::create_dir_all(self.state()).unwrap();
