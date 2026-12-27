@@ -85,21 +85,6 @@ fn io(path: &Path, source: std::io::Error) -> crate::Error {
     }
 }
 
-/// The binary `env -i` must run: the configured one made absolute (a PATH search for a bare
-/// name), because the cleared environment has no PATH to search.
-fn resolve_bin(bin: &Path) -> PathBuf {
-    if bin.components().count() > 1 {
-        return std::path::absolute(bin).unwrap_or_else(|_| bin.to_path_buf());
-    }
-    std::env::var_os("PATH")
-        .and_then(|p| {
-            std::env::split_paths(&p)
-                .map(|d| d.join(bin))
-                .find(|c| c.is_file())
-        })
-        .unwrap_or_else(|| bin.to_path_buf())
-}
-
 /// Everything an opencode launch needs besides the tab: the run's seeded data dir, its config
 /// dir with the plugin, the guard shim and the session. Returns the tab's argv: `env -i` with
 /// the isolated environment (the owner's environment never leaks in), then opencode; and the
@@ -116,7 +101,8 @@ pub(crate) async fn prepare(
     let run_dir = PathBuf::from(&run.run_dir);
     let mut kit = ctx.paths.clone().with_oc_kit(&cfg.opencode.kit_dir);
     kit.fleet_bin = super::env::worker_fleet_bin(&kit.fleet_bin, &kit.home);
-    let oc_bin = resolve_bin(&kit.opencode_bin);
+    // the real binary, absolute: the cleared environment has no PATH and breaks a mise shim
+    let oc_bin = super::resolve_opencode(&kit.opencode_bin, &kit.home, &|k| std::env::var_os(k))?;
 
     // the run's own data dir: the seed copy keeps accounts, never sessions (a relaunch keeps
     // the sessions it already has)

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use fleet_orchestrator::config::ExecLevel;
 use fleet_orchestrator::config::OpencodeCfg;
-use fleet_orchestrator::opencode::{build_env, copy_seed_into, rebuild_seed};
+use fleet_orchestrator::opencode::{build_env, copy_seed_into, rebuild_seed, resolve_opencode};
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::state::RunState;
 use fleet_orchestrator::store::RunRow;
@@ -609,4 +609,115 @@ async fn seed_times_out() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(left, vec![std::ffi::OsString::from("previous")]);
+}
+
+// the opencode binary
+
+fn script(path: &Path, body: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// The variables the resolver reads; `FLEET_MISE_BIN` is always a fake.
+fn lookup(path: &[&Path], mise: &Path) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+    let path = std::env::join_paths(path).unwrap();
+    let mise = mise.as_os_str().to_owned();
+    move |k| match k {
+        "PATH" => Some(path.clone()),
+        "FLEET_MISE_BIN" => Some(mise.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+fn opencode_behind_a_shim_on_path_is_the_real_one() {
+    let t = tempfile::tempdir().unwrap();
+    let (shims, bin) = (t.path().join("mise/shims"), t.path().join("bin"));
+    script(&shims.join("opencode"), "exit 1");
+    script(&bin.join("opencode"), "exit 0");
+    let no_mise = t.path().join("no-mise");
+    let got = resolve_opencode(
+        Path::new("opencode"),
+        t.path(),
+        &lookup(&[&shims, &bin], &no_mise),
+    )
+    .unwrap();
+    assert_eq!(got, bin.join("opencode"));
+}
+
+#[test]
+fn opencode_shim_resolves_through_mise_to_the_latest_link() {
+    let t = tempfile::tempdir().unwrap();
+    let shim = t.path().join("mise/shims/opencode");
+    script(&shim, "exit 1");
+    let tool = t.path().join("mise/installs/opencode");
+    script(&tool.join("1.0.0/opencode"), "exit 0");
+    std::os::unix::fs::symlink("./1.0.0", tool.join("latest")).unwrap();
+    let mise = t.path().join("fake-mise");
+    script(
+        &mise,
+        &format!("echo '{}'", tool.join("1.0.0/opencode").display()),
+    );
+    let shims = shim.parent().unwrap();
+    // found by name, and named by path (`FLEET_OPENCODE_BIN`)
+    for bin in [Path::new("opencode"), shim.as_path()] {
+        let got = resolve_opencode(bin, t.path(), &lookup(&[shims], &mise)).unwrap();
+        assert_eq!(got, tool.join("latest/opencode"), "{}", bin.display());
+    }
+}
+
+#[test]
+fn opencode_with_only_a_shim_is_an_error_that_names_it() {
+    let t = tempfile::tempdir().unwrap();
+    let shim = t.path().join("mise/shims/opencode");
+    script(&shim, "exit 1");
+    let mise = t.path().join("fake-mise");
+    script(&mise, "exit 1");
+    for bin in [Path::new("opencode"), shim.as_path()] {
+        let err = resolve_opencode(bin, t.path(), &lookup(&[shim.parent().unwrap()], &mise))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(shim.to_str().unwrap()), "{err}");
+        assert!(err.contains("install opencode"), "{err}");
+        assert!(err.contains("FLEET_OPENCODE_BIN"), "{err}");
+    }
+}
+
+#[test]
+fn opencode_explicit_path_stays() {
+    let t = tempfile::tempdir().unwrap();
+    let (chosen, other) = (t.path().join("own/opencode"), t.path().join("bin"));
+    script(&chosen, "exit 0");
+    script(&other.join("opencode"), "exit 0");
+    let no_mise = t.path().join("no-mise");
+    let got = resolve_opencode(&chosen, t.path(), &lookup(&[&other], &no_mise)).unwrap();
+    assert_eq!(got, chosen);
+}
+
+#[tokio::test]
+async fn seed_error_carries_the_end_of_stderr() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path(), &[]);
+    let broken = t.path().join("broken-opencode");
+    // far more than a pipe holds, then the reason
+    script(
+        &broken,
+        "i=0\nwhile [ $i -lt 3000 ]; do echo \"noise line $i of the broken build, long enough to fill a pipe\" >&2; i=$((i+1)); done\necho 'No version is set for shim: opencode' >&2\nexit 1",
+    );
+    let err = rebuild_seed(&p, &broken, TIMEOUT)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("could not build the opencode seed db"),
+        "{err}"
+    );
+    assert!(
+        err.contains("No version is set for shim: opencode"),
+        "{err}"
+    );
+    assert!(err.contains("noise line 2999"), "{err}");
+    assert!(!err.contains("noise line 2990"), "{err}");
+    assert!(err.len() < 800, "{}", err.len());
 }

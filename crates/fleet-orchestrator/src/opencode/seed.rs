@@ -1,6 +1,7 @@
 //! The seed opencode data dir: an empty migrated db with only the account and credential
 //! tables of the owner's own opencode copied in. Every worker's `XDG_DATA_HOME` starts from it.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -14,6 +15,10 @@ use crate::{Error, Result};
 /// Tables copied from the owner's db; nothing else (no sessions, no messages).
 const CREDENTIAL_TABLES: [&str; 4] = ["account", "account_state", "control_account", "credential"];
 
+/// How much of a failed seed build's stderr goes in the error.
+const TAIL_LINES: usize = 5;
+const TAIL_CHARS: usize = 500;
+
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
     move |source| Error::Io {
         path: path.to_path_buf(),
@@ -23,6 +28,24 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
 
 fn nonempty(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.len() > 0)
+}
+
+/// The last lines of the file at `path`, at most [`TAIL_LINES`] and [`TAIL_CHARS`].
+fn tail(path: &Path) -> String {
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut f = std::fs::File::open(path)?;
+        let len = f.metadata()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(4 * TAIL_CHARS as u64)))?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        Ok(buf)
+    };
+    let bytes = read().unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let last = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
+    let skip = last.chars().count().saturating_sub(TAIL_CHARS);
+    last.chars().skip(skip).collect()
 }
 
 /// `<kit>/seed/opencode/opencode.db`, the seed db of this kit.
@@ -62,6 +85,10 @@ pub async fn rebuild_seed(paths: &Paths, oc_bin: &Path, timeout: Duration) -> Re
         for (_, d) in &dirs {
             std::fs::create_dir_all(d).map_err(|e| cleanup(io(d)(e)))?;
         }
+        // stderr goes to a file, not a pipe: it never fills, and nothing the child leaves running
+        // can keep the read waiting
+        let log = build.join("stderr.log");
+        let stderr = std::fs::File::create(&log).map_err(|e| cleanup(io(&log)(e)))?;
         let mut cmd = tokio::process::Command::new(oc_bin);
         cmd.args(["run", "--standalone", "-m", "fleet/none", "x"])
             .current_dir(&cwd)
@@ -74,7 +101,7 @@ pub async fn rebuild_seed(paths: &Paths, oc_bin: &Path, timeout: Duration) -> Re
             .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .kill_on_drop(true);
         for (k, d) in &dirs {
             cmd.env(k, d);
@@ -99,9 +126,13 @@ pub async fn rebuild_seed(paths: &Paths, oc_bin: &Path, timeout: Duration) -> Re
             ))));
         }
         if !nonempty(&build.join("opencode/opencode.db")) {
-            return Err(cleanup(Error::Other(
-                "could not build the opencode seed db".into(),
-            )));
+            let said = match tail(&log) {
+                t if t.is_empty() => t,
+                t => format!(": {} said:\n{t}", oc_bin.display()),
+            };
+            return Err(cleanup(Error::Other(format!(
+                "could not build the opencode seed db{said}"
+            ))));
         }
         let dest = seed.join("opencode");
         let _ = std::fs::remove_dir_all(&dest);
