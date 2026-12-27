@@ -157,6 +157,20 @@ fn hung_route_backs_off_and_keeps_the_last_answer() {
     assert_eq!(logs.count("route answers again"), 1);
 }
 
+#[test]
+fn a_route_that_cannot_start_keeps_the_last_answer() {
+    let t = tempfile::tempdir().unwrap();
+    let route = fake(t.path(), "exit 1");
+    let missing = t.path().join("missing");
+    set_probe_limit(support::WAIT);
+    // no answer yet: unknown, and nothing backs off the next call
+    assert_eq!(network_up(&missing), None);
+    assert_eq!(network_up(&route), Some(false));
+    assert_eq!(network_up(&missing), Some(false));
+    assert_eq!(network_up(&route), Some(false));
+    assert_eq!(calls(t.path()), 2, "a failed start backs nothing off");
+}
+
 /// A fake `route` that, while `<dir>/hold` exists, waits for it to go, then answers: up only
 /// while `<dir>/up` exists.
 fn held_route(dir: &Path) -> PathBuf {

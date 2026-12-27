@@ -328,10 +328,11 @@ pub async fn read_power_bounded(
 }
 
 /// `route` answers, never cached between calls: callers during a run wait for its answer, and the
-/// last one is kept when it hangs.
+/// last one is kept when it hangs or cannot be started.
 static ROUTE: ProbeCache<Option<bool>> = ProbeCache::joining(Duration::ZERO);
 
-/// One `route -n get default`; `None` when it hung and was killed.
+/// One `route -n get default`; `None` when it hung and was killed. A run that failed otherwise
+/// repeats the last answer, with no back off.
 fn probe_route(route_bin: &Path) -> Option<Option<bool>> {
     let mut cmd = Command::new(route_bin);
     cmd.args(["-n", "get", "default"]);
@@ -340,9 +341,10 @@ fn probe_route(route_bin: &Path) -> Option<Option<bool>> {
             ROUTE_HANG.timed_out();
             None
         }
-        r => {
+        Err(_) => Some(ROUTE.peek()),
+        Ok((status, _)) => {
             ROUTE_HANG.answered();
-            Some(r.ok().map(|(status, _)| status.success()))
+            Some(Some(status.success()))
         }
     }
 }
@@ -353,9 +355,9 @@ pub fn route_joins() -> u64 {
     ROUTE.joins()
 }
 
-/// `route -n get default` exit 0 means a default route exists. `None` when `route` cannot run.
-/// A call made while `route` runs waits for that run. After a hang the last answer stands, so it
-/// is not seen as a network change.
+/// `route -n get default` exit 0 means a default route exists. A call made while `route` runs
+/// waits for that run. After a hang, or when `route` cannot be started, the last answer stands,
+/// so it is not seen as a network change. `None` when there was never an answer.
 pub fn network_up(route_bin: &Path) -> Option<bool> {
     ROUTE.refresh_at(Instant::now(), || probe_route(route_bin))
 }
