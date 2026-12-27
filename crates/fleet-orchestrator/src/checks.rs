@@ -180,20 +180,6 @@ struct Located {
 /// The `needs_owner` reason, and dedupe slot, of a worktree that left its run's branch.
 const ELSEWHERE: &str = "worktree_elsewhere";
 
-/// The branch a rebase stopped in `cwd` will return to.
-async fn rebasing(cwd: &str) -> Option<String> {
-    for state in ["rebase-merge", "rebase-apply"] {
-        let file = format!("{state}/head-name");
-        let path = git(cwd, &["rev-parse", "--git-path", &file]).await?;
-        if let Ok(name) = std::fs::read_to_string(Path::new(cwd).join(path))
-            && let Some(branch) = name.trim().strip_prefix("refs/heads/")
-        {
-            return Some(branch.to_string());
-        }
-    }
-    None
-}
-
 /// What the run's worktree is on when that is not the run's branch.
 pub(crate) async fn elsewhere(ctx: &SpawnCtx, run: &RunRow) -> Option<String> {
     locate(ctx, run).await?.elsewhere
@@ -229,7 +215,7 @@ async fn locate(ctx: &SpawnCtx, run: &RunRow) -> Option<Located> {
     // a worker stopped on a conflict in its own rebase is still on its branch
     let mut stopped = false;
     if checked_out == "HEAD"
-        && let Some(b) = rebasing(cwd).await
+        && let Some(b) = crate::worktree::rebasing(Path::new(cwd))
     {
         checked_out = b;
         stopped = true;
@@ -245,7 +231,7 @@ async fn locate(ctx: &SpawnCtx, run: &RunRow) -> Option<Located> {
         "HEAD" => "has a detached HEAD".to_string(),
         other => format!("is on {other}"),
     });
-    // outside `running` a fix round relaunches, and the relaunch refuses a detached HEAD
+    // outside `running` a fix round relaunches: not into a half done rebase
     let elsewhere = elsewhere.or_else(|| {
         (stopped && run.state != RunState::Running).then(|| "has a stopped rebase".into())
     });
