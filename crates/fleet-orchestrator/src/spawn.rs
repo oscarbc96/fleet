@@ -102,11 +102,14 @@ pub struct RunLocks {
     spawning: Arc<std::sync::Mutex<HashMap<(String, String), usize>>>,
     /// The launches [`start_detached`] left behind; closed once the daemon shuts down.
     pub(crate) launches: tokio_util::task::TaskTracker,
+    /// Makes the closed check and the spawn of [`detach`] one step against the close.
+    closing: Arc<std::sync::Mutex<()>>,
 }
 
 impl RunLocks {
     /// Shutdown has begun: the queue starts nothing more.
     pub fn stop_launches(&self) {
+        let _closing = self.closing.lock().expect("closing");
         self.launches.close();
     }
 
@@ -914,20 +917,29 @@ pub async fn start_detached(ctx: &SpawnCtx, id: RunId) -> Result<()> {
             .await
             .map(drop)
     };
-    detach(ctx, id, guard, "queued launch failed", work).await
+    if !detach(ctx, id, guard, "queued launch failed", work).await?
+        && ctx.store.get_run(id).await?.state == RunState::Spawning
+    {
+        // shutdown began after the claim: the next daemon starts it
+        ctx.store
+            .transition(id, RunState::Queued, Cause::SpawnAborted, None)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Runs a launch in a task of [`RunLocks::launches`] that owns `guard` (the run's lock) until
 /// the whole of `work` ended. Returns when `work` tells `opened`, or with its result when it
 /// ends before. Nobody reads the result once the caller went on, so the task logs its own
-/// error, as `what`. A panic in `work` fails a run it left `spawning`.
+/// error, as `what`. A panic in `work` fails a run it left `spawning`. False, with `work` not
+/// begun, once [`RunLocks::stop_launches`] was called.
 pub(crate) async fn detach<G, F, Fut>(
     ctx: &SpawnCtx,
     id: RunId,
     guard: G,
     what: &'static str,
     work: F,
-) -> Result<()>
+) -> Result<bool>
 where
     G: Send + 'static,
     F: FnOnce(SpawnCtx, tokio::sync::oneshot::Sender<()>) -> Fut,
@@ -936,6 +948,11 @@ where
     let (opened, on_open) = tokio::sync::oneshot::channel();
     let owned = ctx.clone();
     let work = work(ctx.clone(), opened);
+    let closing = ctx.run_locks.closing.lock().expect("closing");
+    if ctx.run_locks.launches.is_closed() {
+        tracing::debug!(run = id, "shutting down: nothing is started");
+        return Ok(false);
+    }
     let mut task = ctx.run_locks.launches.spawn(async move {
         let _guard = guard;
         let res = match AssertUnwindSafe(work).catch_unwind().await {
@@ -947,10 +964,11 @@ where
         }
         res
     });
+    drop(closing);
     tokio::select! {
         biased;
-        Ok(()) = on_open => Ok(()),
-        res = &mut task => res.map_err(|e| err(format!("launch task: {e}")))?,
+        Ok(()) = on_open => Ok(true),
+        res = &mut task => res.map_err(|e| err(format!("launch task: {e}")))?.map(|()| true),
     }
 }
 
