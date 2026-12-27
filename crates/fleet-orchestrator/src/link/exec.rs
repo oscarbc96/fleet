@@ -27,7 +27,7 @@ use crate::placed::is_repo;
 use crate::project::{self, Project};
 use crate::protocol::{RunRef, SpawnOverrides, WorktreeReq};
 use crate::remote::doctor::{LocalBins, local_checks};
-use crate::spawn::{self, RunLocks, SpawnCtx, SpawnFile};
+use crate::spawn::{self, Mode, RunLocks, SpawnCtx, SpawnFile};
 use crate::state::{Cause, RunState};
 use crate::store::{
     LaunchRow, LinkLaunch, NewRun, OutboxEntry, RunId, RunParams, RunRow, Tokens, Verdict,
@@ -1647,7 +1647,8 @@ pub(crate) async fn cap_linked(
 }
 
 /// A worker host has no queue pass: every queued linked run is launched here, and a tab whose
-/// launch was not recorded (a crash) is.
+/// launch was not recorded (a crash) is recorded. It waits for no lock and for no opencode: what
+/// is busy is looked at next time, and a launch goes on in its own task.
 pub(crate) async fn relaunch_linked(ctx: &SpawnCtx) -> Result<()> {
     let mut runs = std::collections::BTreeMap::<RunId, Vec<LinkLaunch>>::new();
     for l in ctx.store.link_launches().await? {
@@ -1674,26 +1675,40 @@ pub(crate) async fn relaunch_linked(ctx: &SpawnCtx) -> Result<()> {
         if !queued && link.spawned.is_some() {
             continue;
         }
-        let hub = HUB_RUNS.lock_for(link.hub_run);
-        let _g = hub.lock().await;
-        if let Err(e) = relaunch_one(ctx, id).await {
+        let Ok(hub) = HUB_RUNS.lock_for(link.hub_run).try_lock_owned() else {
+            tracing::debug!(run = id, "busy: the linked run waits");
+            continue;
+        };
+        if let Err(e) = relaunch_one(ctx, id, hub).await {
             tracing::warn!(error = %e, run = id, "relaunching a linked run failed");
         }
     }
     Ok(())
 }
 
-async fn relaunch_one(ctx: &SpawnCtx, id: RunId) -> Result<()> {
+/// The run's retry is not due yet.
+async fn backing_off(ctx: &SpawnCtx, id: RunId) -> Result<bool> {
+    let retry = ctx.store.meta_get(&ops::relaunch_retry_key(id)).await?;
+    let next_at = retry.as_deref().and_then(ops::parse_relaunch_retry);
+    Ok(next_at.is_some_and(|(_, at)| at > ctx.clock.now().as_second()))
+}
+
+/// `hub` is the hub run's lock, taken by the caller: a launch keeps it, with the run's own.
+async fn relaunch_one(
+    ctx: &SpawnCtx,
+    id: RunId,
+    hub: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<()> {
     let run = ctx.store.get_run(id).await?;
+    let lock = ctx.run_locks.lock_for(id);
     if run.state != RunState::Queued {
-        let lock = ctx.run_locks.lock_for(id);
-        let _g = lock.lock().await;
+        let Ok(_g) = lock.try_lock() else {
+            tracing::debug!(run = id, "busy: the linked run waits");
+            return Ok(());
+        };
         return announce(ctx, id).await;
     }
-    let retry = ctx.store.meta_get(&ops::relaunch_retry_key(id)).await?;
-    if let Some((_, next_at)) = retry.as_deref().and_then(ops::parse_relaunch_retry)
-        && next_at > ctx.clock.now().as_second()
-    {
+    if backing_off(ctx, id).await? {
         return Ok(());
     }
     let cfg = (ctx.cfg_for)(&run.project);
@@ -1726,15 +1741,35 @@ async fn relaunch_one(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     {
         return ctx.store.set_waiting_reason(id, Some(reason)).await;
     }
-    let lock = ctx.run_locks.lock_for(id);
-    let _g = lock.lock().await;
-    // shutdown may have begun while Rex and the accounts were asked
-    if ctx.run_locks.launches.is_closed() {
+    let Ok(guard) = lock.clone().try_lock_owned() else {
+        tracing::debug!(run = id, "busy: the linked run waits");
+        return Ok(());
+    };
+    // what was read before the lock may be over
+    if ctx.store.get_run(id).await?.state != RunState::Queued || backing_off(ctx, id).await? {
         return Ok(());
     }
-    // deferring: a transient failure holds the run for the next pass. The detached trust
-    // watcher needs nothing here
-    spawn::launch_locked(ctx, id, Cause::Scheduler, true, &Default::default()).await?;
+    let work = move |ctx: SpawnCtx, opened| async move {
+        // deferring: a transient failure holds the run for the next pass
+        let mode = Mode {
+            defer: true,
+            opened: Some(opened),
+        };
+        let o = SpawnOverrides::default();
+        // the detached trust watcher needs nothing here
+        spawn::launch_held(&ctx, id, Cause::Scheduler, mode, &o)
+            .await
+            .map(drop)
+    };
+    // nothing starts once shutdown began, and the task logs its own failure
+    let _ = spawn::detach(
+        ctx,
+        id,
+        (guard, hub),
+        "relaunching a linked run failed",
+        work,
+    )
+    .await;
     Ok(())
 }
 

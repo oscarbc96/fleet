@@ -15,6 +15,7 @@ use fleet_orchestrator::link::wire::{
 use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::opencode;
 use fleet_orchestrator::ops::SayOutcome;
+use fleet_orchestrator::protocol::WorktreeReq;
 use fleet_orchestrator::reconcile;
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::{Store, Verdict};
@@ -119,6 +120,46 @@ async fn pass(fx: &Fx) {
         .unwrap();
 }
 
+/// One pass, which must not wait for a launch or for anyone. The limit is for a loaded machine
+/// and stays below [`LONG`], so a pass that waits for opencode still fails.
+async fn quick_pass(fx: &Fx) {
+    tokio::time::timeout(Duration::from_secs(30), pass(fx))
+        .await
+        .expect("the pass waited");
+}
+
+/// The run's lock is free once a relaunch left behind is over.
+async fn relaunch_over(fx: &Fx, run: i64) {
+    let lock = fx.ctx.run_locks.lock_for(run);
+    tokio::time::timeout(Duration::from_secs(30), lock.lock_owned())
+        .await
+        .expect("the relaunch still holds the run's lock");
+}
+
+async fn states(fx: &Fx) -> Vec<RunState> {
+    let mut runs = fx.runs().await;
+    runs.sort_by_key(|r| r.id);
+    runs.iter().map(|r| r.state).collect()
+}
+
+fn launched(s: &[SignalBody]) -> usize {
+    s.iter()
+        .filter(|b| matches!(b, SignalBody::Launched { .. }))
+        .count()
+}
+
+/// Another hub run, with its own ticket and branch.
+fn other(run: i64) -> SpawnSpec {
+    SpawnSpec {
+        ticket: "T-2".into(),
+        worktree: Some(WorktreeReq {
+            branch: "feat/t-2".into(),
+            base: Some("main".into()),
+        }),
+        ..oc(run, 1)
+    }
+}
+
 /// The worker of launch 1 dies, as liveness records it.
 async fn die(fx: &Fx) {
     let run = fx.runs().await.remove(0);
@@ -197,11 +238,24 @@ async fn an_own_relaunch_cut_off_before_its_first_message_is_not_announced() {
     fx.spawn(oc(7, 1)).await.unwrap();
     die(&fx).await;
     fx.rex("oc.notready", true);
-    {
-        let mut own = Box::pin(pass(&fx));
-        drive_until(&mut own, || waits_for_second(&fx)).await;
-    }
-    assert_eq!(fx.tabs(), 2);
+    // fleetd dies with the relaunch: its runtime takes the task with it
+    let (ctx, calls) = (fx.ctx.clone(), fx.t().join("rex/calls.log"));
+    let dies = move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let live = Liveness::new();
+            live.pass(&ctx, &HashSet::new()).await.unwrap();
+            let second = |l: &str| l.contains("capture ") && l.contains("b2");
+            while !fs::read_to_string(&calls).is_ok_and(|c| c.lines().any(second)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+    };
+    tokio::task::spawn_blocking(dies).await.unwrap();
+    assert_eq!(
+        (fx.runs().await[0].state, fx.tabs()),
+        (RunState::Spawning, 2)
+    );
     pass(&fx).await;
     let told = |s: &[SignalBody]| s.iter().any(|b| matches!(b, SignalBody::Launched { .. }));
     assert!(
@@ -313,6 +367,11 @@ async fn next_daemon_pass(fx: &Fx) {
     next.run_locks = Default::default();
     let live = Liveness::new();
     live.pass(&next, &HashSet::new()).await.unwrap();
+    // its relaunch is over once the run's lock is free
+    let lock = next.run_locks.lock_for(fx.runs().await[0].id);
+    tokio::time::timeout(Duration::from_secs(30), lock.lock_owned())
+        .await
+        .expect("the relaunch still holds the run's lock");
 }
 
 /// The run waits as it was: no tab, no retry spent, nobody told.
@@ -380,28 +439,22 @@ async fn a_say_during_an_own_relaunch_does_not_wait_for_it() {
     fx.spawn(oc(7, 1)).await.unwrap();
     die(&fx).await;
     fx.rex("oc.notready", true);
-    let mut own = Box::pin(pass(&fx));
-    drive_until(&mut own, || waits_for_second(&fx)).await;
+    quick_pass(&fx).await;
+    assert_eq!(fx.runs().await[0].state, RunState::Spawning);
     let say = fx.call(HostCall::Say {
         at: at(7, 1),
         text: "use the old API".into(),
     });
-    let mut say = Box::pin(say);
-    let said = async {
-        tokio::select! {
-            r = &mut say => r,
-            _ = &mut own => panic!("the relaunch ended before the say was answered"),
-        }
-    };
     // below the hub's 15 s `CALL_TIMEOUT` for a say
-    let said = tokio::time::timeout(Duration::from_secs(10), said).await;
+    let said = tokio::time::timeout(Duration::from_secs(10), say).await;
     let said = said.expect("the say waits for the launch").unwrap();
     assert!(
         matches!(&said, HostReply::Said(s) if s.outcome == SayOutcome::Inboxed),
         "{said:?}"
     );
     fx.rex("oc.notready", false);
-    own.await;
+    let id = fx.runs().await[0].id;
+    relaunch_over(&fx, id).await;
     let run = fx.runs().await.remove(0);
     assert_eq!(run.state, RunState::Running);
     let inbox = fs::read_to_string(Path::new(&run.run_dir).join("inbox.md")).unwrap();
@@ -435,4 +488,178 @@ async fn a_restored_tab_of_a_cut_off_launch_is_closed_by_the_hub_stop() {
     assert_eq!(launch.window_id.as_deref(), Some("w5"));
     fx.call(abandon(at(7, 1))).await.unwrap();
     assert_eq!(workers(&fx), 0);
+}
+
+#[tokio::test]
+async fn an_own_relaunch_does_not_hold_the_pass() {
+    let fx = host(LONG).await;
+    fx.spawn(oc(7, 1)).await.unwrap();
+    die(&fx).await;
+    let id = fx.runs().await[0].id;
+    fx.rex("oc.notready", true);
+    quick_pass(&fx).await;
+    assert_eq!(states(&fx).await, [RunState::Spawning]);
+    // during the launch
+    quick_pass(&fx).await;
+    assert_eq!(fx.tabs(), 2);
+    assert_eq!(launched(&signals(&fx).await), 0);
+
+    fx.rex("oc.notready", false);
+    relaunch_over(&fx, id).await;
+    assert_eq!(states(&fx).await, [RunState::Running]);
+    pass(&fx).await;
+    assert_eq!(launched(&signals(&fx).await), 1);
+    assert_eq!(fx.tabs(), 2);
+}
+
+/// An opencode that is never ready holds neither the pass nor the next queued run.
+#[tokio::test]
+async fn a_never_ready_relaunch_does_not_hold_the_next_one() {
+    let fx = host(LONG).await;
+    fx.spawn(oc(7, 1)).await.unwrap();
+    fx.spawn(other(8)).await.unwrap();
+    for (run, block) in fx.runs().await.into_iter().zip(["b1", "b2"]) {
+        fs::remove_file(fx.t().join("rex/alive").join(block)).ok();
+        fx.store
+            .transition(run.id, RunState::Failed, Cause::Daemon, Some("died".into()))
+            .await
+            .unwrap();
+        fx.store
+            .set_fail_kind(run.id, Some("process_exited"))
+            .await
+            .unwrap();
+    }
+    fx.rex("oc.notready", true);
+    quick_pass(&fx).await;
+    assert_eq!(states(&fx).await, [RunState::Spawning, RunState::Spawning]);
+    assert_eq!(fx.tabs(), 4);
+    fx.rex("oc.notready", false);
+    for run in fx.runs().await {
+        relaunch_over(&fx, run.id).await;
+    }
+    assert_eq!(states(&fx).await, [RunState::Running, RunState::Running]);
+}
+
+#[tokio::test]
+async fn the_pass_does_not_wait_for_a_hub_spawn_of_the_same_run() {
+    let fx = host(LONG).await;
+    fx.rex("oc.notready", true);
+    let mut spawn = Box::pin(fx.spawn(oc(7, 1)));
+    drive_until(&mut spawn, || captures(&fx) > 0).await;
+    quick_pass(&fx).await;
+    assert_eq!(fx.tabs(), 1);
+    fx.rex("oc.notready", false);
+    spawn.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_pass_does_not_wait_for_a_hub_spawn_of_another_run() {
+    let fx = host(LONG).await;
+    fx.spawn(oc(7, 1)).await.unwrap();
+    die(&fx).await;
+    let id = fx.runs().await[0].id;
+    fx.rex("oc.notready", true);
+    let mut spawn = Box::pin(fx.spawn(other(8)));
+    drive_until(&mut spawn, || waits_for_second(&fx)).await;
+    quick_pass(&fx).await;
+    assert_eq!(states(&fx).await, [RunState::Spawning, RunState::Spawning]);
+    assert_eq!(fx.tabs(), 3);
+    fx.rex("oc.notready", false);
+    spawn.await.unwrap();
+    relaunch_over(&fx, id).await;
+    assert_eq!(states(&fx).await, [RunState::Running, RunState::Running]);
+}
+
+/// The worker died and its run is queued, with no relaunch started yet.
+async fn queued(fx: &Fx) -> i64 {
+    die(fx).await;
+    let mut stopping = (*fx.ctx).clone();
+    stopping.run_locks = Default::default();
+    stopping.run_locks.stop_launches();
+    Liveness::new()
+        .pass(&stopping, &HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(states(fx).await, [RunState::Queued]);
+    fx.runs().await[0].id
+}
+
+#[tokio::test]
+async fn the_pass_skips_a_linked_run_that_is_busy() {
+    let fx = host(LONG).await;
+    fx.spawn(oc(7, 1)).await.unwrap();
+    let id = queued(&fx).await;
+    let busy = fx.ctx.run_locks.lock_for(id).lock_owned().await;
+    quick_pass(&fx).await;
+    assert_eq!(fx.tabs(), 1);
+    drop(busy);
+    pass(&fx).await;
+    relaunch_over(&fx, id).await;
+    assert_eq!(states(&fx).await, [RunState::Running]);
+    assert_eq!(fx.tabs(), 2);
+}
+
+/// What was read before the run's lock was taken may be over.
+#[tokio::test]
+async fn an_own_relaunch_reads_the_retry_again_under_its_lock() {
+    let fx = host(LONG).await;
+    fx.spawn(oc(7, 1)).await.unwrap();
+    let id = queued(&fx).await;
+    fx.rex("hold.session.list_blocks", true);
+    let held = fx.t().join("rex/held.session.list_blocks");
+    {
+        let mut own = Box::pin(pass(&fx));
+        drive_until(&mut own, || held.exists()).await;
+        let key = fleet_orchestrator::ops::relaunch_retry_key(id);
+        fx.store.meta_set(&key, "1:9999999999").await.unwrap();
+        fx.rex("hold.session.list_blocks", false);
+        own.await;
+    }
+    assert_eq!(states(&fx).await, [RunState::Queued]);
+    assert_eq!(fx.tabs(), 1);
+}
+
+#[tokio::test]
+async fn paste_failures_of_an_own_relaunch_back_off_then_fail_it_once() {
+    let fx = host(LONG).await;
+    fx.spawn(oc(7, 1)).await.unwrap();
+    die(&fx).await;
+    let id = fx.runs().await[0].id;
+    let key = fleet_orchestrator::ops::relaunch_retry_key(id);
+    for attempt in 1..=3 {
+        fx.rex("oc.notready", true);
+        quick_pass(&fx).await;
+        assert_eq!(states(&fx).await, [RunState::Spawning], "try {attempt}");
+        fx.rex("fail_key", true);
+        fx.rex("oc.notready", false);
+        relaunch_over(&fx, id).await;
+        fx.rex("fail_key", false);
+        if attempt < 3 {
+            assert_eq!(states(&fx).await, [RunState::Queued]);
+            let kept = fx.store.meta_get(&key).await.unwrap().unwrap();
+            assert!(kept.starts_with(&format!("{attempt}:")), "{kept}");
+            assert!(signals(&fx).await.is_empty());
+            // backing off
+            quick_pass(&fx).await;
+            assert_eq!(fx.tabs(), 1 + attempt);
+            fx.clock.advance(Duration::from_secs(3600));
+        }
+    }
+    assert_eq!(states(&fx).await, [RunState::Failed]);
+    let got = signals(&fx).await;
+    assert!(
+        matches!(&got[..], [SignalBody::NeedsOwner { reason, .. }] if reason == "spawn_failed"),
+        "{got:?}"
+    );
+    assert_eq!((fx.tabs(), workers(&fx), local_notices(&fx)), (4, 0, 0));
+}
+
+/// A tab whose launch was not recorded waits its turn like any other busy run.
+#[tokio::test]
+async fn the_pass_does_not_wait_to_record_a_busy_run() {
+    let fx = cut_off(oc(7, 1)).await;
+    let id = fx.runs().await[0].id;
+    let _busy = fx.ctx.run_locks.lock_for(id).lock_owned().await;
+    quick_pass(&fx).await;
+    assert!(signals(&fx).await.is_empty());
 }

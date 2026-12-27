@@ -2359,6 +2359,35 @@ async fn a_switch_does_not_hold_the_tick() {
     assert_eq!(switched(&fx, &run).await, (account("oc2"), None, 1));
 }
 
+/// The whole tick: a relaunch or a switch that is never ready holds neither it nor the queue.
+#[tokio::test]
+async fn a_never_ready_relaunch_or_switch_does_not_hold_the_next_queued_run() {
+    for switching in [false, true] {
+        let (fx, run) = switch_fx(None).await;
+        if !switching {
+            fx.store.set_switch_to(run.id, None).await.unwrap();
+            retry_due(&fx, &run).await;
+        }
+        let next = queue_run(&fx, "T-2", "claude").await;
+        let knob = fx.rex().join("oc.notready");
+        fs::write(&knob, "").unwrap();
+
+        switch_tick(&fx).await;
+        liveness_pass(&fx).await;
+        let started = queue_pass(&fx, &RecentSpawns::default()).await;
+        assert_eq!(started, [next.id], "switching: {switching}");
+        assert_eq!(
+            (fx.state(&run).await, fx.state(&next).await),
+            (RunState::Spawning, RunState::Running),
+            "switching: {switching}"
+        );
+
+        fs::remove_file(&knob).unwrap();
+        reaches(&fx, &run, RunState::Running).await;
+        relaunch_over(&fx, &run).await;
+    }
+}
+
 #[tokio::test]
 async fn the_tick_does_not_wait_for_a_switch_now_request() {
     let (fx, run) = switch_fx(None).await;
