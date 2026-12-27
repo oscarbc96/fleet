@@ -119,6 +119,9 @@ impl Checker {
                 continue;
             }
             let cfg = (ctx.cfg_for)(&run.project);
+            if let Err(e) = review::resume_deferred(ctx, &cfg, &run).await {
+                tracing::warn!(ticket = %run.ticket, error = %e, "resuming a waiting review failed");
+            }
             if !cfg.checks.enabled {
                 continue;
             }

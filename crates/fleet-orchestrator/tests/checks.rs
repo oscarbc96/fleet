@@ -1313,6 +1313,31 @@ async fn carry_over_waits_out_a_stopped_rebase() {
     assert_eq!(run.review_sha.as_deref(), Some(fx.head().as_str()));
 }
 
+/// The reviewer reads the worktree: a half rebased one is not reviewed until the rebase is over,
+/// also with no PR to poll.
+#[tokio::test]
+async fn a_review_waits_out_a_stopped_rebase() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    let root = fx.project.root.clone();
+    stop_in_rebase(&root, "fleet/T-1", false);
+    fx.set(&work, WorkerState::Review).await;
+    fx.tick().await;
+    assert!(fx.review_runs().await.is_empty());
+    git(&root, &["rebase", "--abort"]);
+    // off the branch is not back on it
+    git(&root, &["checkout", "-q", "--detach"]);
+    fx.tick().await;
+    assert!(fx.review_runs().await.is_empty());
+    git(&root, &["checkout", "-q", "fleet/T-1"]);
+    fx.tick().await;
+    let reviews = fx.review_runs().await;
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].review_sha.as_deref(), Some(fx.head().as_str()));
+    fx.tick().await;
+    assert_eq!(fx.review_runs().await.len(), 1);
+}
+
 /// A real failure is fixed while the rerun of an infrastructure one is still refused.
 #[tokio::test]
 async fn a_refused_rerun_does_not_hold_back_a_real_failure() {
