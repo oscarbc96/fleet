@@ -1338,6 +1338,17 @@ async fn nothing_is_parked_when_a_stop_begins_during_the_pass() {
 }
 
 #[tokio::test]
+async fn nothing_is_claimed_when_a_stop_begins_while_a_run_is_placed() {
+    let fx = ParkFx::new(true).await;
+    // after the pass looked at the one queued run, before its claim
+    *fx.spawner.1.lock().unwrap() = Some(1);
+    fx.pass(sample(64.0, 0.0)).await;
+    let runs = fx.store.s.list_runs(Default::default()).await.unwrap();
+    let run = runs.iter().find(|r| r.ticket == "T-1").unwrap();
+    assert_eq!(run.state, RunState::Queued);
+}
+
+#[tokio::test]
 async fn nothing_is_parked_when_memory_is_not_what_holds_the_queue() {
     let low = || sample(1.0, 0.0);
     assert_eq!(ParkFx::new(false).await.pass(low()).await, 0, "no queue");

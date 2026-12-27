@@ -1600,6 +1600,7 @@ async fn close_or_stop_during_a_detached_launch_ends_it() {
         assert_eq!(queue_pass(&fx, &RecentSpawns::default()).await, [run.id]);
         assert_eq!(fx.state(&run).await, RunState::Spawning);
 
+        let t0 = std::time::Instant::now();
         if stop {
             ops::stop(&fx.ctx, &fx.r()).await.unwrap();
         } else {
@@ -1608,7 +1609,6 @@ async fn close_or_stop_during_a_detached_launch_ends_it() {
                 .unwrap();
         }
         let lock = fx.ctx.run_locks.lock_for(run.id);
-        let t0 = std::time::Instant::now();
         tokio::time::timeout(support::WAIT, lock.lock_owned())
             .await
             .expect("the launch still holds the run's lock");

@@ -162,13 +162,23 @@ fn a_route_that_cannot_start_keeps_the_last_answer() {
     let t = tempfile::tempdir().unwrap();
     let route = fake(t.path(), "exit 1");
     let missing = t.path().join("missing");
+    let (logs, _g) = Logs::capture();
+    let warned = "route cannot be run, keeping the last answer";
     set_probe_limit(support::WAIT);
     // no answer yet: unknown, and nothing backs off the next call
     assert_eq!(network_up(&missing), None);
+    assert_eq!(logs.count(&format!("{warned}: unknown")), 1);
     assert_eq!(network_up(&route), Some(false));
     assert_eq!(network_up(&missing), Some(false));
+    assert_eq!(network_up(&missing), Some(false));
+    assert_eq!(
+        logs.count(&format!("{warned}: offline")),
+        1,
+        "once a streak"
+    );
     assert_eq!(network_up(&route), Some(false));
     assert_eq!(calls(t.path()), 2, "a failed start backs nothing off");
+    assert_eq!(logs.count(warned), 2);
 }
 
 /// A fake `route` that, while `<dir>/hold` exists, waits for it to go, then answers: up only

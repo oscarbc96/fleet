@@ -122,6 +122,8 @@ impl HangLog {
 
 static PMSET_HANG: HangLog = HangLog::new("pmset");
 static ROUTE_HANG: HangLog = HangLog::new("route");
+/// Set from the first `route` run that failed until one starts again.
+static ROUTE_FAILING: AtomicBool = AtomicBool::new(false);
 
 /// One `pmset -g batt`; `None` when it hung and was killed.
 fn probe_power(pmset: &Path) -> Option<PowerReading> {
@@ -338,11 +340,25 @@ fn probe_route(route_bin: &Path) -> Option<Option<bool>> {
     cmd.args(["-n", "get", "default"]);
     match run_limited(cmd, probe_limit()) {
         Err(e) if e.kind() == ErrorKind::TimedOut => {
+            ROUTE_FAILING.store(false, Ordering::Relaxed);
             ROUTE_HANG.timed_out();
             None
         }
-        Err(_) => Some(ROUTE.peek()),
+        Err(e) => {
+            let last = ROUTE.peek();
+            // once a streak: a kept "offline" can hold the queue and must be visible
+            if !ROUTE_FAILING.swap(true, Ordering::Relaxed) {
+                let kept = match last {
+                    Some(true) => "online",
+                    Some(false) => "offline",
+                    None => "unknown",
+                };
+                tracing::warn!(error = %e, "route cannot be run, keeping the last answer: {kept}");
+            }
+            Some(last)
+        }
         Ok((status, _)) => {
+            ROUTE_FAILING.store(false, Ordering::Relaxed);
             ROUTE_HANG.answered();
             Some(Some(status.success()))
         }
@@ -356,8 +372,9 @@ pub fn route_joins() -> u64 {
 }
 
 /// `route -n get default` exit 0 means a default route exists. A call made while `route` runs
-/// waits for that run. After a hang, or when `route` cannot be started, the last answer stands,
-/// so it is not seen as a network change. `None` when there was never an answer.
+/// waits for that run. After a hang, when `route` cannot be started, or when reading it fails
+/// after its start (a `try_wait` error), the last answer stands, so it is not seen as a network
+/// change. `None` when there was never an answer.
 pub fn network_up(route_bin: &Path) -> Option<bool> {
     ROUTE.refresh_at(Instant::now(), || probe_route(route_bin))
 }
