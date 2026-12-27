@@ -580,20 +580,31 @@ async fn leave_ci_note(ctx: &SpawnCtx, run: &RunRow, sha: &str, text: &str) -> R
 }
 
 /// Take the CI note out of the inbox, unless it is about the sha `keep`: the PR moved on, CI is
-/// green or the run is in review, so the worker must not be told it is red.
-pub(crate) async fn drop_ci_note(ctx: &SpawnCtx, run: &RunRow, keep: Option<&str>) -> Result<()> {
+/// green or the run is in review, so the worker must not be told it is red. Returns the sha of a
+/// note the worker never took.
+pub(crate) async fn drop_ci_note(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    keep: Option<&str>,
+) -> Result<Option<String>> {
+    // most runs have no note, and the lock may be held for long
+    if ci_note(ctx, run.id).await?.is_none() {
+        return Ok(None);
+    }
     let lock = ctx.run_locks.lock_for(run.id);
     let _guard = lock.lock().await;
     let Some(note) = ci_note(ctx, run.id).await? else {
-        return Ok(());
+        return Ok(None);
     };
     if keep == Some(note.sha.as_str()) {
-        return Ok(());
+        return Ok(None);
     }
+    let mut untold = false;
     let dir = Path::new(&run.run_dir);
     let path = dir.join("inbox.md");
     if let Ok(mut text) = std::fs::read_to_string(&path) {
         for e in &note.entries {
+            untold |= text.contains(e.as_str());
             text = text.replacen(e.as_str(), "", 1);
         }
         std::fs::write(&path, text).map_err(|e| crate::Error::Io { path, source: e })?;
@@ -603,7 +614,39 @@ pub(crate) async fn drop_ci_note(ctx: &SpawnCtx, run: &RunRow, keep: Option<&str
     if !note.entries.iter().any(|e| now.contains(e.as_str())) {
         ctx.store.meta_delete(&ci_note_key(run.id)).await?;
     }
+    Ok(untold.then_some(note.sha))
+}
+
+fn ci_paid_key(run: i64) -> String {
+    format!("ci_fix_paid:{run}")
+}
+
+/// [`drop_ci_note`] for a run that enters review. A worker that never took the note does not
+/// know its sha is red: while it stays red, the next poll tells it again, for the round that
+/// was already counted.
+pub(crate) async fn drop_untold_ci_note(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+    let Some(sha) = drop_ci_note(ctx, run, None).await? else {
+        return Ok(());
+    };
+    let sha_key = format!("ci_fix_sha:{}", run.id);
+    if ctx.store.meta_get(&sha_key).await?.as_ref() == Some(&sha) {
+        ctx.store.meta_set(&ci_paid_key(run.id), &sha).await?;
+        ctx.store.meta_delete(&sha_key).await?;
+    }
     Ok(())
+}
+
+/// Does the inbox hold the CI note and nothing else?
+pub(crate) async fn only_ci_note(ctx: &SpawnCtx, run: &RunRow) -> Result<bool> {
+    let Some(note) = ci_note(ctx, run.id).await? else {
+        return Ok(false);
+    };
+    let inbox = std::fs::read_to_string(Path::new(&run.run_dir).join("inbox.md"));
+    let mut rest = inbox.unwrap_or_default();
+    for e in &note.entries {
+        rest = rest.replacen(e.as_str(), "", 1);
+    }
+    Ok(rest.trim().is_empty())
 }
 
 /// A say or a launch took the note of `sha` out of the inbox.
@@ -708,7 +751,9 @@ async fn red(
         return Ok(());
     }
     let names: Vec<&str> = failing.iter().map(|c| c.name.as_str()).collect();
-    if run.fix_rounds >= cfg.checks.fix_max {
+    // a round counted before, whose note never reached the worker (`drop_untold_ci_note`)
+    let paid = ctx.store.meta_get(&ci_paid_key(run.id)).await?.as_ref() == Some(&pr.head_sha);
+    if !paid && run.fix_rounds >= cfg.checks.fix_max {
         if !ctx.store.was_notified(run.id, "ci").await? {
             raise_needs_owner(
                 &ctx.hub,
@@ -794,7 +839,13 @@ async fn red(
         )
         .await?;
     }
-    ctx.store.bump_fix_round(run.id).await?;
+    let round = if paid {
+        ctx.store.meta_delete(&ci_paid_key(run.id)).await?;
+        run.fix_rounds
+    } else {
+        ctx.store.bump_fix_round(run.id).await?;
+        run.fix_rounds + 1
+    };
     ctx.store.meta_set(&sha_key, &pr.head_sha).await?;
     review::mark_ci_fix(ctx, run.id).await?;
     rep.fixes += 1;
@@ -803,7 +854,7 @@ async fn red(
             Some(&run.project),
             Some(run.id),
             Some(&run.ticket),
-            &format!("fix round {} on {}", run.fix_rounds + 1, names.join(", ")),
+            &format!("fix round {round} on {}", names.join(", ")),
         ))
         .await?;
     // the host may have done part of it: never sent again on our own

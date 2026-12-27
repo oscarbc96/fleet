@@ -1272,7 +1272,7 @@ pub async fn after_set(ctx: &SpawnCtx, cfg: &Config, p: &SetParams, was: RunStat
     };
     match (run.kind, p.state) {
         (RunKind::Work, WorkerState::Review) if was != RunState::Review => {
-            if let Err(e) = crate::checks::drop_ci_note(ctx, &run, None).await {
+            if let Err(e) = crate::checks::drop_untold_ci_note(ctx, &run).await {
                 tracing::warn!(ticket = %run.ticket, error = %e, "the CI note stays in the inbox");
             }
             crate::tracker::outbox::enqueue_logged(

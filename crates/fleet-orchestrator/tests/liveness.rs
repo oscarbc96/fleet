@@ -419,10 +419,19 @@ async fn a_nudge_to_a_busy_worker_is_not_kept() {
     fx.pass(&none()).await;
     fx.run_for(10 * 60, &none()).await;
     fx.run_for(TICK, &none()).await;
-    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
-    assert_eq!(l.nudges, 1, "the nudge was due");
     let inbox = fs::read_to_string(fx.run_dir("T-1").join("inbox.md")).unwrap_or_default();
     assert!(inbox.is_empty(), "{inbox}");
+    // a nudge nobody got is neither counted nor told
+    let nudges = async || {
+        let all = fake_store::all_events(&fx.store).await;
+        all.iter().filter(|e| e.kind == "NUDGE").count()
+    };
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!((l.nudges, nudges().await), (0, 0));
+    fs::remove_file(rex.join("screen.b1")).unwrap();
+    fx.run_for(TICK, &none()).await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!((l.nudges, nudges().await), (1, 1));
 }
 
 #[tokio::test(flavor = "current_thread")]

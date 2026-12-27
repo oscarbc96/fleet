@@ -46,7 +46,7 @@ async fn flush(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     let run = ctx.store.get_run(id).await?;
     if run.state == RunState::Review {
         // an automatic note never reopens a review
-        crate::checks::drop_ci_note(ctx, &run, None).await?;
+        crate::checks::drop_untold_ci_note(ctx, &run).await?;
     }
     let Ok(_guard) = lock.try_lock() else {
         return Ok(());
@@ -57,6 +57,8 @@ async fn flush(ctx: &SpawnCtx, id: RunId) -> Result<()> {
             .limited_until
             .is_some_and(|u| u > ctx.clock.now().as_second())
         || ops::relaunch_pending(ctx, &run).await?
+        // automatic text alone never unblocks a run
+        || (run.state == RunState::Blocked && crate::checks::only_ci_note(ctx, &run).await?)
     {
         return Ok(());
     }
@@ -80,7 +82,7 @@ async fn flush(ctx: &SpawnCtx, id: RunId) -> Result<()> {
         return Ok(());
     };
     ops::reset_goal(ctx, &run, &session, block, &screen).await?;
-    if !ops::paste_inbox(ctx, &run, &session, &launch, None).await? {
+    if !ops::paste_inbox(ctx, &run, &session, &launch, None, false).await? {
         return Ok(());
     }
     ops::resume_answered(ctx, &run).await?;
@@ -102,13 +104,7 @@ async fn idle_screen(
         if !matches!(run.prog_state.as_deref(), Some("idle" | "done")) {
             return Ok(None);
         }
-        // all rows, since the cursor's row counts from the top
-        let screen = ctx.term.capture(session, block, u32::MAX).await;
-        let screen = screen.map_err(term)?;
-        // after the screen: a dialog that opens in between has the cursor by now
-        let cursor = ctx.term.cursor(session, block).await.map_err(term)?;
-        let empty = crate::opencode::launch::at_empty_composer(&screen, cursor);
-        return Ok(empty.then_some(screen));
+        return empty_composer(ctx, session, block).await;
     }
     let status = ctx
         .term
@@ -120,6 +116,22 @@ async fn idle_screen(
     }
     let screen = ctx.term.capture(session, block, 60).await.map_err(term)?;
     Ok(ops::prompt_is_empty(&screen).then_some(screen))
+}
+
+/// The screen of an opencode tab whose input box is empty; `None` otherwise.
+pub(crate) async fn empty_composer(
+    ctx: &SpawnCtx,
+    session: &str,
+    block: &str,
+) -> Result<Option<String>> {
+    let term = |e: crate::rex::RexError| Error::Terminal(e.to_string());
+    // all rows, since the cursor's row counts from the top
+    let screen = ctx.term.capture(session, block, u32::MAX).await;
+    let screen = screen.map_err(term)?;
+    // after the screen: a dialog that opens in between has the cursor by now
+    let cursor = ctx.term.cursor(session, block).await.map_err(term)?;
+    let empty = crate::opencode::launch::at_empty_composer(&screen, cursor);
+    Ok(empty.then_some(screen))
 }
 
 /// Every record of the program says idle or done, and there is one; fleet's own tab badge is not

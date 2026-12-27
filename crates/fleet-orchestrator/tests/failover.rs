@@ -153,6 +153,87 @@ async fn a_continue_that_is_not_typed_keeps_its_wait() {
 }
 
 #[tokio::test]
+async fn a_continue_to_a_busy_worker_is_not_kept() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.pass(&none()).await;
+    let row = error_status(&fx, &run, "rate_limit").await;
+    failover::on_status(&fx.ctx, &row, "error", Some("rate_limit"))
+        .await
+        .unwrap();
+    fs::write(
+        fx.dir.path().join("rex/screen.b1"),
+        "\u{273b} Working\u{2026}\n",
+    )
+    .unwrap();
+    fx.run_for(35 * 60, &none()).await;
+    assert_eq!(fx.said("continue"), 0);
+    let inbox = fs::read_to_string(fx.run_dir("T-1").join("inbox.md")).unwrap_or_default();
+    assert!(inbox.is_empty(), "{inbox}");
+}
+
+#[tokio::test]
+async fn a_network_continue_that_is_not_typed_is_tried_again() {
+    let mut fx = Fx::new().await;
+    let route = route_fake(&fx);
+    fx.live = Liveness::with_ps_bin(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/host-fakes/ps"),
+    )
+    .with_route_bin(route);
+    fx.spawn("T-1").await;
+    fx.pass(&none()).await;
+    fs::write(fx.down_flag(), "").unwrap();
+    fx.run_for(120, &none()).await;
+    let screen = fx.dir.path().join("rex/screen.b1");
+    fs::write(&screen, "\u{273b} Working\u{2026}\n").unwrap();
+    fs::remove_file(fx.down_flag()).unwrap();
+    fx.run_for(30, &none()).await;
+    assert_eq!(fx.said("continue"), 0);
+    assert!(fx.events("NUDGE").await.is_empty());
+    let inbox = fs::read_to_string(fx.run_dir("T-1").join("inbox.md")).unwrap_or_default();
+    assert!(inbox.is_empty(), "{inbox}");
+    fs::remove_file(&screen).unwrap();
+    fx.run_for(30, &none()).await;
+    assert_eq!(fx.said("continue"), 1);
+    assert_eq!(fx.events("NUDGE").await.len(), 1);
+}
+
+/// An opencode run a usage limit stopped: its turn failed, so it stays in `error`.
+async fn limited_opencode() -> (Fx, i64) {
+    let fx = Fx::with(|cfg| cfg.defaults.runtime = "opencode".into()).await;
+    let run = fx.spawn("T-1").await;
+    fx.pass(&none()).await;
+    let row = error_status(&fx, &run, "rate_limit").await;
+    failover::on_status(&fx.ctx, &row, "error", Some("rate_limit"))
+        .await
+        .unwrap();
+    assert!(fx.row(run.id).await.limited_until.is_some());
+    (fx, run.id)
+}
+
+#[tokio::test]
+async fn an_opencode_run_left_in_error_by_a_limit_gets_its_continue() {
+    let (fx, id) = limited_opencode().await;
+    let before = fx.said("continue");
+    fx.run_for(35 * 60, &none()).await;
+    assert_eq!(fx.said("continue"), before + 1);
+    assert_eq!(fx.row(id).await.limited_until, None);
+}
+
+#[tokio::test]
+async fn an_opencode_continue_that_cannot_be_typed_tells_the_owner() {
+    let (fx, id) = limited_opencode().await;
+    let l = fx.store.latest_launch(id).await.unwrap().unwrap();
+    let screen = format!("rex/screen.{}", l.block_id.unwrap());
+    fs::write(fx.dir.path().join(screen), "a dialog\n").unwrap();
+    let before = fx.said("continue");
+    fx.run_for(35 * 60, &none()).await;
+    assert_eq!(fx.said("continue"), before);
+    assert_eq!(fx.row(id).await.limited_until, None, "stops waiting");
+    assert_eq!(fx.rec.raised.lock().unwrap().as_slice(), ["stalled"]);
+}
+
+#[tokio::test]
 async fn failing_continue_flags_stalled_after_three_attempts() {
     let fx = Fx::new().await;
     let run = fx.spawn("T-1").await;

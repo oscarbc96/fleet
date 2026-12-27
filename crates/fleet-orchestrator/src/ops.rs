@@ -891,9 +891,21 @@ async fn say_once(
     };
     let block = launch.block_id.clone().unwrap_or_default();
     let is_oc = run.runtime.as_deref() == Some("opencode");
+    // a usage limit ends an opencode turn in `error`, and no `idle` follows: the continue is
+    // typed there too
+    let at_rest = |state: Option<&str>| {
+        state == Some("idle") || (!keep && text == CONTINUE && state == Some("error"))
+    };
     let (idle, screen) = if is_oc {
-        // the plugin reports the end of every turn: no screen to read
-        (run.prog_state.as_deref() == Some("idle"), String::new())
+        // the plugin reports the end of every turn: no screen to read, but after an error the
+        // owner may have left text in the box
+        let state = run.prog_state.as_deref();
+        let idle = at_rest(state)
+            && (state == Some("idle")
+                || crate::inbox::empty_composer(ctx, &session, &block)
+                    .await?
+                    .is_some());
+        (idle, String::new())
     } else {
         let idle = ctx
             .term
@@ -972,7 +984,7 @@ async fn say_once(
         }
         let pending = relaunch_pending(ctx, &now).await?;
         // a continue may have started the next turn while this waited for the lock
-        if pending || (is_oc && now.prog_state.as_deref() != Some("idle")) {
+        if pending || (is_oc && !at_rest(now.prog_state.as_deref())) {
             if keep {
                 append(&dir.join("inbox.md"), &entry(ctx, text))?;
             }
@@ -983,7 +995,7 @@ async fn say_once(
             };
             return Ok(res(SayOutcome::Inboxed, why.into()));
         }
-        paste_inbox(ctx, &run, &session, &launch, Some(text)).await?;
+        paste_inbox(ctx, &run, &session, &launch, Some(text), !keep).await?;
     }
     if answer_of(&run).is_some() {
         let lock = ctx.run_locks.lock_for(run.id);
@@ -992,6 +1004,9 @@ async fn say_once(
     }
     Ok(res(SayOutcome::Typed, format!("sent to {}", run.ticket)))
 }
+
+/// What fleet types to a worker that a usage limit or a network outage stopped.
+pub(crate) const CONTINUE: &str = "continue";
 
 /// The reply for a message kept because the worker is in a turn.
 const BUSY_KEPT: &str = "busy: saved, delivered when the worker is idle";
@@ -1070,8 +1085,10 @@ pub(crate) async fn resume_answered(ctx: &SpawnCtx, run: &RunRow) -> Result<()> 
 }
 
 /// Type what the inbox of `run` keeps, then `new`, into the tab of `launch` as one paste, and
-/// move what was typed to `inbox.delivered.md`; text added to the inbox meanwhile stays. A `new`
-/// that the inbox already holds is typed once. Returns whether there was anything to type.
+/// move what was typed to `inbox.delivered.md`; text added to the inbox meanwhile stays. A
+/// `retry` whose `new` is an entry of the inbox types it once. A `new` slash command is typed
+/// alone, since text around it would become its argument. Returns whether there was anything to
+/// type.
 ///
 /// The caller holds the run's lock and has seen an idle worker with an empty input box.
 pub(crate) async fn paste_inbox(
@@ -1080,11 +1097,16 @@ pub(crate) async fn paste_inbox(
     session: &str,
     launch: &LaunchRow,
     new: Option<&str>,
+    retry: bool,
 ) -> Result<bool> {
     let dir = Path::new(&run.run_dir);
     let inbox = dir.join("inbox.md");
-    let kept = std::fs::read_to_string(&inbox).unwrap_or_default();
-    let new = new.filter(|t| !kept.contains(&format!(" manager\n{t}\n")));
+    // the command goes first: the kept text waits for the inbox pass
+    let kept = match new.is_some_and(is_slash_command) {
+        true => String::new(),
+        false => std::fs::read_to_string(&inbox).unwrap_or_default(),
+    };
+    let new = new.filter(|t| !(retry && holds_entry(&kept, t)));
     let parts: Vec<&str> = [Some(kept.trim()).filter(|k| !k.is_empty()), new]
         .into_iter()
         .flatten()
@@ -1106,13 +1128,37 @@ pub(crate) async fn paste_inbox(
     }
     append(&dir.join("inbox.delivered.md"), &done)?;
     if !kept.is_empty() {
-        let now = std::fs::read_to_string(&inbox).map_err(|e| io(&inbox, e))?;
-        if let Some(rest) = now.strip_prefix(&kept) {
-            std::fs::write(&inbox, rest).map_err(|e| io(&inbox, e))?;
+        match std::fs::read_to_string(&inbox) {
+            Ok(now) => {
+                if let Some(rest) = now.strip_prefix(&kept) {
+                    std::fs::write(&inbox, rest).map_err(|e| io(&inbox, e))?;
+                }
+            }
+            // taken away during the paste: nothing is left to cut
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(&inbox, e)),
         }
     }
     ctx.store.bump_launch_messages(&launch.id, 1).await?;
     Ok(true)
+}
+
+/// Is `text` the whole text of one entry of `inbox`, not only its start?
+fn holds_entry(inbox: &str, text: &str) -> bool {
+    let needle = format!(" manager\n{text}\n");
+    inbox.match_indices(&needle).any(|(at, _)| {
+        let rest = &inbox[at + needle.len()..];
+        rest.is_empty() || rest.starts_with("\n## ")
+    })
+}
+
+/// `/compact`, `/goal ...`, `/plugin:name`; a path such as `/tmp/x` is not one.
+fn is_slash_command(text: &str) -> bool {
+    text.strip_prefix('/')
+        .and_then(|t| t.split(char::is_whitespace).next())
+        .is_some_and(|word| {
+            word.starts_with(|c: char| c.is_ascii_alphabetic()) && !word.contains('/')
+        })
 }
 
 /// Keep `text` for a worker on this machine whose opencode launch still waits for its first
@@ -2558,4 +2604,21 @@ fn redact_logs(dir: &Path) {
 /// run's lock.
 pub fn inbox_note(ctx: &SpawnCtx, run_dir: &Path, text: &str) -> Result<()> {
     append(&run_dir.join("inbox.md"), &entry(ctx, text))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_whole_entry_and_a_slash_command_are_told_apart() {
+        let inbox = "\n## t manager\nstop\nafter the tests\n\n## t manager\nbravo\n";
+        assert!(super::holds_entry(inbox, "stop\nafter the tests"));
+        assert!(super::holds_entry(inbox, "bravo"));
+        assert!(!super::holds_entry(inbox, "stop"));
+        for yes in ["/compact", "/goal ship it", "/a:b"] {
+            assert!(super::is_slash_command(yes), "{yes}");
+        }
+        for no in ["/tmp/x is broken", "/ no", "run /compact", "/"] {
+            assert!(!super::is_slash_command(no), "{no}");
+        }
+    }
 }

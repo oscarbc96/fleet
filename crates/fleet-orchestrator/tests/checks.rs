@@ -486,6 +486,14 @@ async fn busy(fx: &Fx, run: &RunRow, on: bool) {
     }
 }
 
+fn run_ref() -> fleet_orchestrator::protocol::RunRef {
+    fleet_orchestrator::protocol::RunRef {
+        project: "demo".into(),
+        ticket: "T-1".into(),
+        kind: RunKind::Work,
+    }
+}
+
 fn kept(run: &RunRow) -> String {
     fs::read_to_string(PathBuf::from(&run.run_dir).join("inbox.md")).unwrap_or_default()
 }
@@ -549,6 +557,71 @@ async fn a_red_note_goes_when_the_run_enters_review() {
     let (fx, work) = red_while_busy().await;
     fx.set(&work, WorkerState::Review).await;
     assert!(kept(&work).trim().is_empty(), "{}", kept(&work));
+}
+
+/// The note the worker never took is dropped on review: the same red sha is told again through
+/// the normal path, and the round it had is not spent twice.
+#[tokio::test]
+async fn a_red_note_dropped_on_review_is_told_again_for_one_round() {
+    let (fx, work) = red_while_busy().await;
+    fx.set(&work, WorkerState::Review).await;
+    fx.tick().await;
+    fx.tick().await;
+    let run = fx.run(work.id).await;
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(run.fix_rounds, 1);
+    let now = fs::read_to_string(PathBuf::from(&run.run_dir).join("inbox.now.md")).unwrap();
+    assert!(now.contains("CI is red on s1"), "{now}");
+}
+
+/// The round was the last one allowed: the run is still told.
+#[tokio::test]
+async fn a_dropped_red_note_of_the_last_round_is_still_told() {
+    let fx = Fx::with("git@github.com:demo/side.git", |c| c.checks.fix_max = 1).await;
+    let work = fx.work().await;
+    busy(&fx, &work, true).await;
+    fx.pr("s1");
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_log(12, "boom");
+    fx.tick().await;
+    fx.set(&work, WorkerState::Review).await;
+    fx.tick().await;
+    assert_eq!(fx.run(work.id).await.state, RunState::Running);
+    assert_eq!(fx.run(work.id).await.fix_rounds, 1);
+    assert!(fx.events("NEEDS_OWNER").await.is_empty());
+}
+
+/// A note that a say delivered is not typed again by the retry, and a review after it stands.
+#[tokio::test]
+async fn a_red_note_a_say_delivered_is_not_told_again() {
+    let (fx, work) = red_while_busy().await;
+    busy(&fx, &work, false).await;
+    fleet_orchestrator::ops::say(&fx.ctx, &run_ref(), "owner words")
+        .await
+        .unwrap();
+    fx.tick().await;
+    fx.tick().await;
+    let sent = fx.sent();
+    assert_eq!(sent.matches("then set review again").count(), 1, "{sent}");
+    fx.set(&work, WorkerState::Review).await;
+    fx.tick().await;
+    assert_eq!(fx.run(work.id).await.state, RunState::Review);
+}
+
+#[tokio::test]
+async fn a_run_without_a_note_is_not_locked_for_it() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.pr("s1");
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("success"))]);
+    fx.tick().await;
+    let lock = fx.ctx.run_locks.lock_for(work.id);
+    let _held = lock.lock().await;
+    tokio::time::timeout(Duration::from_secs(5), fx.tick())
+        .await
+        .expect("the tick waited for the run lock");
 }
 
 /// Park the idle worker, as the queue pass does.

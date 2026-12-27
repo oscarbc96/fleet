@@ -45,6 +45,8 @@ pub struct Liveness {
     net: NetProbe,
     /// When the network went down; set while liveness is paused for the outage.
     down_since: Mutex<Option<i64>>,
+    /// Runs still to be told that the network is back, with the start of the outage.
+    net_due: Mutex<std::collections::HashMap<i64, i64>>,
     /// A status file that disagrees with its run, as last seen.
     status_seen: Mutex<std::collections::HashMap<i64, StatusSeen>>,
 }
@@ -442,6 +444,10 @@ impl Liveness {
         self.say_fails
             .lock()
             .expect("say_fails lock")
+            .retain(|run, _| open.contains(run));
+        self.net_due
+            .lock()
+            .expect("net_due lock")
             .retain(|run, _| open.contains(run));
         self.holders.retain_open(open);
         self.status_seen
@@ -859,9 +865,19 @@ impl Liveness {
                                 ticket: run.ticket.clone(),
                                 kind: run.kind,
                             };
-                            match crate::ops::say_retry(ctx, &r, "continue").await {
-                                // not typed: the wait stays, the next pass tries again
-                                Ok(s) if s.outcome == crate::ops::SayOutcome::Inboxed => continue,
+                            match crate::ops::say_retry(ctx, &r, crate::ops::CONTINUE).await {
+                                Ok(s) if s.outcome == crate::ops::SayOutcome::Inboxed => {
+                                    // an opencode turn that failed reports nothing more: count
+                                    // it, so that the owner is told after a bound
+                                    if run.runtime.as_deref() == Some("opencode")
+                                        && run.prog_state.as_deref() == Some("error")
+                                    {
+                                        said = false;
+                                    } else {
+                                        // not typed: the wait stays, the next pass tries again
+                                        continue;
+                                    }
+                                }
                                 Ok(_) => {
                                     let at = std::time::UNIX_EPOCH
                                         + std::time::Duration::from_secs(now_s as u64);
@@ -915,10 +931,19 @@ impl Liveness {
                         continue;
                     };
                     let dir = Path::new(&run.run_dir);
-                    if let Some(since) = net_back
-                        && last_activity(&run, &launch, dir).as_second() <= since
+                    let active = last_activity(&run, &launch, dir).as_second();
+                    let due = {
+                        let mut due = self.net_due.lock().expect("net_due lock");
+                        if let Some(since) = net_back {
+                            due.insert(run.id, since);
+                        }
+                        due.get(&run.id).copied()
+                    };
+                    // done once typed, or once the run moved on by itself
+                    if let Some(since) = due
+                        && (active > since || self.network_back_nudge(ctx, &run).await)
                     {
-                        self.network_back_nudge(ctx, &run).await;
+                        self.net_due.lock().expect("net_due lock").remove(&run.id);
                     }
                     let hooks = {
                         let full = (ctx.cfg_for)(&run.project);
@@ -1093,15 +1118,20 @@ impl Liveness {
     }
 
     /// The network is back and the run said nothing during the outage: tell it to go on.
-    async fn network_back_nudge(&self, ctx: &SpawnCtx, run: &RunRow) {
+    /// `false`: it was not typed, so the next pass tries again.
+    async fn network_back_nudge(&self, ctx: &SpawnCtx, run: &RunRow) -> bool {
         let r = RunRef {
             project: run.project.clone(),
             ticket: run.ticket.clone(),
             kind: run.kind,
         };
-        if let Err(e) = crate::ops::say_retry(ctx, &r, "continue").await {
-            tracing::warn!(error = %e, ticket = %run.ticket, "continue after the network came back failed");
-            return;
+        match crate::ops::say_retry(ctx, &r, crate::ops::CONTINUE).await {
+            Ok(s) if s.outcome == crate::ops::SayOutcome::Inboxed => return false,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, ticket = %run.ticket, "continue after the network came back failed");
+                return false;
+            }
         }
         if let Err(e) = ctx
             .hub
@@ -1115,6 +1145,7 @@ impl Liveness {
         {
             tracing::warn!(error = %e, "network back event failed");
         }
+        true
     }
 
     /// A run that waits on a build slot whose holder is quiet and idle on the CPU gets an
@@ -1234,8 +1265,11 @@ impl Liveness {
                     kind: run.kind,
                 };
                 let sent = crate::ops::say_retry(ctx, &r, &nudge::text(quiet / 60, &why)).await;
-                if let Err(e) = &sent {
-                    tracing::warn!(error = %e, ticket = %run.ticket, "nudge failed");
+                match &sent {
+                    Err(e) => tracing::warn!(error = %e, ticket = %run.ticket, "nudge failed"),
+                    // nobody got it: it neither counts nor shows
+                    Ok(s) if s.outcome == crate::ops::SayOutcome::Inboxed => return Ok(()),
+                    Ok(_) => {}
                 }
                 // the first nudge of a count records the signature later nudges compare to
                 let keep = if n == 1 || reset {
