@@ -904,24 +904,46 @@ pub async fn start(ctx: &SpawnCtx, id: RunId) -> Result<Option<TrustTask>> {
 /// shuts down waits for these tasks ([`RunLocks::launches`]).
 pub async fn start_detached(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     let guard = ctx.run_locks.lock_for(id).lock_owned().await;
+    let work = move |ctx: SpawnCtx, opened| async move {
+        let o = SpawnOverrides::default();
+        let mode = Mode {
+            defer: false,
+            opened: Some(opened),
+        };
+        launch_held(&ctx, id, Cause::Scheduler, mode, &o)
+            .await
+            .map(drop)
+    };
+    detach(ctx, id, guard, "queued launch failed", work).await
+}
+
+/// Runs a launch in a task of [`RunLocks::launches`] that owns `guard` (the run's lock) until
+/// the whole of `work` ended. Returns when `work` tells `opened`, or with its result when it
+/// ends before. Nobody reads the result once the caller went on, so the task logs its own
+/// error, as `what`. A panic in `work` fails a run it left `spawning`.
+pub(crate) async fn detach<G, F, Fut>(
+    ctx: &SpawnCtx,
+    id: RunId,
+    guard: G,
+    what: &'static str,
+    work: F,
+) -> Result<()>
+where
+    G: Send + 'static,
+    F: FnOnce(SpawnCtx, tokio::sync::oneshot::Sender<()>) -> Fut,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
     let (opened, on_open) = tokio::sync::oneshot::channel();
     let owned = ctx.clone();
+    let work = work(ctx.clone(), opened);
     let mut task = ctx.run_locks.launches.spawn(async move {
         let _guard = guard;
-        let o = SpawnOverrides::default();
-        let res = Box::pin(launch_locked_inner(
-            &owned,
-            id,
-            Cause::Scheduler,
-            false,
-            &o,
-            Some(opened),
-        ))
-        .await
-        .map(drop);
-        // nobody reads the result once the pass went on
+        let res = match AssertUnwindSafe(work).catch_unwind().await {
+            Ok(res) => res,
+            Err(_) => Err(fail_panicked(&owned, id).await),
+        };
         if let Err(e) = &res {
-            tracing::warn!(run = id, error = %e, "queued launch failed");
+            tracing::warn!(run = id, error = %e, "{what}");
         }
         res
     });
@@ -930,6 +952,31 @@ pub async fn start_detached(ctx: &SpawnCtx, id: RunId) -> Result<()> {
         Ok(()) = on_open => Ok(()),
         res = &mut task => res.map_err(|e| err(format!("launch task: {e}")))?,
     }
+}
+
+/// A panic outside the launch itself (which catches its own): no run is left `spawning`.
+async fn fail_panicked(ctx: &SpawnCtx, id: RunId) -> Error {
+    let why = "the launch panicked";
+    let failed = async {
+        let run = ctx.store.get_run(id).await?;
+        if run.state == RunState::Spawning {
+            fail_launch(ctx, &run, Progress::default(), why.to_owned()).await?;
+        }
+        Ok::<_, Error>(())
+    };
+    if let Err(e) = failed.await {
+        tracing::warn!(run = id, error = %e, "failing the panicked launch failed");
+    }
+    err(why)
+}
+
+/// How a launch behaves towards its caller.
+#[derive(Default)]
+pub(crate) struct Mode {
+    /// A transient failure leaves the run where it can be tried again, see [`launch_locked`].
+    pub(crate) defer: bool,
+    /// Told once the tab is open and only opencode's first message is left to wait for.
+    pub(crate) opened: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// The detached folder-trust watcher of a launch (tests join it; the daemon drops it).
@@ -1110,17 +1157,32 @@ pub(crate) fn launch_locked<'a>(
     defer: bool,
     o: &'a SpawnOverrides,
 ) -> Pin<Box<dyn Future<Output = Result<Option<TrustTask>>> + Send + 'a>> {
-    Box::pin(launch_locked_inner(ctx, id, cause, defer, o, None))
+    let mode = Mode {
+        defer,
+        opened: None,
+    };
+    launch_held(ctx, id, cause, mode, o)
+}
+
+/// [`launch_locked`] with the whole [`Mode`].
+pub(crate) fn launch_held<'a>(
+    ctx: &'a SpawnCtx,
+    id: RunId,
+    cause: Cause,
+    mode: Mode,
+    o: &'a SpawnOverrides,
+) -> Pin<Box<dyn Future<Output = Result<Option<TrustTask>>> + Send + 'a>> {
+    Box::pin(launch_locked_inner(ctx, id, cause, mode, o))
 }
 
 async fn launch_locked_inner(
     ctx: &SpawnCtx,
     id: RunId,
     cause: Cause,
-    defer: bool,
+    mode: Mode,
     o: &SpawnOverrides,
-    opened: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<Option<TrustTask>> {
+    let Mode { defer, opened } = mode;
     // checked before anything touches the run: it never launches here instead
     let run = ctx.store.get_run(id).await?;
     if run.host.is_some() {

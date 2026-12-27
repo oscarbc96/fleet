@@ -20,7 +20,7 @@ use crate::protocol::{ListParams, RunRef, RunView, SpawnOverrides};
 use crate::redact::redact;
 use crate::review;
 use crate::rex::{ProcState, ProgStatus, RexError};
-use crate::spawn::{self, SpawnCtx, TrustTask};
+use crate::spawn::{self, Mode, SpawnCtx, TrustTask};
 use crate::state::{Cause, RunState};
 use crate::store::{LaunchRow, Outcome, RunFilter, RunId, RunParams, RunRow, Tokens, Verdict};
 use crate::tracker::TicketState;
@@ -1618,7 +1618,28 @@ async fn relaunch_or_fail_inner(
     r: &RunRef,
     o: &SpawnOverrides,
 ) -> Result<Option<TrustTask>> {
-    let e = match relaunch_inner(ctx, r, true, true, o, true, None).await {
+    let run = find(ctx, r).await?;
+    let seen = latest(ctx, &run).await?.map(|l| l.id);
+    let lock = ctx.run_locks.lock_for(run.id);
+    let _guard = lock.lock().await;
+    let mode = Mode {
+        defer: true,
+        opened: None,
+    };
+    relaunch_or_fail_held(ctx, r, o, &run, seen, mode).await
+}
+
+/// [`relaunch_or_fail`] with the run's lock already held: the launch and what it leaves behind
+/// (retry key, `failed`, items) are one step under it.
+async fn relaunch_or_fail_held(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    o: &SpawnOverrides,
+    run: &RunRow,
+    seen: Option<String>,
+    mode: Mode,
+) -> Result<Option<TrustTask>> {
+    let e = match relaunch_held(ctx, r, run, seen, true, true, o, mode, None).await {
         Ok(v) => {
             if let Some(run) = ctx.store.find_run(&r.project, &r.ticket, r.kind).await? {
                 ctx.store.meta_delete(&relaunch_retry_key(run.id)).await?;
@@ -1837,7 +1858,29 @@ async fn relaunch_inner(
     let seen = latest(ctx, &run).await?.map(|l| l.id);
     let lock = ctx.run_locks.lock_for(run.id);
     let _guard = lock.lock().await;
-    let now_latest = latest(ctx, &run).await?.map(|l| l.id);
+    let mode = Mode {
+        defer,
+        opened: None,
+    };
+    relaunch_held(ctx, r, &run, seen, replace, if_open, o, mode, to).await
+}
+
+/// [`relaunch_inner`] with the run's lock already held. `run` and `seen`, its latest launch,
+/// are from before the lock was asked for.
+#[allow(clippy::too_many_arguments)]
+async fn relaunch_held(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    run: &RunRow,
+    seen: Option<String>,
+    replace: bool,
+    if_open: bool,
+    o: &SpawnOverrides,
+    mode: Mode,
+    to: Option<(&str, &mut Vec<String>)>,
+) -> Result<Option<TrustTask>> {
+    let defer = mode.defer;
+    let now_latest = latest(ctx, run).await?.map(|l| l.id);
     if seen != now_latest && to.is_none() {
         // another relaunch started a launch while this one waited: it satisfies a plain
         // relaunch, but never swallows overrides (model, runtime, persona, effort, exec,
@@ -2065,7 +2108,7 @@ async fn relaunch_inner(
         if let Err(e) = Box::pin(relocate::apply(ctx, &cfg, &run, m, stay, notes)).await {
             return Err(Box::pin(relocate::broken(ctx, run.id, notes, e)).await);
         }
-        let launched = spawn::launch_locked(ctx, run.id, cause, defer, o).await;
+        let launched = spawn::launch_held(ctx, run.id, cause, mode, o).await;
         return match launched {
             Ok(trust) => Ok(trust),
             Err(e) => Err(Box::pin(relocate::stranded(ctx, run.id, m, notes, e)).await),
@@ -2076,7 +2119,7 @@ async fn relaunch_inner(
     } else if placed {
         ctx.store.meta_delete(&origin).await?;
     }
-    let launched = spawn::launch_locked(ctx, run.id, cause, defer, o).await;
+    let launched = spawn::launch_held(ctx, run.id, cause, mode, o).await;
     // refused before the claim: nothing is left to settle
     if launched.is_err() && placed {
         ctx.store.meta_delete(&origin).await?;
