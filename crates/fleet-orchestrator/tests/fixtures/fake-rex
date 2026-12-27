@@ -389,6 +389,8 @@ case "$cmd" in
       case "$1" in -b) b="$2"; shift 2 ;; *) shift ;; esac
     done
     if [ "$key" = enter ] && [ -e "$d/oc.$b" ]; then oc_enter "$b"; fi
+    # `down.<block>` is the screen after the cursor moved down
+    if [ "$key" = down ] && [ -e "$d/down.$b" ]; then mv "$d/down.$b" "$d/screen.$b"; fi
     ;;
   capture)
     hold capture

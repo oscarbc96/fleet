@@ -2378,6 +2378,7 @@ async fn carry_session(
 fn trust_dialog(screen: &str) -> bool {
     [
         "trust this folder",
+        "Trust this repository?",
         "Trust every worktree of:",
         "This folder says it's in a worktree of:",
     ]
@@ -3714,4 +3715,21 @@ pub async fn rpc_spawn(ctx: &SpawnCtx, p: &SpawnParams, known: &[Project]) -> Re
     let project = crate::project::resolve(Path::new(&p.project_root), known)?;
     let cfg = (ctx.cfg_for)(&project.name);
     prepare_run(ctx, &project, &cfg, p).await
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::{trust_dialog, trust_on_yes};
+
+    #[test]
+    fn repository_trust_dialog() {
+        let on_no = include_str!("../tests/fixtures/screens/claude-trust-repository.txt");
+        assert!(trust_dialog(on_no));
+        assert!(!trust_on_yes(on_no));
+        let on_yes = on_no
+            .replace("\u{276f} No, exit", "  No, exit")
+            .replace("  Yes, I trust", "\u{276f} Yes, I trust");
+        assert!(trust_dialog(&on_yes));
+        assert!(trust_on_yes(&on_yes));
+    }
 }

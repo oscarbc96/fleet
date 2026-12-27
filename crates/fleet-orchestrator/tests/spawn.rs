@@ -597,6 +597,23 @@ async fn trust_cursor_not_on_yes_presses_down_never_enter() {
 }
 
 #[tokio::test]
+async fn trust_repository_prompt_moves_down_then_accepts() {
+    let fx = Fx::new().await;
+    let on_no = include_str!("fixtures/screens/claude-trust-repository.txt");
+    let on_yes = on_no
+        .replace("\u{276f} No, exit", "  No, exit")
+        .replace("  Yes, I trust", "\u{276f} Yes, I trust");
+    assert_ne!(on_no, on_yes);
+    fs::write(fx.rex().join("screen.b1"), on_no).unwrap();
+    fs::write(fx.rex().join("down.b1"), on_yes).unwrap();
+    fx.spawn("T-1").await;
+    let sent = fs::read_to_string(fx.rex().join("sent.log")).unwrap();
+    let keys: Vec<&str> = sent.lines().filter_map(|l| l.rsplit(' ').next()).collect();
+    assert_eq!(keys.get(..2), Some(&["down", "enter"][..]), "{sent}");
+    assert!(keys[1..].iter().all(|k| *k == "enter"), "{sent}");
+}
+
+#[tokio::test]
 async fn goal_override_keeps_prefix_and_sentences() {
     let dir = TempDir::new().unwrap();
     let rd = dir.path();
