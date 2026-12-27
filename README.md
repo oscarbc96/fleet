@@ -31,11 +31,18 @@ Queued runs start by explicit priority, then reviews (a review run, or a run wit
 
 When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
 
-### Upgrading to the next release
+### Upgrading to 0.6.6
 
-- Hub mode: a worker host's own relaunch of a queued opencode run no longer holds its tick while opencode gets ready, and the pass no longer waits for a hub call that is under way: what is busy is looked at next time. Upgrade the worker hosts to get this.
+- From 0.6.5: no database migration and no config change. From an older version, read the notes below first.
 - Hub mode: upgrade the hub first, then the worker hosts, unlike earlier releases. An older hub with a newer host keeps naming the old commit after a reviewed worktree moved in a rebase, so every relaunch is refused until the review is closed.
-- A reviewer that a hub sent to a worker host before the upgrade has no record of the commit it read: its pass does not count, and the review is asked for once more.
+- Hub mode: a passing review from a worker on another host now counts only for the commit named in its brief. A reviewer that the hub placed before the upgrade is reviewed once more.
+- A relaunch after a crash, an account switch and a worker host's own relaunch of a queued run no longer hold up the daemon's tick while opencode gets ready. An error then shows on the run. In hub mode, upgrade the worker hosts to get the last one.
+- `fleet switch --now` now replaces a pending switch, and a newer switch request is no longer lost when an older one finishes.
+- Shutdown lets opencode launches that are still waiting finish for a while: up to 15 s from the start of the shutdown on `fleet daemon restart` and SIGINT, 4 s on a SIGTERM on macOS, and 15 s on a SIGTERM elsewhere.
+- opencode workers now use your `gh` login, with all of its permissions: whatever you can do with `gh`, a worker can do too ([docs/opencode.md](docs/opencode.md)). Relaunch opencode runs started before the upgrade to give them this.
+- A worker can be relaunched into a worktree stopped in a rebase of its own branch. A review waits until that rebase ends, and you are told.
+- A slow or hung `route` or `pmset` no longer stalls `fleet top`, `fleet capacity` and other commands, which use the last answer.
+- You no longer get `NEW_ISSUE` for a ticket while `fleet spawn` is running for it. If the spawn leaves no run, it comes afterwards.
 
 ### Upgrading to 0.6.5
 

@@ -276,7 +276,7 @@ gap:
 
 ## Upgrade
 
-Upgrade the worker hosts first, then the hub. The next release is the exception: upgrade the hub
+Upgrade the worker hosts first, then the hub. 0.6.6 is the exception: upgrade the hub
 first (see the upgrade notes in the README). From the hub:
 
 ```sh
