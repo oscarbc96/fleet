@@ -17,7 +17,7 @@ use crate::link::wire::{HostCall, HostReply, LaunchRef};
 use crate::notify::{Notifier, Osascript, Rex};
 use crate::ops;
 use crate::paths::Paths;
-use crate::probe::{MacSampler, Sampler};
+use crate::probe::{LastNetSampler, MacSampler, Sampler};
 use crate::protocol::*;
 use crate::queue::{self, RecentSpawns, Spawner};
 use crate::rex::RexCli;
@@ -1446,7 +1446,7 @@ async fn capacity_now(store: &TursoStore, paths: &Paths) -> crate::Result<Capaci
         })
         .await?;
     let (live, light_live) = queue::live_counts(&open);
-    let sample = MacSampler.sample(&std::env::current_dir().unwrap_or_else(|_| "/".into()))?;
+    let sample = LastNetSampler.sample(&std::env::current_dir().unwrap_or_else(|_| "/".into()))?;
     let remote = queue::remote_live(&open);
     let mut capacity =
         capacity::compute_remote(&sample, &cfg.capacity, live, light_live, remote, 0, 0);
@@ -1730,9 +1730,14 @@ impl Sched {
         }
         let cfg_for = |name: &str| per_project.get(name).unwrap_or(&self.global).clone();
         let workers = self.worker_hosts().await;
+        // the pass samples on a runtime thread, where a hung `route` would stall RPCs: wait for
+        // it here, off the runtime, and let the sample take the answer
+        let _ =
+            tokio::task::spawn_blocking(|| crate::power::network_up(&crate::power::route_bin()))
+                .await;
         let outcome = queue::pass_placed(
             &*self.store,
-            &MacSampler,
+            &LastNetSampler,
             &cfg_for,
             self.clock.as_ref(),
             &self.spawner,

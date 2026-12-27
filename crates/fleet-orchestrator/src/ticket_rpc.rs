@@ -361,10 +361,8 @@ async fn tracker_status(ctx: &Ctx<'_>, p: TrackerStatusParams) -> Result<Value, 
 async fn tracker_sync(ctx: &Ctx<'_>, p: TrackerSyncParams) -> Result<Value, RpcError> {
     let mut reply = TrackerSyncReply::default();
     // the tick's rule: no sync while the network is down (and nothing counted as a failure)
-    let net = tokio::task::spawn_blocking(|| crate::power::network_up(&crate::power::route_bin()))
-        .await
-        .ok()
-        .flatten();
+    // the last answer the tick got, never a wait for `route`; unknown is not offline
+    let net = crate::power::last_network();
     for pr in projects(ctx, p.project.as_deref()).await? {
         if net == Some(false) {
             reply.skipped.push((pr.name, "offline".into()));

@@ -151,3 +151,90 @@ fn rpc_answers_while_a_slow_queue_pass_runs() {
         "an RPC waited {worst:?} behind the queue pass"
     );
 }
+
+/// `route` hangs for its whole 5 s limit: `spawn`, `ls`, `top` and `capacity` still answer
+/// within the client's 2 s.
+#[test]
+fn cli_calls_answer_while_route_hangs() {
+    let env = TestEnv::new();
+    let t = env.temp.path().to_path_buf();
+    fs::create_dir_all(t.join("rexdir")).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"),
+        t.join("rex"),
+    )
+    .unwrap();
+    fs::create_dir_all(t.join("bash")).unwrap();
+    fs::create_dir_all(t.join("home")).unwrap();
+    let repo = t.join("side");
+    fs::create_dir_all(repo.join(".fleet/tickets")).unwrap();
+    fs::write(
+        repo.join(".fleet/tickets/T-1.md"),
+        "---\nid: T-1\ntitle: Fix the thing\nstate: ready\n---\n\nDo it.\n",
+    )
+    .unwrap();
+    git(&repo, &t.join("home"), &["init", "-q", "-b", "main"]);
+    fs::create_dir_all(t.join("config")).unwrap();
+    fs::write(
+        t.join("config/config.toml"),
+        "[timers]\ntick = \"100ms\"\nidle_every = \"1h\"\n",
+    )
+    .unwrap();
+    // answers "up" until `hang` exists, then never within the probe limit
+    let (hang, asked) = (t.join("hang"), t.join("asked"));
+    let route = t.join("route-fake");
+    fs::write(
+        &route,
+        format!(
+            "#!/bin/sh\n[ -e '{}' ] || exit 0\ntouch '{}'\nexec sleep 5\n",
+            hang.display(),
+            asked.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&route, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let extra = [
+        ("PATH", "/usr/bin:/bin".to_owned()),
+        ("FAKE_REX_DIR", t.join("rexdir").display().to_string()),
+        ("FLEET_ROUTE_BIN", route.display().to_string()),
+    ];
+    let mut cmd = env.fleetd_command();
+    cmd.envs(extra.clone());
+    let _daemon = support::start_daemon(cmd, env.socket_path(), Duration::from_secs(20));
+    let cli = |args: &[&str]| {
+        let mut c = Std::new(env!("CARGO_BIN_EXE_fleet"));
+        c.env_clear().args(args).current_dir(&repo);
+        c.envs(env.env_vars()).envs(extra.clone());
+        c.stdin(Stdio::null());
+        let t0 = Instant::now();
+        let o = c.output().expect("run fleet");
+        (o, t0.elapsed())
+    };
+    let (o, _) = cli(&["adopt"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+
+    fs::write(&hang, "").unwrap();
+    let wait_until = Instant::now() + Duration::from_secs(20);
+    while !asked.exists() {
+        assert!(Instant::now() < wait_until, "the tick never ran route");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // all at once, inside the 5 s the tick's route is held
+    let calls: [&[&str]; 4] = [&["spawn", "T-1"], &["ls"], &["top"], &["capacity"]];
+    let done: Vec<_> = std::thread::scope(|s| {
+        let cli = &cli;
+        let running: Vec<_> = calls
+            .iter()
+            .map(|&args| s.spawn(move || (args, cli(args))))
+            .collect();
+        running.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (args, (o, took)) in done {
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "{args:?} after {took:?}: {err}");
+        // the client gives up on a reply after 2 s; the rest is process start on a loaded
+        // machine, still well under the 5 s of a call that waited for `route`
+        assert!(took < Duration::from_secs(4), "{args:?} took {took:?}");
+    }
+}

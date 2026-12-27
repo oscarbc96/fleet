@@ -451,35 +451,51 @@ const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 impl Sampler for MacSampler {
     fn sample(&self, disk_path: &Path) -> Result<SystemSample> {
-        let memsize: u64 =
-            sysctl_raw(c"hw.memsize").ok_or_else(|| other("sysctl hw.memsize failed"))?;
-        let free_bytes = run("memory_pressure", &[])
-            .and_then(|t| parse_memory_pressure_free_pct(&t))
-            .map(|pct| memsize as f64 * pct / 100.0)
-            .or_else(|| run("vm_stat", &[]).and_then(|t| parse_vm_stat_free_bytes(&t)))
-            .ok_or_else(|| other("cannot read free memory"))?;
-        let load1 = run("sysctl", &["-n", "vm.loadavg"])
-            .and_then(|t| parse_loadavg(&t))
-            .ok_or_else(|| other("cannot read vm.loadavg"))?;
-        let ncpu: i32 = sysctl_raw(c"hw.ncpu").ok_or_else(|| other("sysctl hw.ncpu failed"))?;
-        let swap = run("sysctl", &["-n", "vm.swapusage"])
-            .and_then(|t| parse_swap_used_gb(&t))
-            .unwrap_or(0.0);
-        let level: i32 = sysctl_raw(c"kern.memorystatus_vm_pressure_level").unwrap_or(1);
-        let (on_ac, battery_pct) = crate::power::read_power_cached(&crate::power::pmset_bin());
-        Ok(SystemSample {
-            free_gb: free_bytes / GB,
-            load1,
-            ncpu: u32::try_from(ncpu).unwrap_or(1),
-            disk_free_gb: disk_free_gb(disk_path)?,
-            swap_used_gb: swap,
-            pressure: pressure_from_level(level),
-            thermal: thermal_state(),
-            on_ac,
-            battery_pct,
-            network_up: crate::power::network_up(&crate::power::route_bin()),
+        mac_sample(disk_path, || {
+            crate::power::network_up(&crate::power::route_bin())
         })
     }
+}
+
+/// [`MacSampler`] that never runs `route`: the network state is the last one the tick read
+/// ([`crate::power::last_network`]). For callers that must answer at once.
+pub struct LastNetSampler;
+
+impl Sampler for LastNetSampler {
+    fn sample(&self, disk_path: &Path) -> Result<SystemSample> {
+        mac_sample(disk_path, crate::power::last_network)
+    }
+}
+
+fn mac_sample(disk_path: &Path, network: impl FnOnce() -> Option<bool>) -> Result<SystemSample> {
+    let memsize: u64 =
+        sysctl_raw(c"hw.memsize").ok_or_else(|| other("sysctl hw.memsize failed"))?;
+    let free_bytes = run("memory_pressure", &[])
+        .and_then(|t| parse_memory_pressure_free_pct(&t))
+        .map(|pct| memsize as f64 * pct / 100.0)
+        .or_else(|| run("vm_stat", &[]).and_then(|t| parse_vm_stat_free_bytes(&t)))
+        .ok_or_else(|| other("cannot read free memory"))?;
+    let load1 = run("sysctl", &["-n", "vm.loadavg"])
+        .and_then(|t| parse_loadavg(&t))
+        .ok_or_else(|| other("cannot read vm.loadavg"))?;
+    let ncpu: i32 = sysctl_raw(c"hw.ncpu").ok_or_else(|| other("sysctl hw.ncpu failed"))?;
+    let swap = run("sysctl", &["-n", "vm.swapusage"])
+        .and_then(|t| parse_swap_used_gb(&t))
+        .unwrap_or(0.0);
+    let level: i32 = sysctl_raw(c"kern.memorystatus_vm_pressure_level").unwrap_or(1);
+    let (on_ac, battery_pct) = crate::power::read_power_cached(&crate::power::pmset_bin());
+    Ok(SystemSample {
+        free_gb: free_bytes / GB,
+        load1,
+        ncpu: u32::try_from(ncpu).unwrap_or(1),
+        disk_free_gb: disk_free_gb(disk_path)?,
+        swap_used_gb: swap,
+        pressure: pressure_from_level(level),
+        thermal: thermal_state(),
+        on_ac,
+        battery_pct,
+        network_up: network(),
+    })
 }
 
 /// Free space of the volume holding `path`, in GiB.

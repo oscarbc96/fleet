@@ -371,6 +371,12 @@ pub fn route_joins() -> u64 {
     ROUTE.joins()
 }
 
+/// What [`network_up`] last answered, without running `route` or waiting for a run in flight.
+/// `None` before the first answer, which callers treat like any unknown state: not offline.
+pub fn last_network() -> Option<bool> {
+    ROUTE.peek()
+}
+
 /// `route -n get default` exit 0 means a default route exists. A call made while `route` runs
 /// waits for that run. After a hang, when `route` cannot be started, or when reading it fails
 /// after its start (a `try_wait` error), the last answer stands, so it is not seen as a network
