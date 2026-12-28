@@ -1226,32 +1226,44 @@ pub async fn on_changes_asked(ctx: &SpawnCtx, work_run: RunId) -> Result<()> {
 /// ticket is closed as `abandoned`.
 pub async fn on_worker_working(ctx: &SpawnCtx, work_run: RunId) -> Result<()> {
     let work = ctx.store.get_run(work_run).await?;
-    let Some(rv) = ctx
-        .store
-        .find_run(&work.project, &work.ticket, RunKind::Review)
-        .await?
-    else {
-        return Ok(());
-    };
-    if rv.state == RunState::Closed {
-        return Ok(());
-    }
-    // The reply of a launch still in its call settles its stop once the run is closed.
-    let stops = owe_stops(ctx, &rv, Verdict::Abandoned).await?;
-    let closed = match rv.state {
-        RunState::Failed => close_failed(ctx, &rv).await,
-        state => {
-            let cause = match state {
-                RunState::Queued => Cause::Cancel,
-                _ => Cause::Stop,
-            };
-            let note = Some("abandoned".into());
-            ctx.store
-                .transition(rv.id, RunState::Closed, cause, note)
-                .await
+    let mut tries = 0;
+    let (rv, stops) = loop {
+        let Some(rv) = ctx
+            .store
+            .find_run(&work.project, &work.ticket, RunKind::Review)
+            .await?
+        else {
+            return Ok(());
+        };
+        if rv.state == RunState::Closed {
+            return Ok(());
+        }
+        // The reply of a launch still in its call settles its stop once the run is closed.
+        let stops = owe_stops(ctx, &rv, Verdict::Abandoned).await?;
+        let closed = match rv.state {
+            RunState::Failed => close_failed(ctx, &rv).await,
+            state => {
+                let cause = match state {
+                    RunState::Queued => Cause::Cancel,
+                    _ => Cause::Stop,
+                };
+                let note = Some("abandoned".into());
+                ctx.store
+                    .transition(rv.id, RunState::Closed, cause, note)
+                    .await
+            }
+        };
+        match closed_or_undo(ctx, &stops, closed).await {
+            Ok(rv) => break (rv, stops),
+            // it moved on (its launch started) since the read: close it from where it is now
+            Err(e) => {
+                tries += 1;
+                if tries >= 3 || ctx.store.get_run(rv.id).await?.state == rv.state {
+                    return Err(e);
+                }
+            }
         }
     };
-    let rv = closed_or_undo(ctx, &stops, closed).await?;
     ctx.store
         .set_run_verdict(rv.id, Some(Verdict::Abandoned))
         .await?;

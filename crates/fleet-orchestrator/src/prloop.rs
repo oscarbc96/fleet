@@ -1107,7 +1107,9 @@ async fn fix_round_inner(
             ctx.store
                 .transition(run.id, RunState::Running, Cause::ChangesAsked, None)
                 .await?;
-            review::on_changes_asked(ctx, run.id).await?;
+            if let Err(e) = review::on_changes_asked(ctx, run.id).await {
+                tracing::warn!(ticket = %run.ticket, error = %e, "the reviewer was not abandoned");
+            }
         }
         ops::relaunch_or_fail_locked(ctx, run).await?;
         false
