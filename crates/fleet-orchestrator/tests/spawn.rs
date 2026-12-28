@@ -792,6 +792,8 @@ async fn live_launch_on_a_spawning_run_is_adopted() {
     let fx = Fx::new().await;
     let run = fx.spawn("T-1").await;
     let st = &fx.ctx.store;
+    let login_retry = format!("login_retry:{}", run.id);
+    st.meta_set(&login_retry, "1:60").await.unwrap();
     st.transition(run.id, RunState::Spawning, Cause::RelaunchReplace, None)
         .await
         .unwrap();
@@ -801,6 +803,7 @@ async fn live_launch_on_a_spawning_run_is_adopted() {
     assert_eq!(fx.windows(), 1);
     assert_eq!(st.get_run(run.id).await.unwrap().state, RunState::Running);
     assert_eq!(fake_store::launches(&fx.store).await.len(), 1);
+    assert!(st.meta_get(&login_retry).await.unwrap().is_none());
 }
 
 #[tokio::test]

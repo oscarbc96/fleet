@@ -1046,7 +1046,7 @@ pub(crate) struct Mode {
     pub(crate) asked: Option<&'static str>,
     /// Told once the run is claimed: nothing can refuse the launch any more.
     pub(crate) claimed: Option<Claimed>,
-    /// Asked to start over the worker limit: a launch queued again keeps that.
+    /// Asked to start over the worker limit: a login timeout says that force was not kept.
     pub(crate) force: bool,
 }
 
@@ -1161,6 +1161,7 @@ pub(crate) async fn adopt_live(
     ctx.store
         .meta_delete(&crate::ops::relaunch_retry_key(run.id))
         .await?;
+    ctx.store.meta_delete(&login_retry_key(run.id)).await?;
     ctx.store
         .meta_delete(&crate::liveness::spawn_recovery_key(run.id))
         .await?;
@@ -1424,7 +1425,6 @@ async fn launch_locked_inner(
                     .await?;
                 ctx.store.meta_delete(&open_unknown_key(id)).await?;
                 ctx.store.meta_delete(&login_retry_key(id)).await?;
-                ctx.store.meta_delete(&login_forced_key(id)).await?;
                 Ok(progress.trust.take())
             }
             Err(e) if defer && cause != Cause::Scheduler && e.is_transient() => {
@@ -1485,15 +1485,13 @@ async fn launch_locked_inner(
                 if let Some(l) = &progress.launch_id {
                     ctx.store.set_launch_cause(l, "login_timeout").await?;
                 }
-                if force {
-                    ctx.store.meta_set(&login_forced_key(id), "1").await?;
-                }
                 if progress.delivered
                     && let Err(e) = redeliver_inbox(Path::new(&run.run_dir))
                 {
                     tracing::warn!(ticket = %run.ticket, "messages not put back in the inbox: {e}");
                 }
-                hold_launch(ctx, &run, format!("waiting: {e}, trying again")).await?;
+                let force_note = if force { ", force not kept" } else { "" };
+                hold_launch(ctx, &run, format!("waiting: {e}, trying again{force_note}")).await?;
                 let next_at =
                     ctx.clock.now().as_second() + crate::ops::relaunch_backoff_secs(tries);
                 ctx.store
@@ -1617,11 +1615,6 @@ fn open_unknown_key(run: RunId) -> String {
 /// Meta key of a queued run whose login timed out: `<tries>:<next_at>` (unix seconds).
 pub(crate) fn login_retry_key(run: RunId) -> String {
     format!("login_retry:{run}")
-}
-
-/// Meta key of a queued run whose forced launch timed out: the next try is forced too.
-pub(crate) fn login_forced_key(run: RunId) -> String {
-    format!("login_forced:{run}")
 }
 
 pub(crate) async fn login_tries(ctx: &SpawnCtx, id: RunId) -> Result<u32> {
@@ -1850,7 +1843,6 @@ async fn fail_launch(
         .await?;
     ctx.store.meta_delete(&open_unknown_key(run.id)).await?;
     ctx.store.meta_delete(&login_retry_key(run.id)).await?;
-    ctx.store.meta_delete(&login_forced_key(run.id)).await?;
     // before the tab closes: Rex reports that as an event, which would fail the run first with
     // "window closed" as the reason
     let failed = record_failure(ctx, run, &text).await;

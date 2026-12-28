@@ -4005,9 +4005,11 @@ impl Store for TursoStore {
         let c = self.lock().await?;
         let n = one(
             &c,
-            "SELECT count(*) FROM launches WHERE run_id=?1 AND n>1 AND started_at>=?2 \
-             AND cause='scheduler' AND NOT (coalesce(verdict,'')='abandoned' \
-             AND id IN (SELECT launch_id FROM link_launches))",
+            "SELECT count(*) FROM launches l WHERE l.run_id=?1 AND l.n>1 AND l.started_at>=?2 \
+             AND l.cause='scheduler' AND NOT EXISTS (SELECT 1 FROM launches prev \
+             WHERE prev.run_id=l.run_id AND prev.n=l.n-1 AND prev.cause='login_timeout') \
+             AND NOT (coalesce(l.verdict,'')='abandoned' \
+             AND l.id IN (SELECT launch_id FROM link_launches))",
             vec![Value::Integer(run), Value::Integer(since)],
         )
         .await?

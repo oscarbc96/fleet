@@ -507,6 +507,13 @@ async fn apply(
 /// The launch has a live block, so a `spawning` run is in fact running.
 async fn spawn_confirmed(hub: &Hub, run: &RunRow) {
     if run.state == RunState::Spawning {
+        if let Err(e) = hub
+            .store()
+            .meta_delete(&spawn::login_retry_key(run.id))
+            .await
+        {
+            tracing::warn!(run = run.id, error = %e, "login retry not cleared");
+        }
         try_transition(
             hub,
             run,

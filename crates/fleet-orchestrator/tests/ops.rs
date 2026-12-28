@@ -2254,7 +2254,7 @@ fn cli_relaunch_answers_launching_and_starts_one_launch() {
     for flag in ["--force", "--replace"] {
         let out = t.fleet(&["relaunch", "T-1", flag]).assert().failure();
         let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-        assert!(err.contains("relaunch under way"), "{err}");
+        assert!(err.contains("try again in a moment"), "{err}");
     }
     // overrides cannot join a launch under way
     let out = t
@@ -2262,7 +2262,7 @@ fn cli_relaunch_answers_launching_and_starts_one_launch() {
         .assert()
         .failure();
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    assert!(err.contains("relaunch under way"), "{err}");
+    assert!(err.contains("try again in a moment"), "{err}");
     // refused at once, launch or no launch
     t.fleet(&["relaunch", "T-9"]).assert().failure();
     t.release();
@@ -2364,7 +2364,7 @@ fn cli_relaunch_behind_a_held_pass_answers_queued() {
     for flag in ["--force", "--replace"] {
         let out = t.fleet(&["relaunch", "T-2", flag]).assert().failure();
         let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-        assert!(err.contains("relaunch under way"), "{err}");
+        assert!(err.contains("try again in a moment"), "{err}");
     }
     queued();
     t.release();

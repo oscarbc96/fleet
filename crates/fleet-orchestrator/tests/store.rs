@@ -1780,6 +1780,48 @@ async fn scheduler_relaunch_count_uses_stable_cause_and_skips_null() {
     assert_eq!(s.count_scheduler_relaunches(r.id, 0).await.unwrap(), 1);
 }
 
+#[tokio::test]
+async fn good_start_after_login_timeout_is_not_a_dead_worker_relaunch() {
+    let (_d, s, _) = open().await;
+    let r = s.insert_run(new_run("T-1")).await.unwrap();
+    for id in ["login-timeout", "good-start"] {
+        s.insert_launch(NewLaunch {
+            claude_home: None,
+            id: id.into(),
+            run_id: r.id,
+            account: None,
+            runtime: None,
+            model: None,
+            host: None,
+        })
+        .await
+        .unwrap();
+    }
+    s.set_launch_cause("login-timeout", "login_timeout")
+        .await
+        .unwrap();
+    s.set_launch_cause("good-start", Cause::Scheduler.as_str())
+        .await
+        .unwrap();
+    assert_eq!(s.count_scheduler_relaunches(r.id, 0).await.unwrap(), 0);
+
+    s.insert_launch(NewLaunch {
+        claude_home: None,
+        id: "dead-worker".into(),
+        run_id: r.id,
+        account: None,
+        runtime: None,
+        model: None,
+        host: None,
+    })
+    .await
+    .unwrap();
+    s.set_launch_cause("dead-worker", Cause::Scheduler.as_str())
+        .await
+        .unwrap();
+    assert_eq!(s.count_scheduler_relaunches(r.id, 0).await.unwrap(), 1);
+}
+
 // ---- schema v5 ----
 
 fn new_item(project: &str, run: Option<RunId>, note: &str) -> NewReviewItem {

@@ -2153,7 +2153,7 @@ pub async fn relaunch_answering(
             if p.force || p.replace || p.host.is_some() || !plain(&p.overrides) {
                 return Err(err(format!(
                     "{} has a launch or relaunch under way, the flags of this one are not \
-                     applied: try again once it is up or queued",
+                     applied: try again in a moment",
                     run.ticket
                 )));
             }
@@ -2337,7 +2337,6 @@ async fn queue_for_slot(ctx: &SpawnCtx, id: RunId, o: &SpawnOverrides) -> Result
     }
     write_status(&run, "queued\n");
     ctx.store.meta_delete(&relaunch_retry_key(id)).await?;
-    ctx.store.meta_delete(&spawn::login_forced_key(id)).await?;
     ctx.store
         .meta_delete(&crate::liveness::spawn_recovery_key(id))
         .await

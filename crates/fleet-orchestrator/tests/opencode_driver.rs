@@ -1848,23 +1848,43 @@ async fn login_timeout_requeues_are_not_dead_worker_relaunches() {
     let hang = Path::new(&run.run_dir).join("fake-auth-hang");
     fs::write(&hang, "").unwrap();
     spawn::start(&fx.ctx, run.id).await.unwrap();
-    for _ in 0..2 {
-        fx.clock.advance(Duration::from_secs(600));
-        queue_pass(&fx, &RecentSpawns::default()).await;
-        settled(&fx, &run).await;
-    }
+    fs::remove_file(&hang).unwrap();
+    fx.clock.advance(Duration::from_secs(61));
+    queue_pass(&fx, &RecentSpawns::default()).await;
+    settled(&fx, &run).await;
+    assert_eq!(fx.state(&run).await, RunState::Running);
     let launches = fx.store.list_launches(run.id).await.unwrap();
-    assert_eq!(launches.len(), 3);
+    assert_eq!(launches.len(), 2);
     let counted = fx
         .store
         .count_scheduler_relaunches(run.id, 0)
         .await
         .unwrap();
     assert_eq!(counted, 0);
+
+    tab_dies(&fx, &run).await;
+    fx.store
+        .transition(run.id, RunState::Failed, Cause::Daemon, Some("died".into()))
+        .await
+        .unwrap();
+    fx.store
+        .set_fail_kind(run.id, Some("process_exited"))
+        .await
+        .unwrap();
+    liveness_pass(&fx).await;
+    queue_pass(&fx, &RecentSpawns::default()).await;
+    settled(&fx, &run).await;
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    let counted = fx
+        .store
+        .count_scheduler_relaunches(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(counted, 1, "the dead-worker relaunch is counted");
 }
 
 #[tokio::test]
-async fn a_forced_launch_keeps_its_force_after_a_login_timeout() {
+async fn a_forced_launch_does_not_keep_its_force_after_a_login_timeout() {
     let fx = slow_switch_fx(Duration::from_secs(2)).await;
     let run = queue_run(&fx, "T-1", "opencode").await;
     let hang = Path::new(&run.run_dir).join("fake-auth-hang");
@@ -1877,15 +1897,19 @@ async fn a_forced_launch_keeps_its_force_after_a_login_timeout() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let row = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(row.state, RunState::Queued);
+    let why = row.waiting_reason.unwrap_or_default();
+    assert!(why.contains("force not kept"), "{why}");
     fs::remove_file(&hang).unwrap();
     fx.clock.advance(Duration::from_secs(61));
-    // no slot at all
+    // no slot at all: the retry is a normal queued run
     let mut machine = fx.cfg.capacity.clone();
     machine.hard_max = 0;
     machine.light_max = 0;
     pass_on(&fx, machine, &RecentSpawns::default()).await;
     settled(&fx, &run).await;
-    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_eq!(fx.state(&run).await, RunState::Queued);
 }
 
 /// Every slot taken: the relaunch stays queued.
