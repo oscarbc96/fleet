@@ -135,7 +135,7 @@ carries them.
 
 The isolated config dir never sees the owner's own agents, so fleet renders the run's persona into `<run dir>/config/opencode/agent` before the launch (see [personas.md](personas.md)). opencode does not reject an agent name it does not know: it runs a plain agent under that name. So fleet refuses to launch a persona that has no file there, also one that exists only in the repo's own `.opencode` dir.
 
-With an opencode [account](accounts.md) that has `integration` and `credential`, fleet runs `opencode auth switch --standalone <integration> <credential>` in the run's data dir before the launch; a failure fails the launch.
+With an opencode [account](accounts.md) that has `integration` and `credential`, fleet runs `opencode auth switch --standalone <integration> <credential>` in the run's data dir before the launch; a failure fails the launch, except a timeout, which is retried (see [accounts.md](accounts.md#opencode-accounts)).
 
 ### Rounds
 
