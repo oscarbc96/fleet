@@ -962,9 +962,8 @@ async fn adopt(
         }
         _ => return Ok(refused(host, at, Fence::Stale)),
     }
-    ctx.store
-        .set_launch_cause(&at.launch_id, Cause::Scheduler.as_str())
-        .await?;
+    let recorded = crate::spawn::recorded_cause(ctx, run.id, Cause::Scheduler).await?;
+    ctx.store.set_launch_cause(&at.launch_id, recorded).await?;
     // not only the one it replaces: when that one's answer was lost, the one before it is open too
     let unbooked = crate::spawn::unbooked_launches(ctx, run.id).await?;
     for l in &launches {

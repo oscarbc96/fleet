@@ -119,7 +119,8 @@ enum Cmd {
         /// Shorthand for `--exec light`.
         #[arg(long, conflicts_with = "exec")]
         light: bool,
-        /// Launch even while the battery no-spawn state holds.
+        /// Start now, over the worker limit and the battery pause. A run that only another
+        /// machine may start stays queued, ahead of the others.
         #[arg(long)]
         force: bool,
         /// Move the run to this machine and start it there from its pushed branch: a worker
@@ -241,6 +242,9 @@ enum Cmd {
         /// Rex session to open the tab in.
         #[arg(long)]
         session: Option<String>,
+        /// Start now, over the worker limit. It also skips the project's other `requires` gates
+        /// (schedule, disk, max_workers). A run that only another machine may start goes to the
+        /// front of the queue.
         #[arg(long)]
         force: bool,
         /// Run on this account only.
@@ -1137,7 +1141,13 @@ fn run() -> anyhow::Result<()> {
             if let Some(w) = out["warning"].as_str() {
                 eprintln!("warning: {w}");
             }
-            println!("relaunched {ticket}");
+            match out["queued"].as_str() {
+                Some(why) => println!(
+                    "queued {ticket}: waiting: {}",
+                    printable(why.strip_prefix("waiting: ").unwrap_or(why))
+                ),
+                None => println!("relaunched {ticket}"),
+            }
             for note in out["notes"].as_array().into_iter().flatten() {
                 println!("{}", printable(note.as_str().unwrap_or_default()));
             }
@@ -3910,7 +3920,7 @@ fn palette(
         }
         "relaunch" => {
             let mut c = connect_long(paths);
-            let _: serde_json::Value = call_or_exit(
+            let out: serde_json::Value = call_or_exit(
                 &mut c,
                 "relaunch",
                 &RelaunchParams {
@@ -3922,7 +3932,10 @@ fn palette(
                     host: None,
                 },
             );
-            println!("relaunched {target}");
+            match out["queued"].as_str() {
+                Some(why) => println!("queued {target}: waiting: {}", printable(why)),
+                None => println!("relaunched {target}"),
+            }
         }
         "close" => {
             let Some(v) = verdict else {

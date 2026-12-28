@@ -561,7 +561,16 @@ pub fn run_run_call(paths: &Paths, call: &RunCall) -> Result<Option<String>, Str
                     host: None,
                 },
             )
-            .map(|_| Some(format!("relaunched {}", run.ticket))),
+            .map(|out| {
+                Some(match out["queued"].as_str() {
+                    Some(why) => format!(
+                        "queued {}: waiting: {}",
+                        run.ticket,
+                        why.strip_prefix("waiting: ").unwrap_or(why)
+                    ),
+                    None => format!("relaunched {}", run.ticket),
+                })
+            }),
         RunCall::Close { run, verdict } => c
             .call::<_, serde_json::Value>(
                 "close",

@@ -92,7 +92,8 @@ One line each: `<KIND> <ticket> <detail> (#id)`.
 
 Useful flags: `--base`, `--runtime`, `--model`, `--effort`, `--goal`, `--requires`,
 `--light` (no local builds or tests, CI is the gate), `--exec remote:HOST`, `--force`
-(skip the capacity gate, urgent only). `"$FLEET_BIN" capacity` shows free slots; a
+(start now, over the worker limit, urgent only; it also skips the project's other `requires`
+gates: schedule, disk, max_workers). `"$FLEET_BIN" capacity` shows free slots; a
 spawn with no slot is queued, and `"$FLEET_BIN" drain` runs a queue pass now. Spawn
 every ticket that is ready and keep tickets independent (separate worktrees).
 
@@ -108,6 +109,8 @@ pass rates by runtime, persona and model.
 - `"$FLEET_BIN" stop T`: interrupt and book it stopped; the tab stays.
 - `"$FLEET_BIN" relaunch T` for a dead or failed run; `--replace` stops a live one.
   Spawn flags such as `--runtime`, `--model` and `--exec` override the stored ones.
+  With no free slot the run is queued with those flags and `relaunch` says why; a live
+  run keeps its own slot. `--force` starts it now, urgent only.
   Do not spawn the same ticket again for this.
 - `"$FLEET_BIN" health` shows how quiet each open run is.
 

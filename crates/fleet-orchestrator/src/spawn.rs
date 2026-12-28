@@ -910,6 +910,7 @@ pub async fn start_detached(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     let work = move |ctx: SpawnCtx, opened| async move {
         let o = SpawnOverrides::default();
         let mode = Mode {
+            asked: None,
             defer: false,
             opened: Some(opened),
         };
@@ -996,6 +997,8 @@ pub(crate) struct Mode {
     pub(crate) defer: bool,
     /// Told once the tab is open and only opencode's first message is left to wait for.
     pub(crate) opened: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Who asked for this launch, when a person did: kept with its state change.
+    pub(crate) asked: Option<&'static str>,
 }
 
 /// The detached folder-trust watcher of a launch (tests join it; the daemon drops it).
@@ -1156,20 +1159,25 @@ enum Claim {
 }
 
 /// Claim a run for the queue's launch.
-async fn scheduler_claim(ctx: &SpawnCtx, id: RunId) -> Result<Claim> {
+async fn scheduler_claim(ctx: &SpawnCtx, id: RunId, asked: Option<&'static str>) -> Result<Claim> {
     let run = ctx.store.get_run(id).await?;
     if matches!(run.state, RunState::Queued | RunState::Spawning)
         && let Some(live) = live_launch(ctx, &run).await?
     {
         return Ok(Claim::Adopt(Box::new(run), Box::new(live)));
     }
-    let run = if run.state == RunState::Queued {
-        if !ctx.store.claim_queued(id).await? {
-            return Ok(Claim::Nothing);
+    let run = match (run.state, asked) {
+        (RunState::Queued, None) => {
+            if !ctx.store.claim_queued(id).await? {
+                return Ok(Claim::Nothing);
+            }
+            ctx.store.get_run(id).await?
         }
-        ctx.store.get_run(id).await?
-    } else {
-        run
+        (RunState::Queued, Some(note)) => {
+            let (to, why) = (RunState::Spawning, Cause::Scheduler);
+            ctx.store.transition(id, to, why, Some(note.into())).await?
+        }
+        _ => run,
     };
     Ok(if run.state == RunState::Spawning {
         Claim::Launch(Box::new(run))
@@ -1193,6 +1201,7 @@ pub(crate) fn launch_locked<'a>(
     o: &'a SpawnOverrides,
 ) -> Pin<Box<dyn Future<Output = Result<Option<TrustTask>>> + Send + 'a>> {
     let mode = Mode {
+        asked: None,
         defer,
         opened: None,
     };
@@ -1217,7 +1226,11 @@ async fn launch_locked_inner(
     mode: Mode,
     o: &SpawnOverrides,
 ) -> Result<Option<TrustTask>> {
-    let Mode { defer, opened } = mode;
+    let Mode {
+        defer,
+        opened,
+        asked,
+    } = mode;
     // checked before anything touches the run: it never launches here instead
     let run = ctx.store.get_run(id).await?;
     if run.host.is_some() {
@@ -1226,7 +1239,7 @@ async fn launch_locked_inner(
     }
     let mut prior = RunState::Queued;
     let run = if cause == Cause::Scheduler {
-        match scheduler_claim(ctx, id).await {
+        match scheduler_claim(ctx, id, asked).await {
             // errors of the adoption leave the run `spawning`: liveness adopts it again
             Ok(Claim::Adopt(run, live)) => return adopt_live(ctx, *run, *live).await,
             Ok(Claim::Launch(run)) => *run,
@@ -1272,7 +1285,7 @@ async fn launch_locked_inner(
             retire_previous(ctx, &run, &session, &unbooked).await?;
         }
         ctx.store
-            .transition(id, RunState::Spawning, cause, None)
+            .transition(id, RunState::Spawning, cause, asked.map(str::to_owned))
             .await?
     };
     // a detached launch has no caller to take a panic: it fails the launch instead
@@ -1660,6 +1673,23 @@ pub(crate) async fn unbooked_launches(ctx: &SpawnCtx, id: RunId) -> Result<Vec<S
         .filter(|l| !booked.contains(&l.id))
         .map(|l| l.id)
         .collect())
+}
+
+/// The cause a launch is recorded with. A queue pass that starts the owner's waiting relaunch
+/// still records it as the owner's, so it does not count against the dead-worker cap. Any
+/// other launch ends that relaunch's claim on the run.
+pub(crate) async fn recorded_cause(
+    ctx: &SpawnCtx,
+    run: RunId,
+    cause: Cause,
+) -> Result<&'static str> {
+    let key = crate::queue::owner_relaunch_key(run);
+    if cause != Cause::Scheduler {
+        ctx.store.meta_delete(&key).await?;
+        return Ok(cause.as_str());
+    }
+    let owner = ctx.store.meta_get(&key).await?.is_some();
+    Ok(if owner { Cause::Relaunch } else { cause }.as_str())
 }
 
 /// The run goes to `failed`; `None` when it was closed or failed meanwhile and stays as it is.
@@ -2073,9 +2103,8 @@ async fn launch_inner(
     if run.prog_state.is_some() || run.prog_kind.is_some() || run.prog_msg.is_some() {
         ctx.store.set_program_status(id, None, None, None).await?;
     }
-    ctx.store
-        .set_launch_cause(&launch_id, cause.as_str())
-        .await?;
+    let recorded = recorded_cause(ctx, id, cause).await?;
+    ctx.store.set_launch_cause(&launch_id, recorded).await?;
     // a rate-limit wait belongs to the launch that hit it
     if run.limited_until.is_some() {
         ctx.store.set_limited_until(id, None).await?;
@@ -2708,9 +2737,8 @@ async fn prepare_placed(
     spec.inbox = std::fs::read_to_string(run_dir.join(NOW)).unwrap_or_default();
     ctx.store.set_waiting_reason(id, None).await?;
     ctx.store.set_program_status(id, None, None, None).await?;
-    ctx.store
-        .set_launch_cause(&launch_id, cause.as_str())
-        .await?;
+    let recorded = recorded_cause(ctx, run.id, cause).await?;
+    ctx.store.set_launch_cause(&launch_id, recorded).await?;
     ctx.store.set_limited_until(id, None).await?;
     write_meta(run, &launch_id, &stamp(ctx.clock.as_ref()), None)?;
     spec.at = LaunchRef {

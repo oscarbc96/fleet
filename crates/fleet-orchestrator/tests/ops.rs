@@ -11,14 +11,17 @@ use fleet_orchestrator::dash::Model;
 use fleet_orchestrator::inbox;
 use fleet_orchestrator::ops::{self, SayOutcome};
 use fleet_orchestrator::paths::{Paths, RunKind};
+use fleet_orchestrator::probe::{Pressure, Sampler, SystemSample, Thermal};
 use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::{ListParams, RunRef, RunView, SpawnOverrides, SpawnParams};
+use fleet_orchestrator::queue::{Asked, RecentSpawns, SlotGate, Spawner, pass_with};
+use fleet_orchestrator::remote::hostcache::NoHosts;
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::rpc::client::Client;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::turso::TursoStore;
-use fleet_orchestrator::store::{NewLaunch, NewRun, RunRow, Store, Verdict};
+use fleet_orchestrator::store::{EventFilter, NewLaunch, NewRun, RunRow, Store, Verdict};
 use tempfile::TempDir;
 
 const LAUNCH_SID_TOKENS: (u64, u64) = (7, 11);
@@ -1836,6 +1839,325 @@ fn cli_say_queued_is_saved() {
         .stdout("queued\n");
 }
 
+/// The daemon's slot gate over a test fixture: one real queue pass on a machine with `slots`.
+struct Gate<'a> {
+    fx: &'a Fx,
+    slots: u32,
+    recent: RecentSpawns,
+}
+
+impl<'a> Gate<'a> {
+    fn new(fx: &'a Fx, slots: u32) -> Gate<'a> {
+        let recent = RecentSpawns::default();
+        Gate { fx, slots, recent }
+    }
+
+    async fn pass(&self, spawner: &dyn Spawner) -> fleet_orchestrator::Result<Vec<i64>> {
+        let mut machine = self.fx.cfg.capacity.clone();
+        machine.hard_max = self.slots;
+        let cfg = self.fx.cfg.clone();
+        let report = pass_with(
+            &*self.fx.store,
+            &Idle,
+            &move |_| cfg.clone(),
+            &SystemClock,
+            spawner,
+            &machine,
+            &self.recent,
+            &NoHosts,
+            &|_| None,
+        )
+        .await?;
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        Ok(report.started)
+    }
+
+    /// `fleet relaunch` with no `--force`; `Some` is why the run waits.
+    async fn relaunch(&self, ticket: &str, replace: bool, o: &SpawnOverrides) -> Option<String> {
+        let fx = self.fx;
+        let r = fx.r(ticket);
+        let done = ops::relaunch_gated(&fx.ctx, &r, replace, false, o, false, None, Some(self))
+            .await
+            .unwrap();
+        if let Some(t) = done.trust {
+            t.await.unwrap();
+        }
+        done.queued
+    }
+}
+
+#[async_trait::async_trait]
+impl SlotGate for Gate<'_> {
+    async fn claim(&self, run: i64) -> fleet_orchestrator::Result<bool> {
+        let asked = Asked::new(&self.fx.ctx, run, ops::ASKED);
+        let pass = self.pass(&asked).await;
+        if asked.claimed() {
+            return Ok(true);
+        }
+        pass.map(|_| false)
+    }
+}
+
+struct Idle;
+
+impl Sampler for Idle {
+    fn sample(&self, _: &Path) -> fleet_orchestrator::Result<SystemSample> {
+        Ok(SystemSample {
+            free_gb: 100.0,
+            ncpu: 8,
+            disk_free_gb: 100.0,
+            pressure: Pressure::Normal,
+            thermal: Thermal::Nominal,
+            ..Default::default()
+        })
+    }
+}
+
+fn second_ticket(fx: &Fx) {
+    fs::write(
+        fx.project.root.join(".fleet/tickets/T-2.md"),
+        "---\nid: T-2\ntitle: Second\nstate: ready\n---\n\nDo it.\n",
+    )
+    .unwrap();
+}
+
+async fn launches(fx: &Fx, run: &RunRow) -> usize {
+    fx.store.list_launches(run.id).await.unwrap().len()
+}
+
+/// The notes of the state changes of a run that carry one.
+async fn state_notes(fx: &Fx, run: &RunRow) -> Vec<String> {
+    let filter = EventFilter {
+        run_id: Some(run.id),
+        kind: Some("state_changed".into()),
+        ..Default::default()
+    };
+    let events = fx.store.events_after(0, filter, 100).await.unwrap();
+    events
+        .iter()
+        .filter_map(|e| e.payload.as_ref()?["note"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn relaunch_with_no_free_slot_waits_and_starts_when_one_frees() {
+    let fx = Fx::new().await;
+    second_ticket(&fx);
+    let run = fx.spawn("T-1").await;
+    fail_run(&fx, &run).await;
+    let other = fx.spawn("T-2").await;
+    let gate = Gate::new(&fx, 1);
+    let o = SpawnOverrides {
+        model: Some("opus".into()),
+        ..Default::default()
+    };
+    let why = gate.relaunch("T-1", false, &o).await.expect("queued");
+    assert!(!why.is_empty());
+    let queued = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(queued.state, RunState::Queued);
+    assert_eq!(queued.model.as_deref(), Some("opus"), "flags are kept");
+    let status = fs::read_to_string(fx.run_dir().join("status")).unwrap();
+    assert_eq!(status, "queued\n");
+    assert_eq!(launches(&fx, &run).await, 1);
+    assert_eq!(gate.pass(&fx.ctx).await.unwrap(), Vec::<i64>::new());
+
+    fail_run(&fx, &other).await;
+    assert_eq!(gate.pass(&fx.ctx).await.unwrap(), vec![run.id]);
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_eq!(launches(&fx, &run).await, 2);
+}
+
+/// A queued run that is relaunched with no slot stays queued, with its new flags.
+#[tokio::test]
+async fn relaunch_of_a_queued_run_keeps_the_new_flags() {
+    let fx = Fx::new().await;
+    let run = fx.queue("T-1").await;
+    let gate = Gate::new(&fx, 0);
+    let o = SpawnOverrides {
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    assert!(gate.relaunch("T-1", false, &o).await.is_some());
+    let queued = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(queued.state, RunState::Queued);
+    assert_eq!(queued.effort.as_deref(), Some("high"));
+    assert_eq!(launches(&fx, &run).await, 0);
+}
+
+#[tokio::test]
+async fn relaunch_of_a_live_run_at_the_limit_keeps_its_slot() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    let gate = Gate::new(&fx, 1);
+    let why = gate.relaunch("T-1", true, &Default::default()).await;
+    assert_eq!(why, None);
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_eq!(launches(&fx, &run).await, 2);
+}
+
+/// A run in review holds no slot: replacing its worker waits like a new start, old tab closed.
+#[tokio::test]
+async fn relaunch_of_a_run_in_review_waits_for_a_slot() {
+    let fx = Fx::new().await;
+    second_ticket(&fx);
+    let run = fx.spawn("T-1").await;
+    fx.store
+        .transition(run.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    fx.spawn("T-2").await;
+    let gate = Gate::new(&fx, 1);
+    assert!(
+        gate.relaunch("T-1", true, &Default::default())
+            .await
+            .is_some()
+    );
+    assert_eq!(fx.state(&run).await, RunState::Queued);
+    let last = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert!(last.ended_at.is_some(), "the old tab is closed");
+}
+
+#[tokio::test]
+async fn two_relaunches_with_one_free_slot_start_one() {
+    let fx = Fx::new().await;
+    second_ticket(&fx);
+    let one = fx.spawn("T-1").await;
+    fail_run(&fx, &one).await;
+    let two = fx.spawn("T-2").await;
+    fail_run(&fx, &two).await;
+    let gate = Gate::new(&fx, 1);
+    assert_eq!(gate.relaunch("T-1", false, &Default::default()).await, None);
+    let why = gate.relaunch("T-2", false, &Default::default()).await;
+    assert!(why.is_some());
+    assert_eq!(fx.state(&one).await, RunState::Running);
+    assert_eq!(fx.state(&two).await, RunState::Queued);
+    let notes = state_notes(&fx, &one).await;
+    assert!(notes.iter().any(|n| n == ops::ASKED), "{notes:?}");
+}
+
+#[tokio::test]
+async fn forced_relaunch_starts_over_the_limit_and_says_who_asked() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fail_run(&fx, &run).await;
+    let (r, o) = (fx.r("T-1"), SpawnOverrides::default());
+    let done = ops::relaunch_gated(&fx.ctx, &r, false, false, &o, true, None, None)
+        .await
+        .unwrap();
+    assert_eq!(done.queued, None);
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    let notes = state_notes(&fx, &run).await;
+    assert!(notes.iter().any(|n| n == ops::ASKED), "{notes:?}");
+}
+
+/// No worker slot at all: `relaunch` waits in the queue, `spawn --force` and
+/// `relaunch --force` start.
+#[test]
+fn cli_relaunch_waits_for_a_slot_and_force_starts() {
+    let env = TestEnv::new();
+    let rexdir = env.temp.path().join("rex");
+    fs::create_dir_all(&rexdir).unwrap();
+    fs::create_dir_all(env.temp.path().join("config")).unwrap();
+    fs::write(
+        env.temp.path().join("config/config.toml"),
+        "[capacity]\nhard_max = 0\nlight_max = 0\n",
+    )
+    .unwrap();
+    let root = git_project(&env);
+    fs::write(
+        root.join(".fleet/tickets/T-2.md"),
+        "---\nid: T-2\ntitle: Fix it too\nstate: ready\n---\n\nDo it.\n",
+    )
+    .unwrap();
+    let _d = start_fleetd(&env, &rexdir);
+    let fleet = |args: &[&str]| {
+        let mut c = env.fleet(args);
+        c.current_dir(&root)
+            .env("PATH", std::env::var("PATH").unwrap());
+        c
+    };
+    let running = |ticket: &str| {
+        for _ in 0..600 {
+            let out = fleet(&["state", ticket]).output().unwrap().stdout;
+            if out.starts_with(b"running") || out.starts_with(b"working") {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    };
+    fleet(&["spawn", "T-1", "--session", "S-test"])
+        .assert()
+        .success();
+    let out = fleet(&["relaunch", "T-1"]).assert().success();
+    let said = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(said.starts_with("queued T-1: waiting: "), "{said}");
+    assert!(!said.contains("waiting: waiting:"), "{said}");
+    fleet(&["state", "T-1"])
+        .assert()
+        .success()
+        .stdout("queued\n");
+    fleet(&["relaunch", "T-1", "--force"])
+        .assert()
+        .success()
+        .stdout("relaunched T-1\n");
+    assert!(running("T-1"));
+    fleet(&["spawn", "T-2", "--session", "S-test", "--force"])
+        .assert()
+        .success();
+    assert!(running("T-2"), "spawn --force starts over the limit");
+}
+
+/// The reply to `spawn --force` does not wait for the tab: a launch slower than the CLI's read
+/// timeout still ends in exit 0, and one that fails later shows in the run's state.
+#[test]
+fn cli_forced_spawn_replies_before_a_slow_launch_ends() {
+    let env = TestEnv::new();
+    let rexdir = env.temp.path().join("rex");
+    fs::create_dir_all(&rexdir).unwrap();
+    fs::create_dir_all(env.temp.path().join("config")).unwrap();
+    fs::write(
+        env.temp.path().join("config/config.toml"),
+        "[capacity]\nhard_max = 0\nlight_max = 0\n",
+    )
+    .unwrap();
+    let root = git_project(&env);
+    let _d = start_fleetd(&env, &rexdir);
+    let fleet = |args: &[&str]| {
+        let mut c = env.fleet(args);
+        c.current_dir(&root)
+            .env("PATH", std::env::var("PATH").unwrap());
+        c
+    };
+    let hold = rexdir.join("hold.window.new");
+    fs::write(&hold, "").unwrap();
+    let out = fleet(&["spawn", "T-1", "--session", "S-test", "--force"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(view["ticket"], "T-1");
+    fs::write(rexdir.join("window.refused"), "").unwrap();
+    fs::remove_file(&hold).unwrap();
+    let mut state = Vec::new();
+    for _ in 0..600 {
+        state = fleet(&["state", "T-1"]).output().unwrap().stdout;
+        if state.starts_with(b"failed") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        state.starts_with(b"failed"),
+        "{}",
+        String::from_utf8_lossy(&state)
+    );
+}
+
 fn vm_host() -> config::HostCfg {
     config::HostCfg {
         name: "vm".into(),
@@ -2447,7 +2769,6 @@ fn ls_column_only_where_a_name_exists() {
 
 #[tokio::test]
 async fn idle_reviews_counts_review_runs_with_a_live_worker() {
-    use fleet_orchestrator::queue::Spawner;
     let fx = Fx::new().await;
     let run = fx.spawn("T-1").await;
     let count = async || {
@@ -2553,4 +2874,64 @@ fn fleetd_labels_the_tab_with_the_new_state() {
         .assert()
         .success();
     wait("T-1 blocked Fix it");
+}
+
+/// A project whose runs only a worker host may take.
+async fn worker_only() -> Fx {
+    Fx::with(|c| {
+        let mut vm = vm_host();
+        vm.role = config::HostRole::Worker;
+        c.hosts.push(vm);
+        c.requires.hosts = Some(vec!["vm".into()]);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn forced_spawn_leaves_a_worker_only_project_to_its_host() {
+    let fx = worker_only().await;
+    let run = fx.queue("T-1").await;
+    ops::force_start(&fx.ctx, run.id).await.unwrap();
+    fx.ctx.run_locks.lock_for(run.id).lock_owned().await;
+    let row = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(row.state, RunState::Queued);
+    assert_eq!(row.priority, 1, "ahead of the others");
+    assert!(!fx.calls().contains("window new"), "{}", fx.calls());
+}
+
+/// A queue pass can hold the run's lock: the reply must not wait for it.
+#[tokio::test]
+async fn forced_spawn_does_not_wait_for_the_run_lock() {
+    let fx = Fx::new().await;
+    let run = fx.queue("T-1").await;
+    let held = fx.ctx.run_locks.lock_for(run.id).lock_owned().await;
+    tokio::time::timeout(Duration::from_secs(1), ops::force_start(&fx.ctx, run.id))
+        .await
+        .expect("force_start waits for the lock")
+        .unwrap();
+    drop(held);
+    for _ in 0..500 {
+        if fx.state(&run).await == RunState::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fx.state(&run).await, RunState::Running);
+}
+
+/// `relaunch --force` cannot start a run on another machine: it says that it waits.
+#[tokio::test]
+async fn forced_relaunch_of_a_run_waiting_for_a_host_says_so() {
+    let fx = worker_only().await;
+    let run = fx.queue("T-1").await;
+    let r = fx.r("T-1");
+    let o = Default::default();
+    let done = ops::relaunch_gated(&fx.ctx, &r, false, false, &o, true, None, None)
+        .await
+        .unwrap();
+    let why = done.queued.expect("not started");
+    assert!(why.contains("first in the queue"), "{why}");
+    assert!(why.contains("vm"), "{why}");
+    let row = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(row.state, RunState::Queued);
 }

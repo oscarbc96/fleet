@@ -1147,6 +1147,10 @@ impl Liveness {
                         continue;
                     }
                     if n < cfg.relaunch_max {
+                        // this requeue is the scheduler's own, whatever the owner asked before
+                        ctx.store
+                            .meta_delete(&crate::queue::owner_relaunch_key(run.id))
+                            .await?;
                         // Everything the placement reads is written while the run is still
                         // `failed` (never claimable); the move to `queued` is the last step, so
                         // a queue pass can never place the old model or leave the priority

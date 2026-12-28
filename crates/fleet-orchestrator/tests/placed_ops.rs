@@ -26,7 +26,7 @@ use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::placement::{HostState as WorkerState, WorkerHost};
 use fleet_orchestrator::project::Project;
 use fleet_orchestrator::protocol::{RunRef, SpawnParams, WorktreeReq};
-use fleet_orchestrator::queue::{RecentSpawns, pass_placed};
+use fleet_orchestrator::queue::{Asked, RecentSpawns, SlotGate, Spawner, pass_placed};
 use fleet_orchestrator::remote::hostcache::NoHosts;
 use fleet_orchestrator::rex::RexCli;
 use fleet_orchestrator::spawn::{self, SpawnCtx};
@@ -4281,4 +4281,95 @@ async fn a_stop_right_behind_its_spawn_leaves_no_tab() {
     stopped.unwrap();
     p.quiet().await;
     assert!(p.tabs().is_empty(), "{:?}", p.tabs());
+}
+
+/// The daemon's slot gate with both workers, `vm` with `vm_live` of its 4 slots taken.
+struct Workers<'a>(&'a Fx, u32);
+
+impl Workers<'_> {
+    async fn pass_with(&self, spawner: &dyn Spawner) {
+        let mut vm = worker("vm");
+        vm.live = self.1;
+        let cfg = self.0.cfg.clone();
+        let cfg_for = move |_: &str| {
+            let mut c = cfg.clone();
+            c.requires.hosts = Some(vec!["vm".into(), "vm2".into()]);
+            c.machine.name = Some("mac".into());
+            c
+        };
+        pass_placed(
+            &*self.0.store,
+            &FakeSampler(sample(64.0, 0.0)),
+            &cfg_for,
+            &clock(),
+            spawner,
+            &self.0.cfg.capacity,
+            &RecentSpawns::default(),
+            &NoHosts,
+            &|_| None,
+            &[vm, worker("vm2")],
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[async_trait::async_trait]
+impl SlotGate for Workers<'_> {
+    async fn claim(&self, run: RunId) -> fleet_orchestrator::Result<bool> {
+        let asked = Asked::new(&*self.0.ctx, run, ops::ASKED);
+        self.pass_with(&asked).await;
+        Ok(asked.claimed())
+    }
+}
+
+/// A relaunch that waits for a slot stays on the host that has the work, however free the others
+/// are; only a move goes elsewhere.
+#[tokio::test]
+async fn gated_relaunch_waits_for_the_host_of_the_work() {
+    let fx = Fx::new().await;
+    let run = fx.placed("SIDE-1").await;
+    fx.link.answer("spawn", ok());
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fx.state(run.id, RunState::Running).await;
+    let old = fx.launches(run.id).await[0].id.clone();
+    fx.store
+        .end_launch(&old, Verdict::Stopped, None)
+        .await
+        .unwrap();
+    fx.store
+        .transition(run.id, RunState::Failed, Cause::Daemon, None)
+        .await
+        .unwrap();
+
+    let gate = Workers(&fx, 4);
+    let r = run_ref(&run);
+    let o = Default::default();
+    let done = ops::relaunch_gated(&fx.ctx, &r, false, false, &o, false, None, Some(&gate))
+        .await
+        .unwrap();
+    let why = done.queued.expect("waits for vm");
+    assert!(why.contains("host vm"), "{why}");
+    // the next pass, also the first of a restarted daemon, keeps it there
+    Workers(&fx, 4).pass_with(&*fx.ctx).await;
+    let row = fx.run(run.id).await;
+    assert_eq!(row.state, RunState::Queued);
+    assert_eq!(row.host.as_deref(), Some("vm"));
+    fx.calls(1).await;
+
+    fx.link.answer("relaunch", ok());
+    Workers(&fx, 0).pass_with(&*fx.ctx).await;
+    fx.state(run.id, RunState::Running).await;
+    let calls = fx.calls(2).await;
+    assert_eq!(calls[1].0, "vm");
+    let HostCall::Relaunch { from, .. } = &calls[1].1 else {
+        panic!("{:?}", calls[1]);
+    };
+    assert_eq!(from.launch_id, old);
+    let n = fx
+        .store
+        .count_scheduler_relaunches(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "the owner's relaunch");
 }

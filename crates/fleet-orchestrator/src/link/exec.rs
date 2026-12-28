@@ -1752,6 +1752,7 @@ async fn relaunch_one(
     let work = move |ctx: SpawnCtx, opened| async move {
         // deferring: a transient failure holds the run for the next pass
         let mode = Mode {
+            asked: None,
             defer: true,
             opened: Some(opened),
         };
