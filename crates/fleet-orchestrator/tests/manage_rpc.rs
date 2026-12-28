@@ -144,12 +144,14 @@ fn named_tab() {
     let w = rig.windows();
     assert_eq!(w.len(), 3, "{w:?}");
     assert!(w[0].contains(" demo-alpha-manager "), "{w:?}");
-    assert_eq!(envs(&w[0]), ["FLEET_MANAGER=alpha"], "{w:?}");
+    // the same binary a worker calls back through
+    let bin = format!("FLEET_BIN={}", env!("CARGO_BIN_EXE_fleet"));
+    assert_eq!(envs(&w[0]), [bin.as_str(), "FLEET_MANAGER=alpha"], "{w:?}");
     // the session is called like the tab
     assert!(w[0].contains(" -n demo-alpha-manager"), "{w:?}");
     for plain in &w[1..] {
         assert!(plain.contains(" demo-manager "), "{w:?}");
-        assert!(envs(plain).is_empty(), "{w:?}");
+        assert_eq!(envs(plain), [bin.as_str()], "{w:?}");
         assert!(plain.contains(" -n demo-manager"), "{w:?}");
     }
 }
