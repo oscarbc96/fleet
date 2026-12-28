@@ -628,7 +628,7 @@ async fn bad_reference_decided_locally_does_not_clear_alert() {
     cfg.github.token = Some("not-a-reference".into());
     assert!(matches!(
         runner.token_step(&cfg, 0).await,
-        TokenStep::Disabled
+        TokenStep::Retry { .. }
     ));
     fx.alert.flush().await;
     assert_eq!(
@@ -660,7 +660,7 @@ async fn op_error_that_is_not_a_lock_clears_alert() {
     // `op` runs and says "isn't an item": it answered, so it is not locked
     assert!(matches!(
         runner.token_step(&cfg, 0).await,
-        TokenStep::Disabled
+        TokenStep::Retry { .. }
     ));
     until(|| async {
         fx.store

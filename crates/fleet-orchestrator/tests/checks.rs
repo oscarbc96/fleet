@@ -190,13 +190,17 @@ impl Fx {
 
     /// T-1 started in the project root, or in its own worktree on `branch`.
     async fn work_in(&self, branch: Option<&str>) -> RunRow {
+        self.work_on("T-1", branch).await
+    }
+
+    async fn work_on(&self, ticket: &str, branch: Option<&str>) -> RunRow {
         let p = SpawnParams {
             manager: None,
             host: None,
             account: None,
             requires: None,
             project_root: self.project.root.display().to_string(),
-            ticket: "T-1".into(),
+            ticket: ticket.into(),
             runtime: None,
             persona: None,
             model: None,
@@ -1893,7 +1897,16 @@ mod closed_watch {
 
     /// The only run: its PR was seen open, then it was closed with `verdict`.
     async fn closed(fx: &Fx, verdict: Verdict) -> RunRow {
-        let work = fx.work().await;
+        closed_on(fx, "T-1", verdict).await
+    }
+
+    async fn closed_on(fx: &Fx, ticket: &str, verdict: Verdict) -> RunRow {
+        std::fs::write(
+            fx.project.root.join(format!(".fleet/tickets/{ticket}.md")),
+            format!("---\nid: {ticket}\ntitle: Another thing\nstate: ready\n---\n\nDo it.\n"),
+        )
+        .unwrap();
+        let work = fx.work_on(ticket, None).await;
         fx.pr(&fx.head());
         fx.tick().await;
         assert_eq!(fx.run(work.id).await.pr, Some(7));
@@ -2001,5 +2014,135 @@ mod closed_watch {
         closed(&fx, Verdict::Pass).await;
         fx.forge.set_unauthorized(true);
         assert!(fx.tick().await.auth_failed);
+    }
+
+    /// A fake `gh` in place of the environment token: it prints `t<n>` on its n-th call, or
+    /// fails while the file `fail` exists.
+    struct Gh(PathBuf);
+
+    impl Gh {
+        fn install(fx: &Fx) -> Gh {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = fx.dir.path().join("gh");
+            std::fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("gh");
+            std::fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = auth ] || exit 0\necho x >> '{d}/calls'\n[ -e '{d}/fail' ] && exit 1\nprintf 't%s\\n' $(($(wc -l < '{d}/calls')))\n",
+                    d = dir.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // SAFETY: nextest runs each test in its own process.
+            unsafe {
+                std::env::remove_var("FLEET_GITHUB_TOKEN");
+                std::env::set_var("FLEET_GH_BIN", &bin);
+            }
+            Gh(dir)
+        }
+
+        fn calls(&self) -> usize {
+            std::fs::read_to_string(self.0.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        }
+
+        fn fail(&self, on: bool) {
+            if on {
+                std::fs::write(self.0.join("fail"), "").unwrap();
+            } else {
+                std::fs::remove_file(self.0.join("fail")).unwrap();
+            }
+        }
+    }
+
+    /// Several ticks of the daemon within one poll.
+    async fn ticks(fx: &Fx, runner: &checks::Runner) {
+        for _ in 0..4 {
+            runner.run_once(&fx.ctx).await;
+            fx.clock.advance(Duration::from_secs(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_token_is_renewed_once_per_poll() {
+        let gh = github().await;
+        let fx = Fx::new().await;
+        closed_on(&fx, "T-1", Verdict::Pass).await;
+        closed_on(&fx, "T-2", Verdict::Pass).await;
+        let token = Gh::install(&fx);
+        Mock::given(method("GET"))
+            .and(path("/repos/demo/side/pulls/7"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&gh)
+            .await;
+        let runner = checks::Runner::new();
+        ticks(&fx, &runner).await;
+        assert_eq!(calls(&gh).await, 1, "a 401 ends the poll for every run");
+        assert_eq!(token.calls(), 2, "one renewal");
+        fx.clock.advance(fx.cfg.checks.poll);
+        ticks(&fx, &runner).await;
+        assert_eq!(calls(&gh).await, 2);
+        assert_eq!(token.calls(), 3);
+        // the renewed token is the one sent
+        pr_is(&gh, true).await;
+        fx.clock.advance(fx.cfg.checks.poll);
+        runner.run_once(&fx.ctx).await;
+        let sent = gh.received_requests().await.unwrap();
+        assert!(
+            sent.iter().all(|r| r.headers["authorization"]
+                .to_str()
+                .unwrap()
+                .ends_with(" t3")),
+            "{sent:?}"
+        );
+        assert_eq!(dones(&fx).await, 2, "both tickets");
+    }
+
+    #[tokio::test]
+    async fn a_failed_token_lookup_is_tried_again_after_a_pause() {
+        let gh = github().await;
+        let fx = Fx::new().await;
+        closed(&fx, Verdict::Pass).await;
+        pr_is(&gh, true).await;
+        let token = Gh::install(&fx);
+        token.fail(true);
+        let runner = checks::Runner::new();
+        ticks(&fx, &runner).await;
+        assert_eq!(token.calls(), 1, "not on every tick");
+        token.fail(false);
+        fx.clock.advance(fx.cfg.checks.poll);
+        runner.run_once(&fx.ctx).await;
+        assert_eq!(dones(&fx).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_project_without_a_token_does_not_stop_the_others() {
+        let gh = github().await;
+        let mut fx = Fx::new().await;
+        fx.project.name = "other".into();
+        let other = closed_on(&fx, "T-2", Verdict::Pass).await;
+        fx.project.name = "demo".into();
+        let demo = closed_on(&fx, "T-1", Verdict::Pass).await;
+        pr_is(&gh, true).await;
+        Gh::install(&fx);
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("FLEET_OP_BIN", "/nonexistent/op") };
+        let good = fx.cfg.clone();
+        let mut bad = fx.cfg.clone();
+        bad.github.token = Some("op://vault/item/field".into());
+        fx.ctx.cfg_for = Arc::new(move |p| {
+            if p == "other" {
+                bad.clone()
+            } else {
+                good.clone()
+            }
+        });
+        checks::Runner::new().run_once(&fx.ctx).await;
+        assert!(fx.run(other.id).await.merged_at.is_some());
+        assert!(fx.run(demo.id).await.merged_at.is_some());
     }
 }

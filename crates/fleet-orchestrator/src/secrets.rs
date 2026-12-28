@@ -358,8 +358,7 @@ impl<S> Cached<S> {
 }
 
 fn gh_token() -> Option<String> {
-    let bin = std::env::var_os("FLEET_GH_BIN").unwrap_or_else(|| "gh".into());
-    let out = Command::new(bin)
+    let out = Command::new(gh_bin())
         .args(["auth", "token"])
         .stdin(Stdio::null())
         .output()
@@ -369,6 +368,19 @@ fn gh_token() -> Option<String> {
     }
     let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!t.is_empty()).then_some(t)
+}
+
+/// Whether there is no `gh` to run at all (as opposed to one that fails).
+pub fn gh_missing() -> bool {
+    Command::new(gh_bin())
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn gh_bin() -> std::ffi::OsString {
+    std::env::var_os("FLEET_GH_BIN").unwrap_or_else(|| "gh".into())
 }
 
 /// `FLEET_GITHUB_TOKEN`, else the configured `op://` reference, else `gh auth token`.
