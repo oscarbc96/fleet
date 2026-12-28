@@ -105,15 +105,15 @@ fn plugin_embedded_matches_source() {
 }
 
 #[test]
-fn release_files_are_0_6_7() {
+fn release_files_are_0_6_8() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap();
-    assert!(read("Cargo.toml").contains("\nversion = \"0.6.7\"\n"));
-    assert!(read("Cargo.lock").contains("name = \"fleet-orchestrator\"\nversion = \"0.6.7\"\n"));
+    assert!(read("Cargo.toml").contains("\nversion = \"0.6.8\"\n"));
+    assert!(read("Cargo.lock").contains("name = \"fleet-orchestrator\"\nversion = \"0.6.8\"\n"));
     for f in [
         ".claude-plugin/marketplace.json",
         "plugin/.claude-plugin/plugin.json",
     ] {
-        assert!(read(f).contains("\"version\": \"0.6.7\""), "{f}");
+        assert!(read(f).contains("\"version\": \"0.6.8\""), "{f}");
     }
 }

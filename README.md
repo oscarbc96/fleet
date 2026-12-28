@@ -31,6 +31,14 @@ Queued runs start by explicit priority, then reviews (a review run, or a run wit
 
 When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
 
+### Upgrading to 0.6.8
+
+- From 0.6.7: no database migration and no config change. From an older version, read the notes below first.
+- The Rex tab label now follows the run: `<ticket> <state>[ (<program>)] <title>[ ci:x]` ([Tab labels](#tab-labels)). Tabs already open are relabelled once, and a name you gave a tab by hand is overwritten.
+- A message that puts a run in review or blocked back to work starts a new round, so an opencode worker gets its prompt rounds again.
+- `fleet capacity` now shows when fleetd holds all spawns on low battery.
+- Pull requests of closed runs that are still watched are now checked even when no run is open.
+
 ### Upgrading to 0.6.7
 
 - From 0.6.6: no database migration and no config change. From an older version, read the notes below first.
