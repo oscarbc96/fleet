@@ -1086,11 +1086,34 @@ async fn green(
 /// The one client all projects share, and the token lookups that failed so far.
 #[derive(Default)]
 struct ForgeState {
+    /// Provisional while `failed` has a lookup to try again: it came after that one failed.
     ready: Option<std::sync::Arc<dyn Forge>>,
-    /// By configured reference (`None`: `gh`): when to try again, or never.
-    failed: HashMap<Option<String>, Option<i64>>,
+    /// In the order they were first asked.
+    failed: Vec<FailedToken>,
     /// No `op` read before this: 1Password was locked or missing.
     op_retry_at: i64,
+}
+
+struct FailedToken {
+    /// The configured reference, `None` for `gh`.
+    reference: Option<String>,
+    /// A project that reads it.
+    project: String,
+    /// `None`: never.
+    retry_at: Option<i64>,
+}
+
+impl ForgeState {
+    fn fail(&mut self, reference: Option<String>, project: &str, retry_at: Option<i64>) {
+        match self.failed.iter_mut().find(|f| f.reference == reference) {
+            Some(f) => f.retry_at = retry_at,
+            None => self.failed.push(FailedToken {
+                reference,
+                project: project.to_owned(),
+                retry_at,
+            }),
+        }
+    }
 }
 
 /// What one token resolution means for the checks task.
@@ -1120,8 +1143,8 @@ pub struct Runner {
     checker: Checker,
     forge: tokio::sync::Mutex<ForgeState>,
     busy: tokio::sync::Mutex<()>,
-    /// Token failures already warned about.
-    token_warned: Mutex<BTreeSet<String>>,
+    /// References (`None`: `gh`) whose failure was warned about and that did not work since.
+    token_warned: Mutex<BTreeSet<Option<String>>>,
     /// Clock seconds of the last review queue sync (throttle).
     last_sync: std::sync::Mutex<Option<i64>>,
 }
@@ -1190,6 +1213,7 @@ impl Runner {
         let retry_at = now + (cfg.checks.poll.as_secs() as i64).max(1);
         let reference = cfg.github.token.clone();
         let configured = reference.is_some();
+        let key = reference.clone();
         let src = self.secrets.clone();
         let r = tokio::task::spawn_blocking(move || {
             let r = secrets::github_token(&*src, reference.as_deref());
@@ -1203,7 +1227,7 @@ impl Runner {
         };
         match r {
             Ok(Ok(t)) => {
-                self.token_warned.lock().unwrap().clear();
+                self.token_warned.lock().unwrap().remove(&key);
                 TokenStep::Found(t)
             }
             Ok(Err(SecretError::Locked)) => {
@@ -1234,7 +1258,7 @@ impl Runner {
                         .to_string()
                 };
                 // said once: a setup that stays broken is asked again every poll
-                if self.token_warned.lock().unwrap().insert(text.clone()) {
+                if self.token_warned.lock().unwrap().insert(key) {
                     tracing::warn!("{text}");
                 } else {
                     tracing::debug!("{text}");
@@ -1361,9 +1385,11 @@ impl Runner {
         }
     }
 
-    /// The shared GitHub client: resolved once from the project's effective config and kept,
+    /// The shared GitHub client: resolved once from a project's effective config and kept,
     /// so the checks tick, `review add` and `review sync` read the token (and ask 1Password)
-    /// once. `first` only names the run to alert for when no daemon-wide lock sink is set.
+    /// once. One found after another lookup failed is provisional: the failed ones are asked
+    /// again after their pause and take over when they work. `first` only names the run to
+    /// alert for when no daemon-wide lock sink is set.
     pub async fn forge(
         &self,
         ctx: &SpawnCtx,
@@ -1371,38 +1397,69 @@ impl Runner {
         first: Option<&RunRow>,
     ) -> Option<std::sync::Arc<dyn Forge>> {
         let mut g = self.forge.lock().await;
-        let now = ctx.clock.now().as_second();
-        if let Some(f) = &g.ready {
-            return Some(f.clone());
+        if g.ready.is_none() {
+            self.look_up(ctx, &mut g, project, first).await;
+        } else {
+            let now = ctx.clock.now().as_second();
+            let due: Vec<String> = g
+                .failed
+                .iter()
+                .filter(|f| f.retry_at.is_some_and(|t| now >= t))
+                .map(|f| f.project.clone())
+                .collect();
+            for project in due {
+                if self.look_up(ctx, &mut g, &project, None).await {
+                    break;
+                }
+            }
         }
+        g.ready.clone()
+    }
+
+    /// Ask for the token of `project`, unless its reference waits for a retry. True when it
+    /// gave the client now in `g`.
+    async fn look_up(
+        &self,
+        ctx: &SpawnCtx,
+        g: &mut ForgeState,
+        project: &str,
+        first: Option<&RunRow>,
+    ) -> bool {
+        let now = ctx.clock.now().as_second();
         let cfg = (ctx.cfg_for)(project);
         let key = cfg.github.token.clone();
-        if g.failed
-            .get(&key)
-            .is_some_and(|t| t.is_none_or(|t| now < t))
-            || (key.is_some() && now < g.op_retry_at)
-        {
-            return None;
+        // a config that changed its reference has nothing to wait for under the old one
+        g.failed
+            .retain(|f| f.project != project || f.reference == key);
+        let waits = g
+            .failed
+            .iter()
+            .any(|f| f.reference == key && f.retry_at.is_none_or(|t| now < t));
+        if waits || (key.is_some() && now < g.op_retry_at) {
+            return false;
         }
         match self.token_step(&cfg, now).await {
             TokenStep::Found(t) => {
                 let api = std::env::var("FLEET_GITHUB_API").ok();
                 match crate::forge::GithubForge::new(api.as_deref(), &t) {
                     Ok(f) => {
-                        let f: std::sync::Arc<dyn Forge> = std::sync::Arc::new(f);
-                        g.ready = Some(f.clone());
-                        Some(f)
+                        g.ready = Some(std::sync::Arc::new(f));
+                        // what was asked after this one no longer matters
+                        if let Some(i) = g.failed.iter().position(|f| f.reference == key) {
+                            g.failed.truncate(i);
+                        }
+                        true
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "checks disabled: could not build the GitHub client");
-                        g.failed.insert(key, None);
-                        None
+                        g.fail(key, project, None);
+                        false
                     }
                 }
             }
             TokenStep::Locked { retry_at } => {
                 g.op_retry_at = retry_at;
-                g.failed.insert(key, Some(retry_at));
+                g.fail(key, project, Some(retry_at));
                 if self.lock_sink.is_none()
                     && let Some(first) = first
                     && !ctx
@@ -1421,11 +1478,11 @@ impl Runner {
                 {
                     tracing::warn!(error = %e, "could not raise the 1Password alert");
                 }
-                None
+                false
             }
             TokenStep::OpMissing { retry_at } => {
                 g.op_retry_at = retry_at;
-                g.failed.insert(key, Some(retry_at));
+                g.fail(key, project, Some(retry_at));
                 if self.lock_sink.is_none()
                     && let Some(first) = first
                     && !ctx
@@ -1444,15 +1501,15 @@ impl Runner {
                 {
                     tracing::warn!(error = %e, "could not raise the missing `op` alert");
                 }
-                None
+                false
             }
             TokenStep::Retry { retry_at } => {
-                g.failed.insert(key, Some(retry_at));
-                None
+                g.fail(key, project, Some(retry_at));
+                false
             }
             TokenStep::Disabled => {
-                g.failed.insert(key, None);
-                None
+                g.fail(key, project, None);
+                false
             }
         }
     }

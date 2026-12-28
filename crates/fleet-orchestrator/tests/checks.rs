@@ -1854,6 +1854,18 @@ async fn missing_job_log_still_starts_a_fix_round() {
     assert_eq!(fx.run(work.id).await.fix_rounds, 1);
 }
 
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Runs of a closed ticket, watched by the daemon's runner against a mocked GitHub.
 mod closed_watch {
     use super::*;
@@ -1862,6 +1874,7 @@ mod closed_watch {
     use fleet_orchestrator::tracker::TicketState;
     use fleet_orchestrator::tracker::outbox::OutboxOp;
     use serde_json::json;
+    use std::sync::atomic::Ordering::SeqCst;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2144,5 +2157,190 @@ mod closed_watch {
         checks::Runner::new().run_once(&fx.ctx).await;
         assert!(fx.run(other.id).await.merged_at.is_some());
         assert!(fx.run(demo.id).await.merged_at.is_some());
+    }
+
+    #[derive(Default)]
+    struct Sink {
+        locked: std::sync::atomic::AtomicUsize,
+        unlocked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl fleet_orchestrator::secrets::LockSink for Sink {
+        fn op_locked(&self) {
+            self.locked.fetch_add(1, SeqCst);
+        }
+        fn op_missing(&self) {}
+        fn op_unlocked(&self) {
+            self.unlocked.fetch_add(1, SeqCst);
+        }
+    }
+
+    const REF: &str = "op://vault/item/field";
+
+    /// Project `other` reads its token with a fake `op`, project `demo` asks a fake `gh`; both
+    /// have a closed run to watch, `other`'s first.
+    struct Two {
+        fx: Fx,
+        gh: MockServer,
+        cli: Gh,
+        op: PathBuf,
+        sink: Arc<Sink>,
+    }
+
+    impl Two {
+        async fn new() -> Two {
+            let gh = github().await;
+            let mut fx = Fx::new().await;
+            fx.project.name = "other".into();
+            closed_on(&fx, "T-2", Verdict::Pass).await;
+            fx.project.name = "demo".into();
+            closed_on(&fx, "T-1", Verdict::Pass).await;
+            pr_is(&gh, false).await;
+            let cli = Gh::install(&fx);
+            let op = fx.dir.path().join("op");
+            std::fs::create_dir_all(op.join("items")).unwrap();
+            // SAFETY: nextest runs each test in its own process.
+            unsafe {
+                std::env::set_var("FAKE_OP_DIR", &op);
+                std::env::set_var(
+                    "FLEET_OP_BIN",
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/host-fakes/op"),
+                );
+            }
+            let good = fx.cfg.clone();
+            let mut own = fx.cfg.clone();
+            own.github.token = Some(REF.into());
+            fx.ctx.cfg_for = Arc::new(move |p| {
+                if p == "other" {
+                    own.clone()
+                } else {
+                    good.clone()
+                }
+            });
+            Two {
+                fx,
+                gh,
+                cli,
+                op,
+                sink: Arc::default(),
+            }
+        }
+
+        /// A runner whose cache holds no lock, as if its 60 s had passed.
+        fn runner(&self) -> checks::Runner {
+            use fleet_orchestrator::secrets::{Cached, OpCli};
+            let cache = Cached::with_ttls(
+                OpCli::from_env().with_sink(self.sink.clone()),
+                Duration::from_secs(600),
+                Duration::ZERO,
+            );
+            checks::Runner::new().with_shared_secrets(Arc::new(cache), self.sink.clone())
+        }
+
+        fn item(&self) {
+            std::fs::write(self.op.join("items/op:__vault_item_field"), "own-token").unwrap();
+        }
+
+        fn op_calls(&self) -> usize {
+            std::fs::read_to_string(self.op.join("calls.log"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        }
+
+        async fn last_token(&self) -> String {
+            let sent = self.gh.received_requests().await.unwrap();
+            let auth = sent.last().unwrap().headers["authorization"]
+                .to_str()
+                .unwrap();
+            auth.rsplit(' ').next().unwrap().to_owned()
+        }
+
+        /// The fallback serves until `repair`, then `other`'s own token does.
+        async fn recovers(&self, runner: &checks::Runner, repair: impl FnOnce(&Two)) {
+            ticks(&self.fx, runner).await;
+            assert_eq!(self.last_token().await, "t1", "the fallback");
+            assert_eq!(self.op_calls(), 1, "one lookup per pause");
+            self.fx.clock.advance(self.fx.cfg.checks.poll);
+            ticks(&self.fx, runner).await;
+            assert_eq!(self.op_calls(), 2, "one lookup per pause");
+            repair(self);
+            self.fx.clock.advance(self.fx.cfg.checks.poll);
+            ticks(&self.fx, runner).await;
+            assert_eq!(self.last_token().await, "own-token");
+            self.fx.clock.advance(self.fx.cfg.checks.poll);
+            ticks(&self.fx, runner).await;
+            assert_eq!(self.op_calls(), 3, "settled");
+            assert_eq!(self.cli.calls(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_locked_project_gets_its_own_token_after_the_unlock() {
+        let two = Two::new().await;
+        std::fs::write(two.op.join("locked"), "").unwrap();
+        two.item();
+        let runner = two.runner();
+        two.recovers(&runner, |t| {
+            assert_eq!(t.sink.unlocked.load(SeqCst), 0);
+            std::fs::remove_file(t.op.join("locked")).unwrap();
+        })
+        .await;
+        assert_eq!(two.sink.unlocked.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_project_with_a_repaired_reference_gets_its_own_token() {
+        let two = Two::new().await;
+        let runner = two.runner();
+        two.recovers(&runner, Two::item).await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_reference_is_warned_about_once_while_another_token_works() {
+        let two = Two::new().await;
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let buf = logs.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || LogBuf(buf.clone()))
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(sub);
+        let runner = two.runner();
+        let (own, fallback) = ((two.fx.ctx.cfg_for)("other"), two.fx.cfg.clone());
+        for now in [0, 60, 120] {
+            runner.token_step(&own, now).await;
+            runner.token_step(&fallback, now).await;
+        }
+        let text = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+        assert_eq!(text.matches("token reference failed").count(), 1, "{text}");
+    }
+
+    #[tokio::test]
+    async fn one_locked_lookup_pauses_every_op_reference() {
+        let two = Two::new().await;
+        std::fs::write(two.op.join("locked"), "").unwrap();
+        let mut ctx = two.fx.ctx.clone();
+        let base = two.fx.cfg.clone();
+        ctx.cfg_for = Arc::new(move |p| {
+            let mut c = base.clone();
+            c.github.token = Some(format!("op://vault/{p}/field"));
+            c
+        });
+        let runner = two.runner();
+        assert!(runner.forge(&ctx, "other", None).await.is_none());
+        assert!(runner.forge(&ctx, "demo", None).await.is_none());
+        assert_eq!(two.op_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn after_an_open_run_gets_a_401_closed_runs_are_not_read() {
+        let fx = Fx::new().await;
+        closed_on(&fx, "T-2", Verdict::Pass).await;
+        fx.work().await;
+        fx.forge.set_unauthorized(true);
+        let before = fx.forge.count("pr_state");
+        assert!(fx.tick().await.auth_failed);
+        assert_eq!(fx.forge.count("pr_state"), before);
     }
 }
