@@ -37,7 +37,8 @@ small Claude workers.
   public (#146).
 - Item 2, 27 Dec, v0.6.6: a labelled issue was picked up, spawned with the templated brief and got
   `status:in-progress`. Deviations: polled every minute; it waited 2 minutes for the one slot; the
-  worker then stopped at the new Claude trust dialog (fix in #144).
+  worker then stopped at the new Claude trust dialog (fix in #144, seen working in v0.6.7,
+  see the M1 list).
 - Item 4, 27 Dec, v0.6.6: close with `pass` on a merged PR closed the issue, added the FYI item, and
   `review seen --all` cleared it. Deviation: seen on a second short run on the already merged PR.
 - Item 5, 27 Dec, v0.6.6: `c` with a note in the dash gave the manager a `CHANGES` event.

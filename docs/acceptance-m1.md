@@ -43,7 +43,7 @@ small Claude workers.
 
 - Item 3, 27 Dec, v0.6.6: tab `L-2 running ...` opened; `op item list` was blocked by
   `fleet-guard`. Deviation: spawned without `--worktree`, because a new Claude trust dialog stopped
-  the worktree spawn (fix in #144).
+  the worktree spawn (fix in #144, seen working in v0.6.7, below).
 - Item 4, 27 Dec, v0.6.6: `~/.cache/buildlock.d/cmd` read `cargo build` while the worker ran it.
 - Item 9, 27 Dec, v0.6.6: after `close --verdict pass`, tokens showed in `ls --all --json` and
   `stats --json`. Deviation: the PR was still open at close and was merged right after.
@@ -52,6 +52,17 @@ small Claude workers.
 - Item 11, 27 Dec, v0.6.6: real CI failed, the worker was told and dash said `red`; after the fix it
   said `green` and fleetd merged and closed the run. Deviation: the green came from a commit status
   posted by hand, because GitHub Actions could not run in the test repo.
+
+## Results, 2026-12-28 (v0.6.7)
+
+Run against an isolated fleetd on a private throwaway repository, with small Claude workers.
+
+- Item 3, 28 Dec, v0.6.7: `spawn --worktree` on a repo Claude did not trust yet opened the tab,
+  fleetd accepted the trust dialog, and `op item list` was blocked by `fleet-guard`.
+- Item 6, 28 Dec, v0.6.7: with fleetd stopped by SIGTERM, `fleet ls` showed a read-only view and
+  `set working "offline"` went to the spool. After the start, fleetd replayed 2 entries, the spool
+  file was gone and the run kept the same tab. Deviations: fleetd was started by hand, not by the
+  service, and `fleet ls` showed `running` with the old question, not the `offline` note.
 
 ## Results from everyday use, 2026-12-22 to 2026-12-26
 
@@ -62,5 +73,6 @@ Seen on the owner's own fleetd during normal work, not in a run made for this li
 - Item 5, 24 and 26 Dec, version not recorded for 24 Dec, v0.6.2 on 26 Dec: after fleetd restarts,
   runs kept the same tab and no second tab opened.
 - Item 6, 22 Dec, version not recorded: a worker tab printed `fleetd down: saved to spool`; fleetd
-  later replayed it and the spool was gone. Deviation: the `fleet ls` state was not recorded.
+  later replayed it and the spool was gone. Deviation: the `fleet ls` state was not recorded
+  (it was in the v0.6.7 run above).
 - Item 7, 25 Dec, version not recorded: the manager session saw `REVIEW_DONE`, fail and then pass.
