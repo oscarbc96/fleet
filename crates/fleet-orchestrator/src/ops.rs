@@ -2099,7 +2099,14 @@ pub async fn force_start(ctx: &SpawnCtx, id: RunId) -> Result<()> {
             .await
             .map(drop)
     };
-    spawn::detach(ctx, id, guard, "forced launch failed", work).await?;
+    // Not awaited: `detach` returns only once the tab is open, which can outlast the caller's
+    // read timeout. The run is recorded already, and a failed start shows in its state.
+    let owned = ctx.clone();
+    tokio::spawn(async move {
+        if let Err(e) = spawn::detach(&owned, id, guard, "forced launch failed", work).await {
+            tracing::warn!(run = id, error = %e, "forced launch failed");
+        }
+    });
     Ok(())
 }
 
@@ -2121,6 +2128,10 @@ async fn queue_for_slot(ctx: &SpawnCtx, id: RunId, o: &SpawnOverrides) -> Result
     {
         ctx.store.set_run_account(id, Some(account)).await?;
     }
+    // before the run shows as queued: a pass must not see it unpinned
+    let key = crate::queue::owner_relaunch_key(id);
+    let host = run.host.as_deref().unwrap_or("");
+    ctx.store.meta_set(&key, host).await?;
     if run.state == RunState::Queued {
         return Ok(());
     }

@@ -1675,6 +1675,23 @@ pub(crate) async fn unbooked_launches(ctx: &SpawnCtx, id: RunId) -> Result<Vec<S
         .collect())
 }
 
+/// The cause a launch is recorded with. A queue pass that starts the owner's waiting relaunch
+/// still records it as the owner's, so it does not count against the dead-worker cap. Any
+/// other launch ends that relaunch's claim on the run.
+pub(crate) async fn recorded_cause(
+    ctx: &SpawnCtx,
+    run: RunId,
+    cause: Cause,
+) -> Result<&'static str> {
+    let key = crate::queue::owner_relaunch_key(run);
+    if cause != Cause::Scheduler {
+        ctx.store.meta_delete(&key).await?;
+        return Ok(cause.as_str());
+    }
+    let owner = ctx.store.meta_get(&key).await?.is_some();
+    Ok(if owner { Cause::Relaunch } else { cause }.as_str())
+}
+
 /// The run goes to `failed`; `None` when it was closed or failed meanwhile and stays as it is.
 async fn record_failure(ctx: &SpawnCtx, run: &RunRow, text: &str) -> Result<Option<RunRow>> {
     // `spawning` fails by SpawnFailed, `running` (a late error) by Daemon
@@ -2086,9 +2103,8 @@ async fn launch_inner(
     if run.prog_state.is_some() || run.prog_kind.is_some() || run.prog_msg.is_some() {
         ctx.store.set_program_status(id, None, None, None).await?;
     }
-    ctx.store
-        .set_launch_cause(&launch_id, cause.as_str())
-        .await?;
+    let recorded = recorded_cause(ctx, id, cause).await?;
+    ctx.store.set_launch_cause(&launch_id, recorded).await?;
     // a rate-limit wait belongs to the launch that hit it
     if run.limited_until.is_some() {
         ctx.store.set_limited_until(id, None).await?;
@@ -2721,9 +2737,8 @@ async fn prepare_placed(
     spec.inbox = std::fs::read_to_string(run_dir.join(NOW)).unwrap_or_default();
     ctx.store.set_waiting_reason(id, None).await?;
     ctx.store.set_program_status(id, None, None, None).await?;
-    ctx.store
-        .set_launch_cause(&launch_id, cause.as_str())
-        .await?;
+    let recorded = recorded_cause(ctx, run.id, cause).await?;
+    ctx.store.set_launch_cause(&launch_id, recorded).await?;
     ctx.store.set_limited_until(id, None).await?;
     write_meta(run, &launch_id, &stamp(ctx.clock.as_ref()), None)?;
     spec.at = LaunchRef {

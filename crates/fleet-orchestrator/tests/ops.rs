@@ -2089,10 +2089,10 @@ fn cli_relaunch_waits_for_a_slot_and_force_starts() {
     fleet(&["spawn", "T-1", "--session", "S-test"])
         .assert()
         .success();
-    fleet(&["relaunch", "T-1"])
-        .assert()
-        .success()
-        .stdout(predicates::str::starts_with("queued T-1: waiting: "));
+    let out = fleet(&["relaunch", "T-1"]).assert().success();
+    let said = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(said.starts_with("queued T-1: waiting: "), "{said}");
+    assert!(!said.contains("waiting: waiting:"), "{said}");
     fleet(&["state", "T-1"])
         .assert()
         .success()
@@ -2106,6 +2106,56 @@ fn cli_relaunch_waits_for_a_slot_and_force_starts() {
         .assert()
         .success();
     assert!(running("T-2"), "spawn --force starts over the limit");
+}
+
+/// The reply to `spawn --force` does not wait for the tab: a launch slower than the CLI's read
+/// timeout still ends in exit 0, and one that fails later shows in the run's state.
+#[test]
+fn cli_forced_spawn_replies_before_a_slow_launch_ends() {
+    let env = TestEnv::new();
+    let rexdir = env.temp.path().join("rex");
+    fs::create_dir_all(&rexdir).unwrap();
+    fs::create_dir_all(env.temp.path().join("config")).unwrap();
+    fs::write(
+        env.temp.path().join("config/config.toml"),
+        "[capacity]\nhard_max = 0\nlight_max = 0\n",
+    )
+    .unwrap();
+    let root = git_project(&env);
+    let _d = start_fleetd(&env, &rexdir);
+    let fleet = |args: &[&str]| {
+        let mut c = env.fleet(args);
+        c.current_dir(&root)
+            .env("PATH", std::env::var("PATH").unwrap());
+        c
+    };
+    let hold = rexdir.join("hold.window.new");
+    fs::write(&hold, "").unwrap();
+    let out = fleet(&["spawn", "T-1", "--session", "S-test", "--force"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(view["ticket"], "T-1");
+    fs::write(rexdir.join("window.refused"), "").unwrap();
+    fs::remove_file(&hold).unwrap();
+    let mut state = Vec::new();
+    for _ in 0..600 {
+        state = fleet(&["state", "T-1"]).output().unwrap().stdout;
+        if state.starts_with(b"failed") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        state.starts_with(b"failed"),
+        "{}",
+        String::from_utf8_lossy(&state)
+    );
 }
 
 fn vm_host() -> config::HostCfg {

@@ -1044,7 +1044,8 @@ impl Handler for DaemonHandler {
                     .map_err(bad)?;
                 *self.enqueued.lock().expect("enqueued lock") += 1;
                 let launch = self.store.latest_launch(run.id).await.map_err(internal)?;
-                // `--force` does not wait for a slot: the start goes on behind the reply
+                // `--force` does not wait for a slot; like any spawn it replies first and
+                // starts in the background
                 if p.force && !is_worker(&self.sched.global) {
                     ops::force_start(&self.spawn, run.id)
                         .await

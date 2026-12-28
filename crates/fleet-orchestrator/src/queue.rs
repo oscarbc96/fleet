@@ -139,6 +139,13 @@ impl Spawner for Asked<'_> {
     }
 }
 
+/// Meta key of a run the owner's relaunch put in the queue. The value is the worker host that
+/// has its work, empty for this machine: the run waits for that host, and the launch that
+/// starts it is recorded as the owner's, not the scheduler's.
+pub fn owner_relaunch_key(run: RunId) -> String {
+    format!("owner_relaunch:{run}")
+}
+
 /// The queue's answer to "may this queued run start now?".
 #[async_trait]
 pub trait SlotGate: Send + Sync {
@@ -850,9 +857,20 @@ pub async fn pass_placed(
         // a run with a launch open on a host goes only there: its worktree and unpushed work
         // live there, and its worker may still run
         let mut parked_here = false;
+        // the host the owner's relaunch waits for, when a launch opened a tab there
+        let pinned = match store.meta_get(&owner_relaunch_key(run.id)).await? {
+            Some(h) if h == run.host.as_deref().unwrap_or("") => {
+                let launches = store.list_launches(run.id).await?;
+                launches
+                    .iter()
+                    .any(|l| l.host == run.host && (l.window_id.is_some() || l.block_id.is_some()))
+                    .then_some(h)
+            }
+            _ => None,
+        };
         // a reviewer that waits for a rebase goes only to the host of that worktree
         let rebase = crate::review::rebase_wait(store, &run).await?;
-        let open_on = if let Some(w) = &rebase {
+        let mut open_on = if let Some(w) = &rebase {
             Some((w.host.clone(), false))
         } else if run.host.is_none() && workers.is_empty() {
             None
@@ -867,6 +885,18 @@ pub async fn pass_placed(
                 .filter(|l| l.ended_at.is_none())
                 .and_then(|l| l.host.clone().map(|h| (h, unanswered(l))))
         };
+        // for a run whose last launch ended, the pin is what keeps it on that host
+        let mut pin = None;
+        if open_on.is_none() {
+            match &pinned {
+                Some(h) if h.is_empty() => parked_here = true,
+                Some(h) => {
+                    pin = Some(h.clone());
+                    open_on = Some((h.clone(), false));
+                }
+                None => {}
+            }
+        }
         let held = open_on.as_ref().and_then(|(host, silent)| {
             if *silent {
                 return Some(crate::spawn::unanswered_text(host));
@@ -933,6 +963,13 @@ pub async fn pass_placed(
                     }
                 }
             }
+        };
+        let target = match (target, &pin) {
+            (Place::Wait(why), Some(host)) => Place::Wait(format!(
+                "waiting: waits for host {host}, which has its work: {}",
+                why.strip_prefix("waiting: ").unwrap_or(&why)
+            )),
+            (other, _) => other,
         };
         let (on, reason) = match target {
             // its worker is already running: no slot or gate applies

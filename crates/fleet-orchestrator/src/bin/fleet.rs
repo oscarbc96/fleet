@@ -1141,7 +1141,10 @@ fn run() -> anyhow::Result<()> {
                 eprintln!("warning: {w}");
             }
             match out["queued"].as_str() {
-                Some(why) => println!("queued {ticket}: waiting: {}", printable(why)),
+                Some(why) => println!(
+                    "queued {ticket}: waiting: {}",
+                    printable(why.strip_prefix("waiting: ").unwrap_or(why))
+                ),
                 None => println!("relaunched {ticket}"),
             }
             for note in out["notes"].as_array().into_iter().flatten() {

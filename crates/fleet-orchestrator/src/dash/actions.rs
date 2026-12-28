@@ -563,7 +563,11 @@ pub fn run_run_call(paths: &Paths, call: &RunCall) -> Result<Option<String>, Str
             )
             .map(|out| {
                 Some(match out["queued"].as_str() {
-                    Some(why) => format!("queued {}: waiting: {why}", run.ticket),
+                    Some(why) => format!(
+                        "queued {}: waiting: {}",
+                        run.ticket,
+                        why.strip_prefix("waiting: ").unwrap_or(why)
+                    ),
                     None => format!("relaunched {}", run.ticket),
                 })
             }),

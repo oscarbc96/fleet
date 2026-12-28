@@ -15,7 +15,10 @@ use fleet_orchestrator::link::wire::{ReportParams, SignalEnvelope};
 use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::ops;
 use fleet_orchestrator::paths::RunKind;
+use fleet_orchestrator::probe::{Pressure, Sampler, SystemSample, Thermal};
 use fleet_orchestrator::protocol::RunRef;
+use fleet_orchestrator::queue::{Asked, RecentSpawns, SlotGate, Spawner, pass_with};
+use fleet_orchestrator::remote::hostcache::NoHosts;
 use fleet_orchestrator::spawn::{self};
 use fleet_orchestrator::state::{Cause, RunState};
 use fleet_orchestrator::store::{LinkLaunch, NewLaunch, NewRun, RunParams, Store, Verdict};
@@ -1097,4 +1100,104 @@ async fn status_file_on_a_worker_host_reaches_the_hub() {
     fx.clock.advance(Duration::from_secs(TICK));
     fresh.pass(&fx.ctx, &none()).await.unwrap();
     assert_eq!(fx.store.link_outbox_head(10, 1 << 20).await.unwrap(), out);
+}
+
+struct Idle;
+
+impl Sampler for Idle {
+    fn sample(&self, _: &Path) -> fleet_orchestrator::Result<SystemSample> {
+        Ok(SystemSample {
+            free_gb: 64.0,
+            load1: 0.0,
+            ncpu: 16,
+            disk_free_gb: 100.0,
+            swap_used_gb: 0.0,
+            pressure: Pressure::Normal,
+            thermal: Thermal::Nominal,
+            ..Default::default()
+        })
+    }
+}
+
+/// The daemon's slot gate over `slots` local slots.
+struct Slots<'a>(&'a Fx, u32);
+
+impl Slots<'_> {
+    async fn pass_with(&self, spawner: &dyn Spawner) {
+        let mut machine = self.0.cfg.capacity.clone();
+        machine.hard_max = self.1;
+        let cfg = self.0.cfg.clone();
+        pass_with(
+            &*self.0.store,
+            &Idle,
+            &move |_| cfg.clone(),
+            &*self.0.clock,
+            spawner,
+            &machine,
+            &RecentSpawns::default(),
+            &NoHosts,
+            &|_| None,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[async_trait::async_trait]
+impl SlotGate for Slots<'_> {
+    async fn claim(&self, run: i64) -> fleet_orchestrator::Result<bool> {
+        let asked = Asked::new(&self.0.ctx, run, ops::ASKED);
+        self.pass_with(&asked).await;
+        Ok(asked.claimed())
+    }
+}
+
+/// The owner's own relaunches never count against the dead-worker cap, also when a later queue
+/// pass starts them.
+#[tokio::test]
+async fn gated_owner_relaunches_do_not_count_as_dead_worker_relaunches() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    for slots in [0, 0, 1] {
+        fx.store
+            .transition(run.id, RunState::Failed, Cause::Daemon, None)
+            .await
+            .unwrap();
+        let gate = Slots(&fx, slots);
+        let r = fx.rref("T-1");
+        let o = Default::default();
+        let done = ops::relaunch_gated(&fx.ctx, &r, false, false, &o, false, None, Some(&gate))
+            .await
+            .unwrap();
+        if let Some(t) = done.trust {
+            t.await.unwrap();
+        }
+        assert_eq!(done.queued.is_some(), slots == 0);
+        if slots == 0 {
+            Slots(&fx, 1).pass_with(&fx.ctx).await;
+        }
+        for _ in 0..500 {
+            if fx.row(run.id).await.state == RunState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    }
+    let n = fx
+        .store
+        .count_scheduler_relaunches(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    kill(&fx, &run).await;
+    assert_eq!(fx.pass(&none()).await.relaunched, vec![run.id]);
+    place(&fx, &run).await;
+    assert_eq!(fx.row(run.id).await.state, RunState::Running);
+    let n = fx
+        .store
+        .count_scheduler_relaunches(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "the crash is counted");
 }
