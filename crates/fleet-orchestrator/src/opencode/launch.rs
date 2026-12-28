@@ -237,8 +237,34 @@ async fn still_launching(ctx: &SpawnCtx, run: &RunRow, session: &str, block: &st
     }
 }
 
+/// The login a launch runs on: the pinned account's name, else the label of the active
+/// credential in the run's db. Never a value.
+async fn login_used(cfg: &Config, launch: &LaunchRow, run_dir: &Path, model: &str) -> String {
+    if let Some((name, a)) = launch
+        .account
+        .as_ref()
+        .and_then(|n| Some((n, cfg.accounts.get(n)?)))
+        && a.integration.is_some()
+        && a.credential.is_some()
+    {
+        return format!("account `{name}`");
+    }
+    let provider = model.split('/').next().unwrap_or_default();
+    let active = super::seed::active_labels(&super::driver::run_db(run_dir)).await;
+    let mut active = active.unwrap_or_default();
+    if active.iter().any(|(i, _)| i == provider) {
+        active.retain(|(i, _)| i == provider);
+    }
+    if active.is_empty() {
+        return "no active credential".into();
+    }
+    let labels: Vec<String> = active.iter().map(|(_, l)| format!("`{l}`")).collect();
+    format!("credential {}", labels.join(", "))
+}
+
 async fn wait_ready(
     ctx: &SpawnCtx,
+    cfg: &Config,
     run: &RunRow,
     launch: &LaunchRow,
     want: &Choice,
@@ -270,6 +296,8 @@ async fn wait_ready(
                 why.push_str("; the fleet plugin did not report");
             } else if name.is_none() {
                 why.push_str("; opencode does not offer the model (does the account cover it?)");
+                let login = login_used(cfg, launch, run_dir, &want.model).await;
+                why.push_str(&format!("; login used: {login}"));
             }
             match (shown, screen.as_ref().err()) {
                 (Some(f), _) => why.push_str(&format!("; the composer shows `{f}`")),
@@ -330,7 +358,16 @@ pub(crate) async fn send(
     tab: (&str, &str),
 ) -> Result<()> {
     let wait = cfg.opencode.plugin_wait;
-    wait_ready(ctx, run, launch, &first.choice, tab, wait.min(READY_MAX)).await?;
+    wait_ready(
+        ctx,
+        cfg,
+        run,
+        launch,
+        &first.choice,
+        tab,
+        wait.min(READY_MAX),
+    )
+    .await?;
     let rex = |e: RexError| Error::Terminal(e.to_string());
     ctx.term
         .paste(tab.0, tab.1, &first.text)

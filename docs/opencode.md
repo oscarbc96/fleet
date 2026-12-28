@@ -182,9 +182,33 @@ New runs start from a seed db so workers are signed in without sharing the owner
 
 The seed is `<kit dir>/seed/opencode/opencode.db`: a fresh migrated db with only the tables
 `account`, `account_state`, `control_account` and `credential` copied from the owner's own db. No
-sessions or messages are copied. `fleet doctor` warns when the seed is missing or a credential
-table is empty. Each run gets a copy at `<run dir>/data/opencode/opencode.db`, made only when the
-run has none yet (a relaunch keeps its sessions). `fleet close` removes the run's `data/` dir.
+sessions or messages are copied. `fleet doctor` warns when the seed is missing, when a credential
+table is empty, and when a credential id is only in the seed or only at the owner (ids only, never
+a value; a refreshed token or a switch of accounts is not reported). Each run gets a copy at `<run dir>/data/opencode/opencode.db`, made only when the run has
+none yet (a relaunch keeps its sessions). `fleet close` removes the run's `data/` dir.
+
+Every launch also copies the owner's current logins into the seed and into the run's db, in one
+transaction, without touching sessions. The owner's db is read from a private copy. Nothing is
+written when nothing changed; if the owner's db cannot be read, the run goes on with what it has.
+In a run's db:
+
+- a login the owner removed is removed;
+- for a credential with the same id, the run keeps its OAuth token only when that token expires
+  strictly later than the owner's; in every other case (an API key, no or unreadable expiry, the
+  same expiry) the owner's is taken. When the row was updated does not count: `opencode auth
+  switch` bumps it on every row;
+- the run's active login stays while it exists, so the owner switching accounts does not change a
+  run without an account. When it is gone, the owner's active one is taken.
+
+Only the columns both dbs have are copied, so a newer opencode on one side does not stop the
+refresh.
+
+A relaunch can get here while the opencode it replaces is still exiting and holds the run's db.
+The launch then tries again for up to 10 seconds; after that it goes on and logs a warning that
+names the run and says its logins may be old.
+
+A run on a pinned [account](accounts.md) is switched to it after this, at every launch. A launch on
+a worker host reads that host's own opencode db: no credential goes between machines.
 
 ### Tokens
 

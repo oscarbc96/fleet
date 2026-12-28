@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use fleet_orchestrator::config::ExecLevel;
 use fleet_orchestrator::config::OpencodeCfg;
-use fleet_orchestrator::opencode::{build_env, copy_seed_into, rebuild_seed, resolve_opencode};
+use fleet_orchestrator::opencode::{
+    build_env, copy_seed_into, prepare_dbs, prepare_dbs_within, rebuild_seed, resolve_opencode,
+    seed_drift,
+};
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::state::RunState;
 use fleet_orchestrator::store::RunRow;
@@ -443,6 +446,344 @@ async fn copy_seed_into_run() {
     std::fs::write(&dst, b"mine").unwrap();
     copy_seed_into(&run_dir, &seed).unwrap();
     assert_eq!(std::fs::read(&dst).unwrap(), b"mine");
+}
+
+// logins of a relaunch
+
+struct Logins {
+    _t: tempfile::TempDir,
+    p: Paths,
+    main: PathBuf,
+    run_dir: PathBuf,
+}
+
+impl Logins {
+    /// The owner is signed in as `old`, and one launch has run with that.
+    async fn new() -> Logins {
+        let t = tempfile::tempdir().unwrap();
+        let (template, main) = dbs(t.path()).await;
+        let p = paths(
+            t.path(),
+            &[(
+                "FLEET_OPENCODE_HOME",
+                main.parent().unwrap().to_str().unwrap(),
+            )],
+        );
+        with_fake_env(&template, &p);
+        sql(
+            &main,
+            &[
+                "DELETE FROM credential",
+                "INSERT INTO credential VALUES ('old', 'i', 'old-label', 'secret-old', NULL, NULL, 1, 1, 2)",
+            ],
+        )
+        .await;
+        let run_dir = t.path().join("run");
+        let l = Logins {
+            _t: t,
+            p,
+            main,
+            run_dir,
+        };
+        l.launch().await;
+        sql(&l.db(), &["INSERT INTO session VALUES ('mine', 'kept')"]).await;
+        l
+    }
+
+    async fn launch(&self) {
+        prepare_dbs(&self.p, &fake_oc(), TIMEOUT, &self.run_dir)
+            .await
+            .unwrap();
+    }
+
+    fn db(&self) -> PathBuf {
+        self.run_dir.join("data/opencode/opencode.db")
+    }
+
+    fn seed(&self) -> PathBuf {
+        self.p.oc_kit_dir.join("seed/opencode/opencode.db")
+    }
+
+    /// `id:active` of every credential, sorted.
+    async fn creds(&self, db: &Path) -> String {
+        text(
+            db,
+            "SELECT group_concat(id || ':' || coalesce(active, 0), ',') FROM \
+             (SELECT * FROM credential ORDER BY id)",
+        )
+        .await
+    }
+}
+
+async fn sql(db: &Path, statements: &[&str]) {
+    let d = opencode_db::open(db).await;
+    for s in statements {
+        opencode_db::exec(&d, s).await;
+    }
+    d.finish().await;
+}
+
+async fn text(db: &Path, query: &str) -> String {
+    let d = opencode_db::open(db).await;
+    let mut rows = d.c.query(query, ()).await.unwrap();
+    match rows.next().await.unwrap().unwrap().get_value(0).unwrap() {
+        turso::Value::Text(t) => t,
+        v => format!("{v:?}"),
+    }
+}
+
+/// The db and its wal, byte for byte.
+fn bytes(db: &Path) -> (Vec<u8>, Vec<u8>) {
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    (
+        std::fs::read(db).unwrap(),
+        std::fs::read(PathBuf::from(wal)).unwrap_or_default(),
+    )
+}
+
+#[tokio::test]
+async fn relaunch_replaces_removed_logins_and_keeps_sessions() {
+    let l = Logins::new().await;
+    sql(
+        &l.main,
+        &[
+            "DELETE FROM credential",
+            "INSERT INTO credential VALUES ('new', 'i', 'new-label', 'secret-new', NULL, NULL, 1, 3, 3)",
+        ],
+    )
+    .await;
+    l.launch().await;
+    assert_eq!(l.creds(&l.seed()).await, "new:1");
+    assert_eq!(l.creds(&l.db()).await, "new:1");
+    assert_eq!(opencode_db::count(&l.db(), "session").await, 1);
+}
+
+#[tokio::test]
+async fn relaunch_keeps_the_runs_active_login_while_it_exists() {
+    let l = Logins::new().await;
+    // the owner signs in to a second account and switches to it
+    sql(
+        &l.main,
+        &[
+            "UPDATE credential SET active = 0",
+            "INSERT INTO credential VALUES ('new', 'i', 'new-label', 'secret-new', NULL, NULL, 1, 3, 3)",
+        ],
+    )
+    .await;
+    l.launch().await;
+    assert_eq!(l.creds(&l.seed()).await, "new:1,old:0");
+    assert_eq!(l.creds(&l.db()).await, "new:0,old:1");
+    // and then signs out of the first
+    sql(&l.main, &["DELETE FROM credential WHERE id = 'old'"]).await;
+    l.launch().await;
+    assert_eq!(l.creds(&l.db()).await, "new:1");
+}
+
+/// A fake OAuth credential `value`; `expires` is epoch milliseconds, as opencode stores it.
+fn oauth(access: &str, expires: u64) -> String {
+    format!(r#"{{"type":"oauth","refresh":"fake-r","access":"{access}","expires":{expires}}}"#)
+}
+
+fn key(key: &str) -> String {
+    format!(r#"{{"type":"key","key":"{key}"}}"#)
+}
+
+/// Set `value` and `time_updated` of every credential of `db`.
+async fn set_value(db: &Path, value: &str, updated: u64) {
+    sql(
+        db,
+        &[&format!(
+            "UPDATE credential SET value = '{value}', time_updated = {updated}"
+        )],
+    )
+    .await;
+}
+
+async fn value(db: &Path) -> String {
+    text(db, "SELECT value FROM credential").await
+}
+
+#[tokio::test]
+async fn relaunch_with_the_same_logins_writes_nothing() {
+    let l = Logins::new().await;
+    set_value(&l.main, &oauth("fake-a", 1000), 2).await;
+    l.launch().await;
+    // a token the run's own opencode refreshed expires later than the owner's: it stays
+    set_value(&l.db(), &oauth("fake-b", 2000), 9).await;
+    let before = (bytes(&l.db()), bytes(&l.seed()));
+    l.launch().await;
+    assert!((bytes(&l.db()), bytes(&l.seed())) == before);
+}
+
+/// `opencode auth switch` bumps `time_updated` of every row: it says nothing about the token.
+#[tokio::test]
+async fn relaunch_replaces_a_stale_login_with_a_bumped_time() {
+    let l = Logins::new().await;
+    set_value(&l.main, &oauth("fake-new", 2000), 2).await;
+    set_value(&l.db(), &oauth("fake-stale", 1000), 99).await;
+    l.launch().await;
+    assert_eq!(value(&l.db()).await, oauth("fake-new", 2000));
+}
+
+#[tokio::test]
+async fn relaunch_keeps_the_runs_token_after_the_owner_switched_accounts() {
+    let l = Logins::new().await;
+    set_value(&l.main, &oauth("fake-owner", 1000), 99).await;
+    set_value(&l.db(), &oauth("fake-run", 2000), 3).await;
+    l.launch().await;
+    assert_eq!(value(&l.db()).await, oauth("fake-run", 2000));
+}
+
+#[tokio::test]
+async fn relaunch_takes_the_owners_value_without_two_expiries() {
+    for (owner, run) in [
+        (key("fake-owner"), key("fake-run")),
+        (key("fake-owner"), oauth("fake-run", 2000)),
+        (oauth("fake-owner", 1000), "not json".to_string()),
+        (oauth("fake-owner", 1000), oauth("fake-run", 1000)),
+    ] {
+        let l = Logins::new().await;
+        set_value(&l.main, &owner, 2).await;
+        set_value(&l.db(), &run, 99).await;
+        l.launch().await;
+        assert_eq!(value(&l.db()).await, owner);
+    }
+}
+
+#[tokio::test]
+async fn relaunch_copies_only_the_shared_columns() {
+    let l = Logins::new().await;
+    // a newer opencode of the owner added a column
+    sql(
+        &l.main,
+        &[
+            "ALTER TABLE credential ADD COLUMN added text",
+            "UPDATE credential SET value = 'fake-new', added = 'x'",
+        ],
+    )
+    .await;
+    l.launch().await;
+    assert_eq!(value(&l.seed()).await, "fake-new");
+    assert_eq!(value(&l.db()).await, "fake-new");
+}
+
+/// Another process that has the db open, as an opencode still exiting does, for `ms`.
+fn hold(db: &Path, ms: u64) -> std::process::Child {
+    let held = db.with_extension("held");
+    let _ = std::fs::remove_file(&held);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lock_holder", "--nocapture"])
+        .env("FLEET_TEST_HOLD_DB", db)
+        .env("FLEET_TEST_HOLD_MS", ms.to_string())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let end = std::time::Instant::now() + TIMEOUT;
+    while !held.exists() {
+        assert!(std::time::Instant::now() < end, "the holder never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child
+}
+
+/// Not a test of its own: the process [`hold`] starts.
+#[tokio::test]
+async fn lock_holder() {
+    let Some(db) = std::env::var_os("FLEET_TEST_HOLD_DB").map(PathBuf::from) else {
+        return;
+    };
+    let ms = std::env::var("FLEET_TEST_HOLD_MS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let _open = opencode_db::open(&db).await;
+    std::fs::write(db.with_extension("held"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+#[tokio::test]
+async fn relaunch_waits_for_the_lock_on_the_runs_db() {
+    let l = Logins::new().await;
+    set_value(&l.main, "fake-new", 3).await;
+    let mut holder = hold(&l.db(), 1000);
+    l.launch().await;
+    holder.wait().unwrap();
+    assert_eq!(value(&l.db()).await, "fake-new");
+}
+
+#[tokio::test]
+async fn a_held_run_db_keeps_its_logins_and_holds_no_other_launch() {
+    let l = Logins::new().await;
+    set_value(&l.main, "fake-new", 3).await;
+    let mut holder = hold(&l.db(), 3000);
+    let other = l.run_dir.with_file_name("other");
+    let wait = Duration::from_millis(800);
+    let start = std::time::Instant::now();
+    let (held, quick) = tokio::join!(
+        async {
+            prepare_dbs_within(&l.p, &fake_oc(), TIMEOUT, &l.run_dir, wait)
+                .await
+                .unwrap();
+            start.elapsed()
+        },
+        async {
+            prepare_dbs(&l.p, &fake_oc(), TIMEOUT, &other)
+                .await
+                .unwrap();
+            start.elapsed()
+        }
+    );
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(held >= wait && quick < wait, "{held:?} {quick:?}");
+    assert_eq!(value(&l.db()).await, "secret-old");
+}
+
+#[tokio::test]
+async fn relaunch_goes_on_when_the_owners_db_is_unreadable() {
+    let l = Logins::new().await;
+    for suffix in ["-wal", "-shm"] {
+        let mut p = l.main.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+    std::fs::write(&l.main, "not a database".repeat(100)).unwrap();
+    let before = bytes(&l.db());
+    l.launch().await;
+    assert!(bytes(&l.db()) == before);
+    assert_eq!(l.creds(&l.db()).await, "old:1");
+}
+
+#[tokio::test]
+async fn seed_drift_names_ids_and_never_values() {
+    let l = Logins::new().await;
+    assert_eq!(seed_drift(&l.p, &l.seed()).await.unwrap(), None);
+    sql(
+        &l.main,
+        &[
+            "DELETE FROM credential",
+            "INSERT INTO credential VALUES ('new', 'i', 'new-label', 'secret-new', NULL, NULL, 1, 3, 3)",
+        ],
+    )
+    .await;
+    let said = seed_drift(&l.p, &l.seed()).await.unwrap().unwrap();
+    assert!(said.contains("new") && said.contains("old"), "{said}");
+    for hidden in ["secret", "label", "example.org"] {
+        assert!(!said.contains(hidden), "{said}");
+    }
+}
+
+/// The next launch brings a refreshed token or a switch over: nothing to warn about.
+#[tokio::test]
+async fn seed_drift_compares_credential_ids_only() {
+    let l = Logins::new().await;
+    sql(
+        &l.main,
+        &["UPDATE credential SET value = 'fake-new', active = 0, time_updated = 9"],
+    )
+    .await;
+    assert_eq!(seed_drift(&l.p, &l.seed()).await.unwrap(), None);
 }
 
 #[test]

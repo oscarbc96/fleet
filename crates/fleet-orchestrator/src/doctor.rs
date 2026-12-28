@@ -834,10 +834,27 @@ pub fn checks_loaded(
             None => mk(
                 Status::Warn,
                 "seed",
-                format!("{} unreadable: fleet seed --rebuild", seed.display()),
+                format!(
+                    "{} unreadable: delete it, then fleet seed --rebuild",
+                    seed.display()
+                ),
             ),
         }
     });
+
+    if seed.is_file()
+        && let Some(Ok(Some(said))) =
+            rt().map(|r| r.block_on(crate::opencode::seed_drift(&kit, &seed)))
+    {
+        out.push(mk(
+            Status::Warn,
+            "seed-logins",
+            format!(
+                "seed differs from the owner's: {said}: the next launch copies them, as does \
+                 fleet seed --rebuild"
+            ),
+        ));
+    }
 
     // config
     match loaded {

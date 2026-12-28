@@ -312,6 +312,34 @@ async fn composer_with_other_values_fails_the_launch_before_anything_is_sent() {
     }
 }
 
+#[tokio::test]
+async fn model_not_offered_names_the_login() {
+    let cases = [
+        (short_wait().await, "login used: no active credential"),
+        (
+            Fx::with("opencode", |cfg| {
+                cfg.opencode.plugin_wait = Duration::from_millis(1500);
+                cfg.accounts.insert(
+                    "oc".into(),
+                    fleet_orchestrator::config::AccountCfg {
+                        runtime: "opencode".into(),
+                        integration: Some("anthropic".into()),
+                        credential: Some("work".into()),
+                        ..Default::default()
+                    },
+                );
+            })
+            .await,
+            "login used: account `oc`",
+        ),
+    ];
+    for (fx, want) in cases {
+        fs::write(fx.rex().join("oc.nomodel"), "").unwrap();
+        let status = failed_spawn(&fx, None).await;
+        assert!(status.contains(want), "{status}");
+    }
+}
+
 /// Rex reports the closed tab as an event, and its "window closed" must not become the reason.
 #[tokio::test]
 async fn failed_launch_is_recorded_before_its_tab_closes() {
@@ -1641,6 +1669,42 @@ async fn auth_switch_runs_in_isolated_env() {
     for line in env.lines().filter(|l| l.starts_with("HOME=")) {
         assert!(line.contains(&*fx.dir.path().to_string_lossy()), "{line}");
     }
+}
+
+/// Each launch of a pinned account takes the owner's current logins, then switches.
+#[tokio::test]
+async fn relaunch_refreshes_the_logins_before_the_switch() {
+    let fx = auth_fx().await;
+    let home = fx.dir.path().join("ochome");
+    fs::create_dir_all(&home).unwrap();
+    let owner = opencode_db::create(&home.join("opencode.db")).await;
+    let row = "'anthropic', 'work', 'fake-old', NULL, NULL, 1, 1, 1)";
+    let sql = format!("INSERT INTO credential VALUES ('c-old', {row}");
+    opencode_db::exec(&owner, &sql).await;
+    owner.finish().await;
+    fx.spawn(None).await;
+
+    // the owner signs in again
+    let owner = opencode_db::open(&home.join("opencode.db")).await;
+    let sql = "UPDATE credential SET id = 'c-new', value = 'fake-new', time_updated = 2";
+    opencode_db::exec(&owner, sql).await;
+    owner.finish().await;
+    ops::relaunch(&fx.ctx, &fx.r(), true, false, &SpawnOverrides::default())
+        .await
+        .unwrap();
+
+    let ticket_dir = fx.run_dir().parent().unwrap().to_path_buf();
+    let found = opencode_db::open(&ticket_dir.join("at-switch/opencode.db")).await;
+    let mut rows = found
+        .c
+        .query("SELECT id || '=' || value FROM credential", ())
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    while let Some(r) = rows.next().await.unwrap() {
+        got.push(r.get_value(0).unwrap());
+    }
+    assert_eq!(got, [turso::Value::Text("c-new=fake-new".into())]);
 }
 
 #[tokio::test]

@@ -8,7 +8,10 @@ pub mod seed;
 pub mod tokens;
 
 pub use env::{build_env, resolve_opencode, system_which};
-pub use seed::{copy_seed_into, credential_counts, rebuild_seed, seed_db_path};
+pub use seed::{
+    copy_seed_into, credential_counts, prepare_dbs, prepare_dbs_within, rebuild_seed, seed_db_path,
+    seed_drift,
+};
 pub use tokens::{opencode_tokens, tokens_since};
 
 use std::path::{Path, PathBuf};
