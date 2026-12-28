@@ -20,7 +20,7 @@ pub fn opened_key(project: &str, name: Option<&str>) -> String {
 }
 
 /// Open the tab `<project>-manager` in the project root, running `auto_manage.command` with
-/// `{project}` and `{root}` filled in. A named manager's tab is `<project>-<name>-manager` and
+/// `{project}` and `{root}` filled in. The tab has `$FLEET_BIN`, as a worker's does. A named manager's tab is `<project>-<name>-manager` and
 /// has [`manager::ENV`] set to the name; `{project}-manager` in the command stands for that label.
 /// `session` defaults to the project's `rex_session`. The
 /// folder-trust prompt is accepted in the background. Returns the Rex window id.
@@ -59,10 +59,9 @@ pub async fn open_manager(
                 .replace("{root}", &root)
         })
         .collect();
-    let env = name
-        .map(|n| (manager::ENV.to_owned(), n.to_owned()))
-        .into_iter()
-        .collect();
+    // a manager's shell may carry an old install first on PATH
+    let mut env = vec![("FLEET_BIN".to_owned(), ctx.paths.tab_fleet_bin())];
+    env.extend(name.map(|n| (manager::ENV.to_owned(), n.to_owned())));
     let w = ctx
         .term
         .open_window(OpenWindow {

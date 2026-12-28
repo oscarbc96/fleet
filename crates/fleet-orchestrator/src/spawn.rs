@@ -2206,14 +2206,12 @@ async fn launch_inner(
         first = Some(message);
     }
 
-    let fleet_bin =
-        std::path::absolute(&ctx.paths.fleet_bin).unwrap_or_else(|_| ctx.paths.fleet_bin.clone());
     let mut env = vec![
         ("FLEET_RUN".into(), run.run_dir.clone()),
         ("FLEET_TICKET".into(), run.ticket.clone()),
         ("FLEET_LAUNCH".into(), launch_id.clone()),
         ("FLEET_EXEC".into(), run.exec.as_str().into()),
-        ("FLEET_BIN".into(), fleet_bin.display().to_string()),
+        ("FLEET_BIN".into(), ctx.paths.tab_fleet_bin()),
     ];
     if let Some(b) = &bound {
         env.extend(b.env.iter().cloned());

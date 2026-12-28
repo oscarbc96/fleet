@@ -622,6 +622,35 @@ pub fn fleet_on_path_check(env: &dyn Fn(&str) -> Option<String>) -> Option<Check
     })
 }
 
+/// What to do about a fleetd of another version. An older CLI (a shell opened before an upgrade
+/// keeps the old install first on PATH) is the side to replace: a restart would not help.
+/// `stable` is [`Paths::fleet_bin`], `$FLEET_BIN` or the path that survives upgrades.
+fn version_mismatch(mine: &str, theirs: &str, stable: &Path) -> String {
+    let parse = |v: &str| semver::Version::parse(v).ok();
+    let old = matches!(
+        (parse(mine), parse(theirs)),
+        (Some(m), Some(t)) if m.cmp_precedence(&t).is_lt()
+    );
+    if !old {
+        return format!(
+            "version {theirs} differs from the CLI {mine}: {}",
+            crate::hints::restart_fleetd()
+        );
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(crate::BIN_NAME));
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let other = real(stable).is_some_and(|s| Some(s) != real(&exe));
+    let run = if other {
+        format!(" or run {}", stable.display())
+    } else {
+        String::new()
+    };
+    format!(
+        "this CLI is old: {} is {mine}, fleetd is {theirs}: open a new shell{run}",
+        exe.display()
+    )
+}
+
 /// How long `fleet --version` may take before the program counts as another one.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -676,11 +705,7 @@ pub fn checks_loaded(
         Some(h) => mk(
             Status::Miss,
             "fleetd",
-            format!(
-                "version {} differs from the CLI {version}: {}",
-                h.daemon_version,
-                crate::hints::restart_fleetd()
-            ),
+            version_mismatch(version, &h.daemon_version, &paths.fleet_bin),
         ),
         None => mk(Status::Miss, "fleetd", "not running"),
     });
