@@ -392,7 +392,10 @@ async fn watch(
                 ))
                 .await?;
         }
-        update_label(ctx, &run, state).await;
+        let checked = ctx.store.get_run(run.id).await?;
+        if let Err(e) = crate::labels::sync(ctx, &checked).await {
+            tracing::warn!(error = %e, ticket = %checked.ticket, "label update failed");
+        }
     }
     // the review state is read this tick, before the merge decision: never merge on a stale one
     let fresh = ctx.store.get_run(run.id).await?;
@@ -517,32 +520,6 @@ async fn watch_closed(
         }
     }
     Ok(())
-}
-
-async fn update_label(ctx: &SpawnCtx, run: &RunRow, state: CheckState) {
-    let cfg = (ctx.cfg_for)(&run.project);
-    let Some(session) = run.rex_session.clone().or(cfg.rex_session) else {
-        return;
-    };
-    let Ok(Some(l)) = ctx.store.latest_launch(run.id).await else {
-        return;
-    };
-    // a host's window id names nothing here
-    if !l.on_hub() {
-        return;
-    }
-    let Some(window) = l.window_id else {
-        return;
-    };
-    let title = spawn_file(run)
-        .map(|s| s.title)
-        .filter(|t| !t.is_empty())
-        .unwrap_or_default();
-    let base = crate::spawn::label(&run.ticket, run.state.as_str(), &title);
-    let label = label_with_ci(base.trim_end(), Some(state.as_str()));
-    if let Err(e) = ctx.term.set_label(&session, &window, &label).await {
-        tracing::warn!(error = %e, ticket = %run.ticket, "label update failed");
-    }
 }
 
 /// The entries the CI passes left in a run's inbox for a red `sha`.

@@ -523,8 +523,19 @@ async fn transition_on(
             c,
             "DELETE FROM meta WHERE key IN \
              (SELECT k||id FROM launches, \
-              (SELECT 'launch_sha:' AS k UNION ALL SELECT 'launch_moved:') \
+              (SELECT 'launch_sha:' AS k UNION ALL SELECT 'launch_moved:' \
+               UNION ALL SELECT 'label:') \
               WHERE run_id=?1) OR key='review_owed:'||?1",
+            vec![Value::Integer(id)],
+        )
+        .await?;
+    }
+    // a message put a blocked or review run back to work: its prompt rounds start again, as on
+    // a fresh launch, whose first message is round 1 (0 means none was typed yet)
+    if to == RunState::Running && matches!(cause, Cause::Answered | Cause::ChangesAsked) {
+        exec(
+            c,
+            "UPDATE launches SET round=1 WHERE run_id=?1 AND round>1",
             vec![Value::Integer(id)],
         )
         .await?;

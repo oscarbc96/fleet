@@ -148,6 +148,11 @@ pressing Esc (`interrupted`) types nothing. A provider rate limit or a network e
 as working (`retry`, `network`): no stall and no round is counted. The protocol and continue
 texts can be replaced with the templates `oc-protocol` and `oc-continue`.
 
+A message that puts a `review` or `blocked` run back to `running` (`fleet say`, the kept inbox
+delivered at idle, a PR comment or a red CI result) is new work: the rounds start again, the
+message counting as round 1. A worker that sets `working` by itself got no new message and keeps
+its count. The count is stored with the launch, so a daemon restart does not reset it.
+
 ### Plugin
 
 fleet embeds the plugin and writes it to `<run dir>/config/opencode/plugins/fleet-opencode.ts` on

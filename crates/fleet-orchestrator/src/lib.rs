@@ -31,6 +31,7 @@ pub mod import;
 pub mod inbox;
 pub mod init;
 pub mod janitor;
+pub mod labels;
 pub mod link;
 pub mod liveness;
 pub mod manage;
