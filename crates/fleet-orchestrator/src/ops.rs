@@ -2087,7 +2087,7 @@ pub async fn force_start(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     if queued_for_elsewhere(ctx, &run) {
         return jump_queue(ctx, &run).await;
     }
-    let guard = ctx.run_locks.lock_for(id).lock_owned().await;
+    let lock = ctx.run_locks.lock_for(id);
     let work = move |ctx: SpawnCtx, opened| async move {
         let mode = Mode {
             asked: Some("asked by fleet spawn --force"),
@@ -2099,10 +2099,12 @@ pub async fn force_start(ctx: &SpawnCtx, id: RunId) -> Result<()> {
             .await
             .map(drop)
     };
-    // Not awaited: `detach` returns only once the tab is open, which can outlast the caller's
-    // read timeout. The run is recorded already, and a failed start shows in its state.
+    // Not awaited: a queue pass may hold the run's lock, and `detach` returns only once the tab
+    // is open; either can outlast the caller's read timeout. The run is recorded already, and a
+    // failed start shows in its state.
     let owned = ctx.clone();
     tokio::spawn(async move {
+        let guard = lock.lock_owned().await;
         if let Err(e) = spawn::detach(&owned, id, guard, "forced launch failed", work).await {
             tracing::warn!(run = id, error = %e, "forced launch failed");
         }
@@ -2464,6 +2466,12 @@ async fn relaunch_held(
             ctx.store.set_run_account(run.id, Some(account)).await?;
         }
         jump_queue(ctx, &run).await?;
+        if let Some(manual) = manual {
+            manual.queued = Some(format!(
+                "waiting: first in the queue, it starts when {} can take it",
+                hosts_of(ctx, &run)
+            ));
+        }
         return Ok(None);
     }
     // a run that holds a slot exchanges it; any other one asks the queue for one. A move to a
@@ -2513,12 +2521,37 @@ async fn relaunch_held(
     launched
 }
 
-/// A queued run that only another machine may start: placed, or asked for one by `spawn --host`.
+/// A queued run that only another machine may start: placed, asked for one by `spawn --host`,
+/// or of a project that gives its runs to worker hosts only.
 fn queued_for_elsewhere(ctx: &SpawnCtx, run: &RunRow) -> bool {
     let cfg = (ctx.cfg_for)(&run.project);
+    let name = cfg.machine.name.as_deref();
+    let layers: Vec<_> = [&cfg.requires]
+        .into_iter()
+        .chain(run.requires.iter().map(|g| &g.requires))
+        .collect();
+    let workers = cfg
+        .hosts
+        .iter()
+        .filter(|h| h.role == crate::config::HostRole::Worker);
     run.state == RunState::Queued
         && (routed(run).is_some()
-            || crate::queue::asked_elsewhere(run, cfg.machine.name.as_deref()).is_some())
+            || crate::queue::asked_elsewhere(run, name).is_some()
+            || !crate::placement::hub_is_candidate(&layers, workers, name))
+}
+
+/// The machines a run that [`queued_for_elsewhere`] holds may start on, for the owner to read.
+fn hosts_of(ctx: &SpawnCtx, run: &RunRow) -> String {
+    if let Some(host) = routed(run) {
+        return host.to_owned();
+    }
+    let cfg = (ctx.cfg_for)(&run.project);
+    let asked = run.requires.iter().rev();
+    asked
+        .filter_map(|g| g.requires.hosts.as_ref())
+        .next()
+        .or(cfg.requires.hosts.as_ref())
+        .map_or_else(|| "its host".into(), |l| l.join(", "))
 }
 
 /// Close a run: the worker's `done` (closing) or any open state goes to closed through

@@ -105,14 +105,20 @@ fn hub_narrowed(layers: &[&Requires], name: Option<&str>) -> bool {
 /// Whether this machine is one of the candidates [`place_gated`] weighs for the run, with or
 /// without room for it now.
 pub fn hub_may_take(layers: &[&Requires], hosts: &[WorkerHost], name: Option<&str>) -> bool {
+    hub_is_candidate(layers, hosts.iter().map(|h| &h.cfg), name)
+}
+
+/// [`hub_may_take`] over the configured worker hosts, for a caller with no live view of them.
+pub(crate) fn hub_is_candidate<'a>(
+    layers: &[&Requires],
+    workers: impl IntoIterator<Item = &'a HostCfg>,
+    name: Option<&str>,
+) -> bool {
     let Some(list) = layers.first().and_then(|r| r.hosts.as_ref()) else {
         return true;
     };
-    let listed = |h: &WorkerHost| {
-        list.iter()
-            .any(|e| *e == h.cfg.name || h.cfg.tags.contains(e))
-    };
-    !hosts.iter().any(listed) || (lists_hub(list, name) && !hub_narrowed(layers, name))
+    let listed = |h: &HostCfg| list.iter().any(|e| *e == h.name || h.tags.contains(e));
+    !workers.into_iter().any(listed) || (lists_hub(list, name) && !hub_narrowed(layers, name))
 }
 
 /// Whether the project globs take `project`; an empty list takes nothing.

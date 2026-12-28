@@ -92,7 +92,8 @@ One line each: `<KIND> <ticket> <detail> (#id)`.
 
 Useful flags: `--base`, `--runtime`, `--model`, `--effort`, `--goal`, `--requires`,
 `--light` (no local builds or tests, CI is the gate), `--exec remote:HOST`, `--force`
-(start now, over the worker limit, urgent only). `"$FLEET_BIN" capacity` shows free slots; a
+(start now, over the worker limit, urgent only; it also skips the project's other `requires`
+gates: schedule, disk, max_workers). `"$FLEET_BIN" capacity` shows free slots; a
 spawn with no slot is queued, and `"$FLEET_BIN" drain` runs a queue pass now. Spawn
 every ticket that is ready and keep tickets independent (separate worktrees).
 

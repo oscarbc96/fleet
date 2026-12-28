@@ -2875,3 +2875,63 @@ fn fleetd_labels_the_tab_with_the_new_state() {
         .success();
     wait("T-1 blocked Fix it");
 }
+
+/// A project whose runs only a worker host may take.
+async fn worker_only() -> Fx {
+    Fx::with(|c| {
+        let mut vm = vm_host();
+        vm.role = config::HostRole::Worker;
+        c.hosts.push(vm);
+        c.requires.hosts = Some(vec!["vm".into()]);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn forced_spawn_leaves_a_worker_only_project_to_its_host() {
+    let fx = worker_only().await;
+    let run = fx.queue("T-1").await;
+    ops::force_start(&fx.ctx, run.id).await.unwrap();
+    fx.ctx.run_locks.lock_for(run.id).lock_owned().await;
+    let row = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(row.state, RunState::Queued);
+    assert_eq!(row.priority, 1, "ahead of the others");
+    assert!(!fx.calls().contains("window new"), "{}", fx.calls());
+}
+
+/// A queue pass can hold the run's lock: the reply must not wait for it.
+#[tokio::test]
+async fn forced_spawn_does_not_wait_for_the_run_lock() {
+    let fx = Fx::new().await;
+    let run = fx.queue("T-1").await;
+    let held = fx.ctx.run_locks.lock_for(run.id).lock_owned().await;
+    tokio::time::timeout(Duration::from_secs(1), ops::force_start(&fx.ctx, run.id))
+        .await
+        .expect("force_start waits for the lock")
+        .unwrap();
+    drop(held);
+    for _ in 0..500 {
+        if fx.state(&run).await == RunState::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fx.state(&run).await, RunState::Running);
+}
+
+/// `relaunch --force` cannot start a run on another machine: it says that it waits.
+#[tokio::test]
+async fn forced_relaunch_of_a_run_waiting_for_a_host_says_so() {
+    let fx = worker_only().await;
+    let run = fx.queue("T-1").await;
+    let r = fx.r("T-1");
+    let o = Default::default();
+    let done = ops::relaunch_gated(&fx.ctx, &r, false, false, &o, true, None, None)
+        .await
+        .unwrap();
+    let why = done.queued.expect("not started");
+    assert!(why.contains("first in the queue"), "{why}");
+    assert!(why.contains("vm"), "{why}");
+    let row = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(row.state, RunState::Queued);
+}

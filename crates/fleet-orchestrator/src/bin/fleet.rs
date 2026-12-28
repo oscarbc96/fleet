@@ -242,8 +242,9 @@ enum Cmd {
         /// Rex session to open the tab in.
         #[arg(long)]
         session: Option<String>,
-        /// Start now, over the worker limit. A run that only another machine may start goes to
-        /// the front of the queue.
+        /// Start now, over the worker limit. It also skips the project's other `requires` gates
+        /// (schedule, disk, max_workers). A run that only another machine may start goes to the
+        /// front of the queue.
         #[arg(long)]
         force: bool,
         /// Run on this account only.
