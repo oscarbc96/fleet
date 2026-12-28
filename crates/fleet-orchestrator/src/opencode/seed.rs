@@ -18,6 +18,9 @@ const CREDENTIAL_TABLES: [&str; 4] = ["account", "account_state", "control_accou
 /// How much of a failed seed build's stderr goes in the error.
 const TAIL_LINES: usize = 5;
 const TAIL_CHARS: usize = 500;
+/// How long a launch waits for an opencode that is still exiting to let go of the run's db.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+const LOCK_PAUSE: Duration = Duration::from_millis(100);
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
     move |source| Error::Io {
@@ -213,6 +216,19 @@ impl Table {
             .collect()
     }
 
+    /// This table with only the columns `other` has too: each opencode version may add some.
+    fn shared(&self, other: &Table) -> Table {
+        let keep: Vec<usize> = (0..self.cols.len())
+            .filter(|&i| other.col(&self.cols[i]).is_some())
+            .collect();
+        let pick = |r: &Vec<Value>| keep.iter().map(|&i| r[i].clone()).collect();
+        Table {
+            name: self.name,
+            cols: keep.iter().map(|&i| self.cols[i].clone()).collect(),
+            rows: self.rows.iter().map(pick).collect(),
+        }
+    }
+
     /// Whether `other` holds exactly these rows, in any order.
     fn same(&self, other: &Table) -> bool {
         self.rows.len() == other.rows.len()
@@ -232,6 +248,19 @@ fn number(v: Option<&Value>) -> i64 {
         Some(Value::Integer(n)) => *n,
         _ => 0,
     }
+}
+
+/// When the OAuth token of a credential `value` expires, in epoch milliseconds. `None` for an
+/// API key, for an unknown expiry (opencode stores 0) and for anything unreadable.
+fn expiry(v: Option<&Value>) -> Option<f64> {
+    let Some(Value::Text(json)) = v else {
+        return None;
+    };
+    let json: serde_json::Value = serde_json::from_str(json).ok()?;
+    if json.get("type")?.as_str()? != "oauth" {
+        return None;
+    }
+    json.get("expires")?.as_f64().filter(|e| *e > 0.0)
 }
 
 /// The credential tables of the db at `path`; a table it lacks is left out.
@@ -299,8 +328,12 @@ pub(crate) async fn active_labels(path: &Path) -> Result<Vec<(String, String)>> 
         .collect())
 }
 
-/// What the run's db should hold: the owner's logins, but a row the run's own opencode
-/// refreshed later stays, and so does the run's active login while it still exists.
+/// What the run's db should hold: the owner's logins, but a token the run's own opencode
+/// refreshed stays, and so does the run's active login while it still exists.
+///
+/// A credential is the run's own only when its OAuth token expires strictly later: its
+/// `time_updated` says nothing, as `opencode auth switch` bumps it on every row. The account
+/// tables, which a switch does not touch, go by `time_updated`.
 fn merged(owner: &Table, run: &Table) -> Table {
     let mut out = owner.clone();
     if owner.name == "account_state" {
@@ -320,7 +353,18 @@ fn merged(owner: &Table, run: &Table) -> Table {
         let Some(mine) = run.find(&owner.key(row)) else {
             continue;
         };
-        if number(run.get(mine, "time_updated")) > number(owner.get(row, "time_updated"))
+        if owner.name == "credential" {
+            let newer = expiry(run.get(mine, "value"))
+                .zip(expiry(owner.get(row, "value")))
+                .is_some_and(|(mine, theirs)| mine > theirs);
+            if newer {
+                for col in ["value", "time_updated"] {
+                    if let (Some(i), Some(v)) = (owner.col(col), run.get(mine, col)) {
+                        row[i] = v.clone();
+                    }
+                }
+            }
+        } else if number(run.get(mine, "time_updated")) > number(owner.get(row, "time_updated"))
             && let Some(mine) = owner.adopt(run, mine)
         {
             *row = mine;
@@ -367,6 +411,10 @@ fn merged(owner: &Table, run: &Table) -> Table {
 async fn sync(owner: &[Table], target: &Path, keep: bool) -> Result<()> {
     let have = read_tables(&DbCopy::of(target)?.db).await?;
     let find = |name: &str| have.iter().find(|t| t.name == name);
+    let owner: Vec<Table> = owner
+        .iter()
+        .map(|o| find(o.name).map_or_else(|| o.clone(), |h| o.shared(h)))
+        .collect();
     let mut want: Vec<Table> = owner
         .iter()
         .map(|o| match find(o.name) {
@@ -450,6 +498,28 @@ pub fn copy_seed_into(run_dir: &Path, seed: &Path) -> Result<()> {
     Ok(())
 }
 
+fn locked(e: &Error) -> bool {
+    match e {
+        Error::Busy(_) => true,
+        Error::Db(m) => m.contains("Locking error") || m.contains("database is locked"),
+        _ => false,
+    }
+}
+
+/// [`sync`] of a run's db, tried again for `wait` while another process holds it: a relaunch
+/// can get here before the opencode it replaces has exited.
+async fn sync_run(owner: &[Table], db: &Path, wait: Duration) -> Result<()> {
+    let end = tokio::time::Instant::now() + wait;
+    loop {
+        match sync(owner, db, true).await {
+            Err(e) if locked(&e) && tokio::time::Instant::now() < end => {
+                tokio::time::sleep(LOCK_PAUSE).await;
+            }
+            done => return done,
+        }
+    }
+}
+
 /// The databases of a launch: the seed, and the run's own db, both with the owner's current
 /// logins. When the owner's db cannot be read, the run goes on with what it has.
 pub async fn prepare_dbs(
@@ -458,9 +528,20 @@ pub async fn prepare_dbs(
     timeout: Duration,
     run_dir: &Path,
 ) -> Result<()> {
+    prepare_dbs_within(paths, oc_bin, timeout, run_dir, LOCK_WAIT).await
+}
+
+/// [`prepare_dbs`], waiting at most `lock_wait` for a held run db.
+pub async fn prepare_dbs_within(
+    paths: &Paths,
+    oc_bin: &Path,
+    timeout: Duration,
+    run_dir: &Path,
+    lock_wait: Duration,
+) -> Result<()> {
     // launches share the seed
     static SEED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = SEED.lock().await;
+    let one = SEED.lock().await;
     let seed = seed_db_path(paths);
     let run_db = super::driver::run_db(run_dir);
     if !nonempty(&seed)
@@ -482,57 +563,48 @@ pub async fn prepare_dbs(
         tracing::warn!(error = %e, "cannot refresh the logins of the opencode seed");
     }
     copy_seed_into(run_dir, &seed)?;
+    // the run's db is its own: a wait for it must not hold other launches
+    drop(one);
     if let Some(owner) = &owner
-        && let Err(e) = sync(owner, &run_db, true).await
+        && let Err(e) = sync_run(owner, &run_db, lock_wait).await
     {
-        tracing::warn!(error = %e, "cannot refresh the logins of the run's opencode db");
+        tracing::warn!(
+            error = %e,
+            run = %run_dir.display(),
+            "cannot refresh the logins of the run's opencode db: its logins may be old"
+        );
     }
     Ok(())
 }
 
-/// What differs between the logins of the seed and of the owner; `None` when nothing does.
-/// Counts and credential ids only, never a value.
+/// The credentials only one of the seed and the owner has; `None` when both have the same.
+/// Ids only: a refreshed token or a switch is brought over by the next launch.
 pub async fn seed_drift(paths: &Paths, seed: &Path) -> Result<Option<String>> {
     let Some(owner) = owner_logins(paths).await? else {
         return Ok(None);
     };
     let have = read_tables(&DbCopy::of(seed)?.db).await?;
-    let (mut new, mut gone, mut changed) = (0, 0, 0);
-    let mut ids = Vec::new();
-    for o in &owner {
-        let empty = Table {
-            rows: Vec::new(),
-            ..o.clone()
-        };
-        let h = have.iter().find(|t| t.name == o.name).unwrap_or(&empty);
-        let mut differ = |count: &mut u32, key: &[Value]| {
-            *count += 1;
-            if let (true, [Value::Text(id)]) = (o.name == "credential", key) {
-                ids.push(id.clone());
-            }
-        };
-        for row in &o.rows {
-            let key = o.key(row);
-            match h.find(&key) {
-                None => differ(&mut new, &key),
-                Some(r) if o.adopt(h, r).as_ref() != Some(row) => differ(&mut changed, &key),
-                Some(_) => {}
-            }
-        }
-        for row in &h.rows {
-            let key = h.key(row);
-            if o.find(&key).is_none() {
-                differ(&mut gone, &key);
-            }
-        }
-    }
-    if new + gone + changed == 0 {
+    let ids = |tables: &[Table]| -> Vec<String> {
+        tables
+            .iter()
+            .filter(|t| t.name == "credential")
+            .flat_map(|t| t.rows.iter().filter_map(|r| t.get(r, "id")))
+            .filter_map(|v| match v {
+                Value::Text(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let (theirs, ours) = (ids(&owner), ids(&have));
+    let new: Vec<&String> = theirs.iter().filter(|id| !ours.contains(id)).collect();
+    let gone: Vec<&String> = ours.iter().filter(|id| !theirs.contains(id)).collect();
+    if new.is_empty() && gone.is_empty() {
         return Ok(None);
     }
-    let mut said =
-        format!("{new} rows only at the owner, {gone} only in the seed, {changed} changed");
-    if !ids.is_empty() {
-        said.push_str(&format!(" (credentials {})", ids.join(", ")));
-    }
-    Ok(Some(said))
+    let (n, g) = (new.len(), gone.len());
+    let ids: Vec<&str> = new.into_iter().chain(gone).map(String::as_str).collect();
+    Ok(Some(format!(
+        "{n} credentials only at the owner, {g} only in the seed ({})",
+        ids.join(", ")
+    )))
 }

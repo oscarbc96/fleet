@@ -1671,6 +1671,42 @@ async fn auth_switch_runs_in_isolated_env() {
     }
 }
 
+/// Each launch of a pinned account takes the owner's current logins, then switches.
+#[tokio::test]
+async fn relaunch_refreshes_the_logins_before_the_switch() {
+    let fx = auth_fx().await;
+    let home = fx.dir.path().join("ochome");
+    fs::create_dir_all(&home).unwrap();
+    let owner = opencode_db::create(&home.join("opencode.db")).await;
+    let row = "'anthropic', 'work', 'fake-old', NULL, NULL, 1, 1, 1)";
+    let sql = format!("INSERT INTO credential VALUES ('c-old', {row}");
+    opencode_db::exec(&owner, &sql).await;
+    owner.finish().await;
+    fx.spawn(None).await;
+
+    // the owner signs in again
+    let owner = opencode_db::open(&home.join("opencode.db")).await;
+    let sql = "UPDATE credential SET id = 'c-new', value = 'fake-new', time_updated = 2";
+    opencode_db::exec(&owner, sql).await;
+    owner.finish().await;
+    ops::relaunch(&fx.ctx, &fx.r(), true, false, &SpawnOverrides::default())
+        .await
+        .unwrap();
+
+    let ticket_dir = fx.run_dir().parent().unwrap().to_path_buf();
+    let found = opencode_db::open(&ticket_dir.join("at-switch/opencode.db")).await;
+    let mut rows = found
+        .c
+        .query("SELECT id || '=' || value FROM credential", ())
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    while let Some(r) = rows.next().await.unwrap() {
+        got.push(r.get_value(0).unwrap());
+    }
+    assert_eq!(got, [turso::Value::Text("c-new=fake-new".into())]);
+}
+
 #[tokio::test]
 async fn auth_switch_failure_fails_launch() {
     let fx = auth_fx().await;
