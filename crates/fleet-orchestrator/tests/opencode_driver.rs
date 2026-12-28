@@ -27,7 +27,7 @@ use fleet_orchestrator::reconcile;
 use fleet_orchestrator::remote::hostcache::NoHosts;
 use fleet_orchestrator::spawn;
 use fleet_orchestrator::state::{Cause, RunState, WorkerState};
-use fleet_orchestrator::store::{ReviewFilter, RunRow, SpoolOp, Store, Verdict};
+use fleet_orchestrator::store::{ReviewFilter, ReviewState, RunRow, SpoolOp, Store, Verdict};
 use fleet_orchestrator::switch;
 use uuid::Uuid;
 
@@ -2774,4 +2774,113 @@ async fn a_panic_after_a_started_retry_leaves_the_live_run_running() {
 #[tokio::test]
 async fn a_panic_in_the_bookkeeping_of_a_started_launch_leaves_it_running() {
     panic_after_a_started_retry(PanicAt::new("UPDATE runs SET state", "FROM link_launches")).await;
+}
+
+async fn round_of(fx: &Fx, run: &RunRow) -> u32 {
+    fx.store.latest_launch(run.id).await.unwrap().unwrap().round
+}
+
+/// A worker that ended round 1 of 2, was continued, and then reported review.
+async fn in_review_on_its_last_round() -> (Fx, RunRow) {
+    let fx = Fx::new().await;
+    let run = fx.spawn(Some(2)).await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    fs::write(fx.run_dir().join("status"), "working\n").unwrap();
+    opencode::driver::on_idle(&fx.ctx, &fx.idle(&run, &l.id)).await;
+    assert_eq!(round_of(&fx, &run).await, 2);
+    fs::write(fx.run_dir().join("status"), "review\nready\n").unwrap();
+    fx.store
+        .transition(run.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    fx.store
+        .set_program_status(run.id, Some("idle"), None, None)
+        .await
+        .unwrap();
+    (fx, run)
+}
+
+/// The turn that did what was asked ends without `set review`: it gets fresh rounds, and a
+/// worker that goes on never finishing still fails.
+async fn resumed_has_fresh_rounds(fx: &Fx, run: &RunRow) {
+    assert_eq!(fx.state(run).await, RunState::Running);
+    assert_eq!(round_of(fx, run).await, 1);
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    opencode::driver::on_idle(&fx.ctx, &fx.idle(run, &l.id)).await;
+    assert_eq!(fx.state(run).await, RunState::Running);
+    assert_eq!(round_of(fx, run).await, 2);
+    opencode::driver::on_idle(&fx.ctx, &fx.idle(run, &l.id)).await;
+    assert_eq!(fx.state(run).await, RunState::Failed);
+}
+
+/// Issue #161.
+#[tokio::test]
+async fn a_say_to_a_run_in_review_starts_its_rounds_again() {
+    let (fx, run) = in_review_on_its_last_round().await;
+    ops::say(&fx.ctx, &fx.r(), "one more thing").await.unwrap();
+    resumed_has_fresh_rounds(&fx, &run).await;
+}
+
+#[tokio::test]
+async fn kept_mail_delivered_to_a_run_in_review_starts_its_rounds_again() {
+    let (fx, run) = in_review_on_its_last_round().await;
+    fs::write(fx.run_dir().join("inbox.md"), "kept words\n").unwrap();
+    fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+    resumed_has_fresh_rounds(&fx, &run).await;
+}
+
+/// Every message path moves the run with one of these causes (PR feedback and red CI too); a
+/// worker that moves itself back got no new message.
+#[tokio::test]
+async fn only_a_message_starts_the_rounds_again() {
+    for (from, cause, want) in [
+        (RunState::Blocked, Cause::Answered, 1),
+        (RunState::Review, Cause::ChangesAsked, 1),
+        (RunState::Blocked, Cause::Worker, 2),
+        (RunState::Review, Cause::Worker, 2),
+    ] {
+        let fx = Fx::new().await;
+        let run = fx.spawn(Some(2)).await;
+        let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+        fx.store.set_launch_round(&l.id, 2).await.unwrap();
+        fx.store
+            .transition(run.id, from, Cause::Worker, None)
+            .await
+            .unwrap();
+        fx.store
+            .transition(run.id, RunState::Running, cause, None)
+            .await
+            .unwrap();
+        assert_eq!(round_of(&fx, &run).await, want, "{from:?} {cause:?}");
+    }
+}
+
+/// Issue #161: the alert of a failure the owner then judged a pass is settled.
+#[tokio::test]
+async fn closing_with_a_pass_clears_the_worker_failed_item() {
+    for (verdict, pending) in [(Verdict::Pass, 0), (Verdict::Fail, 1)] {
+        let fx = Fx::new().await;
+        let run = fx.spawn(Some(1)).await;
+        let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+        fs::write(fx.run_dir().join("status"), "working\n").unwrap();
+        opencode::driver::on_idle(&fx.ctx, &fx.idle(&run, &l.id)).await;
+        assert_eq!(fx.state(&run).await, RunState::Failed);
+        ops::close(&fx.ctx, &fx.r(), verdict, None).await.unwrap();
+        let items = fx
+            .store
+            .list_review_items(ReviewFilter {
+                run_id: Some(run.id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let left = items
+            .iter()
+            .filter(|i| i.reason == "worker_failed" && i.state == ReviewState::Pending)
+            .count();
+        assert_eq!(left, pending, "{verdict:?}: {items:?}");
+        // the cleared alert does not stand for the closing item
+        let fyi = items.iter().any(|i| i.state == ReviewState::Fyi);
+        assert_eq!(fyi, pending == 0, "{verdict:?}: {items:?}");
+    }
 }

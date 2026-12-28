@@ -507,7 +507,15 @@ pub(crate) async fn file_notice(hub: &Hub, run: &RunRow, reason: &str, text: &st
     Ok(())
 }
 
-/// Close the daemon's pending `unseen-*` items of a run that ended, whatever the verdict.
+/// A daemon item that ends with its run: `unseen-*` whatever the verdict, `worker_failed` when
+/// the owner judged the work a pass. It never stands for the closing item.
+fn ends_with_run(reason: &str, run: &RunRow) -> bool {
+    reason.starts_with("unseen-")
+        || (reason == Reason::WorkerFailed.as_str()
+            && run.verdict.as_deref() == Some(Verdict::Pass.as_str()))
+}
+
+/// Close the daemon's pending items of a run that ended ([`ends_with_run`]).
 pub async fn close_unseen(hub: &Hub, run: &RunRow) -> Result<()> {
     let store = hub.store().as_ref();
     let mut any = false;
@@ -518,7 +526,7 @@ pub async fn close_unseen(hub: &Hub, run: &RunRow) -> Result<()> {
         })
         .await?
         .iter()
-        .filter(|i| i.reason.starts_with("unseen-") && i.state == ReviewState::Pending)
+        .filter(|i| ends_with_run(&i.reason, run) && i.state == ReviewState::Pending)
     {
         store
             .update_review_item(
@@ -555,10 +563,9 @@ pub async fn auto_fyi(hub: &Hub, run: &RunRow) -> Result<Option<i64>> {
             ..Default::default()
         })
         .await?;
-    // the daemon's "nobody is watching" items end with the run: they never stand for the
-    // closing item
+    // what ended with the run never stands for the closing item
     let mut by_run = by_run;
-    by_run.retain(|i| !i.reason.starts_with("unseen-"));
+    by_run.retain(|i| !ends_with_run(&i.reason, run));
     if !by_run.is_empty() {
         return Ok(None);
     }
@@ -573,7 +580,7 @@ pub async fn auto_fyi(hub: &Hub, run: &RunRow) -> Result<Option<i64>> {
             ..Default::default()
         })
         .await?;
-    if by_url.iter().any(|i| !i.reason.starts_with("unseen-")) {
+    if by_url.iter().any(|i| !ends_with_run(&i.reason, run)) {
         return Ok(None);
     }
     let title = match store.get_mirror(&run.project, &run.ticket).await {

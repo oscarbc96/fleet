@@ -529,6 +529,16 @@ async fn transition_on(
         )
         .await?;
     }
+    // a message put a blocked or review run back to work: its prompt rounds start again, as on
+    // a fresh launch, whose first message is round 1 (0 means none was typed yet)
+    if to == RunState::Running && matches!(cause, Cause::Answered | Cause::ChangesAsked) {
+        exec(
+            c,
+            "UPDATE launches SET round=1 WHERE run_id=?1 AND round>1",
+            vec![Value::Integer(id)],
+        )
+        .await?;
+    }
     exec(
         c,
         "UPDATE runs SET state=?1, updated_at=?2 WHERE id=?3",
