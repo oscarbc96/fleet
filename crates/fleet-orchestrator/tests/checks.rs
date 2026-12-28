@@ -448,6 +448,38 @@ async fn red_in_review_relaunches() {
     assert!(now.contains("ci-failure.md"), "{now}");
 }
 
+/// An inbox pass while the reviewer tab closes, before the relaunch, leaves the note to it.
+#[tokio::test]
+async fn an_inbox_pass_before_the_relaunch_leaves_the_ci_note_to_it() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.set(&work, WorkerState::Review).await;
+    let rv = fx.review_runs().await[0].clone();
+    fx.start(rv.id).await;
+    fx.pr(&fx.head());
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_log(12, "boom");
+    // the old worker is idle at an empty prompt
+    fs::create_dir_all(fx.rex().join("status")).unwrap();
+    let status = r#"{"records":[{"state":"done"}]}"#;
+    fs::write(fx.rex().join("status/b1.json"), status).unwrap();
+    let hold = fx.rex().join("hold.session.close_window");
+    fs::write(&hold, "").unwrap();
+    let pass = async {
+        let held = fx.rex().join("held.session.close_window");
+        while !held.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+        fs::remove_file(&hold).unwrap();
+    };
+    tokio::join!(fx.tick(), pass);
+    let now = fs::read_to_string(PathBuf::from(&work.run_dir).join("inbox.now.md")).unwrap();
+    assert_eq!(now.matches("then set review again").count(), 1, "{now}");
+    assert_eq!(now.matches("see ").count(), 1, "{now}");
+}
+
 #[tokio::test]
 async fn red_check_wakes_a_parked_worker() {
     let fx = Fx::new().await;
@@ -471,6 +503,157 @@ async fn red_check_wakes_a_parked_worker() {
     // the pointer to the log and the request to fix it are two notes, as for any red check
     assert_eq!(now.matches("then set review again").count(), 1, "{now}");
     assert_eq!(now.matches("see ").count(), 1, "{now}");
+}
+
+/// Make the work run's tab busy or idle.
+async fn busy(fx: &Fx, run: &RunRow, on: bool) {
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    let dir = fx.rex().join("status");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{}.json", l.block_id.unwrap()));
+    if on {
+        fs::write(file, r#"{"records":[{"state":"working"}]}"#).unwrap();
+    } else {
+        let _ = fs::remove_file(file);
+    }
+}
+
+fn run_ref() -> fleet_orchestrator::protocol::RunRef {
+    fleet_orchestrator::protocol::RunRef {
+        project: "demo".into(),
+        ticket: "T-1".into(),
+        kind: RunKind::Work,
+    }
+}
+
+fn kept(run: &RunRow) -> String {
+    fs::read_to_string(PathBuf::from(&run.run_dir).join("inbox.md")).unwrap_or_default()
+}
+
+/// A busy worker on red CI, sha `s1`: the note waits in its inbox.
+async fn red_while_busy() -> (Fx, RunRow) {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    busy(&fx, &work, true).await;
+    fx.pr("s1");
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_log(12, "boom");
+    fx.tick().await;
+    assert!(kept(&work).contains("CI is red on"), "{}", kept(&work));
+    (fx, work)
+}
+
+#[tokio::test]
+async fn a_red_note_is_written_once_while_the_worker_is_busy() {
+    let (fx, work) = red_while_busy().await;
+    for _ in 0..3 {
+        fx.tick().await;
+    }
+    let inbox = kept(&work);
+    assert_eq!(inbox.matches("CI is red on s1: see ").count(), 1, "{inbox}");
+    assert_eq!(inbox.matches("then set review again").count(), 1, "{inbox}");
+    busy(&fx, &work, false).await;
+    fx.tick().await;
+    fx.tick().await;
+    assert_eq!(
+        fx.sent().matches("then set review again").count(),
+        1,
+        "{}",
+        fx.sent()
+    );
+    assert!(kept(&work).is_empty(), "{}", kept(&work));
+}
+
+#[tokio::test]
+async fn a_red_note_goes_when_the_sha_changes() {
+    let (fx, work) = red_while_busy().await;
+    fx.pr("s2");
+    fx.forge
+        .set_checks(vec![cr(13, "test", "in_progress", None)]);
+    fx.tick().await;
+    assert!(kept(&work).trim().is_empty(), "{}", kept(&work));
+}
+
+#[tokio::test]
+async fn a_red_note_goes_when_ci_goes_green() {
+    let (fx, work) = red_while_busy().await;
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("success"))]);
+    fx.tick().await;
+    assert!(kept(&work).trim().is_empty(), "{}", kept(&work));
+}
+
+#[tokio::test]
+async fn a_red_note_goes_when_the_run_enters_review() {
+    let (fx, work) = red_while_busy().await;
+    fx.set(&work, WorkerState::Review).await;
+    assert!(kept(&work).trim().is_empty(), "{}", kept(&work));
+}
+
+/// The note the worker never took is dropped on review: the same red sha is told again through
+/// the normal path, and the round it had is not spent twice.
+#[tokio::test]
+async fn a_red_note_dropped_on_review_is_told_again_for_one_round() {
+    let (fx, work) = red_while_busy().await;
+    fx.set(&work, WorkerState::Review).await;
+    fx.tick().await;
+    fx.tick().await;
+    let run = fx.run(work.id).await;
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(run.fix_rounds, 1);
+    let now = fs::read_to_string(PathBuf::from(&run.run_dir).join("inbox.now.md")).unwrap();
+    assert!(now.contains("CI is red on s1"), "{now}");
+}
+
+/// The round was the last one allowed: the run is still told.
+#[tokio::test]
+async fn a_dropped_red_note_of_the_last_round_is_still_told() {
+    let fx = Fx::with("git@github.com:demo/side.git", |c| c.checks.fix_max = 1).await;
+    let work = fx.work().await;
+    busy(&fx, &work, true).await;
+    fx.pr("s1");
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("failure"))]);
+    fx.forge.set_log(12, "boom");
+    fx.tick().await;
+    fx.set(&work, WorkerState::Review).await;
+    fx.tick().await;
+    assert_eq!(fx.run(work.id).await.state, RunState::Running);
+    assert_eq!(fx.run(work.id).await.fix_rounds, 1);
+    assert!(fx.events("NEEDS_OWNER").await.is_empty());
+}
+
+/// A note that a say delivered is not typed again by the retry, and a review after it stands.
+#[tokio::test]
+async fn a_red_note_a_say_delivered_is_not_told_again() {
+    let (fx, work) = red_while_busy().await;
+    busy(&fx, &work, false).await;
+    fleet_orchestrator::ops::say(&fx.ctx, &run_ref(), "owner words")
+        .await
+        .unwrap();
+    fx.tick().await;
+    fx.tick().await;
+    let sent = fx.sent();
+    assert_eq!(sent.matches("then set review again").count(), 1, "{sent}");
+    fx.set(&work, WorkerState::Review).await;
+    fx.tick().await;
+    assert_eq!(fx.run(work.id).await.state, RunState::Review);
+}
+
+#[tokio::test]
+async fn a_run_without_a_note_is_not_locked_for_it() {
+    let fx = Fx::new().await;
+    let work = fx.work().await;
+    fx.pr("s1");
+    fx.forge
+        .set_checks(vec![cr(12, "test", "completed", Some("success"))]);
+    fx.tick().await;
+    let lock = fx.ctx.run_locks.lock_for(work.id);
+    let _held = lock.lock().await;
+    tokio::time::timeout(Duration::from_secs(5), fx.tick())
+        .await
+        .expect("the tick waited for the run lock");
 }
 
 /// Park the idle worker, as the queue pass does.

@@ -102,7 +102,8 @@ pass rates by runtime, persona and model.
 
 ## Say, peek, stop, relaunch
 
-- `"$FLEET_BIN" say T "..."`: typed in when the worker is idle, else saved to its inbox.
+- `"$FLEET_BIN" say T "..."`: typed in when the worker is idle, else saved to its inbox and
+  typed in once it is idle; no need to say it again.
 - `"$FLEET_BIN" peek T`: last lines of the tab, secrets masked.
 - `"$FLEET_BIN" stop T`: interrupt and book it stopped; the tab stays.
 - `"$FLEET_BIN" relaunch T` for a dead or failed run; `--replace` stops a live one.

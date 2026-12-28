@@ -8,6 +8,7 @@ use std::sync::Arc;
 use fleet_orchestrator::clock::{FakeClock, SystemClock};
 use fleet_orchestrator::config::{self, Config, ExecLevel};
 use fleet_orchestrator::dash::Model;
+use fleet_orchestrator::inbox;
 use fleet_orchestrator::ops::{self, SayOutcome};
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::project::Project;
@@ -410,12 +411,443 @@ async fn say_busy_goes_to_inbox() {
         .await
         .unwrap();
     assert_eq!(out.outcome, SayOutcome::Inboxed);
-    assert_eq!(out.message, "busy: message saved to inbox");
+    assert_eq!(
+        out.message,
+        "busy: saved, delivered when the worker is idle"
+    );
     assert!(fx.sent().is_empty(), "nothing typed: {}", fx.sent());
     let inbox = fs::read_to_string(fx.run_dir().join("inbox.md")).unwrap();
     assert!(inbox.contains("later please"));
     let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
     assert_eq!(l.messages, 0);
+}
+
+const BUSY_SCREEN: &str = "\u{273b} Working\u{2026}\n";
+const EMPTY_SCREEN: &str = "some output\n\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} \n\
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n";
+
+/// [`EMPTY_SCREEN`] with `from` replaced by `to`.
+fn screen_with(from: &str, to: &str) -> String {
+    let screen = EMPTY_SCREEN.replacen(from, to, 1);
+    assert_ne!(screen, EMPTY_SCREEN);
+    screen
+}
+
+impl Fx {
+    /// What Rex reports for the program in block b1.
+    fn program(&self, state: &str) {
+        fs::create_dir_all(self.rex().join("status")).unwrap();
+        fs::write(
+            self.rex().join("status/b1.json"),
+            format!(r#"{{"records":[{{"state":"{state}"}}]}}"#),
+        )
+        .unwrap();
+    }
+
+    fn inbox(&self) -> String {
+        fs::read_to_string(self.run_dir().join("inbox.md")).unwrap_or_default()
+    }
+
+    async fn pass(&self) {
+        inbox::pass(&self.ctx).await.unwrap();
+    }
+
+    /// A running worker that is idle at an empty prompt, with `kept words` in its inbox.
+    async fn idle_with_mail() -> (Fx, RunRow) {
+        let fx = Fx::new().await;
+        let run = fx.spawn("T-1").await;
+        fs::write(
+            fx.run_dir().join("inbox.md"),
+            "\n## t manager\nkept words\n",
+        )
+        .unwrap();
+        fx.screen("b1", EMPTY_SCREEN);
+        fx.program("idle");
+        (fx, run)
+    }
+
+    async fn launches(&self, run: &RunRow) -> usize {
+        self.store.list_launches(run.id).await.unwrap().len()
+    }
+
+    async fn to(&self, run: &RunRow, state: RunState) {
+        self.store
+            .transition(run.id, state, Cause::Worker, None)
+            .await
+            .unwrap();
+    }
+}
+
+/// Issue #147: what was kept while the worker was busy reaches it once it is idle.
+#[tokio::test]
+async fn a_kept_message_reaches_the_idle_worker_once() {
+    for state in [RunState::Running, RunState::Blocked, RunState::Review] {
+        let fx = Fx::new().await;
+        let run = fx.spawn("T-1").await;
+        if state != RunState::Running {
+            fx.to(&run, state).await;
+        }
+        fx.screen("b1", BUSY_SCREEN);
+        fx.program("working");
+        let out = ops::say(&fx.ctx, &fx.r("T-1"), "kept words").await.unwrap();
+        assert_eq!(out.outcome, SayOutcome::Inboxed, "{state:?}");
+        fx.pass().await;
+        assert!(fx.sent().is_empty(), "{state:?}: {}", fx.sent());
+        fx.screen("b1", EMPTY_SCREEN);
+        fx.program("done");
+        fx.pass().await;
+        fx.pass().await;
+        let sent = fx.sent();
+        assert_eq!(sent.matches("kept words").count(), 1, "{state:?}: {sent}");
+        assert!(fx.inbox().is_empty(), "{state:?}");
+        let done = fs::read_to_string(fx.run_dir().join("inbox.delivered.md")).unwrap();
+        assert_eq!(done.matches("kept words").count(), 1, "{state:?}: {done}");
+        assert_eq!(fx.state(&run).await, RunState::Running, "{state:?}");
+        let goal = sent.contains("/goal");
+        assert_eq!(goal, state != RunState::Running, "{state:?}: {sent}");
+    }
+}
+
+#[tokio::test]
+async fn no_status_record_or_a_dialog_is_not_idle() {
+    let (fx, _) = Fx::idle_with_mail().await;
+    fs::remove_file(fx.rex().join("status/b1.json")).unwrap();
+    fx.pass().await;
+    // a permission dialog
+    fx.program("blocked");
+    fx.pass().await;
+    fx.program("idle");
+    fx.screen("b1", "Do you want to proceed?\n\u{276f} 1. Yes\n  2. No\n");
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert!(fx.inbox().contains("kept words"));
+}
+
+#[tokio::test]
+async fn an_owner_draft_holds_the_message_until_the_box_is_empty() {
+    let (fx, _) = Fx::idle_with_mail().await;
+    fx.screen("b1", &screen_with("\u{276f} ", "\u{276f} half a draft"));
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert!(fx.inbox().contains("kept words"));
+    fx.screen("b1", EMPTY_SCREEN);
+    fx.pass().await;
+    assert!(fx.sent().contains("kept words"), "{}", fx.sent());
+    assert!(fx.inbox().is_empty());
+}
+
+/// ctrl+s sets a draft aside: the prompt row is empty, the draft is still there.
+#[tokio::test]
+async fn a_stashed_draft_holds_the_message() {
+    let (fx, _) = Fx::idle_with_mail().await;
+    let notice = "some output\n  draft stashed (ctrl+s to restore)\n";
+    fx.screen("b1", &screen_with("some output\n\n", notice));
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert!(fx.inbox().contains("kept words"));
+}
+
+/// The owner starts to type between the first look and the paste.
+#[tokio::test]
+async fn the_pass_looks_at_the_input_box_again_before_the_paste() {
+    let (fx, _) = Fx::idle_with_mail().await;
+    let draft = screen_with("\u{276f} ", "\u{276f} half a draft");
+    fs::write(fx.rex().join("screen.b1.next"), draft).unwrap();
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert!(fx.inbox().contains("kept words"));
+}
+
+/// The goal wait of `say` stops at the first screen Rex does not give.
+#[tokio::test]
+async fn a_hung_rex_is_not_polled_for_the_goal() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.to(&run, RunState::Blocked).await;
+    fs::write(fx.rex().join("fail_capture_after_goal"), "").unwrap();
+    ops::say(&fx.ctx, &fx.r("T-1"), "use option b")
+        .await
+        .unwrap();
+    let failed = fs::read_to_string(fx.rex().join("failed.captures")).unwrap();
+    assert_eq!(failed.lines().count(), 1, "{failed}");
+}
+
+/// The goal is set outside the run's lock: a relaunch meanwhile gets the message instead.
+#[tokio::test]
+async fn a_relaunch_during_the_goal_wait_of_a_say_gets_the_message_once() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.to(&run, RunState::Blocked).await;
+    fs::write(fx.rex().join("hold_after_goal"), "").unwrap();
+    let r = fx.r("T-1");
+    let relaunch = async {
+        let held = fx.rex().join("held.capture");
+        while !held.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let o = Default::default();
+        let launch = ops::relaunch(&fx.ctx, &r, true, false, &o);
+        let release = async {
+            while fx.launches(&run).await < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            fs::remove_file(fx.rex().join("hold_after_goal")).unwrap();
+            fs::remove_file(fx.rex().join("hold.capture")).unwrap();
+        };
+        let (launched, ()) = tokio::join!(launch, release);
+        if let Some(t) = launched.unwrap() {
+            t.await.unwrap();
+        }
+    };
+    let (said, ()) = tokio::join!(ops::say(&fx.ctx, &r, "use option b"), relaunch);
+    said.unwrap();
+    let told = fs::read_to_string(fx.run_dir().join("inbox.delivered.md")).unwrap_or_default();
+    assert_eq!(told.matches("use option b").count(), 1, "{told}");
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l.messages, 1, "the new worker got it");
+}
+
+#[tokio::test]
+async fn a_dead_worker_is_not_relaunched_for_its_inbox() {
+    let (fx, run) = Fx::idle_with_mail().await;
+    fs::remove_file(fx.rex().join("alive/b1")).unwrap();
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert_eq!(fx.launches(&run).await, 1);
+    assert!(fx.inbox().contains("kept words"));
+}
+
+#[tokio::test]
+async fn a_failed_paste_keeps_the_inbox() {
+    let (fx, _) = Fx::idle_with_mail().await;
+    fs::write(fx.rex().join("fail_paste"), "").unwrap();
+    fx.pass().await;
+    assert!(fx.inbox().contains("kept words"));
+    assert!(!fx.run_dir().join("inbox.delivered.md").exists());
+    fs::remove_file(fx.rex().join("fail_paste")).unwrap();
+    fx.pass().await;
+    assert!(fx.sent().contains("kept words"), "{}", fx.sent());
+}
+
+#[tokio::test]
+async fn a_pending_switch_or_relaunch_keeps_the_inbox_for_the_next_launch() {
+    for pending in ["switch", "relaunch"] {
+        let (fx, run) = Fx::idle_with_mail().await;
+        match pending {
+            "switch" => fx.store.set_switch_to(run.id, Some("b")).await.unwrap(),
+            _ => fx
+                .store
+                .meta_set(&ops::relaunch_retry_key(run.id), "1 0")
+                .await
+                .unwrap(),
+        }
+        fx.pass().await;
+        let out = ops::say(&fx.ctx, &fx.r("T-1"), "typed words")
+            .await
+            .unwrap();
+        assert_eq!(out.outcome, SayOutcome::Inboxed, "{pending}");
+        assert!(fx.sent().is_empty(), "{pending}: {}", fx.sent());
+        let inbox = fx.inbox();
+        assert!(
+            inbox.contains("kept words") && inbox.contains("typed words"),
+            "{pending}: {inbox}"
+        );
+    }
+}
+
+/// The switch of a blocked run waits for its answer: holding the answer would hold both.
+#[tokio::test]
+async fn a_blocked_run_with_a_pending_switch_still_gets_its_answer() {
+    let (fx, run) = Fx::idle_with_mail().await;
+    fx.to(&run, RunState::Blocked).await;
+    fx.store.set_switch_to(run.id, Some("b")).await.unwrap();
+    fx.pass().await;
+    assert!(fx.sent().contains("kept words"), "{}", fx.sent());
+}
+
+#[tokio::test]
+async fn a_usage_limited_run_is_skipped() {
+    let (fx, run) = Fx::idle_with_mail().await;
+    let later = fx.ctx.clock.now().as_second() + 600;
+    fx.store
+        .set_limited_until(run.id, Some(later))
+        .await
+        .unwrap();
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+}
+
+/// A CI note that the move to review did not take out does not reopen the review.
+#[tokio::test]
+async fn a_left_over_ci_note_never_reopens_a_review() {
+    let (fx, run) = Fx::idle_with_mail().await;
+    let note = "\n## t manager\nCI is red\n";
+    fs::write(fx.run_dir().join("inbox.md"), note).unwrap();
+    let value = serde_json::json!({ "sha": "abc", "entries": [note] }).to_string();
+    fx.store
+        .meta_set(&format!("ci_note:{}", run.id), &value)
+        .await
+        .unwrap();
+    fx.to(&run, RunState::Review).await;
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert_eq!(fx.state(&run).await, RunState::Review);
+    assert!(fx.inbox().is_empty(), "{}", fx.inbox());
+}
+
+#[tokio::test]
+async fn say_delivers_the_kept_text_then_the_new_once() {
+    let fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.screen("b1", "\u{273b} Working\u{2026}\n");
+    ops::say(&fx.ctx, &fx.r("T-1"), "first words")
+        .await
+        .unwrap();
+    fx.screen("b1", "some output\n\u{276f} \n");
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "second words")
+        .await
+        .unwrap();
+    assert_eq!(out.outcome, SayOutcome::Typed);
+    let sent = fx.sent();
+    assert_eq!(sent.matches("first words").count(), 1, "{sent}");
+    assert_eq!(sent.matches("second words").count(), 1, "{sent}");
+    assert!(
+        sent.find("first words") < sent.find("second words"),
+        "{sent}"
+    );
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    assert_eq!(l.messages, 1, "one paste");
+    let inbox = fs::read_to_string(fx.run_dir().join("inbox.md")).unwrap();
+    assert!(inbox.is_empty(), "{inbox}");
+    let done = fs::read_to_string(fx.run_dir().join("inbox.delivered.md")).unwrap();
+    assert_eq!(done.matches("first words").count(), 1, "{done}");
+    assert_eq!(done.matches("second words").count(), 1, "{done}");
+    ops::say(&fx.ctx, &fx.r("T-1"), "third words")
+        .await
+        .unwrap();
+    assert_eq!(fx.sent().matches("first words").count(), 1, "{}", fx.sent());
+}
+
+#[tokio::test]
+async fn text_appended_during_the_paste_stays_in_the_inbox() {
+    let mut fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    let inbox = fx.run_dir().join("inbox.md");
+    fs::write(&inbox, "\n## then manager\nkept words\n").unwrap();
+    fx.ctx.term = Arc::new(CaptureLog {
+        inner: RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
+            .with_env("FAKE_REX_DIR", fx.rex()),
+        lines: Default::default(),
+        grow: Some(inbox.clone()),
+        remove: None,
+    });
+    ops::say(&fx.ctx, &fx.r("T-1"), "new words").await.unwrap();
+    let left = fs::read_to_string(&inbox).unwrap();
+    assert_eq!(left, "\n## now manager\nlate words\n");
+    assert!(fx.sent().contains("kept words"), "{}", fx.sent());
+}
+
+/// A typed say always appends its text, also when the inbox holds it already or starts with it.
+#[tokio::test]
+async fn a_typed_say_is_never_taken_for_a_kept_one() {
+    for (kept, new) in [
+        (&["alpha", "bravo"][..], "alpha"),
+        (&["stop\nafter the tests"][..], "stop"),
+    ] {
+        let fx = Fx::new().await;
+        fx.spawn("T-1").await;
+        fx.screen("b1", BUSY_SCREEN);
+        for t in kept {
+            ops::say(&fx.ctx, &fx.r("T-1"), t).await.unwrap();
+        }
+        fx.screen("b1", EMPTY_SCREEN);
+        ops::say(&fx.ctx, &fx.r("T-1"), new).await.unwrap();
+        let done = fs::read_to_string(fx.run_dir().join("inbox.delivered.md")).unwrap();
+        assert!(done.ends_with(&format!("manager\n{new}\n")), "{done}");
+        assert!(done.contains(kept[kept.len() - 1]), "{done}");
+    }
+}
+
+#[tokio::test]
+async fn a_slash_command_is_typed_alone_and_first() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    fx.screen("b1", BUSY_SCREEN);
+    ops::say(&fx.ctx, &fx.r("T-1"), "kept words").await.unwrap();
+    fx.screen("b1", EMPTY_SCREEN);
+    let out = ops::say(&fx.ctx, &fx.r("T-1"), "/compact").await.unwrap();
+    assert_eq!(out.outcome, SayOutcome::Typed);
+    assert!(fx.sent().contains("/compact"), "{}", fx.sent());
+    assert!(!fx.sent().contains("kept words"), "{}", fx.sent());
+    assert!(fx.inbox().contains("kept words"));
+    assert!(!fx.inbox().contains("/compact"));
+    fx.program("idle");
+    fx.pass().await;
+    assert!(fx.sent().contains("kept words"), "{}", fx.sent());
+    assert!(fx.inbox().is_empty(), "{}", fx.inbox());
+}
+
+#[tokio::test]
+async fn a_failed_paste_of_a_say_keeps_the_inbox() {
+    let fx = Fx::new().await;
+    fx.spawn("T-1").await;
+    fx.screen("b1", BUSY_SCREEN);
+    ops::say(&fx.ctx, &fx.r("T-1"), "kept words").await.unwrap();
+    fx.screen("b1", EMPTY_SCREEN);
+    fs::write(fx.rex().join("fail_paste"), "").unwrap();
+    ops::say(&fx.ctx, &fx.r("T-1"), "new words")
+        .await
+        .unwrap_err();
+    assert!(fx.inbox().contains("kept words"), "{}", fx.inbox());
+    assert!(!fx.run_dir().join("inbox.delivered.md").exists());
+}
+
+#[tokio::test]
+async fn an_inbox_gone_during_the_paste_still_resumes_the_run() {
+    let mut fx = Fx::new().await;
+    let run = fx.spawn("T-1").await;
+    fx.to(&run, RunState::Blocked).await;
+    let inbox = fx.run_dir().join("inbox.md");
+    fs::write(&inbox, "\n## then manager\nkept words\n").unwrap();
+    fx.ctx.term = Arc::new(CaptureLog {
+        inner: RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
+            .with_env("FAKE_REX_DIR", fx.rex()),
+        lines: Default::default(),
+        grow: None,
+        remove: Some(inbox.clone()),
+    });
+    ops::say(&fx.ctx, &fx.r("T-1"), "new words").await.unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Running);
+}
+
+/// Automatic text alone never unblocks a run.
+#[tokio::test]
+async fn a_blocked_run_is_not_unblocked_by_a_ci_note_alone() {
+    let (fx, run) = Fx::idle_with_mail().await;
+    let note = "\n## t manager\nCI is red\n";
+    fs::write(fx.run_dir().join("inbox.md"), note).unwrap();
+    let value = serde_json::json!({ "sha": "abc", "entries": [note] }).to_string();
+    fx.store
+        .meta_set(&format!("ci_note:{}", run.id), &value)
+        .await
+        .unwrap();
+    fx.to(&run, RunState::Blocked).await;
+    fx.pass().await;
+    assert!(fx.sent().is_empty(), "{}", fx.sent());
+    assert_eq!(fx.state(&run).await, RunState::Blocked);
+    assert!(fx.inbox().contains("CI is red"));
+    let beside = format!("{note}\n## t manager\nowner words\n");
+    fs::write(fx.run_dir().join("inbox.md"), beside).unwrap();
+    fx.pass().await;
+    let sent = fx.sent();
+    assert!(
+        sent.contains("CI is red") && sent.contains("owner words"),
+        "{sent}"
+    );
+    assert_eq!(fx.state(&run).await, RunState::Running);
 }
 
 #[tokio::test]
@@ -450,7 +882,10 @@ async fn say_in_a_turn_says_busy_even_with_text_in_box() {
     let out = ops::say(&fx.ctx, &fx.r("T-1"), "later please")
         .await
         .unwrap();
-    assert_eq!(out.message, "busy: message saved to inbox");
+    assert_eq!(
+        out.message,
+        "busy: saved, delivered when the worker is idle"
+    );
     assert!(fx.sent().is_empty(), "nothing typed: {}", fx.sent());
 }
 
@@ -1520,6 +1955,10 @@ async fn close_finishes_when_the_review_run_cannot_be_cancelled() {
 struct CaptureLog {
     inner: RexCli,
     lines: std::sync::Mutex<Vec<u32>>,
+    /// Gets a late note while a paste is on its way.
+    grow: Option<PathBuf>,
+    /// Is deleted while a paste is on its way.
+    remove: Option<PathBuf>,
 }
 
 #[async_trait::async_trait]
@@ -1586,7 +2025,19 @@ impl fleet_orchestrator::rex::Terminal for CaptureLog {
         self.inner.cursor(s, b).await
     }
     async fn paste(&self, s: &str, b: &str, t: &str) -> fleet_orchestrator::rex::Result<()> {
-        self.inner.paste(s, b, t).await
+        self.inner.paste(s, b, t).await?;
+        if let Some(p) = &self.grow {
+            let mut all = fs::read_to_string(p).unwrap_or_default();
+            all.push_str("\n## now manager\nlate words\n");
+            fs::write(p, all).unwrap();
+        }
+        // not with the /goal, which is pasted before the inbox is read
+        if let Some(p) = &self.remove
+            && !t.starts_with("/goal")
+        {
+            fs::remove_file(p).unwrap();
+        }
+        Ok(())
     }
     async fn key(&self, s: &str, b: &str, k: &str) -> fleet_orchestrator::rex::Result<()> {
         self.inner.key(s, b, k).await
@@ -1612,6 +2063,8 @@ async fn say_captures_sixty_lines_for_the_goal_baseline() {
         inner: RexCli::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"))
             .with_env("FAKE_REX_DIR", fx.rex()),
         lines: Default::default(),
+        grow: None,
+        remove: None,
     });
     fx.ctx.term = log.clone();
     ops::say(&fx.ctx, &fx.r("T-1"), "use option b")
@@ -2018,4 +2471,37 @@ async fn idle_reviews_counts_review_runs_with_a_live_worker() {
     fs::remove_dir_all(fx.rex().join("alive")).unwrap();
     fs::create_dir_all(fx.rex().join("alive")).unwrap();
     assert_eq!(count().await, 0);
+}
+
+/// The worker host of a placed run types its own inbox; this machine's copy stays.
+#[tokio::test]
+async fn the_pass_leaves_the_inbox_of_a_placed_run() {
+    let fx = Fx::new().await;
+    let run = fx.queue("T-1").await;
+    let st = &fx.store;
+    // a launch with a tab here, so that only the run's host keeps the pass away
+    st.insert_launch(NewLaunch {
+        id: "v1".into(),
+        run_id: run.id,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(st.place_run(run.id, Some("vm")).await.unwrap());
+    assert!(st.claim_queued(run.id).await.unwrap());
+    st.set_launch_rex("v1", Some("w1"), "b1").await.unwrap();
+    st.transition(run.id, RunState::Running, Cause::SpawnOk, None)
+        .await
+        .unwrap();
+    fs::create_dir_all(fx.rex().join("alive")).unwrap();
+    fs::write(fx.rex().join("alive/b1"), "").unwrap();
+    fs::create_dir_all(fx.run_dir()).unwrap();
+    let mail = "\n## t manager\nkept words\n";
+    fs::write(fx.run_dir().join("inbox.md"), mail).unwrap();
+    fx.screen("b1", EMPTY_SCREEN);
+    fx.program("idle");
+    fx.pass().await;
+    assert_eq!(fx.inbox(), mail);
+    let calls = fs::read_to_string(fx.rex().join("calls.log")).unwrap_or_default();
+    assert!(!calls.contains("paste"), "{calls}");
 }

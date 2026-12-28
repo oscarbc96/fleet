@@ -12,7 +12,7 @@ use crate::Result;
 use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
 use crate::link::worker;
 use crate::protocol::{RunRef, SetParams};
-use crate::rex::{ProcState, RexError};
+use crate::rex::{ProcState, ProgStatus, RexError};
 use crate::spawn::{SpawnCtx, adopt_live};
 use crate::state::{Cause, RunState, WorkerState};
 use crate::store::{ApplyResult, LaunchRow, RunFilter, RunRow, SpoolOp};
@@ -32,8 +32,9 @@ pub struct Liveness {
     /// Wall and monotonic readings of the previous pass.
     last_tick: Mutex<Option<(Timestamp, std::time::Duration)>>,
     reset_at: Mutex<Option<Timestamp>>,
-    /// Failed `continue` attempts per run since its limit wait ended.
-    say_fails: Mutex<std::collections::HashMap<i64, u32>>,
+    /// Per run, since its limit wait ended: `continue`s kept from a worker at rest, and errors
+    /// in a row.
+    say_fails: Mutex<std::collections::HashMap<i64, (u32, u32)>>,
     /// Owning run, last screen hash and when it changed, per launch (hookless runtimes only).
     screens: Mutex<std::collections::HashMap<String, (i64, u64, i64)>>,
     holders: holder::Windows,
@@ -45,6 +46,9 @@ pub struct Liveness {
     net: NetProbe,
     /// When the network went down; set while liveness is paused for the outage.
     down_since: Mutex<Option<i64>>,
+    /// Runs still to be told that the network is back, with the start of the outage and the
+    /// attempts that typed nothing.
+    net_due: Mutex<std::collections::HashMap<i64, (i64, u32)>>,
     /// A status file that disagrees with its run, as last seen.
     status_seen: Mutex<std::collections::HashMap<i64, StatusSeen>>,
 }
@@ -286,6 +290,64 @@ pub fn last_activity(run: &RunRow, launch: &LaunchRow, run_dir: &Path) -> Timest
     .unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
+/// Whether a tool hook of the worker ran after its last status report: a beat or a tool marker.
+fn active_since_report(run: &RunRow) -> bool {
+    let dir = Path::new(&run.run_dir);
+    let beat = mtime(&dir.join("beat")).map(Timestamp::as_second);
+    run.prog_at
+        .is_some_and(|at| beat.max(tool_started(dir)).is_some_and(|ts| ts > at))
+}
+
+/// How the wait for a usage limit goes on once its time is over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitEnd {
+    /// Over: the worker was told, or needs no telling.
+    Over,
+    /// Over: the worker works again, so it is judged in this pass.
+    Resumed,
+    /// Kept: the worker looks busy, so it is judged in this pass.
+    Busy,
+    /// The `continue` could not be sent.
+    Failed,
+}
+
+/// What came of a `continue` after a network outage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nudged {
+    Typed,
+    Kept,
+    Failed,
+}
+
+/// Whether the worker is known to be at rest, so a message it cannot take needs a person. A tool
+/// that runs, or a turn that runs, is not; neither is a worker nothing is known of.
+async fn at_rest(ctx: &SpawnCtx, run: &RunRow, now_s: i64, tool_max: u64) -> bool {
+    let tool = tool_started(Path::new(&run.run_dir))
+        .is_some_and(|ts| now_s - ts >= 0 && ((now_s - ts) as u64) < tool_max);
+    if tool || run.prog_state.as_deref() == Some("working") {
+        return false;
+    }
+    let Ok(Some((session, launch))) = crate::ops::target(ctx, run).await else {
+        return false;
+    };
+    let block = launch.block_id.unwrap_or_default();
+    let Ok(status) = ctx.term.program_status(&session, &block).await else {
+        return false;
+    };
+    if status.iter().any(|s| !s.is_fleet_badge()) {
+        return !status
+            .iter()
+            .any(|s| !s.is_fleet_badge() && s.state == ProgStatus::Working);
+    }
+    // no record: the reported end of a turn, or a draft left in the box
+    matches!(run.prog_state.as_deref(), Some("idle" | "done" | "error"))
+        || ctx
+            .term
+            .capture(&session, &block, 60)
+            .await
+            .is_ok_and(|screen| crate::ops::prompt_holds_text(&screen))
+}
+
 /// Timestamp (seconds) written by the `tool` marker: `<secs> <command>`.
 fn tool_started(run_dir: &Path) -> Option<i64> {
     holder::tool_marker(run_dir).map(|(secs, _)| secs)
@@ -442,6 +504,10 @@ impl Liveness {
         self.say_fails
             .lock()
             .expect("say_fails lock")
+            .retain(|run, _| open.contains(run));
+        self.net_due
+            .lock()
+            .expect("net_due lock")
             .retain(|run, _| open.contains(run));
         self.holders.retain_open(open);
         self.status_seen
@@ -759,7 +825,7 @@ impl Liveness {
             })
             .await?;
         self.prune(&open.iter().map(|r| r.id).collect());
-        for run in open {
+        for mut run in open {
             let cfg = (ctx.cfg_for)(&run.project).liveness;
             if (run.state != RunState::Running || run.host.is_some()) && run.stalled_at.is_some() {
                 ctx.store.set_stalled(run.id, None).await?;
@@ -852,68 +918,134 @@ impl Liveness {
                         // The wait is over: tell a worker still stopped on the limit to go on
                         // (a failed say keeps the wait, so the next pass retries), and restart
                         // its activity clock so it is not flagged for the quiet it spent waiting.
-                        let mut said = true;
+                        let mut end = WaitEnd::Over;
                         if matches!(run.prog_state.as_deref(), Some("idle" | "error")) {
-                            let r = RunRef {
-                                project: run.project.clone(),
-                                ticket: run.ticket.clone(),
-                                kind: run.kind,
-                            };
-                            if let Err(e) = crate::ops::say(ctx, &r, "continue").await {
-                                tracing::warn!(error = %e, ticket = %run.ticket, "continue after the limit failed");
-                                said = false;
+                            let at_rest = at_rest(ctx, &run, now_s, cfg.tool_max.as_secs()).await;
+                            if !at_rest && active_since_report(&run) {
+                                // resumed by hand: nothing is left to continue
+                                end = WaitEnd::Resumed;
+                                if run.stalled_at.is_some() {
+                                    unflag_stalled(ctx, &run, &mut report).await?;
+                                    run.stalled_at = None;
+                                }
                             } else {
-                                let at = std::time::UNIX_EPOCH
-                                    + std::time::Duration::from_secs(now_s as u64);
-                                let _ = crate::hooks::touch(Path::new(&run.run_dir), at);
+                                let r = RunRef {
+                                    project: run.project.clone(),
+                                    ticket: run.ticket.clone(),
+                                    kind: run.kind,
+                                };
+                                match crate::ops::say_retry(ctx, &r, crate::ops::CONTINUE).await {
+                                    Ok(s) if s.outcome == crate::ops::SayOutcome::Inboxed => {
+                                        // not typed: the wait stays and the next pass tries again.
+                                        // After the bound of tries on a worker at rest the owner
+                                        // is told, once
+                                        let n = {
+                                            let mut m =
+                                                self.say_fails.lock().expect("say_fails lock");
+                                            let (kept, errors) = m.entry(run.id).or_default();
+                                            *errors = 0;
+                                            if at_rest {
+                                                *kept = kept.saturating_add(1);
+                                            }
+                                            *kept
+                                        };
+                                        if !at_rest {
+                                            // a worker that looks busy may hang: judge it too
+                                            end = WaitEnd::Busy;
+                                        } else {
+                                            if n == CONTINUE_ATTEMPTS && run.stalled_at.is_none() {
+                                                let why = format!(
+                                                    "could not send continue after the limit ({n} attempts)"
+                                                );
+                                                flag_stalled(ctx, &run, now_s, &mut report, why)
+                                                    .await?;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        let at = std::time::UNIX_EPOCH
+                                            + std::time::Duration::from_secs(now_s as u64);
+                                        let _ = crate::hooks::touch(Path::new(&run.run_dir), at);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, ticket = %run.ticket, "continue after the limit failed");
+                                        end = WaitEnd::Failed;
+                                    }
+                                }
                             }
                         }
-                        if said {
+                        if end == WaitEnd::Failed {
+                            let n = {
+                                let mut m = self.say_fails.lock().expect("say_fails lock");
+                                let (_, errors) = m.entry(run.id).or_default();
+                                *errors += 1;
+                                *errors
+                            };
+                            if n < CONTINUE_ATTEMPTS {
+                                continue;
+                            }
+                            // stop retrying: the owner has to look at this run
+                            if run.stalled_at.is_none() {
+                                let why = format!(
+                                    "could not send continue after the limit ({n} attempts)"
+                                );
+                                flag_stalled(ctx, &run, now_s, &mut report, why).await?;
+                            }
+                        }
+                        if end != WaitEnd::Busy {
                             self.say_fails
                                 .lock()
                                 .expect("say_fails lock")
                                 .remove(&run.id);
                             ctx.store.set_limited_until(run.id, None).await?;
-                        } else {
-                            let n = {
-                                let mut m = self.say_fails.lock().expect("say_fails lock");
-                                let n = m.entry(run.id).or_insert(0);
-                                *n += 1;
-                                *n
-                            };
-                            if n >= CONTINUE_ATTEMPTS {
-                                // stop retrying: the owner has to look at this run
-                                self.say_fails
-                                    .lock()
-                                    .expect("say_fails lock")
-                                    .remove(&run.id);
-                                ctx.store.set_limited_until(run.id, None).await?;
-                                if run.stalled_at.is_none() {
-                                    ctx.store.set_stalled(run.id, Some(now_s)).await?;
-                                    raise_needs_owner(
-                                        &ctx.hub,
-                                        ctx.notifier.as_ref(),
-                                        &run,
-                                        crate::reviewq::Reason::Stalled.as_str(),
-                                        &format!(
-                                            "could not send continue after the limit ({n} attempts)"
-                                        ),
-                                    )
-                                    .await?;
-                                    report.stalled.push(run.id);
-                                }
-                            }
                         }
-                        continue;
+                        if matches!(end, WaitEnd::Over | WaitEnd::Failed) {
+                            continue;
+                        }
                     }
                     let Some(launch) = ctx.store.latest_launch(run.id).await? else {
                         continue;
                     };
                     let dir = Path::new(&run.run_dir);
-                    if let Some(since) = net_back
-                        && last_activity(&run, &launch, dir).as_second() <= since
-                    {
-                        self.network_back_nudge(ctx, &run).await;
+                    let active = last_activity(&run, &launch, dir).as_second();
+                    let due = {
+                        let mut due = self.net_due.lock().expect("net_due lock");
+                        if let Some(since) = net_back {
+                            due.insert(run.id, (since, 0));
+                        }
+                        due.get(&run.id).copied()
+                    };
+                    // done once typed, or once the run moved on by itself
+                    if let Some((since, missed)) = due {
+                        let nudge = match active <= since {
+                            true => Some(self.network_back_nudge(ctx, &run).await),
+                            false => None,
+                        };
+                        let typed = nudge == Some(Nudged::Typed);
+                        if typed || active > since {
+                            self.net_due.lock().expect("net_due lock").remove(&run.id);
+                            if typed && run.stalled_at.is_some() {
+                                unflag_stalled(ctx, &run, &mut report).await?;
+                                run.stalled_at = None;
+                            }
+                        } else if nudge == Some(Nudged::Kept)
+                            && at_rest(ctx, &run, now_s, cfg.tool_max.as_secs()).await
+                        {
+                            // only a worker at rest counts: a busy one is tried again, silently
+                            let n = missed.saturating_add(1);
+                            self.net_due
+                                .lock()
+                                .expect("net_due lock")
+                                .insert(run.id, (since, n));
+                            if n == CONTINUE_ATTEMPTS && run.stalled_at.is_none() {
+                                let why = format!(
+                                    "could not send continue after the network came back ({n} attempts)"
+                                );
+                                flag_stalled(ctx, &run, now_s, &mut report, why).await?;
+                                run.stalled_at = Some(now_s);
+                            }
+                        }
                     }
                     let hooks = {
                         let full = (ctx.cfg_for)(&run.project);
@@ -1088,15 +1220,20 @@ impl Liveness {
     }
 
     /// The network is back and the run said nothing during the outage: tell it to go on.
-    async fn network_back_nudge(&self, ctx: &SpawnCtx, run: &RunRow) {
+    /// Unless it was typed, the next pass tries again.
+    async fn network_back_nudge(&self, ctx: &SpawnCtx, run: &RunRow) -> Nudged {
         let r = RunRef {
             project: run.project.clone(),
             ticket: run.ticket.clone(),
             kind: run.kind,
         };
-        if let Err(e) = crate::ops::say(ctx, &r, "continue").await {
-            tracing::warn!(error = %e, ticket = %run.ticket, "continue after the network came back failed");
-            return;
+        match crate::ops::say_retry(ctx, &r, crate::ops::CONTINUE).await {
+            Ok(s) if s.outcome == crate::ops::SayOutcome::Inboxed => return Nudged::Kept,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, ticket = %run.ticket, "continue after the network came back failed");
+                return Nudged::Failed;
+            }
         }
         if let Err(e) = ctx
             .hub
@@ -1110,6 +1247,7 @@ impl Liveness {
         {
             tracing::warn!(error = %e, "network back event failed");
         }
+        Nudged::Typed
     }
 
     /// A run that waits on a build slot whose holder is quiet and idle on the CPU gets an
@@ -1228,10 +1366,15 @@ impl Liveness {
                     ticket: run.ticket.clone(),
                     kind: run.kind,
                 };
-                let sent = crate::ops::say(ctx, &r, &nudge::text(quiet / 60, &why)).await;
+                let sent = crate::ops::say_retry(ctx, &r, &nudge::text(quiet / 60, &why)).await;
                 if let Err(e) = &sent {
                     tracing::warn!(error = %e, ticket = %run.ticket, "nudge failed");
                 }
+                // a nudge nobody got still counts, so a worker that hangs while busy or behind
+                // a draft ends as stalled; it is not told as one
+                let typed = sent
+                    .as_ref()
+                    .is_ok_and(|s| s.outcome != crate::ops::SayOutcome::Inboxed);
                 // the first nudge of a count records the signature later nudges compare to
                 let keep = if n == 1 || reset {
                     Some(sig.as_str())
@@ -1241,7 +1384,7 @@ impl Liveness {
                 ctx.store
                     .set_launch_nudge(&launch.id, n, now_s, keep.or(Some(&sig)))
                     .await?;
-                if sent.is_ok() {
+                if typed {
                     ctx.hub
                         .emit(EventKind::Nudge.new_event(
                             Some(&run.project),
@@ -1314,6 +1457,17 @@ impl Liveness {
         }
         Ok(())
     }
+}
+
+async fn unflag_stalled(ctx: &SpawnCtx, run: &RunRow, report: &mut PassReport) -> Result<()> {
+    ctx.store.set_stalled(run.id, None).await?;
+    clear_needs_owner(
+        ctx.notifier.as_ref(),
+        run,
+        crate::reviewq::Reason::Stalled.as_str(),
+    );
+    report.cleared.push(run.id);
+    Ok(())
 }
 
 async fn flag_stalled(

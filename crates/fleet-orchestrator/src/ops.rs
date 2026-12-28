@@ -188,7 +188,7 @@ fn stamp(ctx: &SpawnCtx) -> String {
         .to_string()
 }
 
-fn append(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn append(path: &Path, text: &str) -> Result<()> {
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -665,7 +665,7 @@ fn prompt_row(screen: &str) -> Option<String> {
         })
 }
 
-fn prompt_is_empty(screen: &str) -> bool {
+pub(crate) fn prompt_is_empty(screen: &str) -> bool {
     prompt_row(screen).is_some_and(|l| l == "\u{276f}" || l == ">")
 }
 
@@ -694,7 +694,7 @@ pub(crate) fn no_draft(screen: &str) -> bool {
 
 /// The prompt row has text after its marker. A plain capture cannot tell a grey suggestion
 /// from a draft, so it is never typed over.
-fn prompt_holds_text(screen: &str) -> bool {
+pub(crate) fn prompt_holds_text(screen: &str) -> bool {
     !prompt_is_empty(screen) && prompt_row(screen).is_some_and(|l| l.starts_with(['\u{276f}', '>']))
 }
 
@@ -891,9 +891,18 @@ async fn say_once(
     };
     let block = launch.block_id.clone().unwrap_or_default();
     let is_oc = run.runtime.as_deref() == Some("opencode");
+    // a turn that ends in `error` (a usage limit does that) is followed by no `idle`
+    let at_rest = |state: Option<&str>| matches!(state, Some("idle" | "error"));
     let (idle, screen) = if is_oc {
-        // the plugin reports the end of every turn: no screen to read
-        (run.prog_state.as_deref() == Some("idle"), String::new())
+        // the plugin reports the end of every turn: no screen to read, but after an error the
+        // owner may have left text in the box
+        let state = run.prog_state.as_deref();
+        let idle = at_rest(state)
+            && (state == Some("idle")
+                || crate::inbox::empty_composer(ctx, &session, &block)
+                    .await?
+                    .is_some());
+        (idle, String::new())
     } else {
         let idle = ctx
             .term
@@ -943,40 +952,18 @@ async fn say_once(
             append(&dir.join("inbox.md"), &entry(ctx, text))?;
         }
         let why = if idle && prompt_holds_text(&screen) {
-            format!("the input box holds text (see `fleet peek {}`)", run.ticket)
+            format!(
+                "the input box holds text (see `fleet peek {}`): message saved to inbox",
+                run.ticket
+            )
         } else {
-            "busy".into()
+            BUSY_KEPT.into()
         };
-        return Ok(res(
-            SayOutcome::Inboxed,
-            format!("{why}: message saved to inbox"),
-        ));
+        return Ok(res(SayOutcome::Inboxed, why));
     }
-    // the answer ends the wait: blocked -> running (spec "answered"); review -> running
-    let resume = match run.state {
-        RunState::Blocked => Some((Cause::Answered, "blocked")),
-        RunState::Review => Some((Cause::ChangesAsked, "review")),
-        _ => None,
-    };
-    if resume.is_some() && !is_oc {
-        // the worker's /goal cleared itself on blocked or review: set it again FIRST, while the
-        // worker is idle, so it is not queued behind the message and run a second time
-        let goal = spawn::goal_command(ctx, &run)?;
-        let sets = |s: &str| s.matches("Goal set").count();
-        let before = sets(&screen);
-        ctx.term.paste(&session, &block, &goal).await.map_err(rex)?;
-        ctx.term.key(&session, &block, "enter").await.map_err(rex)?;
-        for _ in 0..30 {
-            tokio::time::sleep(ctx.trust_poll / 2).await;
-            let now = ctx
-                .term
-                .capture(&session, &block, 60)
-                .await
-                .unwrap_or_default();
-            if sets(&now) > before {
-                break;
-            }
-        }
+    let block = launch.block_id.clone().unwrap_or_default();
+    if !relaunch_pending(ctx, &run).await? {
+        reset_goal(ctx, &run, &session, &block, &screen).await?;
     }
     {
         // The paste and its enter are one step under the run's lock, so an opencode `idle`
@@ -984,52 +971,194 @@ async fn say_once(
         // resume below, which takes the lock again.
         let lock = ctx.run_locks.lock_for(run.id);
         let guard = lock.lock().await;
-        let (moved, now_idle) = {
-            let now = ctx.store.get_run(run.id).await?;
-            let idle = now.prog_state.as_deref() == Some("idle");
-            (routed(&now).is_some(), idle)
-        };
-        if moved {
+        let now = ctx.store.get_run(run.id).await?;
+        let newer = target(ctx, &now)
+            .await?
+            .is_some_and(|(_, l)| l.id != launch.id);
+        if routed(&now).is_some() || newer {
             drop(guard);
             return say_again(ctx, r, text, keep, resent, may_relaunch).await;
         }
+        let pending = relaunch_pending(ctx, &now).await?;
         // a continue may have started the next turn while this waited for the lock
-        if is_oc && !now_idle {
+        if pending || (is_oc && !at_rest(now.prog_state.as_deref())) {
             if keep {
                 append(&dir.join("inbox.md"), &entry(ctx, text))?;
             }
-            return Ok(res(
-                SayOutcome::Inboxed,
-                "busy: message saved to inbox".into(),
-            ));
+            let why = if pending {
+                "a relaunch is pending: message saved to inbox"
+            } else {
+                BUSY_KEPT
+            };
+            return Ok(res(SayOutcome::Inboxed, why.into()));
         }
-        ctx.term.paste(&session, &block, text).await.map_err(rex)?;
-        end_idle(ctx, run.id).await?;
-        ctx.term.key(&session, &block, "enter").await.map_err(rex)?;
-        append(&dir.join("inbox.delivered.md"), &entry(ctx, text))?;
-        ctx.store.bump_launch_messages(&launch.id, 1).await?;
+        paste_inbox(ctx, &run, &session, &launch, Some(text), !keep).await?;
     }
-    if let Some((cause, reason)) = resume {
-        // Under the run's lock, with the store first: a worker `set` (it takes the same lock)
-        // either landed before and the run is no longer in the state this answer was for (left
-        // alone), or lands after and moves a run that is `working` again (#17).
+    if answer_of(&run).is_some() {
         let lock = ctx.run_locks.lock_for(run.id);
         let _guard = lock.lock().await;
-        if ctx.store.get_run(run.id).await?.state == run.state {
-            if run.state == RunState::Review {
-                resume_from_review(ctx, &run).await?;
-            } else {
-                ctx.store
-                    .transition(run.id, RunState::Running, cause, None)
-                    .await?;
-            }
-            // the hook badge reads this word: without it Rex keeps showing the old blocked state
-            set_status_word(&run, "working");
-        }
-        // also when the worker already moved on: nothing else clears the owner's alert
-        clear_needs_owner(ctx.notifier.as_ref(), &run, reason);
+        resume_answered(ctx, &run).await?;
     }
     Ok(res(SayOutcome::Typed, format!("sent to {}", run.ticket)))
+}
+
+/// What fleet types to a worker that a usage limit or a network outage stopped.
+pub(crate) const CONTINUE: &str = "continue";
+
+/// The reply for a message kept because the worker is in a turn.
+const BUSY_KEPT: &str = "busy: saved, delivered when the worker is idle";
+
+/// A relaunch of this running worker waits (an account switch, or a deferred one): the inbox,
+/// with its handoff note, belongs to that launch. A blocked or review run is not held: its
+/// switch waits for the very answer that would be kept.
+pub(crate) async fn relaunch_pending(ctx: &SpawnCtx, run: &RunRow) -> Result<bool> {
+    if run.state != RunState::Running {
+        return Ok(false);
+    }
+    let retry = relaunch_retry_key(run.id);
+    Ok(run.switch_to.is_some() || ctx.store.meta_get(&retry).await?.is_some())
+}
+
+/// What a message to `run` answers: blocked -> running (spec "answered"); review -> running.
+fn answer_of(run: &RunRow) -> Option<(Cause, &'static str)> {
+    match run.state {
+        RunState::Blocked => Some((Cause::Answered, "blocked")),
+        RunState::Review => Some((Cause::ChangesAsked, "review")),
+        _ => None,
+    }
+}
+
+/// Before a message to a blocked or review Claude worker: its /goal cleared itself there, so it is
+/// set again FIRST, while the worker is idle, not queued behind the message and run a second time.
+/// `screen`: the empty prompt the caller saw.
+pub(crate) async fn reset_goal(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    session: &str,
+    block: &str,
+    screen: &str,
+) -> Result<()> {
+    if answer_of(run).is_none() || run.runtime.as_deref() == Some("opencode") {
+        return Ok(());
+    }
+    let goal = spawn::goal_command(ctx, run)?;
+    let sets = |s: &str| s.matches("Goal set").count();
+    let before = sets(screen);
+    ctx.term.paste(session, block, &goal).await.map_err(rex)?;
+    ctx.term.key(session, block, "enter").await.map_err(rex)?;
+    for _ in 0..30 {
+        tokio::time::sleep(ctx.trust_poll / 2).await;
+        // a Rex that hangs once is not asked thirty times
+        let Ok(now) = ctx.term.capture(session, block, 60).await else {
+            break;
+        };
+        if sets(&now) > before {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// After the message was typed: the blocked or review run is back to work. `run` is as the caller
+/// first saw it; the caller holds the run's lock.
+pub(crate) async fn resume_answered(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+    let Some((cause, reason)) = answer_of(run) else {
+        return Ok(());
+    };
+    // With the store first: a worker `set` (it takes the same lock) either landed before and the
+    // run is no longer in the state this answer was for (left alone), or lands after and moves a
+    // run that is `working` again (#17).
+    if ctx.store.get_run(run.id).await?.state == run.state {
+        if run.state == RunState::Review {
+            resume_from_review(ctx, run).await?;
+        } else {
+            ctx.store
+                .transition(run.id, RunState::Running, cause, None)
+                .await?;
+        }
+        // the hook badge reads this word: without it Rex keeps showing the old blocked state
+        set_status_word(run, "working");
+    }
+    // also when the worker already moved on: nothing else clears the owner's alert
+    clear_needs_owner(ctx.notifier.as_ref(), run, reason);
+    Ok(())
+}
+
+/// Type what the inbox of `run` keeps, then `new`, into the tab of `launch` as one paste, and
+/// move what was typed to `inbox.delivered.md`; text added to the inbox meanwhile stays. A
+/// `retry` whose `new` is an entry of the inbox types it once. A `new` slash command is typed
+/// alone, since text around it would become its argument. Returns what was recorded as delivered,
+/// `None` when there was nothing to type.
+///
+/// The caller holds the run's lock and has seen an idle worker with an empty input box.
+pub(crate) async fn paste_inbox(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    session: &str,
+    launch: &LaunchRow,
+    new: Option<&str>,
+    retry: bool,
+) -> Result<Option<String>> {
+    let dir = Path::new(&run.run_dir);
+    let inbox = dir.join("inbox.md");
+    // the command goes first: the kept text waits for the inbox pass
+    let kept = match new.is_some_and(is_slash_command) {
+        true => String::new(),
+        false => std::fs::read_to_string(&inbox).unwrap_or_default(),
+    };
+    let new = new.filter(|t| !(retry && holds_entry(&kept, t)));
+    let parts: Vec<&str> = [Some(kept.trim()).filter(|k| !k.is_empty()), new]
+        .into_iter()
+        .flatten()
+        .collect();
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let block = launch.block_id.as_deref().unwrap_or_default();
+    ctx.term
+        .paste(session, block, &parts.join("\n\n"))
+        .await
+        .map_err(rex)?;
+    end_idle(ctx, run.id).await?;
+    ctx.term.key(session, block, "enter").await.map_err(rex)?;
+    // delivered first, then cut: a crash between the two repeats the text
+    let mut done = kept.clone();
+    if let Some(t) = new {
+        done.push_str(&entry(ctx, t));
+    }
+    append(&dir.join("inbox.delivered.md"), &done)?;
+    if !kept.is_empty() {
+        match std::fs::read_to_string(&inbox) {
+            Ok(now) => {
+                if let Some(rest) = now.strip_prefix(&kept) {
+                    std::fs::write(&inbox, rest).map_err(|e| io(&inbox, e))?;
+                }
+            }
+            // taken away during the paste: nothing is left to cut
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(&inbox, e)),
+        }
+    }
+    ctx.store.bump_launch_messages(&launch.id, 1).await?;
+    Ok(Some(done))
+}
+
+/// Is `text` the whole text of one entry of `inbox`, not only its start?
+fn holds_entry(inbox: &str, text: &str) -> bool {
+    let needle = format!(" manager\n{text}\n");
+    inbox.match_indices(&needle).any(|(at, _)| {
+        let rest = &inbox[at + needle.len()..];
+        rest.is_empty() || rest.starts_with("\n## ")
+    })
+}
+
+/// `/compact`, `/goal ...`, `/plugin:name`; a path such as `/tmp/x` is not one.
+fn is_slash_command(text: &str) -> bool {
+    text.strip_prefix('/')
+        .and_then(|t| t.split(char::is_whitespace).next())
+        .is_some_and(|word| {
+            word.starts_with(|c: char| c.is_ascii_alphabetic()) && !word.contains('/')
+        })
 }
 
 /// Keep `text` for a worker on this machine whose opencode launch still waits for its first
@@ -1054,7 +1183,7 @@ pub(crate) async fn keep_while_launching(
     append(&Path::new(&run.run_dir).join("inbox.md"), &entry(ctx, text))?;
     Ok(Some(SayResult {
         outcome: SayOutcome::Inboxed,
-        message: "busy: message saved to inbox".into(),
+        message: BUSY_KEPT.into(),
     }))
 }
 
@@ -1184,7 +1313,7 @@ async fn say_placed(
             tracing::warn!(ticket = %run.ticket, error = %e, "the message was sent but not recorded");
         }
     }
-    if typed && let Err(e) = book_said(ctx, &run, &launch, text).await {
+    if typed && let Err(e) = book_delivery(ctx, &run, &launch.id, &entry(ctx, text)).await {
         // the host has the message: a failure here must not get it sent again
         tracing::warn!(ticket = %run.ticket, error = %e, "the message was sent but not recorded");
     }
@@ -1252,8 +1381,14 @@ async fn left_host(
         && (now.host != seen.host || now.state != RunState::Closed && retired()))
 }
 
-/// The hub's own record of a message a worker host took. The caller holds the run's lock.
-async fn book_said(ctx: &SpawnCtx, run: &RunRow, launch: &LaunchRow, text: &str) -> Result<()> {
+/// The hub's own record of a message a worker host took: `delivered` are its inbox entries. The
+/// caller holds the run's lock.
+pub(crate) async fn book_delivery(
+    ctx: &SpawnCtx,
+    run: &RunRow,
+    launch: &str,
+    delivered: &str,
+) -> Result<()> {
     let resume = match run.state {
         RunState::Blocked => Some("blocked"),
         RunState::Review => Some("review"),
@@ -1289,9 +1424,9 @@ async fn book_said(ctx: &SpawnCtx, run: &RunRow, launch: &LaunchRow, text: &str)
     }
     append(
         &Path::new(&run.run_dir).join("inbox.delivered.md"),
-        &entry(ctx, text),
+        delivered,
     )?;
-    ctx.store.bump_launch_messages(&launch.id, 1).await
+    ctx.store.bump_launch_messages(launch, 1).await
 }
 
 /// A message about to be submitted ends the worker's idle turn: until it reports idle again it
@@ -1629,6 +1764,21 @@ async fn relaunch_or_fail_inner(
         opened: None,
     };
     relaunch_or_fail_held(ctx, o, &run, seen, mode).await
+}
+
+/// [`relaunch_or_fail`] for a caller that holds the run's lock since before it wrote what the
+/// launch takes along.
+pub(crate) async fn relaunch_or_fail_locked(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+    let seen = latest(ctx, run).await?.map(|l| l.id);
+    let mode = Mode {
+        defer: true,
+        opened: None,
+    };
+    let o = SpawnOverrides::default();
+    // the detached trust watcher of a started launch needs nothing here
+    Box::pin(relaunch_or_fail_held(ctx, &o, run, seen, mode))
+        .await
+        .map(drop)
 }
 
 /// [`relaunch_or_fail`] for a caller that must not wait for the launch: `guard` is the run's
@@ -2471,16 +2621,25 @@ fn redact_logs(dir: &Path) {
     }
 }
 
-/// [`inbox_note`] under the run's lock, for a caller that does not hold it: a launch takes the
-/// inbox along under this lock, so no text falls between the two.
-pub(crate) async fn leave_note(ctx: &SpawnCtx, run: &RunRow, text: &str) -> Result<()> {
-    let lock = ctx.run_locks.lock_for(run.id);
-    let _guard = lock.lock().await;
-    inbox_note(ctx, Path::new(&run.run_dir), text)
-}
-
 /// Save a daemon message in the run's `inbox.md` (read at the next launch). The caller holds the
 /// run's lock.
 pub fn inbox_note(ctx: &SpawnCtx, run_dir: &Path, text: &str) -> Result<()> {
     append(&run_dir.join("inbox.md"), &entry(ctx, text))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_whole_entry_and_a_slash_command_are_told_apart() {
+        let inbox = "\n## t manager\nstop\nafter the tests\n\n## t manager\nbravo\n";
+        assert!(super::holds_entry(inbox, "stop\nafter the tests"));
+        assert!(super::holds_entry(inbox, "bravo"));
+        assert!(!super::holds_entry(inbox, "stop"));
+        for yes in ["/compact", "/goal ship it", "/a:b"] {
+            assert!(super::is_slash_command(yes), "{yes}");
+        }
+        for no in ["/tmp/x is broken", "/ no", "run /compact", "/"] {
+            assert!(!super::is_slash_command(no), "{no}");
+        }
+    }
 }

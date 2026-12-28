@@ -46,7 +46,7 @@ use stops::Stops;
 const REPORT_HEAD: usize = 192 * 1024;
 const REPORT_TAIL: usize = 48 * 1024;
 /// Most bytes of a note, question or message carried by a signal.
-const TEXT_MAX: usize = 16 * 1024;
+pub(crate) const TEXT_MAX: usize = 16 * 1024;
 /// Most bytes of a status word.
 const WORD_MAX: usize = 64;
 /// What the hub takes in a beat.
@@ -222,6 +222,16 @@ pub async fn hub_notice(
         text: signal_text(text),
     };
     push_signal_once(store, &link, key, body).await.map(Some)
+}
+
+/// Tell the hub that its `run` was answered from the inbox of this host. Nothing for a local run.
+pub(crate) async fn hub_resumed(store: &dyn Store, run: RunId, delivered: &str) -> Result<()> {
+    let links = links_of(store, run).await?;
+    let Some(link) = last_known(store, &links).await? else {
+        return Ok(());
+    };
+    let text = signal_text(delivered);
+    push_signal(store, &link, SignalBody::Resumed { text }).await
 }
 
 /// Tell the hub that its `run` was ended by hand on this host. Nothing for a local run.

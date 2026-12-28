@@ -228,6 +228,11 @@ pub enum SignalBody {
         replaces: LaunchId,
         spawned: Spawned,
     },
+    /// The host typed the kept inbox into a blocked or review worker, which runs again. A hub
+    /// that does not know this kind acks it and changes nothing.
+    Resumed {
+        text: String,
+    },
     /// `tokens` is the launch's total, not a delta: the hub keeps the larger of it and what
     /// it has, field by field.
     Exited {

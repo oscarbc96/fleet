@@ -1283,6 +1283,30 @@ async fn busy_worker_gets_feedback_later_once_and_no_merge_before() {
 }
 
 #[tokio::test]
+async fn feedback_flushed_by_a_say_counts_as_one_round() {
+    let fx = Fx::pr_fx(|_| {}).await;
+    let work = fx.work().await;
+    fx.busy(&work, true).await;
+    fx.forge.push_note(&repo(), 7, ic(1, "alice", "one"));
+    fx.tick().await;
+    fx.busy(&work, false).await;
+    let r = fleet_orchestrator::protocol::RunRef {
+        project: work.project.clone(),
+        ticket: work.ticket.clone(),
+        kind: work.kind,
+    };
+    fleet_orchestrator::ops::say(&fx.ctx, &r, "also this")
+        .await
+        .unwrap();
+    assert_eq!(typed(&fx), 1, "{}", fx.sent());
+    fx.tick().await;
+    fx.tick().await;
+    assert_eq!(typed(&fx), 1, "{}", fx.sent());
+    assert_eq!(fx.comment_state(work.id, "ic:1").await, "trusted/followed");
+    assert_eq!(fx.run(work.id).await.pr_rounds, 1);
+}
+
+#[tokio::test]
 async fn failed_say_is_retried_and_never_merges() {
     let fx = Fx::pr_fx(|c| c.merge = config::Merge::OnGreen).await;
     let work = fx.work().await;
@@ -1451,6 +1475,52 @@ async fn review_run_is_relaunched_with_the_feedback_before_followed() {
     let now = fs::read_to_string(PathBuf::from(&work.run_dir).join("inbox.now.md")).unwrap();
     assert!(now.contains("pr-feedback-1.md"), "{now}");
     assert_eq!(fx.forge.count("merge"), 0);
+}
+
+/// An inbox pass while the reviewer tab closes, before the relaunch, leaves the feedback alone.
+#[tokio::test]
+async fn an_inbox_pass_before_the_relaunch_leaves_the_feedback_to_it() {
+    use fleet_orchestrator::state::{Cause, RunState};
+    let fx = Fx::pr_fx(|_| {}).await;
+    let work = fx.work().await;
+    fx.store
+        .transition(work.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    let cfg = (fx.ctx.cfg_for)(&work.project);
+    let run = fx.store.get_run(work.id).await.unwrap();
+    fleet_orchestrator::review::on_worker_review(&fx.ctx, &cfg, run.id)
+        .await
+        .unwrap();
+    let rv = fx
+        .store
+        .find_run(
+            &work.project,
+            &work.ticket,
+            fleet_orchestrator::paths::RunKind::Review,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    fx.start(rv.id).await;
+    fx.forge.push_note(&repo(), 7, ic(1, "alice", "one"));
+    // the old worker is idle at an empty prompt
+    fs::create_dir_all(fx.rex().join("status")).unwrap();
+    let status = r#"{"records":[{"state":"done"}]}"#;
+    fs::write(fx.rex().join("status/b1.json"), status).unwrap();
+    let hold = fx.rex().join("hold.session.close_window");
+    fs::write(&hold, "").unwrap();
+    let pass = async {
+        let held = fx.rex().join("held.session.close_window");
+        while !held.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+        fs::remove_file(&hold).unwrap();
+    };
+    tokio::join!(fx.tick(), pass);
+    let now = fs::read_to_string(PathBuf::from(&work.run_dir).join("inbox.now.md")).unwrap();
+    assert!(now.contains("pr-feedback-1.md"), "{now}");
 }
 
 /// The feedback file and the stored row keep the text the owner followed.

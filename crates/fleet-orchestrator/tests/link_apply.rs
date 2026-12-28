@@ -713,6 +713,80 @@ async fn undecodable_signal_does_not_lose_the_batch() {
     assert_eq!(fx.state().await, RunState::Blocked);
 }
 
+/// The host typed the kept inbox into a blocked or review worker.
+fn resumed(at: LaunchRef) -> SignalEnvelope {
+    signal(
+        at,
+        SignalBody::Resumed {
+            text: "## t manager\nkept words\n".into(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn a_resumed_signal_books_the_delivery_once() {
+    for state in [RunState::Blocked, RunState::Review] {
+        let fx = Fx::new().await;
+        let id = fx.run.id;
+        let leave = async || {
+            fx.store
+                .transition(id, state, Cause::Worker, None)
+                .await
+                .unwrap()
+        };
+        leave().await;
+        let s = resumed(fx.at(L1, 1));
+        assert_eq!(fx.send(vec![s.clone()]).await.acked.len(), 1);
+        let delivered = || fs::read_to_string(fx.run_dir().join("inbox.delivered.md")).unwrap();
+        assert_eq!(fx.state().await, RunState::Running, "{state:?}");
+        assert_eq!(delivered(), "## t manager\nkept words\n");
+        assert_eq!(fx.launches().await[0].messages, 1);
+        let run = fx.store.get_run(id).await.unwrap();
+        assert_eq!(run.prog_state.as_deref(), Some("working"));
+        // the ack was lost: the replay comes after the worker left again
+        leave().await;
+        assert_eq!(fx.send(vec![s]).await.acked.len(), 1);
+        assert_eq!(fx.state().await, state, "{state:?}");
+        assert_eq!(fx.launches().await[0].messages, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_long_resumed_text_is_recorded_whole() {
+    let fx = Fx::new().await;
+    let text = "x".repeat(10_000);
+    let body = SignalBody::Resumed { text: text.clone() };
+    fx.send(vec![signal(fx.at(L1, 1), body)]).await;
+    let delivered = fs::read_to_string(fx.run_dir().join("inbox.delivered.md")).unwrap();
+    assert_eq!(delivered, text);
+}
+
+#[tokio::test]
+async fn a_late_resumed_signal_reopens_nothing() {
+    let fx = Fx::new().await;
+    fx.store
+        .transition(fx.run.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    fx.store
+        .insert_launch(NewLaunch {
+            id: L2.into(),
+            run_id: fx.run.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let reply = fx.send(vec![resumed(fx.at(L1, 1))]).await;
+    assert_eq!((reply.acked.len(), reply.stop), (1, vec![L1.to_owned()]));
+    assert_eq!(fx.state().await, RunState::Review);
+    fx.store
+        .transition(fx.run.id, RunState::Closed, Cause::Stop, None)
+        .await
+        .unwrap();
+    fx.send(vec![resumed(fx.at(L2, 2))]).await;
+    assert_eq!(fx.state().await, RunState::Closed);
+}
+
 #[tokio::test]
 async fn host_clock_skew_is_harmless() {
     let fx = Fx::new().await;
