@@ -701,7 +701,7 @@ pub(crate) fn prompt_holds_text(screen: &str) -> bool {
 
 /// Is the input box itself empty, with no draft set aside? [`no_draft`] without the footer under
 /// the box, which lists background work in ways it does not know.
-pub(crate) fn box_is_empty(screen: &str) -> bool {
+fn box_is_empty(screen: &str) -> bool {
     let lines: Vec<&str> = screen.lines().collect();
     lines
         .iter()
@@ -717,6 +717,41 @@ fn is_background_count(s: &str) -> bool {
                 && matches!(what, "shell" | "shells" | "monitor" | "monitors")
         })
     })
+}
+
+/// The summary Claude prints under the last turn once it has been at rest for a while.
+const RECAP: &str = "\u{203b} recap:";
+
+/// Is a question of Claude's on the screen? Its input box stays empty under it.
+fn asks_a_question(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().collect();
+    let bottom = lines.iter().rposition(|l| l.starts_with('\u{2500}'));
+    let Some(above) = bottom.and_then(|b| b.checked_sub(3)).map(|n| &lines[..n]) else {
+        return false;
+    };
+    // only right above the box: further up it is something the transcript quotes
+    let near: Vec<&str> = above
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .collect();
+    near.iter()
+        .any(|l| l.starts_with("Send or clear your message to answer"))
+}
+
+/// The second look before a paste into a worker found at rest behind a shell or monitor: is the
+/// box still empty, with no question asked meanwhile? `working` passes, since the goal that was
+/// just set runs.
+pub(crate) fn still_takes_a_message(status: &[ProgramStatus], screen: &str) -> bool {
+    status.iter().filter(|s| !s.is_fleet_badge()).all(|s| {
+        matches!(
+            s.state,
+            ProgStatus::Idle | ProgStatus::Done | ProgStatus::Working
+        )
+    }) && box_is_empty(screen)
+        && !asks_a_question(screen)
 }
 
 /// Did Claude end its turn and stay at an empty prompt with a shell or monitor left running?
@@ -744,14 +779,19 @@ fn at_rest_behind_background(screen: &str) -> bool {
     let Some(end) = above.iter().rposition(|l| l.starts_with('\u{273b}')) else {
         return false;
     };
-    // a narrow screen wraps the line, indented; anything else below it is newer than the turn
-    if !above[end + 1..]
+    // under it: a narrow screen's wrap of that line, then maybe a recap, both indented when they
+    // go on; anything else is newer than the turn
+    let below = &above[end + 1..];
+    let recap = below
         .iter()
-        .all(|l| l.is_empty() || (l.starts_with("  ") && !l.contains('\u{23bf}')))
-    {
+        .position(|l| l.starts_with(RECAP))
+        .unwrap_or(below.len());
+    if !below.iter().enumerate().all(|(n, l)| {
+        n == recap || l.is_empty() || (l.starts_with("  ") && !l.contains('\u{23bf}'))
+    }) {
         return false;
     }
-    let turn_end = above[end..]
+    let turn_end = above[end..=end + recap]
         .iter()
         .map(|l| l.trim())
         .collect::<Vec<_>>()
@@ -1087,9 +1127,12 @@ async fn say_once(
             return say_again(ctx, r, text, keep, resent, may_relaunch).await;
         }
         let pending = relaunch_pending(ctx, &now).await?;
-        // `working` hides what the screen says by now: look for a draft or a dialog again
-        let taken =
-            behind && !box_is_empty(&ctx.term.capture(&session, &block, 60).await.map_err(rex)?);
+        // `working` hides what the screen says by now: look for a draft or a question again
+        let taken = behind && {
+            let status = ctx.term.program_status(&session, &block).await;
+            let screen = ctx.term.capture(&session, &block, 60).await;
+            !still_takes_a_message(&status.map_err(rex)?, &screen.map_err(rex)?)
+        };
         // a continue may have started the next turn while this waited for the lock
         if pending || taken || (is_oc && !at_rest(now.prog_state.as_deref())) {
             if keep {

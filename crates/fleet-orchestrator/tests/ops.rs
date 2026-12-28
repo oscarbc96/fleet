@@ -546,7 +546,7 @@ impl Fx {
 #[tokio::test]
 async fn say_reaches_a_worker_at_rest_behind_a_monitor() {
     for state in [RunState::Blocked, RunState::Review] {
-        for name in ["done", "footer"] {
+        for name in ["done", "footer", "recap"] {
             let (fx, run) = Fx::behind_monitor(state, &monitor_screen(name)).await;
             let out = ops::say(&fx.ctx, &fx.r("T-1"), "new words").await.unwrap();
             assert_eq!(out.outcome, SayOutcome::Typed, "{state:?} {name}");
@@ -562,7 +562,7 @@ async fn say_reaches_a_worker_at_rest_behind_a_monitor() {
 #[tokio::test]
 async fn the_pass_reaches_a_worker_at_rest_behind_a_monitor_once() {
     for state in [RunState::Blocked, RunState::Review] {
-        for name in ["done", "footer"] {
+        for name in ["done", "footer", "recap"] {
             let (fx, run) = Fx::behind_monitor(state, &monitor_screen(name)).await;
             fx.mail().await;
             fx.pass().await;
@@ -586,7 +586,8 @@ async fn a_monitor_does_not_open_a_draft_a_turn_or_a_dialog() {
         new
     };
     let rule = "\u{2500}".repeat(80);
-    let ended = "\u{273b} Cooked for 12s \u{b7} 1 monitor still running";
+    let ended = "\u{273b} Cooked for 1m 31s \u{b7} done 20:49 \u{b7} 1 shell still running";
+    let recap = monitor_screen("recap");
     let cases = [
         (
             "draft",
@@ -619,11 +620,35 @@ async fn a_monitor_does_not_open_a_draft_a_turn_or_a_dialog() {
         ("no turn end", with(&done, ended, "some words")),
         (
             "no monitor",
-            with(&done, "1 monitor still running", "done 18:20"),
+            with(
+                &with(&done, " \u{b7} 1 shell still running", ""),
+                " \u{b7} 1 monitor",
+                "",
+            ),
         ),
         (
             "agent",
-            with(&done, "1 monitor still", "1 local agent still"),
+            with(
+                &with(&done, "1 shell still", "1 shell, 1 agent still"),
+                " \u{b7} 1 monitor",
+                "",
+            ),
+        ),
+        (
+            "recap draft",
+            with(&recap, "\u{276f} \n", "\u{276f} half a draft\n"),
+        ),
+        (
+            "words after the recap",
+            with(&recap, "next step.\n", "next step.\nsome words\n"),
+        ),
+        (
+            "other notice",
+            with(
+                &done,
+                "running\n",
+                "running\n\u{2237} Running scheduled task\n",
+            ),
         ),
     ];
     for (what, screen) in cases {
@@ -650,6 +675,43 @@ async fn a_monitor_changes_nothing_for_a_running_run_or_a_blocked_program() {
         assert_eq!(out.outcome, SayOutcome::Inboxed, "{state:?}");
         fx.pass().await;
         assert!(fx.sent().is_empty(), "{state:?}: {}", fx.sent());
+    }
+}
+
+/// Claude's question keeps an empty input box under it: the second look sees it by the program's
+/// record, or by the words above the box while the record still says `working`.
+#[tokio::test]
+async fn a_question_asked_after_the_first_look_behind_a_monitor_keeps_the_message() {
+    let done = monitor_screen("done");
+    let ask = done.replacen(
+        "running\n\n",
+        "running\n\n  Ask \u{b7} Folder\n\n  Send or clear your message to answer \u{b7} ctrl+s to stash\n\n",
+        1,
+    );
+    assert_ne!(ask, done);
+    for say in [true, false] {
+        for by_record in [true, false] {
+            let what = format!("say {say}, record {by_record}");
+            let (fx, _) = Fx::behind_monitor(RunState::Blocked, &done).await;
+            if by_record {
+                fs::write(
+                    fx.rex().join("status/b1.json.next"),
+                    r#"{"records":[{"state":"blocked"}]}"#,
+                )
+                .unwrap();
+            } else {
+                fs::write(fx.rex().join("screen.b1.next"), &ask).unwrap();
+            }
+            if say {
+                let out = ops::say(&fx.ctx, &fx.r("T-1"), "kept words").await.unwrap();
+                assert_eq!(out.outcome, SayOutcome::Inboxed, "{what}");
+            } else {
+                fx.mail().await;
+                fx.pass().await;
+            }
+            assert!(!fx.sent().contains("kept words"), "{what}: {}", fx.sent());
+            assert!(fx.inbox().contains("kept words"), "{what}");
+        }
     }
 }
 

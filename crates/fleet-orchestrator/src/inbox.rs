@@ -87,8 +87,12 @@ async fn flush(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     ops::reset_goal(ctx, &run, &session, block, &screen).await?;
     // the owner may have started to type meanwhile
     let still_empty = match behind {
-        // the goal just set may run by now: only the box matters
-        true => ops::box_is_empty(&capture(ctx, &session, block).await?),
+        // the goal just set may run by now, so `working` still passes
+        true => {
+            let status = ctx.term.program_status(&session, block).await;
+            let status = status.map_err(|e| Error::Terminal(e.to_string()))?;
+            ops::still_takes_a_message(&status, &capture(ctx, &session, block).await?)
+        }
         false => empty_box(ctx, &run, &session, block).await?.is_some(),
     };
     if !still_empty {

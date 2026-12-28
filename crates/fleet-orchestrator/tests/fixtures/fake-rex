@@ -372,6 +372,8 @@ case "$cmd" in
             ;;
           program_status)
             cat "$d/status/$b.json" 2>/dev/null || echo '{"records":[]}'
+            # `status/<block>.json.next` is what the next look reports
+            if [ -e "$d/status/$b.json.next" ]; then mv "$d/status/$b.json.next" "$d/status/$b.json"; fi
             ;;
           format) # only the cursor of the vt format: "row;col", or "hidden row;col"
             cur=$(cat "$d/cursor.$b" 2>/dev/null || echo '2;6')
