@@ -896,38 +896,35 @@ impl Handler for DaemonHandler {
                     .await
                     .ok()
                     .and_then(|r| ops::relaunch_secrets_warning(&r.run_dir));
-                if let Some(host) = &p.host {
-                    let moved = Box::pin(ops::relaunch_to(
-                        &self.spawn,
-                        &p.run,
-                        host,
-                        p.replace,
-                        p.if_open,
-                        &p.overrides,
-                        p.force,
-                    ));
-                    let notes = moved.await.map_err(op_err)?.notes;
-                    let mut out = json!({ "notes": notes });
-                    if let Some(w) = warning {
-                        out["warning"] = w.into();
-                    }
-                    return Ok(out);
-                }
+                // `--force` starts now, and a worker host starts what the hub places on it
+                let gate: Option<&dyn queue::SlotGate> =
+                    match p.force || is_worker(&self.sched.global) {
+                        true => None,
+                        false => Some(&*self.sched),
+                    };
                 // the trust watcher keeps running detached
-                ops::relaunch_manual(
+                let done = Box::pin(ops::relaunch_gated(
                     &self.spawn,
                     &p.run,
                     p.replace,
                     p.if_open,
                     &p.overrides,
                     p.force,
-                )
-                .await
-                .map_err(op_err)?;
-                Ok(match warning {
-                    Some(w) => json!({ "warning": w }),
-                    None => json!({}),
-                })
+                    p.host.as_deref(),
+                    gate,
+                ));
+                let done = done.await.map_err(op_err)?;
+                let mut out = json!({});
+                if p.host.is_some() {
+                    out["notes"] = done.notes.into();
+                }
+                if let Some(why) = done.queued {
+                    out["queued"] = why.into();
+                }
+                if let Some(w) = warning {
+                    out["warning"] = w.into();
+                }
+                Ok(out)
             }
             "close" => {
                 let p: CloseParams = serde_json::from_value(params).map_err(bad)?;
@@ -1047,6 +1044,12 @@ impl Handler for DaemonHandler {
                     .map_err(bad)?;
                 *self.enqueued.lock().expect("enqueued lock") += 1;
                 let launch = self.store.latest_launch(run.id).await.map_err(internal)?;
+                // `--force` does not wait for a slot: the start goes on behind the reply
+                if p.force && !is_worker(&self.sched.global) {
+                    ops::force_start(&self.spawn, run.id)
+                        .await
+                        .map_err(internal)?;
+                }
                 let mut view = serde_json::to_value(run_view(run, launch)).map_err(internal)?;
                 if !warnings.is_empty() {
                     view["warnings"] = serde_json::json!(warnings);
@@ -1675,6 +1678,19 @@ impl Spawner for StartSpawner {
     }
 }
 
+#[async_trait]
+impl queue::SlotGate for Sched {
+    async fn claim(&self, run: RunId) -> crate::Result<bool> {
+        let asked = queue::Asked::new(&self.spawner, run, ops::ASKED);
+        let pass = self.pass_with_spawner(&asked).await;
+        // claimed: the caller launches it, whatever else went wrong in the pass
+        if asked.claimed() {
+            return Ok(true);
+        }
+        pass.map(|_| false)
+    }
+}
+
 /// One scheduler: drains the queue with per-project config. Passes never overlap.
 struct Sched {
     store: Arc<TursoStore>,
@@ -1789,6 +1805,10 @@ impl Sched {
     }
 
     async fn pass_report(&self) -> crate::Result<queue::PassReport> {
+        self.pass_with_spawner(&self.spawner).await
+    }
+
+    async fn pass_with_spawner(&self, spawner: &dyn Spawner) -> crate::Result<queue::PassReport> {
         let _one_at_a_time = self.gate.lock().await;
         // the hub places work on a worker host: nothing queued here is started
         if is_worker(&self.global) {
@@ -1819,7 +1839,7 @@ impl Sched {
             &LastNetSampler,
             &cfg_for,
             self.clock.as_ref(),
-            &self.spawner,
+            spawner,
             &self.global.capacity,
             &self.recent,
             &*self.hosts,

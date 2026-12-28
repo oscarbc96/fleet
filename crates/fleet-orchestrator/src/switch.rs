@@ -234,6 +234,7 @@ pub async fn request(ctx: &SpawnCtx, p: SwitchParams) -> Result<SwitchView> {
         pending: true,
     };
     let waiting = Mode {
+        asked: None,
         defer: true,
         opened: None,
     };
@@ -333,6 +334,7 @@ async fn step(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     }
     let work = move |ctx: SpawnCtx, opened| async move {
         let mode = Mode {
+            asked: None,
             defer: true,
             opened: Some(opened),
         };

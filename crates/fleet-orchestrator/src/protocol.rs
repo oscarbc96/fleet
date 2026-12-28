@@ -402,7 +402,7 @@ pub struct RelaunchParams {
     pub if_open: bool,
     #[serde(default)]
     pub overrides: SpawnOverrides,
-    /// Launch even while the battery no-spawn state holds.
+    /// Start now, over the worker limit and the battery pause.
     #[serde(default)]
     pub force: bool,
     /// Move the run to this machine: a worker host, or `local` for the hub.

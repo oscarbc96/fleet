@@ -18,7 +18,7 @@ At most one per queue pass, the longest idle first, with at least 10 seconds bet
 
 `fleet say`, a red check, a pull request finding that goes to the worker, and `fleet relaunch`. The worker resumes the same session on the same account, with the same persona, model, effort and worktree, and gets the message once. A failed review verdict does not wake it by itself, the `fleet say` after it does.
 
-A wake follows the same capacity rules as any relaunch. When the account of the session is at its limit the run waits in the queue, shows the reason and keeps its message. When the session cannot be resumed the worker starts fresh with a handoff note and still gets the message.
+`fleet relaunch` needs a free worker slot, as a new spawn does: with none, the run is queued and the command says why (`--force` starts it now). The wakes fleet makes on its own start at once. When the account of the session is at its limit the run waits in the queue, shows the reason and keeps its message. When the session cannot be resumed the worker starts fresh with a handoff note and still gets the message.
 
 `fleet close` and `fleet stop` work on a parked run. A restart of fleetd keeps it parked.
 

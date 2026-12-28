@@ -30,6 +30,12 @@ pub(super) struct Move {
     worktree: Option<WorktreeReq>,
 }
 
+impl Move {
+    pub(super) fn to_hub(&self) -> bool {
+        self.to.is_none()
+    }
+}
+
 /// What keeps the run on the named machine, as `spawn --host` does: the queue never takes it
 /// elsewhere.
 pub(super) struct Stay {

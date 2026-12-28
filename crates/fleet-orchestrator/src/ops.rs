@@ -19,6 +19,7 @@ use crate::link::wire::{HostCall, HostReply, LaunchRef};
 use crate::park;
 use crate::paths::RunKind;
 use crate::protocol::{ListParams, RunRef, RunView, SpawnOverrides};
+use crate::queue::SlotGate;
 use crate::redact::redact;
 use crate::review;
 use crate::rex::{ProcState, ProgStatus, RexError};
@@ -1764,6 +1765,7 @@ async fn relaunch_or_fail_inner(
     let lock = ctx.run_locks.lock_for(run.id);
     let _guard = lock.lock().await;
     let mode = Mode {
+        asked: None,
         defer: true,
         opened: None,
     };
@@ -1775,6 +1777,7 @@ async fn relaunch_or_fail_inner(
 pub(crate) async fn relaunch_or_fail_locked(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
     let seen = latest(ctx, run).await?.map(|l| l.id);
     let mode = Mode {
+        asked: None,
         defer: true,
         opened: None,
     };
@@ -1802,6 +1805,7 @@ pub(crate) async fn relaunch_or_fail_detached(
     let (id, run) = (run.id, run.clone());
     let work = move |ctx: SpawnCtx, opened| async move {
         let mode = Mode {
+            asked: None,
             defer: true,
             opened: Some(opened),
         };
@@ -1826,7 +1830,7 @@ pub(crate) async fn relaunch_or_fail_held(
 ) -> Result<Option<TrustTask>> {
     let id = run.id;
     let detached = mode.opened.is_some();
-    let launch = relaunch_held(ctx, run, seen, true, true, o, mode, None);
+    let launch = relaunch_held(ctx, run, seen, true, true, o, mode, None, None);
     let launched = match detached {
         false => launch.await,
         true => match AssertUnwindSafe(launch).catch_unwind().await {
@@ -1966,12 +1970,12 @@ pub async fn relaunch(
     if_open: bool,
     o: &SpawnOverrides,
 ) -> Result<Option<TrustTask>> {
-    relaunch_inner(ctx, r, replace, if_open, o, false, None).await
+    relaunch_inner(ctx, r, replace, if_open, o, false, None, None).await
 }
 
-/// A manual relaunch (the RPC): [`relaunch`], but refused with the battery no-spawn reason
-/// while it holds, as the queue does, unless `force`. Only a relaunch that would start a launch
-/// is refused.
+/// A manual relaunch that starts at once, over the worker limit: [`relaunch`], but refused with
+/// the battery no-spawn reason while it holds, as the queue does, unless `force`. Only a
+/// relaunch that would start a launch is refused.
 pub async fn relaunch_manual(
     ctx: &SpawnCtx,
     r: &RunRef,
@@ -1980,29 +1984,18 @@ pub async fn relaunch_manual(
     o: &SpawnOverrides,
     force: bool,
 ) -> Result<Option<TrustTask>> {
-    if !force {
-        let run = find(ctx, r).await?;
-        // the battery of this machine says nothing about a worker host
-        let will_launch = routed(&run).is_none()
-            && !queued_for_elsewhere(ctx, &run)
-            && match run.state {
-                RunState::Queued | RunState::Failed => true,
-                RunState::Running | RunState::Blocked | RunState::Review => replace,
-                _ => false,
-            };
-        if will_launch && let Some(why) = crate::queue::no_spawn_reason_now(&*ctx.store).await? {
-            return Err(spawns_paused(&run, &why));
-        }
-    }
-    relaunch(ctx, r, replace, if_open, o).await
+    let done = relaunch_gated(ctx, r, replace, if_open, o, force, None, None).await?;
+    Ok(done.trust)
 }
 
-/// What a relaunch that may move the run started and has to say.
+/// What a manual relaunch started and has to say.
 #[derive(Default)]
 pub struct Relaunched {
     pub trust: Option<TrustTask>,
     /// Lines for the operator, safe to print.
     pub notes: Vec<String>,
+    /// The run has no slot and waits in the queue: why.
+    pub queued: Option<String>,
 }
 
 /// `relaunch --host`: [`relaunch`] on `host` (`local` is the hub), moving the run there first
@@ -2018,21 +2011,180 @@ pub async fn relaunch_to(
     o: &SpawnOverrides,
     force: bool,
 ) -> Result<Relaunched> {
+    relaunch_gated(ctx, r, replace, if_open, o, force, Some(host), None).await
+}
+
+/// The relaunch a person asked for: [`relaunch_manual`], or [`relaunch_to`] with a `host`.
+/// With a `gate`, a run that holds no slot yet goes to the queue first and starts only when
+/// the queue gives it one; a run with a live slot keeps it. No `gate` is `--force`.
+#[allow(clippy::too_many_arguments)]
+pub async fn relaunch_gated(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    replace: bool,
+    if_open: bool,
+    o: &SpawnOverrides,
+    force: bool,
+    host: Option<&str>,
+    gate: Option<&dyn SlotGate>,
+) -> Result<Relaunched> {
     if !force {
         let run = find(ctx, r).await?;
-        let cfg = (ctx.cfg_for)(&run.project);
-        let hub = host == "local" || Some(host) == cfg.machine.name.as_deref();
-        if hub
-            && run.state != RunState::Closed
-            && let Some(why) = crate::queue::no_spawn_reason_now(&*ctx.store).await?
-        {
+        // the battery of this machine says nothing about a worker host
+        let will_launch = match host {
+            Some(host) => {
+                let cfg = (ctx.cfg_for)(&run.project);
+                let hub = host == "local" || Some(host) == cfg.machine.name.as_deref();
+                hub && run.state != RunState::Closed
+            }
+            None => {
+                routed(&run).is_none()
+                    && !queued_for_elsewhere(ctx, &run)
+                    && match run.state {
+                        RunState::Queued | RunState::Failed => true,
+                        RunState::Running | RunState::Blocked | RunState::Review => replace,
+                        _ => false,
+                    }
+            }
+        };
+        if will_launch && let Some(why) = crate::queue::no_spawn_reason_now(&*ctx.store).await? {
             return Err(spawns_paused(&run, &why));
         }
     }
+    let mut manual = Manual {
+        gate,
+        wait: None,
+        queued: None,
+    };
     let mut notes = Vec::new();
-    let to = Some((host, &mut notes));
-    let trust = relaunch_inner(ctx, r, replace, if_open, o, false, to).await?;
-    Ok(Relaunched { trust, notes })
+    let to = host.map(|h| (h, &mut notes));
+    let trust = relaunch_inner(ctx, r, replace, if_open, o, false, to, Some(&mut manual)).await?;
+    Ok(Relaunched {
+        trust,
+        notes,
+        queued: manual.queued,
+    })
+}
+
+/// A manual relaunch on its way through [`relaunch_held`].
+struct Manual<'a> {
+    gate: Option<&'a dyn SlotGate>,
+    /// The run was put in the queue: it now asks `gate` for a slot, without its lock.
+    wait: Option<RunId>,
+    queued: Option<String>,
+}
+
+/// Kept with the state change a manual relaunch makes.
+pub const ASKED: &str = "asked by fleet relaunch";
+
+/// `spawn --force`: start the queued run now, over the worker limit. A run that only another
+/// machine may start goes to the front of the queue instead.
+pub async fn force_start(ctx: &SpawnCtx, id: RunId) -> Result<()> {
+    let run = ctx.store.get_run(id).await?;
+    if run.state != RunState::Queued {
+        return Ok(());
+    }
+    if queued_for_elsewhere(ctx, &run) {
+        return jump_queue(ctx, &run).await;
+    }
+    let guard = ctx.run_locks.lock_for(id).lock_owned().await;
+    let work = move |ctx: SpawnCtx, opened| async move {
+        let mode = Mode {
+            asked: Some("asked by fleet spawn --force"),
+            defer: false,
+            opened: Some(opened),
+        };
+        let o = SpawnOverrides::default();
+        spawn::launch_held(&ctx, id, Cause::Scheduler, mode, &o)
+            .await
+            .map(drop)
+    };
+    spawn::detach(ctx, id, guard, "forced launch failed", work).await?;
+    Ok(())
+}
+
+async fn jump_queue(ctx: &SpawnCtx, run: &RunRow) -> Result<()> {
+    let params = RunParams {
+        priority: Some(run.priority.max(0).saturating_add(1)),
+        ..Default::default()
+    };
+    ctx.store.update_run_params(run.id, params).await?;
+    Ok(())
+}
+
+/// Put the run in the queue for a manual relaunch that needs a slot: its old tabs on this
+/// machine close, and the queue owns it from here.
+async fn queue_for_slot(ctx: &SpawnCtx, id: RunId, o: &SpawnOverrides) -> Result<()> {
+    let run = ctx.store.get_run(id).await?;
+    if let Some(account) = &o.account
+        && !o.unpinned
+    {
+        ctx.store.set_run_account(id, Some(account)).await?;
+    }
+    if run.state == RunState::Queued {
+        return Ok(());
+    }
+    if run.host.is_none() {
+        let cfg = (ctx.cfg_for)(&run.project);
+        let launches = ctx.store.list_launches(id).await?;
+        spawn::retire_hub_tabs(ctx, &cfg, &run, &launches).await?;
+    }
+    let note = Some(ASKED.to_owned());
+    if run.state == RunState::Failed {
+        ctx.store
+            .transition(id, RunState::Queued, Cause::Relaunch, note)
+            .await?;
+    } else {
+        ctx.store
+            .transition(id, RunState::Spawning, Cause::RelaunchReplace, note)
+            .await?;
+        ctx.store
+            .transition(id, RunState::Queued, Cause::SpawnAborted, None)
+            .await?;
+    }
+    write_status(&run, "queued\n");
+    ctx.store.meta_delete(&relaunch_retry_key(id)).await?;
+    ctx.store
+        .meta_delete(&crate::liveness::spawn_recovery_key(id))
+        .await
+}
+
+/// Ask for a slot for a run [`queue_for_slot`] queued, and launch it when it gets one.
+async fn start_when_free(
+    ctx: &SpawnCtx,
+    id: RunId,
+    o: &SpawnOverrides,
+    manual: &mut Manual<'_>,
+) -> Result<Option<TrustTask>> {
+    let Some(gate) = manual.gate else {
+        return Ok(None);
+    };
+    // no lock of the run is held: the pass starts other runs, each under its own
+    if !gate.claim(id).await? {
+        let run = ctx.store.get_run(id).await?;
+        if run.state == RunState::Queued {
+            manual.queued = Some(run.waiting_reason.unwrap_or_else(|| "queued".into()));
+        }
+        return Ok(None);
+    }
+    let lock = ctx.run_locks.lock_for(id);
+    let _guard = lock.lock().await;
+    let mode = Mode {
+        asked: Some(ASKED),
+        defer: false,
+        opened: None,
+    };
+    let trust = spawn::launch_held(ctx, id, Cause::Scheduler, mode, o).await?;
+    let run = ctx.store.get_run(id).await?;
+    if run.state == RunState::Failed {
+        // the queue's launch fails the run quietly: the caller hears why
+        let status = std::fs::read_to_string(Path::new(&run.run_dir).join("status"));
+        let why = status
+            .ok()
+            .and_then(|s| s.lines().nth(1).map(str::to_owned));
+        return Err(err(why.unwrap_or_else(|| "spawn failed".into())));
+    }
+    Ok(trust)
 }
 
 fn spawns_paused(run: &RunRow, why: &str) -> Error {
@@ -2046,6 +2198,7 @@ fn spawns_paused(run: &RunRow, why: &str) -> Error {
 /// the lock do not stack: one that waited while another relaunch started a launch of the run
 /// is satisfied by it and does nothing. `defer` is `relaunch_or_fail`'s transient handling;
 /// `to` is the machine of [`relaunch_to`] and its notes.
+#[allow(clippy::too_many_arguments)]
 async fn relaunch_inner(
     ctx: &SpawnCtx,
     r: &RunRef,
@@ -2054,16 +2207,26 @@ async fn relaunch_inner(
     o: &SpawnOverrides,
     defer: bool,
     to: Option<(&str, &mut Vec<String>)>,
+    mut manual: Option<&mut Manual<'_>>,
 ) -> Result<Option<TrustTask>> {
     let run = find(ctx, r).await?;
     let seen = latest(ctx, &run).await?.map(|l| l.id);
     let lock = ctx.run_locks.lock_for(run.id);
-    let _guard = lock.lock().await;
+    let guard = lock.lock().await;
     let mode = Mode {
+        asked: manual.is_some().then_some(ASKED),
         defer,
         opened: None,
     };
-    relaunch_held(ctx, &run, seen, replace, if_open, o, mode, to).await
+    let slot = manual.as_deref_mut();
+    let trust = relaunch_held(ctx, &run, seen, replace, if_open, o, mode, to, slot).await?;
+    drop(guard);
+    if let Some(manual) = manual
+        && let Some(id) = manual.wait
+    {
+        return start_when_free(ctx, id, o, manual).await;
+    }
+    Ok(trust)
 }
 
 /// [`relaunch_inner`] with the run's lock already held. `run` and `seen`, its latest launch,
@@ -2078,6 +2241,7 @@ async fn relaunch_held(
     o: &SpawnOverrides,
     mode: Mode,
     to: Option<(&str, &mut Vec<String>)>,
+    manual: Option<&mut Manual<'_>>,
 ) -> Result<Option<TrustTask>> {
     let defer = mode.defer;
     let now_latest = latest(ctx, run).await?.map(|l| l.id);
@@ -2288,17 +2452,15 @@ async fn relaunch_held(
         {
             ctx.store.set_run_account(run.id, Some(account)).await?;
         }
-        ctx.store
-            .update_run_params(
-                run.id,
-                RunParams {
-                    priority: Some(run.priority.max(0).saturating_add(1)),
-                    ..Default::default()
-                },
-            )
-            .await?;
+        jump_queue(ctx, &run).await?;
         return Ok(None);
     }
+    // a run that holds a slot exchanges it; any other one asks the queue for one. A move to a
+    // worker host was checked against its room already
+    let waits = manual.filter(|m| {
+        let to_hub = moving.as_ref().map(|go| go.to_hub());
+        m.gate.is_some() && to_hub.unwrap_or_else(|| !crate::queue::holds_slot(&run))
+    });
     // a placed run's reply may come late or after a restart: where the run came from is stored.
     // A queued run keeps what the command that queued it said.
     let origin = spawn::from_review_key(run.id);
@@ -2308,6 +2470,13 @@ async fn relaunch_held(
         ctx.store.meta_delete(&origin).await?;
         if let Err(e) = Box::pin(relocate::apply(ctx, &cfg, &run, m, stay, notes)).await {
             return Err(Box::pin(relocate::broken(ctx, run.id, notes, e)).await);
+        }
+        if let Some(manual) = waits {
+            if let Err(e) = Box::pin(queue_for_slot(ctx, run.id, o)).await {
+                return Err(Box::pin(relocate::stranded(ctx, run.id, m, notes, e)).await);
+            }
+            manual.wait = Some(run.id);
+            return Ok(None);
         }
         let launched = spawn::launch_held(ctx, run.id, cause, mode, o).await;
         return match launched {
@@ -2319,6 +2488,11 @@ async fn relaunch_held(
         ctx.store.meta_set(&origin, "1").await?;
     } else if placed {
         ctx.store.meta_delete(&origin).await?;
+    }
+    if let Some(manual) = waits {
+        Box::pin(queue_for_slot(ctx, run.id, o)).await?;
+        manual.wait = Some(run.id);
+        return Ok(None);
     }
     let launched = spawn::launch_held(ctx, run.id, cause, mode, o).await;
     // refused before the claim: nothing is left to settle
