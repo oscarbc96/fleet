@@ -431,7 +431,21 @@ async fn program_status_stored() {
         id: None,
     })
     .await;
-    assert!(fx.store.0.get_run(1).await.unwrap().prog_state.is_none());
+    let r = fx.store.0.get_run(1).await.unwrap();
+    assert_eq!((r.prog_state, r.prog_kind), (None, None));
+}
+
+/// Issue #167 is opencode's: a Claude run takes every record, also one without a kind.
+#[tokio::test]
+async fn a_claude_run_takes_a_record_without_a_kind() {
+    let fx = Fx::new(RunState::Running).await;
+    fx.ev(status(ProgStatus::Blocked, "b")).await;
+    let mut plain = status(ProgStatus::Blocked, "b");
+    if let RexEvent::ProgramStatus { kind, .. } = &mut plain {
+        *kind = None;
+    }
+    fx.ev(plain).await;
+    assert_eq!(fx.store.0.get_run(1).await.unwrap().prog_kind, None);
 }
 
 #[tokio::test]

@@ -675,26 +675,32 @@ pub async fn on_event(
             {
                 let name = prog_name(state);
                 let msg = msg.map(|m| crate::redact::redact(&m));
-                if run.prog_state.as_deref() != Some(name)
-                    && let Some(link) = worker::linked_launch(&**hub.store(), run.id).await?
-                {
-                    let body = SignalBody::Program {
-                        status: name.into(),
-                    };
-                    worker::push_signal(&**hub.store(), &link, body).await?;
-                }
-                hub.store()
-                    .set_program_status(run.id, Some(name), kind.as_deref(), msg.as_deref())
+                // a record that only repeats opencode's plugin without its kind changes nothing
+                let kept = hub
+                    .store()
+                    .set_rex_program_status(run.id, name, kind.as_deref(), msg.as_deref())
                     .await?;
-                hub.emit(NewEvent {
-                    project: Some(run.project.clone()),
-                    run_id: Some(run.id),
-                    ticket: Some(run.ticket.clone()),
-                    kind: EventKind::ProgramStatus.wire().into(),
-                    judgment: EventKind::ProgramStatus.judgment(),
-                    payload: Some(json!({"detail": name, "state": name, "kind": kind, "msg": msg})),
-                })
-                .await?;
+                if !kept {
+                    if run.prog_state.as_deref() != Some(name)
+                        && let Some(link) = worker::linked_launch(&**hub.store(), run.id).await?
+                    {
+                        let body = SignalBody::Program {
+                            status: name.into(),
+                        };
+                        worker::push_signal(&**hub.store(), &link, body).await?;
+                    }
+                    hub.emit(NewEvent {
+                        project: Some(run.project.clone()),
+                        run_id: Some(run.id),
+                        ticket: Some(run.ticket.clone()),
+                        kind: EventKind::ProgramStatus.wire().into(),
+                        judgment: EventKind::ProgramStatus.judgment(),
+                        payload: Some(
+                            json!({"detail": name, "state": name, "kind": kind, "msg": msg}),
+                        ),
+                    })
+                    .await?;
+                }
                 // Once per launch: the dedupe key is separate from the reason.
                 if state == ProgStatus::Error
                     && hub

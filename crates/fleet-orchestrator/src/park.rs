@@ -335,6 +335,8 @@ async fn park(
     }
     match now.prog_state.as_deref() {
         Some("idle" | "done") => {}
+        // no `idle` follows an opencode turn that ended in an error
+        Some("error") if is_oc => {}
         None if reported => {}
         _ => return Ok(Err("not known to be idle")),
     }

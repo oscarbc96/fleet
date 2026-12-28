@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use fleet_orchestrator::rex::{
-    BlockInfo, OpenWindow, ProcState, ProgramStatus, Result as RexResult, ResumeRecord, RexError,
-    RexEvent, SessionInfo, Terminal, WindowRef,
+    BlockInfo, OpenWindow, ProcState, ProgStatus, ProgramStatus, Result as RexResult, ResumeRecord,
+    RexError, RexEvent, SessionInfo, Terminal, WindowRef,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fleet_orchestrator::clock::Clock;
+use fleet_orchestrator::events::EventKind;
 use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::opencode;
 use fleet_orchestrator::ops::{self};
@@ -27,7 +28,9 @@ use fleet_orchestrator::reconcile;
 use fleet_orchestrator::remote::hostcache::NoHosts;
 use fleet_orchestrator::spawn;
 use fleet_orchestrator::state::{Cause, RunState, WorkerState};
-use fleet_orchestrator::store::{ReviewFilter, ReviewState, RunRow, SpoolOp, Store, Verdict};
+use fleet_orchestrator::store::{
+    EventFilter, ReviewFilter, ReviewState, RunRow, SpoolOp, Store, Verdict,
+};
 use fleet_orchestrator::switch;
 use uuid::Uuid;
 
@@ -2973,4 +2976,235 @@ async fn a_failed_label_write_is_not_repeated_every_tick() {
     fx.clock.advance(Duration::from_secs(120));
     fleet_orchestrator::labels::pass(&fx.ctx).await.unwrap();
     assert_eq!(tab_label(&fx), "T-1 review Fix the thing");
+}
+
+/// One plugin event as `hook opencode` applies it: mapped, then stored through `hook_status`.
+async fn plugin_event(fx: &Fx, run: &RunRow, event: serde_json::Value) {
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    for action in opencode::events::map_event(&event) {
+        if let opencode::events::OcAction::Status { state, kind, msg } = action {
+            let mut p = fx.idle(run, &l.id);
+            (p.state, p.kind, p.msg) = (state, kind, msg);
+            let entry = p.entry.clone();
+            let done = fx.store.apply_spool_once(&entry, SpoolOp::Status(p)).await;
+            done.unwrap();
+        }
+    }
+}
+
+/// opencode's own root record as Rex sends it: only state, app and title, never a kind.
+async fn rex_record(fx: &Fx, run: &RunRow, state: &str) {
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    let ev = RexEvent::ProgramStatus {
+        session: Some("S-test".into()),
+        block_id: l.block_id.unwrap(),
+        id: None,
+        state: ProgStatus::parse(state),
+        kind: None,
+        app: Some("opencode".into()),
+        msg: None,
+    };
+    reconcile::on_event(&fx.ctx.hub, &*fx.ctx.notifier, &*fx.ctx.term, ev)
+        .await
+        .unwrap();
+}
+
+async fn prog(fx: &Fx, run: &RunRow) -> (Option<String>, Option<String>) {
+    let r = fx.store.get_run(run.id).await.unwrap();
+    (r.prog_state, r.prog_kind)
+}
+
+/// Issue #167: opencode reports the end of a turn twice, through fleet's plugin (with a kind) and
+/// to Rex (a plain `idle`), a few ms apart and in either order. The plugin's word must win.
+#[tokio::test]
+async fn a_plain_rex_record_keeps_what_the_plugin_said() {
+    let interrupted =
+        serde_json::json!({"type":"session.execution.interrupted","data":{"reason":"user"}});
+    let failed = serde_json::json!({"type":"session.execution.failed","data":{"error":{
+        "type":"provider.invalid-request","message":"invalid request foo"}}});
+    let quota = serde_json::json!({"type":"session.execution.failed","data":{"error":{
+        "type":"provider.quota","message":"QuotaExceeded: monthly token quota exhausted"}}});
+    let retry = serde_json::json!({"type":"session.retry.scheduled","data":{"error":{
+        "type":"provider.rate-limit","message":"slow down"}}});
+    let mut lost = Vec::new();
+    for (name, event, rex, state, kind) in [
+        ("interrupted", interrupted, "idle", "idle", "interrupted"),
+        ("error", failed, "idle", "error", "unknown"),
+        ("quota", quota, "idle", "error", "billing_error"),
+        // a new session title sends `working` again in the middle of a turn
+        ("retry", retry, "working", "working", "retry"),
+    ] {
+        let want = (Some(state.to_owned()), Some(kind.to_owned()));
+        for plugin_first in [false, true] {
+            let fx = Fx::new().await;
+            let run = fx.spawn(Some(3)).await;
+            rex_record(&fx, &run, "working").await;
+            if plugin_first {
+                plugin_event(&fx, &run, event.clone()).await;
+                rex_record(&fx, &run, rex).await;
+            } else {
+                rex_record(&fx, &run, rex).await;
+                plugin_event(&fx, &run, event.clone()).await;
+            }
+            let got = prog(&fx, &run).await;
+            if got != want {
+                lost.push(format!("{name}, plugin first {plugin_first}: {got:?}"));
+            }
+            // the next turn clears it, and its plain end is a plain idle
+            rex_record(&fx, &run, if rex == "idle" { "working" } else { "idle" }).await;
+            assert_eq!(prog(&fx, &run).await.1, None, "{name} sticks");
+            rex_record(&fx, &run, "idle").await;
+            assert_eq!(prog(&fx, &run).await, (Some("idle".into()), None), "{name}");
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// A turn that ends in a network error is reported `working`, so Rex's `idle` differs in state
+/// and replaces it when it comes last.
+#[tokio::test]
+async fn a_later_rex_idle_replaces_the_network_report() {
+    let failed = serde_json::json!({"type":"session.execution.failed","data":{"error":{
+        "type":"provider.transport","message":"fetch failed: ECONNRESET"}}});
+    for (plugin_first, want) in [
+        (true, (Some("idle".into()), None)),
+        (false, (Some("working".into()), Some("network".into()))),
+    ] {
+        let fx = Fx::new().await;
+        let run = fx.spawn(Some(3)).await;
+        rex_record(&fx, &run, "working").await;
+        if plugin_first {
+            plugin_event(&fx, &run, failed.clone()).await;
+            rex_record(&fx, &run, "idle").await;
+        } else {
+            rex_record(&fx, &run, "idle").await;
+            plugin_event(&fx, &run, failed.clone()).await;
+        }
+        assert_eq!(prog(&fx, &run).await, want, "plugin first {plugin_first}");
+    }
+}
+
+/// Issue #167: an errored turn has no `idle` after it, so the pending switch takes `error` as
+/// at rest, whichever of the two reports came last.
+#[tokio::test]
+async fn a_pending_switch_runs_after_an_errored_turn() {
+    let failed = serde_json::json!({"type":"session.execution.failed","data":{"error":{
+        "type":"provider.invalid-request","message":"invalid request foo"}}});
+    for plugin_first in [false, true] {
+        let (fx, run) = switch_fx(None).await;
+        rex_record(&fx, &run, "working").await;
+        if plugin_first {
+            plugin_event(&fx, &run, failed.clone()).await;
+            rex_record(&fx, &run, "idle").await;
+        } else {
+            rex_record(&fx, &run, "idle").await;
+            plugin_event(&fx, &run, failed.clone()).await;
+        }
+        switch_tick(&fx).await;
+        reaches(&fx, &run, RunState::Running).await;
+        relaunch_over(&fx, &run).await;
+        switch_tick(&fx).await;
+        assert_eq!(
+            switched(&fx, &run).await,
+            (account("oc2"), None, 1),
+            "plugin first {plugin_first}"
+        );
+    }
+}
+
+/// An error that failover has still to answer is its business: the switch waits until the run
+/// waits out the limit.
+#[tokio::test]
+async fn a_pending_switch_waits_for_the_failover_of_an_error() {
+    let (fx, run) = switch_fx(None).await;
+    fx.store
+        .set_program_status(run.id, Some("error"), Some("rate_limit"), None)
+        .await
+        .unwrap();
+    switch_tick(&fx).await;
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_eq!(switched(&fx, &run).await.2, 0);
+
+    let until = fx.clock.now().as_second() + 600;
+    fx.store
+        .set_limited_until(run.id, Some(until))
+        .await
+        .unwrap();
+    switch_tick(&fx).await;
+    reaches(&fx, &run, RunState::Running).await;
+    relaunch_over(&fx, &run).await;
+    assert_eq!(switched(&fx, &run).await, (account("oc2"), None, 1));
+}
+
+/// Issue #167: the owner pressed Esc in a blocked run; the kept mail waits for the owner.
+#[tokio::test]
+async fn kept_mail_is_not_typed_over_an_interrupt_rex_reported_too() {
+    let (fx, run) = opencode_with_mail(RunState::Blocked).await;
+    let interrupted =
+        serde_json::json!({"type":"session.execution.interrupted","data":{"reason":"user"}});
+    rex_record(&fx, &run, "working").await;
+    plugin_event(&fx, &run, interrupted).await;
+    rex_record(&fx, &run, "idle").await;
+    let before = fx.sent();
+    fleet_orchestrator::inbox::pass(&fx.ctx).await.unwrap();
+    assert_eq!(fx.sent(), before);
+}
+
+/// Issue #167: a kept record writes no event (a hub must not see `idle` over `error`), but a
+/// repeated `working` still counts as activity.
+#[tokio::test]
+async fn a_kept_rex_record_is_silent_but_still_activity() {
+    let fx = Fx::new().await;
+    let run = fx.spawn(Some(3)).await;
+    let events = async || {
+        let all = fx.store.events_after(0, EventFilter::default(), 1000).await;
+        let all = all.unwrap().into_iter();
+        all.filter(|e| e.kind == EventKind::ProgramStatus.wire())
+            .count()
+    };
+    let at = async || fx.store.get_run(run.id).await.unwrap().prog_at;
+    let set = async |state, kind| {
+        let done = fx.store.set_program_status(run.id, Some(state), kind, None);
+        done.await.unwrap();
+    };
+
+    set("error", Some("unknown")).await;
+    let (before, stamp) = (events().await, at().await);
+    fx.clock.advance(Duration::from_secs(60));
+    rex_record(&fx, &run, "idle").await;
+    assert_eq!((events().await, at().await), (before, stamp));
+
+    set("working", Some("retry")).await;
+    let stamp = at().await;
+    fx.clock.advance(Duration::from_secs(60));
+    rex_record(&fx, &run, "working").await;
+    assert_eq!(events().await, before);
+    assert_eq!(at().await, stamp.map(|t| t + 60));
+    assert_eq!(prog(&fx, &run).await.1.as_deref(), Some("retry"));
+}
+
+/// Issue #167: `fleet say` and a removed status clear a kind that Rex records would keep.
+#[tokio::test]
+async fn say_and_removal_clear_the_kind() {
+    let fx = Fx::new().await;
+    let run = fx.spawn(Some(3)).await;
+    let set = async |state, kind| {
+        let done = fx.store.set_program_status(run.id, Some(state), kind, None);
+        done.await.unwrap();
+    };
+    set("idle", Some("interrupted")).await;
+    ops::say(&fx.ctx, &fx.r(), "go on").await.unwrap();
+    assert_eq!(prog(&fx, &run).await, (Some("working".into()), None));
+
+    set("error", Some("unknown")).await;
+    let l = fx.store.latest_launch(run.id).await.unwrap().unwrap();
+    let ev = RexEvent::ProgramStatusRemoved {
+        session: Some("S-test".into()),
+        block_id: l.block_id.unwrap(),
+        id: None,
+    };
+    reconcile::on_event(&fx.ctx.hub, &*fx.ctx.notifier, &*fx.ctx.term, ev)
+        .await
+        .unwrap();
+    assert_eq!(prog(&fx, &run).await, (None, None));
 }

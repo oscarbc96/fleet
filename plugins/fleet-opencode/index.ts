@@ -17,6 +17,7 @@ export const EVENTS = [
   "session.execution.failed",
   "session.execution.interrupted",
   "session.step.started",
+  "session.step.ended",
   "session.step.failed",
   "session.tool.called",
   "session.tool.progress",

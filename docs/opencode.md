@@ -145,7 +145,12 @@ said before the start. Each time the plugin reports the turn as idle and the wor
 `rounds` the run goes to `failed` with `ran N rounds without finishing` and a `NEEDS_OWNER`
 event. `--rounds` on `fleet spawn` overrides the config for one run. An idle caused by the owner
 pressing Esc (`interrupted`) types nothing. A provider rate limit or a network error is reported
-as working (`retry`, `network`): no stall and no round is counted. The protocol and continue
+as working (`retry`, `network`): no stall and no round is counted. The next tool call or ended
+step clears it. opencode also reports its own state to Rex, without that detail: a Rex report
+of the same state keeps it, and Rex's `idle` never replaces `error`. A Rex report of another
+state does replace it, so the turn's final `idle` can replace `retry` or `network`. A pending
+`fleet switch` and parking take `error` as idle; the switch first leaves an error that failover
+answers to failover. The protocol and continue
 texts can be replaced with the templates `oc-protocol` and `oc-continue`.
 
 A message that puts a `review` or `blocked` run back to `running` (`fleet say`, the kept inbox
