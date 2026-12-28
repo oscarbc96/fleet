@@ -2242,11 +2242,19 @@ const LAUNCHING: &str = "launching T-1, see fleet peek/ls\n";
 #[test]
 fn cli_relaunch_answers_launching_and_starts_one_launch() {
     let t = SlowRelaunch::new();
-    for _ in 0..2 {
-        t.fleet(&["relaunch", "T-1", "--force"])
-            .assert()
-            .success()
-            .stdout(LAUNCHING);
+    t.fleet(&["relaunch", "T-1", "--force"])
+        .assert()
+        .success()
+        .stdout(LAUNCHING);
+    t.fleet(&["relaunch", "T-1"])
+        .assert()
+        .success()
+        .stdout(LAUNCHING);
+    // a flag cannot join a launch under way, and is not swallowed
+    for flag in ["--force", "--replace"] {
+        let out = t.fleet(&["relaunch", "T-1", flag]).assert().failure();
+        let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        assert!(err.contains("relaunch under way"), "{err}");
     }
     // overrides cannot join a launch under way
     let out = t
@@ -2254,7 +2262,7 @@ fn cli_relaunch_answers_launching_and_starts_one_launch() {
         .assert()
         .failure();
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    assert!(err.contains("is being launched"), "{err}");
+    assert!(err.contains("relaunch under way"), "{err}");
     // refused at once, launch or no launch
     t.fleet(&["relaunch", "T-9"]).assert().failure();
     t.release();
@@ -2279,6 +2287,99 @@ fn cli_relaunch_that_fails_after_the_answer_fails_the_run() {
     let events = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
     assert!(events.contains("spawn failed"), "{events}");
     assert!(events.contains("NEEDS_OWNER T-1"), "{events}");
+}
+
+/// One slot, held by a launch that the queue pass is still busy with.
+#[test]
+fn cli_relaunch_behind_a_held_pass_answers_queued() {
+    let env = TestEnv::new();
+    let rexdir = env.temp.path().join("rex");
+    fs::create_dir_all(&rexdir).unwrap();
+    fs::create_dir_all(env.temp.path().join("config")).unwrap();
+    fs::write(
+        env.temp.path().join("config/config.toml"),
+        "[capacity]\nhard_max = 1\nlight_max = 0\nreserve_gb = 0.0\nper_worker_gb = 0.01\n\
+         max_load_ratio = 1000.0\nmin_disk_gb = 0.0\n",
+    )
+    .unwrap();
+    let root = git_project(&env);
+    fs::write(
+        root.join(".fleet/tickets/T-2.md"),
+        "---\nid: T-2\ntitle: Fix it too\nstate: ready\n---\n\nDo it.\n",
+    )
+    .unwrap();
+    let mut cmd = env.fleetd_command();
+    cmd.env("PATH", std::env::var("PATH").unwrap())
+        .env(
+            "FLEET_REX_BIN",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"),
+        )
+        .env("FAKE_REX_DIR", &rexdir)
+        .env("FLEET_TEST_LAUNCH_WAIT_MS", "200")
+        .stderr(Stdio::null());
+    let d = support::start_daemon(cmd, env.socket_path(), support::WAIT);
+    let t = SlowRelaunch {
+        env,
+        rexdir,
+        root,
+        _d: d,
+    };
+    let state = |ticket: &str, want: &str| {
+        let mut state = String::new();
+        for _ in 0..600 {
+            let out = t.fleet(&["state", ticket]).output().unwrap().stdout;
+            state = String::from_utf8_lossy(&out).into_owned();
+            if state.starts_with(want) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(state.starts_with(want), "{ticket}: {state}, not {want}");
+    };
+    // T-2 has failed and holds no slot
+    fs::write(t.rexdir.join("window.refused"), "").unwrap();
+    t.fleet(&["spawn", "T-2", "--session", "S-test"])
+        .assert()
+        .success();
+    state("T-2", "failed");
+    fs::remove_file(t.rexdir.join("window.refused")).unwrap();
+    fs::write(t.rexdir.join("hold.window.new"), "").unwrap();
+    let before = t.windows();
+    t.fleet(&["spawn", "T-1", "--session", "S-test"])
+        .assert()
+        .success();
+    for _ in 0..600 {
+        if t.windows() > before {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(t.windows(), before + 1);
+    let queued = || {
+        let out = t.fleet(&["relaunch", "T-2"]).assert().success();
+        let said = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+        assert!(said.starts_with("queued T-2: waiting"), "{said}");
+    };
+    queued();
+    for flag in ["--force", "--replace"] {
+        let out = t.fleet(&["relaunch", "T-2", flag]).assert().failure();
+        let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        assert!(err.contains("relaunch under way"), "{err}");
+    }
+    queued();
+    t.release();
+    state("T-1", "running");
+    state("T-2", "queued");
+    assert_eq!(t.windows(), before + 1);
+    // the pass is over: a forced one starts
+    for _ in 0..100 {
+        let ok = t.fleet(&["relaunch", "T-2", "--force"]).output().unwrap();
+        if ok.status.success() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    state("T-2", "running");
 }
 
 fn vm_host() -> config::HostCfg {

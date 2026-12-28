@@ -1765,6 +1765,7 @@ async fn relaunch_one(
             defer: true,
             opened: Some(opened),
             claimed: None,
+            force: false,
         };
         let o = SpawnOverrides::default();
         // the detached trust watcher needs nothing here

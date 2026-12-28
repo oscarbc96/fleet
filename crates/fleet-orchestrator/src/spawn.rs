@@ -7,6 +7,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -105,13 +106,17 @@ pub struct RunLocks {
     /// Makes the closed check and the spawn of [`detach`] one step against the close.
     closing: Arc<std::sync::Mutex<()>>,
     /// Runs whose relaunch the daemon has under way.
-    relaunching: Arc<std::sync::Mutex<HashSet<RunId>>>,
+    relaunching: Arc<InFlight>,
 }
+
+/// The runs the daemon is relaunching, each with whether it still waits for a slot.
+type InFlight = std::sync::Mutex<HashMap<RunId, Arc<AtomicBool>>>;
 
 /// Held while the daemon relaunches a run.
 pub(crate) struct Relaunching {
-    set: Arc<std::sync::Mutex<HashSet<RunId>>>,
+    set: Arc<InFlight>,
     run: RunId,
+    pub(crate) waiting: Arc<AtomicBool>,
 }
 
 impl Drop for Relaunching {
@@ -127,12 +132,18 @@ impl RunLocks {
         self.launches.close();
     }
 
-    /// `None` while another relaunch of the run is under way.
-    pub(crate) fn relaunching(&self, run: RunId) -> Option<Relaunching> {
-        let new = self.relaunching.lock().expect("relaunching").insert(run);
-        new.then(|| Relaunching {
+    /// While another relaunch of the run is under way, `Err` says whether it waits for a slot.
+    pub(crate) fn relaunching(&self, run: RunId) -> std::result::Result<Relaunching, bool> {
+        let mut set = self.relaunching.lock().expect("relaunching");
+        if let Some(waiting) = set.get(&run) {
+            return Err(waiting.load(Ordering::SeqCst));
+        }
+        let waiting = Arc::new(AtomicBool::new(false));
+        set.insert(run, waiting.clone());
+        Ok(Relaunching {
             set: self.relaunching.clone(),
             run,
+            waiting,
         })
     }
 
@@ -946,6 +957,7 @@ pub async fn start_detached(ctx: &SpawnCtx, id: RunId) -> Result<()> {
             defer: false,
             opened: Some(opened),
             claimed: None,
+            force: false,
         };
         launch_held(&ctx, id, Cause::Scheduler, mode, &o)
             .await
@@ -1034,6 +1046,8 @@ pub(crate) struct Mode {
     pub(crate) asked: Option<&'static str>,
     /// Told once the run is claimed: nothing can refuse the launch any more.
     pub(crate) claimed: Option<Claimed>,
+    /// Asked to start over the worker limit: a launch queued again keeps that.
+    pub(crate) force: bool,
 }
 
 /// The sign that a relaunch can no longer be refused, with what it has to tell the operator.
@@ -1253,6 +1267,7 @@ pub(crate) fn launch_locked<'a>(
         defer,
         opened: None,
         claimed: None,
+        force: false,
     };
     launch_held(ctx, id, cause, mode, o)
 }
@@ -1280,6 +1295,7 @@ async fn launch_locked_inner(
         opened,
         asked,
         claimed,
+        force,
     } = mode;
     // checked before anything touches the run: it never launches here instead
     let run = ctx.store.get_run(id).await?;
@@ -1391,6 +1407,8 @@ async fn launch_locked_inner(
     let left = progress.left();
     let started = matches!(launched, Ok(None));
     let settle = async move {
+        // the hub fails a run it placed here at the first error: none of those waits for another try
+        let hub_waits = !defer && crate::link::exec::is_linked(ctx, id).await?;
         match launched {
             Ok(Some(reason)) => {
                 hold_launch(ctx, &run, reason).await?;
@@ -1406,6 +1424,7 @@ async fn launch_locked_inner(
                     .await?;
                 ctx.store.meta_delete(&open_unknown_key(id)).await?;
                 ctx.store.meta_delete(&login_retry_key(id)).await?;
+                ctx.store.meta_delete(&login_forced_key(id)).await?;
                 Ok(progress.trust.take())
             }
             Err(e) if defer && cause != Cause::Scheduler && e.is_transient() => {
@@ -1448,7 +1467,9 @@ async fn launch_locked_inner(
                 Err(e)
             }
             // a slow login passes: back to the queue, a bounded number of times
-            Err(e @ Error::LoginTimeout(_)) if !(defer && cause != Cause::Scheduler) => {
+            Err(e @ Error::LoginTimeout(_))
+                if !hub_waits && !(defer && cause != Cause::Scheduler) =>
+            {
                 let tries = login_tries(ctx, id).await?.saturating_add(1);
                 if tries >= (ctx.cfg_for)(&run.project).liveness.relaunch_max {
                     let reason = format!("{e}, {tries} tries in a row");
@@ -1460,6 +1481,13 @@ async fn launch_locked_inner(
                 }
                 tracing::warn!(ticket = %run.ticket, error = %e, "launch waits for another try");
                 undo_launch(ctx, &run, &progress).await;
+                // the worker never started: not one of the dead-worker relaunches
+                if let Some(l) = &progress.launch_id {
+                    ctx.store.set_launch_cause(l, "login_timeout").await?;
+                }
+                if force {
+                    ctx.store.meta_set(&login_forced_key(id), "1").await?;
+                }
                 if progress.delivered
                     && let Err(e) = redeliver_inbox(Path::new(&run.run_dir))
                 {
@@ -1591,7 +1619,12 @@ pub(crate) fn login_retry_key(run: RunId) -> String {
     format!("login_retry:{run}")
 }
 
-async fn login_tries(ctx: &SpawnCtx, id: RunId) -> Result<u32> {
+/// Meta key of a queued run whose forced launch timed out: the next try is forced too.
+pub(crate) fn login_forced_key(run: RunId) -> String {
+    format!("login_forced:{run}")
+}
+
+pub(crate) async fn login_tries(ctx: &SpawnCtx, id: RunId) -> Result<u32> {
     let v = ctx.store.meta_get(&login_retry_key(id)).await?;
     Ok(v.and_then(|v| crate::ops::parse_relaunch_retry(&v))
         .map_or(0, |(n, _)| n))
@@ -1817,6 +1850,7 @@ async fn fail_launch(
         .await?;
     ctx.store.meta_delete(&open_unknown_key(run.id)).await?;
     ctx.store.meta_delete(&login_retry_key(run.id)).await?;
+    ctx.store.meta_delete(&login_forced_key(run.id)).await?;
     // before the tab closes: Rex reports that as an event, which would fail the run first with
     // "window closed" as the reason
     let failed = record_failure(ctx, run, &text).await;

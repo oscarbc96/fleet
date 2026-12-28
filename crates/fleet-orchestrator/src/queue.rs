@@ -912,6 +912,12 @@ pub async fn pass_placed(
             }
         });
         let not_yet = rebase.is_some_and(|w| w.not_before > now.as_second());
+        // a forced launch queued again by a slow login asks for no slot, as the first try
+        let forced = store
+            .meta_get(&crate::spawn::login_forced_key(run.id))
+            .await?
+            .is_some();
+        let local_reason = local_reason.filter(|_| !forced);
         // a login that timed out is tried again only once its backoff is over
         let login_wait = store
             .meta_get(&crate::spawn::login_retry_key(run.id))
@@ -921,6 +927,8 @@ pub async fn pass_placed(
         let target = if login_wait {
             let why = run.waiting_reason.clone();
             Place::Wait(why.unwrap_or_else(|| "waiting: the login timed out".into()))
+        } else if forced {
+            Place::Local
         } else if not_yet {
             let host = open_on.as_ref().map_or("", |(h, _)| h);
             Place::Wait(crate::review::rebase_reason(host))

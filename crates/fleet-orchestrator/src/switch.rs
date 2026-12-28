@@ -238,6 +238,7 @@ pub async fn request(ctx: &SpawnCtx, p: SwitchParams) -> Result<SwitchView> {
         defer: true,
         opened: None,
         claimed: None,
+        force: false,
     };
     // a blocked worker waits on the owner: a relaunch would drop its question
     if p.now && run.state == RunState::Running {
@@ -351,6 +352,7 @@ async fn step(ctx: &SpawnCtx, id: RunId) -> Result<()> {
             defer: true,
             opened: Some(opened),
             claimed: None,
+            force: false,
         };
         act(&ctx, &cfg, &run, &to, mode).await.map(drop)
     };
