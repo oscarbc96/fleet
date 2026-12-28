@@ -32,8 +32,8 @@ pub struct Liveness {
     /// Wall and monotonic readings of the previous pass.
     last_tick: Mutex<Option<(Timestamp, std::time::Duration)>>,
     reset_at: Mutex<Option<Timestamp>>,
-    /// Failed `continue` attempts per run since its limit wait ended.
-    /// (attempts kept from a worker at rest, errors in a row) of the continue after a limit.
+    /// Per run, since its limit wait ended: `continue`s kept from a worker at rest, and errors
+    /// in a row.
     say_fails: Mutex<std::collections::HashMap<i64, (u32, u32)>>,
     /// Owning run, last screen hash and when it changed, per launch (hookless runtimes only).
     screens: Mutex<std::collections::HashMap<String, (i64, u64, i64)>>,
@@ -290,7 +290,27 @@ pub fn last_activity(run: &RunRow, launch: &LaunchRow, run_dir: &Path) -> Timest
     .unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
-/// Timestamp (seconds) written by the `tool` marker: `<secs> <command>`.
+/// Whether a tool hook of the worker ran after its last status report: a beat or a tool marker.
+fn active_since_report(run: &RunRow) -> bool {
+    let dir = Path::new(&run.run_dir);
+    let beat = mtime(&dir.join("beat")).map(Timestamp::as_second);
+    run.prog_at
+        .is_some_and(|at| beat.max(tool_started(dir)).is_some_and(|ts| ts > at))
+}
+
+/// How the wait for a usage limit goes on once its time is over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitEnd {
+    /// Over: the worker was told, or needs no telling.
+    Over,
+    /// Over: the worker works again, so it is judged in this pass.
+    Resumed,
+    /// Kept: the worker looks busy, so it is judged in this pass.
+    Busy,
+    /// The `continue` could not be sent.
+    Failed,
+}
+
 /// What came of a `continue` after a network outage.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Nudged {
@@ -328,6 +348,7 @@ async fn at_rest(ctx: &SpawnCtx, run: &RunRow, now_s: i64, tool_max: u64) -> boo
             .is_ok_and(|screen| crate::ops::prompt_holds_text(&screen))
 }
 
+/// Timestamp (seconds) written by the `tool` marker: `<secs> <command>`.
 fn tool_started(run_dir: &Path) -> Option<i64> {
     holder::tool_marker(run_dir).map(|(secs, _)| secs)
 }
@@ -897,50 +918,64 @@ impl Liveness {
                         // The wait is over: tell a worker still stopped on the limit to go on
                         // (a failed say keeps the wait, so the next pass retries), and restart
                         // its activity clock so it is not flagged for the quiet it spent waiting.
-                        let mut said = true;
+                        let mut end = WaitEnd::Over;
                         if matches!(run.prog_state.as_deref(), Some("idle" | "error")) {
-                            let r = RunRef {
-                                project: run.project.clone(),
-                                ticket: run.ticket.clone(),
-                                kind: run.kind,
-                            };
-                            match crate::ops::say_retry(ctx, &r, crate::ops::CONTINUE).await {
-                                Ok(s) if s.outcome == crate::ops::SayOutcome::Inboxed => {
-                                    // not typed: the wait stays and the next pass tries again. A
-                                    // busy worker is left to it; after the bound of tries on one
-                                    // at rest the owner is told, once
-                                    let at_rest =
-                                        at_rest(ctx, &run, now_s, cfg.tool_max.as_secs()).await;
-                                    let n = {
-                                        let mut m = self.say_fails.lock().expect("say_fails lock");
-                                        let (kept, errors) = m.entry(run.id).or_default();
-                                        *errors = 0;
-                                        if at_rest {
-                                            *kept = kept.saturating_add(1);
+                            let at_rest = at_rest(ctx, &run, now_s, cfg.tool_max.as_secs()).await;
+                            if !at_rest && active_since_report(&run) {
+                                // resumed by hand: nothing is left to continue
+                                end = WaitEnd::Resumed;
+                                if run.stalled_at.is_some() {
+                                    unflag_stalled(ctx, &run, &mut report).await?;
+                                    run.stalled_at = None;
+                                }
+                            } else {
+                                let r = RunRef {
+                                    project: run.project.clone(),
+                                    ticket: run.ticket.clone(),
+                                    kind: run.kind,
+                                };
+                                match crate::ops::say_retry(ctx, &r, crate::ops::CONTINUE).await {
+                                    Ok(s) if s.outcome == crate::ops::SayOutcome::Inboxed => {
+                                        // not typed: the wait stays and the next pass tries again.
+                                        // After the bound of tries on a worker at rest the owner
+                                        // is told, once
+                                        let n = {
+                                            let mut m =
+                                                self.say_fails.lock().expect("say_fails lock");
+                                            let (kept, errors) = m.entry(run.id).or_default();
+                                            *errors = 0;
+                                            if at_rest {
+                                                *kept = kept.saturating_add(1);
+                                            }
+                                            *kept
+                                        };
+                                        if !at_rest {
+                                            // a worker that looks busy may hang: judge it too
+                                            end = WaitEnd::Busy;
+                                        } else {
+                                            if n == CONTINUE_ATTEMPTS && run.stalled_at.is_none() {
+                                                let why = format!(
+                                                    "could not send continue after the limit ({n} attempts)"
+                                                );
+                                                flag_stalled(ctx, &run, now_s, &mut report, why)
+                                                    .await?;
+                                            }
+                                            continue;
                                         }
-                                        *kept
-                                    };
-                                    if at_rest && n == CONTINUE_ATTEMPTS && run.stalled_at.is_none()
-                                    {
-                                        let why = format!(
-                                            "could not send continue after the limit ({n} attempts)"
-                                        );
-                                        flag_stalled(ctx, &run, now_s, &mut report, why).await?;
                                     }
-                                    continue;
-                                }
-                                Ok(_) => {
-                                    let at = std::time::UNIX_EPOCH
-                                        + std::time::Duration::from_secs(now_s as u64);
-                                    let _ = crate::hooks::touch(Path::new(&run.run_dir), at);
-                                }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, ticket = %run.ticket, "continue after the limit failed");
-                                    said = false;
+                                    Ok(_) => {
+                                        let at = std::time::UNIX_EPOCH
+                                            + std::time::Duration::from_secs(now_s as u64);
+                                        let _ = crate::hooks::touch(Path::new(&run.run_dir), at);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, ticket = %run.ticket, "continue after the limit failed");
+                                        end = WaitEnd::Failed;
+                                    }
                                 }
                             }
                         }
-                        if !said {
+                        if end == WaitEnd::Failed {
                             let n = {
                                 let mut m = self.say_fails.lock().expect("say_fails lock");
                                 let (_, errors) = m.entry(run.id).or_default();
@@ -958,12 +993,16 @@ impl Liveness {
                                 flag_stalled(ctx, &run, now_s, &mut report, why).await?;
                             }
                         }
-                        self.say_fails
-                            .lock()
-                            .expect("say_fails lock")
-                            .remove(&run.id);
-                        ctx.store.set_limited_until(run.id, None).await?;
-                        continue;
+                        if end != WaitEnd::Busy {
+                            self.say_fails
+                                .lock()
+                                .expect("say_fails lock")
+                                .remove(&run.id);
+                            ctx.store.set_limited_until(run.id, None).await?;
+                        }
+                        if matches!(end, WaitEnd::Over | WaitEnd::Failed) {
+                            continue;
+                        }
                     }
                     let Some(launch) = ctx.store.latest_launch(run.id).await? else {
                         continue;

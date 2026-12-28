@@ -369,6 +369,115 @@ async fn one_error_after_a_long_draft_wait_does_not_drop_the_continue() {
     assert_eq!((row.limited_until, row.stalled_at), (None, None));
 }
 
+/// The worker shows a sign of life: what its tool hooks write.
+fn beat(fx: &Fx) {
+    let at = std::time::UNIX_EPOCH + Duration::from_secs(fx.now() as u64);
+    fleet_orchestrator::hooks::beat(&fx.run_dir("T-1"), None, at).unwrap();
+}
+
+/// The worker works for `mins` minutes, beating as it goes.
+async fn work_for(fx: &Fx, mins: u64) {
+    for _ in 0..mins / 5 {
+        beat(fx);
+        fx.run_for(5 * 60, &none()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_worker_resumed_by_hand_that_then_hangs_is_flagged() {
+    let (fx, id, screen) = limited_behind_a_draft().await;
+    fs::remove_file(&screen).unwrap();
+    fx.run_for(5 * 60, &none()).await;
+    set_status(&fx, "working");
+    work_for(&fx, 40).await;
+    let row = fx.row(id).await;
+    assert_eq!((row.limited_until, row.stalled_at), (None, None));
+    fx.run_for(60 * 60, &none()).await;
+    assert!(fx.row(id).await.stalled_at.is_some());
+    assert_eq!(fx.rec.raised.lock().unwrap().as_slice(), ["stalled"]);
+    assert_eq!(fx.said("continue"), 0);
+}
+
+#[tokio::test]
+async fn a_stale_working_record_does_not_hide_a_draft_for_ever() {
+    let (fx, id, _screen) = limited_behind_a_draft().await;
+    set_status(&fx, "working");
+    fx.run_for(90 * 60, &none()).await;
+    let row = fx.row(id).await;
+    assert!(row.limited_until.is_some(), "wait kept");
+    assert!(row.stalled_at.is_some());
+    assert_eq!(fx.rec.raised.lock().unwrap().as_slice(), ["stalled"]);
+    let sent = fs::read_to_string(fx.dir.path().join("rex/sent.log")).unwrap_or_default();
+    assert!(!sent.contains("paste"), "typed over the draft: {sent}");
+}
+
+#[tokio::test]
+async fn answering_the_limit_menu_clears_the_flag_and_types_nothing() {
+    let (fx, id, screen) = limited_behind_a_draft().await;
+    fs::write(&screen, "a limit menu\n").unwrap();
+    fx.run_for(35 * 60, &none()).await;
+    assert!(fx.row(id).await.stalled_at.is_some(), "told");
+    set_status(&fx, "working");
+    fs::write(&screen, "\u{273b} Working\u{2026}\n").unwrap();
+    work_for(&fx, 20).await;
+    let row = fx.row(id).await;
+    assert_eq!((row.limited_until, row.stalled_at), (None, None));
+    set_status(&fx, "idle");
+    fs::remove_file(&screen).unwrap();
+    fx.run_for(2 * 60, &none()).await;
+    assert_eq!(fx.said("continue"), 0);
+    assert_eq!(fx.rec.raised.lock().unwrap().len(), 1, "told once");
+}
+
+#[tokio::test]
+async fn a_busy_opencode_worker_is_not_flagged_after_an_outage() {
+    let mut fx = Fx::with(|cfg| cfg.defaults.runtime = "opencode".into()).await;
+    let route = route_fake(&fx);
+    fx.live = Liveness::with_ps_bin(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/host-fakes/ps"),
+    )
+    .with_route_bin(route);
+    let run = fx.spawn("T-1").await;
+    fx.pass(&none()).await;
+    fx.store
+        .set_program_status(run.id, Some("working"), None, None)
+        .await
+        .unwrap();
+    let block = fx
+        .store
+        .latest_launch(run.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .block_id;
+    let screen = format!("rex/screen.{}", block.unwrap());
+    fs::write(
+        fx.dir.path().join(screen),
+        "some output\n\u{276f} half a draft\n",
+    )
+    .unwrap();
+    fs::write(fx.down_flag(), "").unwrap();
+    fx.run_for(120, &none()).await;
+    fs::remove_file(fx.down_flag()).unwrap();
+    fx.run_for(5 * 60, &none()).await;
+    assert_eq!(fx.row(run.id).await.stalled_at, None);
+    assert!(fx.rec.raised.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn errors_apart_from_each_other_do_not_drop_the_continue() {
+    let (fx, id, _screen) = limited_behind_a_draft().await;
+    fx.run_for(31 * 60, &none()).await;
+    let fail = fx.dir.path().join("rex/fail");
+    for _ in 0..3 {
+        fs::write(&fail, "").unwrap();
+        fx.run_for(TICK, &none()).await;
+        fs::remove_file(&fail).unwrap();
+        fx.run_for(TICK, &none()).await;
+    }
+    assert!(fx.row(id).await.limited_until.is_some(), "wait kept");
+}
+
 #[tokio::test]
 async fn failing_continue_flags_stalled_after_three_attempts() {
     let fx = Fx::new().await;
