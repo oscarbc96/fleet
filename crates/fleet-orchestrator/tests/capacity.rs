@@ -477,8 +477,9 @@ fn remote_workers_show_only_when_there_are_some() {
     let c = compute(&sample(), &cfg(), 0, 0, 0, 0);
     assert!(!render(&c, &sample()).contains("remote"));
     let p = std::path::Path::new("/");
-    let out =
-        |json| cli_output_power(&Fake(sample()), &cfg(), None, p, (1, 2), 3, 0, json).unwrap();
+    let out = |json| {
+        cli_output_power(&Fake(sample()), &cfg(), None, p, (1, 2), 3, 0, None, json).unwrap()
+    };
     let v: serde_json::Value = serde_json::from_str(&out(true)).unwrap();
     assert_eq!(
         (&v["remote_live"], &v["light_live"]),
