@@ -861,6 +861,17 @@ pub trait Store: Send + Sync {
         kind: Option<&str>,
         msg: Option<&str>,
     ) -> Result<()>;
+    /// [`Store::set_program_status`] for a record from Rex, decided and written in one
+    /// transaction. opencode reports a turn end twice, through fleet's plugin and to Rex, which
+    /// carries no kind: on an opencode run such a record does not replace the kind of the same
+    /// state, nor turn `error` into `idle`. `true` when the stored status was kept.
+    async fn set_rex_program_status(
+        &self,
+        id: RunId,
+        state: &str,
+        kind: Option<&str>,
+        msg: Option<&str>,
+    ) -> Result<bool>;
     async fn set_waiting_reason(&self, id: RunId, reason: Option<String>) -> Result<()>;
     /// Records the directory the run's worker works in (a created worktree).
     async fn set_run_cwd(&self, id: RunId, cwd: &str) -> Result<()>;
