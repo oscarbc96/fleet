@@ -3060,6 +3060,82 @@ async fn a_plain_rex_record_keeps_what_the_plugin_said() {
     assert!(lost.is_empty(), "{lost:#?}");
 }
 
+/// A turn that ends in a network error is reported `working`, so Rex's `idle` differs in state
+/// and replaces it when it comes last.
+#[tokio::test]
+async fn a_later_rex_idle_replaces_the_network_report() {
+    let failed = serde_json::json!({"type":"session.execution.failed","data":{"error":{
+        "type":"provider.transport","message":"fetch failed: ECONNRESET"}}});
+    for (plugin_first, want) in [
+        (true, (Some("idle".into()), None)),
+        (false, (Some("working".into()), Some("network".into()))),
+    ] {
+        let fx = Fx::new().await;
+        let run = fx.spawn(Some(3)).await;
+        rex_record(&fx, &run, "working").await;
+        if plugin_first {
+            plugin_event(&fx, &run, failed.clone()).await;
+            rex_record(&fx, &run, "idle").await;
+        } else {
+            rex_record(&fx, &run, "idle").await;
+            plugin_event(&fx, &run, failed.clone()).await;
+        }
+        assert_eq!(prog(&fx, &run).await, want, "plugin first {plugin_first}");
+    }
+}
+
+/// Issue #167: an errored turn has no `idle` after it, so the pending switch takes `error` as
+/// at rest, whichever of the two reports came last.
+#[tokio::test]
+async fn a_pending_switch_runs_after_an_errored_turn() {
+    let failed = serde_json::json!({"type":"session.execution.failed","data":{"error":{
+        "type":"provider.invalid-request","message":"invalid request foo"}}});
+    for plugin_first in [false, true] {
+        let (fx, run) = switch_fx(None).await;
+        rex_record(&fx, &run, "working").await;
+        if plugin_first {
+            plugin_event(&fx, &run, failed.clone()).await;
+            rex_record(&fx, &run, "idle").await;
+        } else {
+            rex_record(&fx, &run, "idle").await;
+            plugin_event(&fx, &run, failed.clone()).await;
+        }
+        switch_tick(&fx).await;
+        reaches(&fx, &run, RunState::Running).await;
+        relaunch_over(&fx, &run).await;
+        switch_tick(&fx).await;
+        assert_eq!(
+            switched(&fx, &run).await,
+            (account("oc2"), None, 1),
+            "plugin first {plugin_first}"
+        );
+    }
+}
+
+/// An error that failover has still to answer is its business: the switch waits until the run
+/// waits out the limit.
+#[tokio::test]
+async fn a_pending_switch_waits_for_the_failover_of_an_error() {
+    let (fx, run) = switch_fx(None).await;
+    fx.store
+        .set_program_status(run.id, Some("error"), Some("rate_limit"), None)
+        .await
+        .unwrap();
+    switch_tick(&fx).await;
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert_eq!(switched(&fx, &run).await.2, 0);
+
+    let until = fx.clock.now().as_second() + 600;
+    fx.store
+        .set_limited_until(run.id, Some(until))
+        .await
+        .unwrap();
+    switch_tick(&fx).await;
+    reaches(&fx, &run, RunState::Running).await;
+    relaunch_over(&fx, &run).await;
+    assert_eq!(switched(&fx, &run).await, (account("oc2"), None, 1));
+}
+
 /// Issue #167: the owner pressed Esc in a blocked run; the kept mail waits for the owner.
 #[tokio::test]
 async fn kept_mail_is_not_typed_over_an_interrupt_rex_reported_too() {

@@ -270,6 +270,18 @@ pub async fn tick(ctx: &SpawnCtx) -> Result<()> {
     Ok(())
 }
 
+/// Idle, or an opencode turn that ended in an error, which no `idle` follows. An error that
+/// failover has still to answer is left to it.
+fn at_rest(run: &RunRow) -> bool {
+    match run.prog_state.as_deref() {
+        Some("idle") => true,
+        Some("error") => {
+            run.runtime.as_deref() == Some("opencode") && !crate::failover::unanswered(run)
+        }
+        _ => false,
+    }
+}
+
 async fn step(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     let Ok(guard) = ctx.run_locks.lock_for(id).try_lock_owned() else {
         tracing::debug!(run = id, "busy: the switch waits");
@@ -302,7 +314,7 @@ async fn step(ctx: &SpawnCtx, id: RunId) -> Result<()> {
         return finish(ctx, &run, from, &to, how(&cfg, runtime_of(&cfg, &run))).await;
     }
     // the question stays until it is answered; the switch stays pending
-    if run.state == RunState::Blocked || run.prog_state.as_deref() != Some("idle") {
+    if run.state == RunState::Blocked || !at_rest(&run) {
         return Ok(());
     }
     // a deferred relaunch is the liveness retry's: it holds that relaunch's overrides
