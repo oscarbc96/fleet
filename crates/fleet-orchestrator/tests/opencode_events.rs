@@ -25,7 +25,7 @@ fn maps_quota_error_to_billing_failover() {
         vec![st(
             "error",
             Some("billing_error"),
-            Some("opencode quota/account error: failing over to the next chain step")
+            Some("opencode usage limit used up: failing over to the next chain step")
         )]
     );
 }
@@ -501,7 +501,7 @@ fn quota_phrase_past_the_cap_still_fails_over() {
         vec![st(
             "error",
             Some("billing_error"),
-            Some("opencode quota/account error: failing over to the next chain step")
+            Some("opencode usage limit used up: failing over to the next chain step")
         )]
     );
 }

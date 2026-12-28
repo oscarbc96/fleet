@@ -158,7 +158,7 @@ pub enum CswapStatus {
         pct: f64,
         resets_at: Option<i64>,
         will_last: bool,
-        /// Shown by `account ls`; selection does not read it.
+        /// Limits the account like the seven-day window; it does not enter the ranking.
         five_hour: Option<FiveHour>,
     },
     /// cswap lists no account for the selector.
@@ -420,13 +420,24 @@ fn block(
     let limited = state.and_then(|s| s.limited_until).filter(|u| *u > now);
     let today = view.usage.get(name).map_or(0, |u| u.tokens_today);
     let cswap = view.cswap.get(name);
+    // a window that is over (an old reading standing in) blocks nothing
+    let full = |pct: f64, resets_at: Option<i64>| {
+        (pct >= threshold && resets_at.is_none_or(|at| at > now))
+            .then(|| resets_at.unwrap_or(now + 3600))
+    };
     let spent = match cswap {
-        // a reading whose window is over (an old one standing in) blocks nothing
-        Some(CswapStatus::Usage { pct, resets_at, .. })
-            if *pct >= threshold && resets_at.is_none_or(|at| at > now) =>
-        {
-            Some(resets_at.unwrap_or(now + 3600))
-        }
+        Some(CswapStatus::Usage {
+            pct,
+            resets_at,
+            five_hour,
+            ..
+        }) => [
+            full(*pct, *resets_at),
+            five_hour.as_ref().and_then(|w| full(w.pct, w.resets_at)),
+        ]
+        .into_iter()
+        .flatten()
+        .max(),
         _ => None,
     };
     let go = opencode_limit(view.opencode.get(name), threshold, now);
@@ -471,7 +482,8 @@ pub(crate) fn opencode_limit(
     [&usage.rolling, &usage.weekly, &usage.monthly]
         .into_iter()
         .filter(|w| w.is_current(now) && (w.percent >= threshold || w.is_full()))
-        .filter_map(|w| w.resets_at)
+        // without a reset to wait for, as long as a cswap reading without one
+        .map(|w| w.resets_at.unwrap_or(now + 3600))
         .max()
 }
 
@@ -607,7 +619,8 @@ pub fn eligible(
 }
 
 /// Choose the account of a launch: the requested one or nothing; else the project pin, the
-/// global pin, then priority, cswap accounts on pace to last and with more headroom, lower 5 h usage and name.
+/// global pin, then priority, the quota most at risk of being lost, lower 5 h usage and name
+/// (see [`eligible`]).
 pub fn pick(
     cfg: &Config,
     paths: &Paths,
@@ -1512,5 +1525,52 @@ mod tests {
         let text = cswap_text(&five(now + 3600), now);
         assert!(text.starts_with("cswap 41%; 5h 12% resets "), "{text}");
         assert_eq!(cswap_text(&five(now - 1), now), "cswap 41%; 5h unknown");
+    }
+
+    #[test]
+    fn a_full_window_without_a_reset_blocks_for_an_hour() {
+        let now = at("2030-01-01T00:00:00Z");
+        let mut full = go(0.0, 0.0, 0.0);
+        if let OpencodeStatus::Usage(g) = &mut full {
+            g.weekly.status = "rate-limited".into();
+            g.weekly.resets_at = None;
+        }
+        assert_eq!(opencode_limit(Some(&full), 90.0, now), Some(now + 3600));
+    }
+
+    #[test]
+    fn a_full_cswap_five_hour_window_limits_until_its_reset() {
+        let now = at("2030-01-01T00:00:00Z");
+        let cfg = cfg_accounts(&[(
+            "a",
+            AccountCfg {
+                runtime: "claude".into(),
+                cswap: Some("1".into()),
+                ..Default::default()
+            },
+        )]);
+        let with = |five: Option<(f64, Option<i64>)>| {
+            let mut v = view(BTreeMap::new());
+            v.cswap.insert(
+                "a".into(),
+                CswapStatus::Usage {
+                    pct: 10.0,
+                    resets_at: Some(now + 5 * 24 * 3600),
+                    will_last: true,
+                    five_hour: five
+                        .map(|(pct, resets_at)| crate::cswap::FiveHour { pct, resets_at }),
+                },
+            );
+            v
+        };
+        let held = |v: &AccountsView| match block(v, "a", &cfg.accounts["a"], 90.0, now) {
+            Some(Block::Limited(until)) => Some(until),
+            _ => None,
+        };
+        assert_eq!(held(&with(Some((90.0, Some(now + 600))))), Some(now + 600));
+        assert_eq!(held(&with(Some((95.0, None)))), Some(now + 3600));
+        assert_eq!(held(&with(Some((89.0, Some(now + 600))))), None);
+        assert_eq!(held(&with(Some((95.0, Some(now - 1))))), None);
+        assert_eq!(held(&with(None)), None);
     }
 }

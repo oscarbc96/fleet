@@ -23,6 +23,19 @@ use crate::worker;
 /// configured order, which is not always claude).
 pub const QUOTA_MSG: &str = "opencode quota/account error: failing over to the next chain step";
 
+/// The message of a quota failure that says the account's limit is used up, so failover marks
+/// the account limited. A constant like [`QUOTA_MSG`]: the provider text is never kept.
+pub const QUOTA_USED_MSG: &str =
+    "opencode usage limit used up: failing over to the next chain step";
+
+/// Whether the error says the limit is used up: the Go limit error or a `QuotaExceeded`. An
+/// unavailable model, a lack of balance or a missing subscription is not that.
+fn used_up(err: &Value, text: &str) -> bool {
+    let go_limit = err["type"] == "provider.go-limit"
+        || (text.contains("OpenCode Go") && text.contains("usage limit reached"));
+    (go_limit || text.contains("QuotaExceeded")) && !text.contains("EntitlementError")
+}
+
 /// Most characters of an error text kept in a status message (the provider body can be long).
 const ERROR_TEXT_MAX: usize = 500;
 
@@ -80,13 +93,14 @@ fn stored_text(text: &str) -> String {
 /// failure follows it and carries the same text.
 fn error_actions(err: &Value, terminal: bool) -> Vec<OcAction> {
     let text = error_text(err);
-    if oc_quota(&text) {
+    let used_up = used_up(err, &text);
+    if used_up || oc_quota(&text) {
         // One failover per failure: the terminal `execution.failed` always follows the step.
         if terminal {
             vec![status(
                 "error",
                 Some("billing_error"),
-                Some(QUOTA_MSG.into()),
+                Some(if used_up { QUOTA_USED_MSG } else { QUOTA_MSG }.into()),
             )]
         } else {
             vec![]

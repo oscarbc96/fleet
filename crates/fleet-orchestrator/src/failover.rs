@@ -267,7 +267,7 @@ pub async fn on_status(
     if class == Class::Failover
         && kind == "billing_error"
         && current(&cfg, &run).0 == "opencode"
-        && opencode_used_up(run.prog_msg.as_deref())
+        && run.prog_msg.as_deref() == Some(crate::opencode::events::QUOTA_USED_MSG)
     {
         // an opencode Go limit used up: mark the account until its reset, else limit_wait.
         // Other opencode billing errors (an unavailable model) do not block the account.
@@ -291,23 +291,6 @@ fn blocks_account(runtime: &str, class: Class, kind: &str) -> bool {
     runtime == "claude"
         && class == Class::Failover
         && matches!(kind, "authentication_failed" | "billing_error")
-}
-
-/// An opencode `billing_error` that says the account's Go limit is used up (a quota
-/// exceeded), not one that only reports an unavailable model or a missing subscription.
-fn opencode_used_up(text: Option<&str>) -> bool {
-    let Some(t) = text.map(str::to_lowercase) else {
-        return false;
-    };
-    [
-        "quotaexceeded",
-        "rate-limited",
-        "quota exhausted",
-        "limit is used up",
-    ]
-    .iter()
-    .any(|m| t.contains(m))
-        && !t.contains("entitlementerror")
 }
 
 /// When the limit of the run's error message resets, if it says.
@@ -768,22 +751,5 @@ mod tests {
         );
         assert_eq!(t("resets at 9:05"), now.as_second() + 23 * 3600 + 5 * 60);
         assert!(reset_time("no time here", now, TimeZone::UTC).is_none());
-    }
-
-    #[test]
-    fn opencode_quota_errors_are_used_up() {
-        assert!(opencode_used_up(Some(
-            "QuotaExceeded: monthly token quota exhausted for this account"
-        )));
-        assert!(opencode_used_up(Some(
-            "rate-limited: your Go limit is used up"
-        )));
-        assert!(opencode_used_up(Some("quota exhausted, resets at 14:30")));
-        // an unavailable model or a missing subscription is not the limit being used up
-        assert!(!opencode_used_up(Some("model foo is not available")));
-        assert!(!opencode_used_up(Some(
-            "EntitlementError: OpenCode Go subscription required."
-        )));
-        assert!(!opencode_used_up(None));
     }
 }
