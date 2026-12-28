@@ -153,6 +153,7 @@ impl Checker {
             }
         }
         if let Err(e) = watch_closed(ctx, forge, &self.last_poll).await {
+            rep.auth_failed |= matches!(e, crate::Error::Unauthorized(_));
             tracing::warn!(error = %e, "watching closed runs failed");
         }
         Ok(rep)
@@ -468,13 +469,10 @@ async fn queue_done(ctx: &SpawnCtx, run: &RunRow) {
 /// a merge by hand after the close is the usual way a ticket gets done.
 const CLOSED_WATCH_SECS: i64 = 7 * 24 * 3600;
 
-async fn watch_closed(
-    ctx: &SpawnCtx,
-    forge: &dyn Forge,
-    last_poll: &Mutex<HashMap<i64, i64>>,
-) -> Result<()> {
+/// The closed runs [`watch_closed`] still has to read. Reads the store only.
+async fn closed_to_watch(ctx: &SpawnCtx) -> Result<Vec<RunRow>> {
     let now = ctx.clock.now().as_second();
-    let runs = ctx
+    let mut runs = ctx
         .store
         .list_runs(RunFilter {
             kind: Some(RunKind::Work),
@@ -482,21 +480,27 @@ async fn watch_closed(
             ..Default::default()
         })
         .await?;
-    for run in runs {
-        let fresh = run.updated_at.is_some_and(|t| now - t < CLOSED_WATCH_SECS);
+    runs.retain(|run| {
+        run.pr.is_some()
+            && run.merged_at.is_none()
+            && run.updated_at.is_some_and(|t| now - t < CLOSED_WATCH_SECS)
+            && run.verdict.as_deref().and_then(Verdict::parse) == Some(Verdict::Pass)
+            && (ctx.cfg_for)(&run.project).checks.enabled
+    });
+    Ok(runs)
+}
+
+async fn watch_closed(
+    ctx: &SpawnCtx,
+    forge: &dyn Forge,
+    last_poll: &Mutex<HashMap<i64, i64>>,
+) -> Result<()> {
+    let now = ctx.clock.now().as_second();
+    for run in closed_to_watch(ctx).await? {
         let Some(number) = run.pr else {
             continue;
         };
-        if run.merged_at.is_some()
-            || !fresh
-            || run.verdict.as_deref().and_then(Verdict::parse) != Some(Verdict::Pass)
-        {
-            continue;
-        }
         let cfg = (ctx.cfg_for)(&run.project);
-        if !cfg.checks.enabled {
-            continue;
-        }
         {
             let mut g = last_poll.lock().unwrap();
             if g.get(&run.id)
@@ -1240,6 +1244,14 @@ impl Runner {
                 RunState::Running | RunState::Review | RunState::Closing
             ) && (ctx.cfg_for)(&r.project).checks.enabled
         });
+        // a PR may merge after the last open run was closed: its ticket is not done yet
+        let closed = match closed_to_watch(ctx).await {
+            Ok(v) => v.into_iter().next(),
+            Err(e) => {
+                tracing::warn!(error = %e, "checks: could not list closed runs");
+                None
+            }
+        };
         // the review queue sync needs a forge even when no run is open (C21)
         let now = ctx.clock.now().as_second();
         let sync_due = self
@@ -1267,7 +1279,8 @@ impl Runner {
             } else {
                 None
             };
-        let project = match (first, &sync_project) {
+        let watched = first.or(closed.as_ref());
+        let project = match (watched, &sync_project) {
             (Some(r), _) => r.project.clone(),
             (None, Some(p)) => p.clone(),
             (None, None) => return,
@@ -1276,7 +1289,7 @@ impl Runner {
             Some(f) => f,
             None => return,
         };
-        if first.is_some() {
+        if watched.is_some() {
             match self.checker.tick(ctx, forge.as_ref()).await {
                 Ok(rep) if rep.auth_failed => {
                     // re-read the token from 1Password and rebuild the client on the next pass

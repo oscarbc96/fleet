@@ -1849,3 +1849,157 @@ async fn missing_job_log_still_starts_a_fix_round() {
     assert!(md.contains("# test"), "{md}");
     assert_eq!(fx.run(work.id).await.fix_rounds, 1);
 }
+
+/// Runs of a closed ticket, watched by the daemon's runner against a mocked GitHub.
+mod closed_watch {
+    use super::*;
+    use fleet_orchestrator::ops;
+    use fleet_orchestrator::protocol::RunRef;
+    use fleet_orchestrator::tracker::TicketState;
+    use fleet_orchestrator::tracker::outbox::OutboxOp;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const DAY: u64 = 24 * 3600;
+
+    async fn github() -> MockServer {
+        let gh = MockServer::start().await;
+        // SAFETY: nextest runs each test in its own process, before the runner starts threads.
+        unsafe {
+            std::env::set_var("FLEET_GITHUB_TOKEN", "t");
+            std::env::set_var("FLEET_GITHUB_API", gh.uri());
+        }
+        gh
+    }
+
+    async fn pr_is(gh: &MockServer, merged: bool) {
+        gh.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/demo/side/pulls/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "number": 7,
+                "title": "t",
+                "state": if merged { "closed" } else { "open" },
+                "merged_at": merged.then_some("2020-01-01T00:00:00Z"),
+            })))
+            .mount(gh)
+            .await;
+    }
+
+    async fn calls(gh: &MockServer) -> usize {
+        gh.received_requests().await.unwrap().len()
+    }
+
+    /// The only run: its PR was seen open, then it was closed with `verdict`.
+    async fn closed(fx: &Fx, verdict: Verdict) -> RunRow {
+        let work = fx.work().await;
+        fx.pr(&fx.head());
+        fx.tick().await;
+        assert_eq!(fx.run(work.id).await.pr, Some(7));
+        let run = RunRef {
+            project: work.project.clone(),
+            ticket: work.ticket.clone(),
+            kind: work.kind,
+        };
+        ops::close(&fx.ctx, &run, verdict, Some("done"))
+            .await
+            .unwrap();
+        let run = fx.run(work.id).await;
+        assert_eq!(run.state, RunState::Closed);
+        run
+    }
+
+    async fn dones(fx: &Fx) -> usize {
+        let done = OutboxOp::SetState(TicketState::Done).to_row();
+        fx.store
+            .outbox_due(i64::MAX, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| (r.op.clone(), r.payload.clone()) == done)
+            .count()
+    }
+
+    async fn pass_after_poll(fx: &Fx, runner: &checks::Runner) {
+        fx.clock.advance(fx.cfg.checks.poll);
+        runner.run_once(&fx.ctx).await;
+    }
+
+    #[tokio::test]
+    async fn a_merge_just_before_the_close_is_done_once() {
+        let gh = github().await;
+        let fx = Fx::new().await;
+        let work = closed(&fx, Verdict::Pass).await;
+        pr_is(&gh, true).await;
+        let runner = checks::Runner::new();
+        runner.run_once(&fx.ctx).await;
+        assert_eq!(dones(&fx).await, 1);
+        assert!(fx.run(work.id).await.merged_at.is_some());
+        let seen = calls(&gh).await;
+        pass_after_poll(&fx, &runner).await;
+        pass_after_poll(&fx, &checks::Runner::new()).await;
+        assert_eq!(dones(&fx).await, 1);
+        assert_eq!(calls(&gh).await, seen, "the watch ended with the merge");
+    }
+
+    #[tokio::test]
+    async fn a_merge_after_the_close_and_a_restart_is_done_once() {
+        let gh = github().await;
+        let fx = Fx::new().await;
+        closed(&fx, Verdict::Pass).await;
+        pr_is(&gh, false).await;
+        let runner = checks::Runner::new();
+        runner.run_once(&fx.ctx).await;
+        assert_eq!(calls(&gh).await, 1);
+        runner.run_once(&fx.ctx).await;
+        assert_eq!(calls(&gh).await, 1, "one read per poll");
+        assert_eq!(dones(&fx).await, 0);
+        pr_is(&gh, true).await;
+        // a restarted daemon has only the store
+        let runner = checks::Runner::new();
+        pass_after_poll(&fx, &runner).await;
+        assert_eq!(dones(&fx).await, 1);
+        pass_after_poll(&fx, &runner).await;
+        pass_after_poll(&fx, &checks::Runner::new()).await;
+        assert_eq!(dones(&fx).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_pr_that_never_merges_is_dropped_after_a_week() {
+        let gh = github().await;
+        let fx = Fx::new().await;
+        closed(&fx, Verdict::Pass).await;
+        pr_is(&gh, false).await;
+        let runner = checks::Runner::new();
+        runner.run_once(&fx.ctx).await;
+        fx.clock.advance(Duration::from_secs(6 * DAY));
+        runner.run_once(&fx.ctx).await;
+        assert_eq!(calls(&gh).await, 2);
+        fx.clock.advance(Duration::from_secs(DAY + 1));
+        runner.run_once(&fx.ctx).await;
+        pass_after_poll(&fx, &checks::Runner::new()).await;
+        assert_eq!(calls(&gh).await, 2, "nothing left to watch");
+        assert_eq!(dones(&fx).await, 0);
+    }
+
+    #[tokio::test]
+    async fn with_nothing_to_watch_github_is_not_called() {
+        let gh = github().await;
+        let fx = Fx::new().await;
+        closed(&fx, Verdict::Fail).await;
+        pr_is(&gh, true).await;
+        let runner = checks::Runner::new();
+        runner.run_once(&fx.ctx).await;
+        pass_after_poll(&fx, &runner).await;
+        assert_eq!(calls(&gh).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_stale_token_in_the_closed_watch_is_reported() {
+        let fx = Fx::new().await;
+        closed(&fx, Verdict::Pass).await;
+        fx.forge.set_unauthorized(true);
+        assert!(fx.tick().await.auth_failed);
+    }
+}
