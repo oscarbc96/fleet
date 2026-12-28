@@ -2505,3 +2505,52 @@ async fn the_pass_leaves_the_inbox_of_a_placed_run() {
     let calls = fs::read_to_string(fx.rex().join("calls.log")).unwrap_or_default();
     assert!(!calls.contains("paste"), "{calls}");
 }
+
+/// Issue #14: fleetd's tick writes the label when the worker changes its state.
+#[test]
+fn fleetd_labels_the_tab_with_the_new_state() {
+    let env = TestEnv::new();
+    let rexdir = env.temp.path().join("rex");
+    fs::create_dir_all(&rexdir).unwrap();
+    fs::create_dir_all(env.temp.path().join("config")).unwrap();
+    fs::write(
+        env.temp.path().join("config/config.toml"),
+        "[timers]\ntick = \"100ms\"\n\
+         [capacity]\nmin_disk_gb = 0\nreserve_gb = 0\nper_worker_gb = 0\nmax_load_ratio = 1000\n",
+    )
+    .unwrap();
+    let root = git_project(&env);
+    let _d = start_fleetd(&env, &rexdir);
+    let fleet = |args: &[&str]| {
+        let mut c = env.fleet(args);
+        c.current_dir(&root)
+            .env("PATH", std::env::var("PATH").unwrap());
+        c
+    };
+    fleet(&["spawn", "T-1", "--session", "test"])
+        .assert()
+        .success();
+    let label = || fs::read_to_string(rexdir.join("labels/w1")).unwrap_or_default();
+    let wait = |want: &str| {
+        let end = Instant::now() + support::WAIT;
+        while label() != want {
+            assert!(Instant::now() < end, "label: {}", label());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait("T-1 running Fix it");
+    let end = Instant::now() + support::WAIT;
+    while fleet(&["state", "T-1"]).output().unwrap().stdout != b"running\n" {
+        assert!(Instant::now() < end, "not running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let run_dir = env.temp.path().join("state/runs/demo/T-1/work-1");
+    let meta = fs::read_to_string(run_dir.join("meta.json")).unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    fleet(&["set", "blocked", "why"])
+        .env("FLEET_RUN", &run_dir)
+        .env("FLEET_LAUNCH", meta["launch_id"].as_str().unwrap())
+        .assert()
+        .success();
+    wait("T-1 blocked Fix it");
+}

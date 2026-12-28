@@ -2249,6 +2249,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
             let prune_gate = Arc::new(tokio::sync::Mutex::new(()));
             let sweep_gate = Arc::new(tokio::sync::Mutex::new(()));
             let inbox_gate = Arc::new(tokio::sync::Mutex::new(()));
+            let label_gate = Arc::new(tokio::sync::Mutex::new(()));
             let mut interval = tokio::time::interval(tick_every);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -2293,6 +2294,18 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                         };
                         if let Err(e) = crate::inbox::pass(&c).await {
                             tracing::warn!(error = %e, "inbox pass failed");
+                        }
+                    });
+                }
+                {
+                    // its own task: a slow Rex holds up no other work
+                    let (c, gate) = (ctx.clone(), label_gate.clone());
+                    tokio::spawn(async move {
+                        let Ok(_one) = gate.try_lock_owned() else {
+                            return;
+                        };
+                        if let Err(e) = crate::labels::pass(&c).await {
+                            tracing::warn!(error = %e, "label pass failed");
                         }
                     });
                 }

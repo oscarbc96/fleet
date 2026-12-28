@@ -523,7 +523,8 @@ async fn transition_on(
             c,
             "DELETE FROM meta WHERE key IN \
              (SELECT k||id FROM launches, \
-              (SELECT 'launch_sha:' AS k UNION ALL SELECT 'launch_moved:') \
+              (SELECT 'launch_sha:' AS k UNION ALL SELECT 'launch_moved:' \
+               UNION ALL SELECT 'label:') \
               WHERE run_id=?1) OR key='review_owed:'||?1",
             vec![Value::Integer(id)],
         )

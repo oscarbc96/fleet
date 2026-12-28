@@ -2237,19 +2237,13 @@ async fn launch_inner(
         // the session holds the messages now: a late failure must not hand them out again
         progress.delivered = false;
     }
-    if let Err(e) = ctx
-        .term
-        .set_label(
-            &session,
-            &w.window_id,
-            &crate::checks::label_with_ci(
-                &label(&run.ticket, "running", &title),
-                run.checks.as_deref(),
-            ),
-        )
-        .await
-    {
-        tracing::warn!(error = %e, ticket = %run.ticket, "label update failed");
+    let shown = crate::checks::label_with_ci(
+        &label(&run.ticket, "running", &title),
+        run.checks.as_deref(),
+    );
+    match ctx.term.set_label(&session, &w.window_id, &shown).await {
+        Ok(()) => crate::labels::written(ctx, &launch_id, &shown).await,
+        Err(e) => tracing::warn!(error = %e, ticket = %run.ticket, "label update failed"),
     }
     ctx.store
         .transition(id, RunState::Running, Cause::SpawnOk, None)

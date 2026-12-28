@@ -2884,3 +2884,93 @@ async fn closing_with_a_pass_clears_the_worker_failed_item() {
         assert_eq!(fyi, pending == 0, "{verdict:?}: {items:?}");
     }
 }
+
+fn tab_label(fx: &Fx) -> String {
+    fs::read_to_string(fx.rex().join("labels/w1")).unwrap()
+}
+
+fn label_writes(fx: &Fx) -> usize {
+    fs::read_to_string(fx.rex().join("calls.log"))
+        .unwrap()
+        .matches("session.set_window_label")
+        .count()
+}
+
+/// Issue #14: the label follows the run state and, for opencode, the plugin status.
+#[tokio::test]
+async fn the_tab_label_follows_the_run() {
+    let fx = Fx::new().await;
+    let run = fx.spawn(Some(3)).await;
+    assert_eq!(tab_label(&fx), "T-1 running Fix the thing");
+    let writes = label_writes(&fx);
+    fleet_orchestrator::labels::pass(&fx.ctx).await.unwrap();
+    assert_eq!(label_writes(&fx), writes, "the text did not change");
+    for (prog, kind, want) in [
+        ("idle", None, "T-1 running (idle) Fix the thing"),
+        (
+            "idle",
+            Some("interrupted"),
+            "T-1 running (interrupted) Fix the thing",
+        ),
+        (
+            "working",
+            Some("retry"),
+            "T-1 running (retry) Fix the thing",
+        ),
+        (
+            "working",
+            Some("network"),
+            "T-1 running (network) Fix the thing",
+        ),
+        ("error", Some("other"), "T-1 running (error) Fix the thing"),
+        ("working", None, "T-1 running Fix the thing"),
+    ] {
+        fx.store
+            .set_program_status(run.id, Some(prog), kind, None)
+            .await
+            .unwrap();
+        fleet_orchestrator::labels::pass(&fx.ctx).await.unwrap();
+        assert_eq!(tab_label(&fx), want);
+    }
+    for (to, cause, want) in [
+        (
+            RunState::Blocked,
+            Cause::Worker,
+            "T-1 blocked Fix the thing",
+        ),
+        (
+            RunState::Running,
+            Cause::Answered,
+            "T-1 running Fix the thing",
+        ),
+        (RunState::Review, Cause::Worker, "T-1 review Fix the thing"),
+        (RunState::Failed, Cause::Daemon, "T-1 failed Fix the thing"),
+    ] {
+        fx.store.transition(run.id, to, cause, None).await.unwrap();
+        let writes = label_writes(&fx);
+        fleet_orchestrator::labels::pass(&fx.ctx).await.unwrap();
+        fleet_orchestrator::labels::pass(&fx.ctx).await.unwrap();
+        assert_eq!(tab_label(&fx), want);
+        assert_eq!(label_writes(&fx), writes + 1, "{want}: written once");
+    }
+}
+
+/// A Rex that refuses is not asked again on the next tick, and the pass goes on.
+#[tokio::test]
+async fn a_failed_label_write_is_not_repeated_every_tick() {
+    let fx = Fx::new().await;
+    let run = fx.spawn(Some(3)).await;
+    fx.store
+        .transition(run.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    fs::write(fx.rex().join("fail"), "1").unwrap();
+    let writes = label_writes(&fx);
+    fleet_orchestrator::labels::pass(&fx.ctx).await.unwrap();
+    fleet_orchestrator::labels::pass(&fx.ctx).await.unwrap();
+    assert_eq!(label_writes(&fx), writes + 1);
+    fs::remove_file(fx.rex().join("fail")).unwrap();
+    fx.clock.advance(Duration::from_secs(120));
+    fleet_orchestrator::labels::pass(&fx.ctx).await.unwrap();
+    assert_eq!(tab_label(&fx), "T-1 review Fix the thing");
+}

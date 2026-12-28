@@ -164,6 +164,10 @@ Finished runs land in a queue (`fleet review ls`, rendered to `REVIEW.md`) as pu
 
 `NEEDS_OWNER` events go to macOS notifications and, with `[ntfy]` enabled, to an ntfy topic that lives in 1Password. Priority, an away rule and an hourly cap are configurable. See [docs/notifications.md](docs/notifications.md).
 
+## Tab labels
+
+The tab of a run is labelled `<ticket> <state> <title>`, with ` ci:red`, ` ci:green` or ` ci:pending` when the PR has checks: `DEMO-12 review Fix the thing ci:green`. fleetd follows every state change on its next tick and writes only a changed text. A running opencode worker also shows what its plugin reports when that says more: `(idle)`, `(interrupted)`, `(retry)`, `(network)` or `(error)`, as in `DEMO-12 running (idle) Fix the thing`. The machine that owns the tab writes its label, so a run on a worker host is labelled by that host.
+
 ## Messaging a worker
 
 `fleet say` types into a worker that is idle with an empty input box; otherwise the message is saved to its inbox and typed in once the worker is idle with an empty box (a dead or parked worker is not started for it). The reply says `busy` while the worker is in a turn, and names the input box when it holds text (`fleet peek <ticket>` shows it): that text may be your draft, so it is never typed over. Claude Code's grey prompt suggestions look like typed text, so fleet turns them off for the Claude workers it launches (`CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false` in the run's `settings.json`). Your own settings are not touched.
