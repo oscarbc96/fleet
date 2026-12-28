@@ -123,7 +123,9 @@ pub struct GoSource {
     clock: Arc<dyn Clock>,
     paths: Paths,
     timeout: Duration,
-    http: reqwest::Client,
+    /// `None` when it cannot be built: nothing is read then, never with a weaker client (one
+    /// that follows redirects or has no timeout).
+    http: Option<reqwest::Client>,
     /// [`USAGE_URL`]; only a test can point it at a fake server.
     url: String,
     reading: Arc<Mutex<Reading>>,
@@ -159,7 +161,8 @@ impl GoSource {
             .timeout(TIMEOUT)
             .user_agent(format!("{}/{}", crate::BIN_NAME, env!("CARGO_PKG_VERSION")))
             .build()
-            .unwrap_or_default();
+            .inspect_err(|e| tracing::warn!(error = %e, "opencode usage is not read"))
+            .ok();
         GoSource {
             clock,
             paths,
@@ -250,10 +253,13 @@ impl GoSource {
             let url = self.url.clone();
             tasks.push(tokio::spawn(async move {
                 let read = async {
+                    let http = http
+                        .as_ref()
+                        .ok_or(PollError::Other("no http client".into()))?;
                     let token = token
                         .as_deref()
                         .ok_or(PollError::Other("no opencode credential".into()))?;
-                    fetch_usage(&http, &url, token).await
+                    fetch_usage(http, &url, token).await
                 };
                 let out = tokio::time::timeout(timeout, read)
                     .await
@@ -590,6 +596,13 @@ mod tests {
         .await
         .unwrap();
         let value = format!(r#"{{"type":"oauth","access":"{SECRET}","expires":1}}"#);
+        // an inactive login with the same label as the active one, and listed first
+        conn.execute(
+            "INSERT INTO credential (id, integration_id, label, value, active) VALUES ('c3','opencode','work','{\"type\":\"oauth\",\"access\":\"stale\"}',0)",
+            (),
+        )
+        .await
+        .unwrap();
         conn.execute(
             "INSERT INTO credential (id, integration_id, label, value, active) VALUES ('c1','opencode','work',?1,1)",
             ::turso::params_from_iter(vec![::turso::Value::Text(value)]),
@@ -597,14 +610,7 @@ mod tests {
         .await
         .unwrap();
         conn.execute(
-            "INSERT INTO credential (id, integration_id, label, value, active) VALUES ('c2','opencode','other','{\"type\":\"api\",\"key\":\"api-key-2\"}',1)",
-            (),
-        )
-        .await
-        .unwrap();
-        // an inactive row must not match
-        conn.execute(
-            "INSERT INTO credential (id, integration_id, label, value, active) VALUES ('c3','opencode','work','{\"type\":\"oauth\",\"access\":\"stale\"}',0)",
+            "INSERT INTO credential (id, integration_id, label, value, active) VALUES ('c2','opencode','other','{\"type\":\"api\",\"key\":\"api-key-2\"}',0)",
             (),
         )
         .await
@@ -633,6 +639,12 @@ mod tests {
         assert_eq!(got["work"].as_deref(), Some(SECRET));
         assert_eq!(got["other"].as_deref(), Some("api-key-2"));
         assert_eq!(got["missing"], None);
+        // an id picks that login, active or not
+        let by_id = [("x".to_string(), "c3".to_string())];
+        let got = crate::opencode::seed::credential_tokens(&paths, &by_id)
+            .await
+            .unwrap();
+        assert_eq!(got["x"].as_deref(), Some("stale"));
     }
 
     #[tokio::test]
@@ -647,7 +659,7 @@ mod tests {
             Arc::new(FakeClock::new("2030-01-01T00:00:00Z".parse().unwrap())),
             Paths::from_lookup(|_| None),
         );
-        let err = fetch_usage(&source.http, &server.uri(), SECRET)
+        let err = fetch_usage(source.http.as_ref().unwrap(), &server.uri(), SECRET)
             .await
             .unwrap_err();
         let debug = format!("{source:?}");
@@ -655,7 +667,8 @@ mod tests {
         assert!(!err.to_string().contains(SECRET));
     }
 
-    /// An owner db with one `opencode` credential per `(label, key)`, and the paths to it.
+    /// An owner db with one `opencode` credential per `(label, key)`, the first one active as
+    /// opencode keeps one per integration, and the paths to it.
     async fn owner_db(rows: &[(&str, &str)]) -> (tempfile::TempDir, Paths) {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("opencode.db");
@@ -670,13 +683,14 @@ mod tests {
         )
         .await
         .unwrap();
-        for (label, key) in rows {
+        for (i, (label, key)) in rows.iter().enumerate() {
             let value = format!(r#"{{"type":"api","key":"{key}"}}"#);
             conn.execute(
-                "INSERT INTO credential (id, integration_id, label, value, active) VALUES (?1,'opencode',?1,?2,1)",
+                "INSERT INTO credential (id, integration_id, label, value, active) VALUES (?1,'opencode',?1,?2,?3)",
                 ::turso::params_from_iter(vec![
                     ::turso::Value::Text((*label).to_owned()),
                     ::turso::Value::Text(value),
+                    ::turso::Value::Integer(i64::from(i == 0)),
                 ]),
             )
             .await
@@ -861,5 +875,50 @@ mod tests {
             .unwrap()
             .block_on(source.read(&go_cfg(&["a"])));
         assert_eq!(weekly(&source, "a"), Some(4.0));
+    }
+
+    // From the config to the pick: `b`'s login is not the one opencode has selected.
+    #[tokio::test]
+    async fn an_inactive_login_is_read_and_counts_in_selection() {
+        let now = at("2030-01-01T00:00:00Z");
+        let (_dir, paths) = owner_db(&[("a", "ka"), ("b", "kb")]).await;
+        // (percent used of `b`, its reserve, the order picked, whether `ls` shows it limited)
+        let cases: [(u32, f64, &[&str], bool); 3] = [
+            (10, 0.0, &["b", "a"], false),
+            (60, 50.0, &["a"], false),
+            (95, 0.0, &["a"], true),
+        ];
+        for (percent, reserve, order, limited) in cases {
+            let server = wiremock::MockServer::start().await;
+            mock_key(&server, "ka", 200, 40).await;
+            mock_key(&server, "kb", 200, percent).await;
+            let (_clock, source) = fake_source(paths.clone(), &server.uri());
+            let mut cfg = go_cfg(&["a", "b"]);
+            cfg.accounts.get_mut("b").unwrap().reserve = reserve;
+            source.read(&cfg).await;
+            assert_eq!(
+                (hits(&server, "ka").await, hits(&server, "kb").await),
+                (1, 1)
+            );
+            let view = crate::accounts::AccountsView {
+                opencode: crate::accounts::opencode_statuses(&cfg, &source),
+                ..Default::default()
+            };
+            assert_eq!(
+                crate::accounts::eligible(&cfg, &view, "opencode", "demo", now),
+                order,
+                "{percent}"
+            );
+            let rows = crate::accounts::ls_rows(None, &cfg, &paths, None, Some(&source), now)
+                .await
+                .unwrap();
+            let b = rows.iter().find(|r| r.name == "b").unwrap();
+            let text = b.opencode.as_deref().unwrap();
+            assert!(
+                text.contains(&format!("weekly {percent}% resets ")),
+                "{text}"
+            );
+            assert_eq!(b.limited_until.is_some(), limited, "{percent}");
+        }
     }
 }

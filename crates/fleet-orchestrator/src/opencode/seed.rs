@@ -309,9 +309,10 @@ async fn owner_logins(paths: &Paths) -> Result<Option<Vec<Table>>> {
     Ok(Some(read_tables(&copy.db).await?))
 }
 
-/// The bearer token of an active `opencode` credential matched by id or label, read from the
-/// owner's db (a private copy; the owner's db is never opened). `None` when the credential is
-/// absent, inactive or holds no readable token.
+/// The bearer token of an `opencode` credential matched by id, else by label, read from the
+/// owner's db (a private copy; the owner's db is never opened). opencode keeps one active
+/// login per integration, so an inactive one counts too: `active` only breaks a tie between
+/// equal labels. `None` when the credential is absent or holds no readable token.
 pub(crate) async fn credential_tokens(
     paths: &Paths,
     targets: &[(String, String)],
@@ -325,17 +326,18 @@ pub(crate) async fn credential_tokens(
         return Ok(out);
     };
     for (name, cred) in targets {
-        for row in t.rows.iter().filter(|r| truthy(t.get(r, "active"))) {
-            if value_text(t.get(row, "integration_id")) != Some("opencode") {
-                continue;
-            }
-            let label = value_text(t.get(row, "label")).unwrap_or_default();
-            let id = value_text(t.get(row, "id")).unwrap_or_default();
-            if label != cred && id != cred {
-                continue;
-            }
+        let logins = || {
+            t.rows
+                .iter()
+                .filter(|r| value_text(t.get(r, "integration_id")) == Some("opencode"))
+        };
+        let by_label = || logins().filter(|r| value_text(t.get(r, "label")) == Some(cred));
+        let row = logins()
+            .find(|r| value_text(t.get(r, "id")) == Some(cred))
+            .or_else(|| by_label().find(|r| truthy(t.get(r, "active"))))
+            .or_else(|| by_label().next());
+        if let Some(row) = row {
             out.insert(name.clone(), token_of_value(t.get(row, "value")));
-            break;
         }
     }
     Ok(out)
