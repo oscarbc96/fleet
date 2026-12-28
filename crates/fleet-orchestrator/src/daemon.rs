@@ -81,6 +81,15 @@ fn test_grace() -> Option<Grace> {
     })
 }
 
+/// How long `relaunch` waits for its launch before it answers "launching": well under the
+/// CLI's read timeout. `FLEET_TEST_LAUNCH_WAIT_MS` shortens it in debug builds.
+fn launch_answer_wait() -> Duration {
+    let v = std::env::var("FLEET_TEST_LAUNCH_WAIT_MS").ok();
+    v.filter(|_| cfg!(debug_assertions))
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(20), Duration::from_millis)
+}
+
 /// Send tracing output to `<state>/fleetd.log`.
 pub fn init_logging(paths: &Paths) -> anyhow::Result<()> {
     std::fs::create_dir_all(&paths.state_dir)?;
@@ -897,29 +906,28 @@ impl Handler for DaemonHandler {
                     .ok()
                     .and_then(|r| ops::relaunch_secrets_warning(&r.run_dir));
                 // `--force` starts now, and a worker host starts what the hub places on it
-                let gate: Option<&dyn queue::SlotGate> =
-                    match p.force || is_worker(&self.sched.global) {
-                        true => None,
-                        false => Some(&*self.sched),
-                    };
-                // the trust watcher keeps running detached
-                let done = Box::pin(ops::relaunch_gated(
-                    &self.spawn,
-                    &p.run,
-                    p.replace,
-                    p.if_open,
-                    &p.overrides,
-                    p.force,
-                    p.host.as_deref(),
-                    gate,
-                ));
-                let done = done.await.map_err(op_err)?;
+                let gate = match p.force || is_worker(&self.sched.global) {
+                    true => None,
+                    false => Some(self.sched.clone() as Arc<dyn queue::SlotGate>),
+                };
+                let host = p.host.is_some();
+                let wait = launch_answer_wait();
+                let answer = Box::pin(ops::relaunch_answering(&self.spawn, p, gate, wait)).await;
                 let mut out = json!({});
-                if p.host.is_some() {
-                    out["notes"] = done.notes.into();
-                }
-                if let Some(why) = done.queued {
-                    out["queued"] = why.into();
+                let notes = match answer.map_err(op_err)? {
+                    ops::RelaunchAnswer::Done(done) => {
+                        if let Some(why) = done.queued {
+                            out["queued"] = why.into();
+                        }
+                        done.notes
+                    }
+                    ops::RelaunchAnswer::Launching(notes) => {
+                        out["launching"] = true.into();
+                        notes
+                    }
+                };
+                if host {
+                    out["notes"] = notes.into();
                 }
                 if let Some(w) = warning {
                     out["warning"] = w.into();

@@ -7,13 +7,23 @@
 # <kit>/seed-env.log.
 # `auth switch` logs the same way, writes the environment to <kit>/auth-env.log, copies the db it
 # found to <kit>/at-switch/ and exits with
-# $FAKE_OC_AUTH_EXIT (else the content of $XDG_DATA_HOME/../fake-auth-exit, else 0).
+# $FAKE_OC_AUTH_EXIT (else the content of $XDG_DATA_HOME/../fake-auth-exit, else 0). With
+# $XDG_DATA_HOME/../fake-auth-hang it sleeps 5 s; with fake-auth-slow it takes 1 s and logs how
+# many switches run at once to <project runs dir>/switching.log.
 kit="$XDG_DATA_HOME/../.."
 /usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- opencode "$*" "XDG_DATA_HOME=$XDG_DATA_HOME" "DISABLE_AUTOUPDATE=$OPENCODE_DISABLE_AUTOUPDATE" >> "${FLEET_TEST_HOST_LOG:-$kit/host.log}"
 if [ "$1 $2" = "auth switch" ]; then
   env | sort > "$kit/auth-env.log"
   # the logins the switch found
   mkdir -p "$kit/at-switch" && cp "$XDG_DATA_HOME"/opencode/opencode.db* "$kit/at-switch/"
+  # a switch that never ends in time, and a slow one that records how many run at once
+  [ -e "$XDG_DATA_HOME/../fake-auth-hang" ] && exec sleep 5
+  if [ -e "$XDG_DATA_HOME/../fake-auth-slow" ]; then
+    mkdir -p "$kit/../switching" && : > "$kit/../switching/$$"
+    ls "$kit/../switching" | wc -l >> "$kit/../switching.log"
+    sleep 1
+    rm -f "$kit/../switching/$$"
+  fi
   code="${FAKE_OC_AUTH_EXIT:-$(cat "$XDG_DATA_HOME/../fake-auth-exit" 2>/dev/null || echo 0)}"
   if [ "$code" != 0 ]; then printf '%s\n' '■  fake auth switch failed' '└  Failed'; fi
   exit "$code"

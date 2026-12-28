@@ -1688,9 +1688,18 @@ pub(crate) async fn relaunch_linked(ctx: &SpawnCtx) -> Result<()> {
 
 /// The run's retry is not due yet.
 async fn backing_off(ctx: &SpawnCtx, id: RunId) -> Result<bool> {
-    let retry = ctx.store.meta_get(&ops::relaunch_retry_key(id)).await?;
-    let next_at = retry.as_deref().and_then(ops::parse_relaunch_retry);
-    Ok(next_at.is_some_and(|(_, at)| at > ctx.clock.now().as_second()))
+    let now = ctx.clock.now().as_second();
+    for key in [
+        ops::relaunch_retry_key(id),
+        crate::spawn::login_retry_key(id),
+    ] {
+        let retry = ctx.store.meta_get(&key).await?;
+        let next_at = retry.as_deref().and_then(ops::parse_relaunch_retry);
+        if next_at.is_some_and(|(_, at)| at > now) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `hub` is the hub run's lock, taken by the caller: a launch keeps it, with the run's own.
@@ -1755,6 +1764,7 @@ async fn relaunch_one(
             asked: None,
             defer: true,
             opened: Some(opened),
+            claimed: None,
         };
         let o = SpawnOverrides::default();
         // the detached trust watcher needs nothing here

@@ -7,9 +7,11 @@ use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 
 use crate::accounts::Pick;
 use crate::events::{EventKind, clear_needs_owner, raise_needs_owner};
@@ -18,12 +20,12 @@ use crate::link::exec::STALE;
 use crate::link::wire::{HostCall, HostReply, LaunchRef};
 use crate::park;
 use crate::paths::RunKind;
-use crate::protocol::{ListParams, RunRef, RunView, SpawnOverrides};
+use crate::protocol::{ListParams, RelaunchParams, RunRef, RunView, SpawnOverrides};
 use crate::queue::SlotGate;
 use crate::redact::redact;
 use crate::review;
 use crate::rex::{ProcState, ProgStatus, RexError};
-use crate::spawn::{self, Mode, SpawnCtx, TrustTask};
+use crate::spawn::{self, Claimed, Mode, SpawnCtx, TrustTask};
 use crate::state::{Cause, RunState};
 use crate::store::{LaunchRow, Outcome, RunFilter, RunId, RunParams, RunRow, Tokens, Verdict};
 use crate::tracker::TicketState;
@@ -1768,6 +1770,7 @@ async fn relaunch_or_fail_inner(
         asked: None,
         defer: true,
         opened: None,
+        claimed: None,
     };
     relaunch_or_fail_held(ctx, o, &run, seen, mode).await
 }
@@ -1780,6 +1783,7 @@ pub(crate) async fn relaunch_or_fail_locked(ctx: &SpawnCtx, run: &RunRow) -> Res
         asked: None,
         defer: true,
         opened: None,
+        claimed: None,
     };
     let o = SpawnOverrides::default();
     // the detached trust watcher of a started launch needs nothing here
@@ -1808,6 +1812,7 @@ pub(crate) async fn relaunch_or_fail_detached(
             asked: None,
             defer: true,
             opened: Some(opened),
+            claimed: None,
         };
         // the detached trust watcher of a started launch needs nothing here
         Box::pin(relaunch_or_fail_held(&ctx, &o, &run, seen, mode))
@@ -1863,11 +1868,14 @@ pub(crate) async fn relaunch_or_fail_held(
         return Err(e);
     }
     let key = relaunch_retry_key(run.id);
-    if e.is_transient() {
-        let attempt = match ctx.store.meta_get(&key).await? {
-            Some(v) => parse_relaunch_retry(&v).map_or(1, |(n, _)| n.saturating_add(1)),
-            None => 1,
-        };
+    let attempt = match ctx.store.meta_get(&key).await? {
+        Some(v) => parse_relaunch_retry(&v).map_or(1, |(n, _)| n.saturating_add(1)),
+        None => 1,
+    };
+    // a login that keeps timing out is not retried for ever
+    let gave_up = matches!(e, Error::LoginTimeout(_))
+        && attempt >= (ctx.cfg_for)(&run.project).liveness.relaunch_max;
+    if e.is_transient() && !gave_up {
         let next_at = ctx.clock.now().as_second() + relaunch_backoff_secs(attempt);
         ctx.store
             .meta_set(&key, &format!("{attempt}:{next_at}"))
@@ -1905,7 +1913,13 @@ pub(crate) async fn relaunch_or_fail_held(
         return Ok(None);
     }
     ctx.store.meta_delete(&key).await?;
-    let text = format!("relaunch refused: {e}");
+    let text = match gave_up {
+        true => format!("spawn failed: {e}, {attempt} tries in a row"),
+        false => format!("relaunch refused: {e}"),
+    };
+    if gave_up {
+        write_status(&run, &format!("failed\n{text}\n"));
+    }
     let failed = ctx
         .store
         .transition(run.id, RunState::Failed, Cause::Daemon, Some(text.clone()))
@@ -2028,6 +2042,22 @@ pub async fn relaunch_gated(
     host: Option<&str>,
     gate: Option<&dyn SlotGate>,
 ) -> Result<Relaunched> {
+    relaunch_watched(ctx, r, replace, if_open, o, force, host, gate, None).await
+}
+
+/// [`relaunch_gated`] that tells `claimed` once nothing can refuse it any more.
+#[allow(clippy::too_many_arguments)]
+async fn relaunch_watched(
+    ctx: &SpawnCtx,
+    r: &RunRef,
+    replace: bool,
+    if_open: bool,
+    o: &SpawnOverrides,
+    force: bool,
+    host: Option<&str>,
+    gate: Option<&dyn SlotGate>,
+    claimed: Option<oneshot::Sender<Vec<String>>>,
+) -> Result<Relaunched> {
     if !force {
         let run = find(ctx, r).await?;
         // the battery of this machine says nothing about a worker host
@@ -2055,6 +2085,10 @@ pub async fn relaunch_gated(
         gate,
         wait: None,
         queued: None,
+        claimed: claimed.map(|tx| Claimed {
+            notes: Vec::new(),
+            tx,
+        }),
     };
     let mut notes = Vec::new();
     let to = host.map(|h| (h, &mut notes));
@@ -2066,12 +2100,105 @@ pub async fn relaunch_gated(
     })
 }
 
+/// What the daemon answers a `relaunch` with.
+pub enum RelaunchAnswer {
+    Done(Relaunched),
+    /// The launch goes on in a task of its own; a failure shows in the run.
+    Launching(Vec<String>),
+}
+
+/// [`relaunch_gated`] for the daemon: refusals come back at once, and a launch that takes more
+/// than `wait` goes on by itself. A run whose launch is under way gets no second one.
+pub async fn relaunch_answering(
+    ctx: &SpawnCtx,
+    p: RelaunchParams,
+    gate: Option<Arc<dyn SlotGate>>,
+    wait: Duration,
+) -> Result<RelaunchAnswer> {
+    let asked = tokio::time::Instant::now();
+    let found = find(ctx, &p.run).await.ok();
+    let id = found.as_ref().map(|r| r.id);
+    let mine = id.and_then(|id| ctx.run_locks.relaunching(id));
+    if let Some(run) = &found {
+        let launching = mine.is_none()
+            || run.state == RunState::Spawning
+                && ctx.run_locks.lock_for(run.id).try_lock().is_err();
+        if launching {
+            if p.host.is_none() && plain(&p.overrides) {
+                return Ok(RelaunchAnswer::Launching(Vec::new()));
+            }
+            return Err(err(format!(
+                "{} is being launched: try again once it is up",
+                run.ticket
+            )));
+        }
+    }
+    let (tx, claimed) = oneshot::channel();
+    let owned = ctx.clone();
+    let work = async move {
+        let _mine = mine;
+        let work = Box::pin(relaunch_watched(
+            &owned,
+            &p.run,
+            p.replace,
+            p.if_open,
+            &p.overrides,
+            p.force,
+            p.host.as_deref(),
+            gate.as_deref(),
+            Some(tx),
+        ));
+        let res = match AssertUnwindSafe(work).catch_unwind().await {
+            Ok(res) => res,
+            Err(_) => match id {
+                Some(id) => Err(spawn::fail_panicked(&owned, id).await),
+                None => Err(err("the launch panicked".to_owned())),
+            },
+        };
+        if let Err(e) = &res {
+            tracing::warn!(ticket = %p.run.ticket, error = %e, "relaunch failed");
+        }
+        res
+    };
+    let Some(mut task) = ctx.run_locks.spawn_launch(work) else {
+        return Err(err("fleetd is shutting down".to_owned()));
+    };
+    let slow = async {
+        // dropped unsent: the relaunch ends without a claim, and `task` has its answer
+        let Ok(notes) = claimed.await else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep_until(asked + wait).await;
+        notes
+    };
+    tokio::select! {
+        biased;
+        res = &mut task => {
+            let done = res.map_err(|e| err(format!("launch task: {e}")))??;
+            Ok(RelaunchAnswer::Done(done))
+        }
+        notes = slow => Ok(RelaunchAnswer::Launching(notes)),
+    }
+}
+
+/// No override that a launch already under way could miss.
+fn plain(o: &SpawnOverrides) -> bool {
+    o.runtime.is_none()
+        && o.persona.is_none()
+        && o.model.is_none()
+        && o.effort.is_none()
+        && o.exec.is_none()
+        && o.account.is_none()
+        && o.resume_session.is_none()
+}
+
 /// A manual relaunch on its way through [`relaunch_held`].
 struct Manual<'a> {
     gate: Option<&'a dyn SlotGate>,
     /// The run was put in the queue: it now asks `gate` for a slot, without its lock.
     wait: Option<RunId>,
     queued: Option<String>,
+    claimed: Option<Claimed>,
 }
 
 /// Kept with the state change a manual relaunch makes.
@@ -2093,6 +2220,7 @@ pub async fn force_start(ctx: &SpawnCtx, id: RunId) -> Result<()> {
             asked: Some("asked by fleet spawn --force"),
             defer: false,
             opened: Some(opened),
+            claimed: None,
         };
         let o = SpawnOverrides::default();
         spawn::launch_held(&ctx, id, Cause::Scheduler, mode, &o)
@@ -2157,6 +2285,7 @@ async fn queue_for_slot(ctx: &SpawnCtx, id: RunId, o: &SpawnOverrides) -> Result
     }
     write_status(&run, "queued\n");
     ctx.store.meta_delete(&relaunch_retry_key(id)).await?;
+    ctx.store.meta_delete(&spawn::login_retry_key(id)).await?;
     ctx.store
         .meta_delete(&crate::liveness::spawn_recovery_key(id))
         .await
@@ -2186,6 +2315,7 @@ async fn start_when_free(
         asked: Some(ASKED),
         defer: false,
         opened: None,
+        claimed: None,
     };
     let trust = spawn::launch_held(ctx, id, Cause::Scheduler, mode, o).await?;
     let run = ctx.store.get_run(id).await?;
@@ -2196,6 +2326,9 @@ async fn start_when_free(
             .ok()
             .and_then(|s| s.lines().nth(1).map(str::to_owned));
         return Err(err(why.unwrap_or_else(|| "spawn failed".into())));
+    }
+    if run.state == RunState::Queued {
+        manual.queued = Some(run.waiting_reason.unwrap_or_else(|| "queued".into()));
     }
     Ok(trust)
 }
@@ -2230,14 +2363,24 @@ async fn relaunch_inner(
         asked: manual.is_some().then_some(ASKED),
         defer,
         opened: None,
+        claimed: None,
     };
     let slot = manual.as_deref_mut();
     let trust = relaunch_held(ctx, &run, seen, replace, if_open, o, mode, to, slot).await?;
     drop(guard);
-    if let Some(manual) = manual
-        && let Some(id) = manual.wait
-    {
-        return start_when_free(ctx, id, o, manual).await;
+    if let Some(manual) = manual {
+        if let Some(id) = manual.wait {
+            // the queue owns the run now, whatever it answers
+            if let Some(claimed) = manual.claimed.take() {
+                claimed.send();
+            }
+            return start_when_free(ctx, id, o, manual).await;
+        }
+        // held back by the launch itself (an account, a slow login)
+        let now = ctx.store.get_run(run.id).await?;
+        if manual.queued.is_none() && now.state == RunState::Queued {
+            manual.queued = now.waiting_reason;
+        }
     }
     Ok(trust)
 }
@@ -2252,9 +2395,9 @@ async fn relaunch_held(
     replace: bool,
     if_open: bool,
     o: &SpawnOverrides,
-    mode: Mode,
+    mut mode: Mode,
     to: Option<(&str, &mut Vec<String>)>,
-    manual: Option<&mut Manual<'_>>,
+    mut manual: Option<&mut Manual<'_>>,
 ) -> Result<Option<TrustTask>> {
     let defer = mode.defer;
     let now_latest = latest(ctx, run).await?.map(|l| l.id);
@@ -2262,14 +2405,7 @@ async fn relaunch_held(
         // another relaunch started a launch while this one waited: it satisfies a plain
         // relaunch, but never swallows overrides (model, runtime, persona, effort, exec,
         // account, session): those are applied by relaunching under the lock again
-        let plain = o.runtime.is_none()
-            && o.persona.is_none()
-            && o.model.is_none()
-            && o.effort.is_none()
-            && o.exec.is_none()
-            && o.account.is_none()
-            && o.resume_session.is_none();
-        if plain {
+        if plain(o) {
             return Ok(None);
         }
     }
@@ -2474,6 +2610,7 @@ async fn relaunch_held(
         }
         return Ok(None);
     }
+    let mut claimed = manual.as_deref_mut().and_then(|m| m.claimed.take());
     // a run that holds a slot exchanges it; any other one asks the queue for one. A move to a
     // worker host was checked against its room already
     let waits = manual.filter(|m| {
@@ -2490,13 +2627,18 @@ async fn relaunch_held(
         if let Err(e) = Box::pin(relocate::apply(ctx, &cfg, &run, m, stay, notes)).await {
             return Err(Box::pin(relocate::broken(ctx, run.id, notes, e)).await);
         }
+        if let Some(c) = &mut claimed {
+            c.notes.clone_from(notes);
+        }
         if let Some(manual) = waits {
             if let Err(e) = Box::pin(queue_for_slot(ctx, run.id, o)).await {
                 return Err(Box::pin(relocate::stranded(ctx, run.id, m, notes, e)).await);
             }
             manual.wait = Some(run.id);
+            manual.claimed = claimed;
             return Ok(None);
         }
+        mode.claimed = claimed;
         let launched = spawn::launch_held(ctx, run.id, cause, mode, o).await;
         return match launched {
             Ok(trust) => Ok(trust),
@@ -2511,8 +2653,10 @@ async fn relaunch_held(
     if let Some(manual) = waits {
         Box::pin(queue_for_slot(ctx, run.id, o)).await?;
         manual.wait = Some(run.id);
+        manual.claimed = claimed;
         return Ok(None);
     }
+    mode.claimed = claimed;
     let launched = spawn::launch_held(ctx, run.id, cause, mode, o).await;
     // refused before the claim: nothing is left to settle
     if launched.is_err() && placed {

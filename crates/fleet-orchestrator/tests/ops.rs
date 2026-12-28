@@ -2158,6 +2158,129 @@ fn cli_forced_spawn_replies_before_a_slow_launch_ends() {
     );
 }
 
+/// fleetd with no worker slot and a queued T-1; `relaunch --force` of it starts at once. Its
+/// tab is held in `window new`, and fleetd answers after 200 ms of that.
+struct SlowRelaunch {
+    env: TestEnv,
+    rexdir: PathBuf,
+    root: PathBuf,
+    _d: Fleetd,
+}
+
+impl SlowRelaunch {
+    fn new() -> SlowRelaunch {
+        let env = TestEnv::new();
+        let rexdir = env.temp.path().join("rex");
+        fs::create_dir_all(&rexdir).unwrap();
+        fs::create_dir_all(env.temp.path().join("config")).unwrap();
+        fs::write(
+            env.temp.path().join("config/config.toml"),
+            "[capacity]\nhard_max = 0\nlight_max = 0\n",
+        )
+        .unwrap();
+        let root = git_project(&env);
+        let mut cmd = env.fleetd_command();
+        cmd.env("PATH", std::env::var("PATH").unwrap())
+            .env(
+                "FLEET_REX_BIN",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"),
+            )
+            .env("FAKE_REX_DIR", &rexdir)
+            .env("FLEET_TEST_LAUNCH_WAIT_MS", "200")
+            .stderr(Stdio::null());
+        let d = support::start_daemon(cmd, env.socket_path(), support::WAIT);
+        let me = SlowRelaunch {
+            env,
+            rexdir,
+            root,
+            _d: d,
+        };
+        me.fleet(&["spawn", "T-1", "--session", "S-test"])
+            .assert()
+            .success();
+        fs::write(me.rexdir.join("hold.window.new"), "").unwrap();
+        me
+    }
+
+    fn fleet(&self, args: &[&str]) -> assert_cmd::Command {
+        let mut c = self.env.fleet(args);
+        c.current_dir(&self.root)
+            .env("PATH", std::env::var("PATH").unwrap())
+            // far below the hold: an answer that waits for the launch never makes it
+            .timeout(std::time::Duration::from_secs(20));
+        c
+    }
+
+    fn release(&self) {
+        fs::remove_file(self.rexdir.join("hold.window.new")).unwrap();
+    }
+
+    fn state_becomes(&self, want: &str) -> String {
+        let mut state = String::new();
+        for _ in 0..600 {
+            let out = self.fleet(&["state", "T-1"]).output().unwrap().stdout;
+            state = String::from_utf8_lossy(&out).into_owned();
+            if state.starts_with(want) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        state
+    }
+
+    fn windows(&self) -> usize {
+        fs::read_to_string(self.rexdir.join("calls.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("window new"))
+            .count()
+    }
+}
+
+const LAUNCHING: &str = "launching T-1, see fleet peek/ls\n";
+
+#[test]
+fn cli_relaunch_answers_launching_and_starts_one_launch() {
+    let t = SlowRelaunch::new();
+    for _ in 0..2 {
+        t.fleet(&["relaunch", "T-1", "--force"])
+            .assert()
+            .success()
+            .stdout(LAUNCHING);
+    }
+    // overrides cannot join a launch under way
+    let out = t
+        .fleet(&["relaunch", "T-1", "--force", "--model", "other"])
+        .assert()
+        .failure();
+    let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert!(err.contains("is being launched"), "{err}");
+    // refused at once, launch or no launch
+    t.fleet(&["relaunch", "T-9"]).assert().failure();
+    t.release();
+    let state = t.state_becomes("running");
+    assert!(state.starts_with("running"), "{state}");
+    assert_eq!(t.windows(), 1);
+}
+
+#[test]
+fn cli_relaunch_that_fails_after_the_answer_fails_the_run() {
+    let t = SlowRelaunch::new();
+    t.fleet(&["relaunch", "T-1", "--force"])
+        .assert()
+        .success()
+        .stdout(LAUNCHING);
+    fs::write(t.rexdir.join("window.refused"), "").unwrap();
+    t.release();
+    let state = t.state_becomes("failed");
+    assert!(state.starts_with("failed"), "{state}");
+    // the event and the manager's notice, as for any failed launch
+    let out = t.fleet(&["events", "--project", "demo"]).assert().success();
+    let events = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(events.contains("spawn failed"), "{events}");
+    assert!(events.contains("NEEDS_OWNER T-1"), "{events}");
+}
+
 fn vm_host() -> config::HostCfg {
     config::HostCfg {
         name: "vm".into(),

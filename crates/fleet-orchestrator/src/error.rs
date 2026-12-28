@@ -50,6 +50,9 @@ pub enum Error {
     NotifyTimedOut(std::time::Duration),
     #[error(transparent)]
     Tracker(#[from] crate::tracker::TrackerError),
+    /// `opencode auth switch` ran past its limit and was killed; a busy machine may make it.
+    #[error("{0}")]
+    LoginTimeout(String),
     #[error("{0}")]
     Other(String),
 }
@@ -69,7 +72,9 @@ impl Error {
     /// schema, decode and other database errors.
     pub fn is_transient(&self) -> bool {
         match self {
-            Error::Terminal(_) | Error::Busy(_) | Error::HostAway(_) => true,
+            Error::Terminal(_) | Error::Busy(_) | Error::HostAway(_) | Error::LoginTimeout(_) => {
+                true
+            }
             Error::Io { source, .. } => !matches!(
                 source.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
