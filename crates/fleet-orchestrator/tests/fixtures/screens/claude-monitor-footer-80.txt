@@ -1,0 +1,8 @@
+❯ watch the sample build
+⏺ I started a monitor on it and need your answer.
+✻ Cooked for 1m 4s · done 18:20
+
+────────────────────────────────────────────────────────────── demo-T-1 ────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 1 monitor · ← 1 agent · ↓ to manage

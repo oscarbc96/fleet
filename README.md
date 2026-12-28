@@ -178,7 +178,7 @@ The tab of a run is labelled `<ticket> <state> <title>`, with ` ci:red`, ` ci:gr
 
 ## Messaging a worker
 
-`fleet say` types into a worker that is idle with an empty input box; otherwise the message is saved to its inbox and typed in once the worker is idle with an empty box (a dead or parked worker is not started for it). The reply says `busy` while the worker is in a turn, and names the input box when it holds text (`fleet peek <ticket>` shows it): that text may be your draft, so it is never typed over. Claude Code's grey prompt suggestions look like typed text, so fleet turns them off for the Claude workers it launches (`CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false` in the run's `settings.json`). Your own settings are not touched.
+`fleet say` types into a worker that is idle with an empty input box; otherwise the message is saved to its inbox and typed in once the worker is idle with an empty box (a dead or parked worker is not started for it). The reply says `busy` while the worker is in a turn, and names the input box when it holds text (`fleet peek <ticket>` shows it): that text may be your draft, so it is never typed over. A `blocked` or `review` Claude worker that ended its turn and left a shell or monitor running reports itself as working; fleet types to it all the same when the screen shows the end of the turn, the shell or monitor still running and an empty input box. Claude Code's grey prompt suggestions look like typed text, so fleet turns them off for the Claude workers it launches (`CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false` in the run's `settings.json`). Your own settings are not touched.
 
 ## Palette
 

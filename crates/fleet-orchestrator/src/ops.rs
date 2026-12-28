@@ -25,7 +25,7 @@ use crate::protocol::{ListParams, RelaunchParams, RunRef, RunView, SpawnOverride
 use crate::queue::SlotGate;
 use crate::redact::redact;
 use crate::review;
-use crate::rex::{ProcState, ProgStatus, RexError};
+use crate::rex::{ProcState, ProgStatus, ProgramStatus, RexError};
 use crate::spawn::{self, Claimed, Mode, SpawnCtx, TrustTask};
 use crate::state::{Cause, RunState};
 use crate::store::{LaunchRow, Outcome, RunFilter, RunId, RunParams, RunRow, Tokens, Verdict};
@@ -702,6 +702,144 @@ pub(crate) fn prompt_holds_text(screen: &str) -> bool {
     !prompt_is_empty(screen) && prompt_row(screen).is_some_and(|l| l.starts_with(['\u{276f}', '>']))
 }
 
+/// Is the input box itself empty, with no draft set aside? [`no_draft`] without the footer under
+/// the box, which lists background work in ways it does not know.
+fn box_is_empty(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().collect();
+    lines
+        .iter()
+        .rposition(|l| l.starts_with('\u{2500}'))
+        .is_some_and(|bottom| no_draft(&lines[..=bottom].join("\n")))
+}
+
+/// Is `s` a count of background work, as in "1 shell, 2 monitors"? Agents are not on the list.
+fn is_background_count(s: &str) -> bool {
+    s.split(", ").all(|part| {
+        part.split_once(' ').is_some_and(|(n, what)| {
+            n.parse::<u32>().is_ok_and(|n| n > 0)
+                && matches!(what, "shell" | "shells" | "monitor" | "monitors")
+        })
+    })
+}
+
+/// The summary Claude prints under the last turn once it has been at rest for a while.
+const RECAP: &str = "\u{203b} recap:";
+
+/// Is a question of Claude's on the screen? Its input box stays empty under it.
+fn asks_a_question(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().collect();
+    let bottom = lines.iter().rposition(|l| l.starts_with('\u{2500}'));
+    let Some(above) = bottom.and_then(|b| b.checked_sub(3)).map(|n| &lines[..n]) else {
+        return false;
+    };
+    // only right above the box: further up it is something the transcript quotes
+    let near: Vec<&str> = above
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .collect();
+    near.iter()
+        .any(|l| l.starts_with("Send or clear your message to answer"))
+}
+
+/// The second look before a paste into a worker found at rest behind a shell or monitor: is the
+/// box still empty, with no question asked meanwhile? `working` passes, since the goal that was
+/// just set runs.
+pub(crate) fn still_takes_a_message(status: &[ProgramStatus], screen: &str) -> bool {
+    status.iter().filter(|s| !s.is_fleet_badge()).all(|s| {
+        matches!(
+            s.state,
+            ProgStatus::Idle | ProgStatus::Done | ProgStatus::Working
+        )
+    }) && box_is_empty(screen)
+        && !asks_a_question(screen)
+}
+
+/// Did Claude end its turn and stay at an empty prompt with a shell or monitor left running?
+/// Every part must be on the screen: the end-of-turn line right above the input box, the empty
+/// box, and the background work on that line or in the footer. Anything else (a spinner, a
+/// dialog, a draft, an unknown layout) is no.
+fn at_rest_behind_background(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let Some(bottom) = lines.iter().rposition(|l| l.starts_with('\u{2500}')) else {
+        return false;
+    };
+    // under the box: the footer, where a turn that runs or a selected item says so
+    let footer = &lines[bottom + 1..];
+    if !box_is_empty(screen)
+        || footer
+            .iter()
+            .any(|l| l.contains("esc to interrupt") || l.contains("enter to "))
+    {
+        return false;
+    }
+    // above the box's notice line, border and prompt
+    let Some(above) = bottom.checked_sub(3).map(|n| &lines[..n]) else {
+        return false;
+    };
+    let Some(end) = above.iter().rposition(|l| l.starts_with('\u{273b}')) else {
+        return false;
+    };
+    // under it: a narrow screen's wrap of that line, then maybe a recap, both indented when they
+    // go on; anything else is newer than the turn
+    let below = &above[end + 1..];
+    let recap = below
+        .iter()
+        .position(|l| l.starts_with(RECAP))
+        .unwrap_or(below.len());
+    if !below.iter().enumerate().all(|(n, l)| {
+        n == recap || l.is_empty() || (l.starts_with("  ") && !l.contains('\u{23bf}'))
+    }) {
+        return false;
+    }
+    let turn_end = above[end..=end + recap]
+        .iter()
+        .map(|l| l.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut parts = turn_end.split(" \u{b7} ");
+    // "Cooked for 12s"; a spinner reads "Cooking\u{2026} (12s"
+    let finished = parts.next().is_some_and(|first| {
+        first.split_once(" for ").is_some_and(|(_, took)| {
+            took.split(' ').all(|t| {
+                t.strip_suffix(['h', 'm', 's'])
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+            })
+        })
+    });
+    let on_turn_line = parts.any(|p| {
+        p.strip_suffix(" still running")
+            .is_some_and(is_background_count)
+    });
+    let in_footer = footer.iter().any(|l| {
+        let parts: Vec<&str> = l.split(" \u{b7} ").map(str::trim).collect();
+        parts.contains(&"\u{2193} to manage") && parts.iter().any(|p| is_background_count(p))
+    });
+    finished && (on_turn_line || in_footer)
+}
+
+/// A blocked or review Claude worker whose program says `working` only for a shell or monitor it
+/// left running takes a message like an idle one (#172). A program that waits on a dialog says
+/// so, and one with no record says nothing: neither counts.
+pub(crate) fn rests_behind_background(
+    state: RunState,
+    status: &[ProgramStatus],
+    screen: &str,
+) -> bool {
+    let mut records = status.iter().filter(|s| !s.is_fleet_badge()).peekable();
+    matches!(state, RunState::Blocked | RunState::Review)
+        && records.peek().is_some()
+        && records.all(|s| {
+            matches!(
+                s.state,
+                ProgStatus::Idle | ProgStatus::Done | ProgStatus::Working
+            )
+        })
+        && at_rest_behind_background(screen)
+}
+
 /// The manager asked a `review` run for changes: back to `running`, and the open reviewer of
 /// the ticket is abandoned, so the next `review` gets a fresh one (the worker `set` path does
 /// the same through `review::after_set`).
@@ -901,6 +1039,8 @@ async fn say_once(
     let is_oc = run.runtime.as_deref() == Some("opencode");
     // a turn that ends in `error` (a usage limit does that) is followed by no `idle`
     let at_rest = |state: Option<&str>| matches!(state, Some("idle" | "error"));
+    // at rest only behind a shell or monitor, by the screen
+    let mut behind = false;
     let (idle, screen) = if is_oc {
         // the plugin reports the end of every turn: no screen to read, but after an error the
         // owner may have left text in the box
@@ -912,20 +1052,22 @@ async fn say_once(
                     .is_some());
         (idle, String::new())
     } else {
-        let idle = ctx
+        let status = ctx
             .term
             .program_status(&session, &block)
             .await
-            .map_err(rex)?
+            .map_err(rex)?;
+        let idle = status
             .iter()
             // fleet's own tab badge is not the program's state
             .filter(|s| !s.is_fleet_badge())
             // Done = the program finished its turn and waits for input, same as Idle
             .all(|s| matches!(s.state, ProgStatus::Idle | ProgStatus::Done));
         let screen = ctx.term.capture(&session, &block, 60).await.map_err(rex)?;
+        behind = !idle && rests_behind_background(run.state, &status, &screen);
         (idle, screen)
     };
-    if !(idle && (is_oc || prompt_is_empty(&screen))) {
+    if !(behind || idle && (is_oc || prompt_is_empty(&screen))) {
         if keep {
             let lock = ctx.run_locks.lock_for(run.id);
             let guard = match lock.try_lock() {
@@ -988,8 +1130,14 @@ async fn say_once(
             return say_again(ctx, r, text, keep, resent, may_relaunch).await;
         }
         let pending = relaunch_pending(ctx, &now).await?;
+        // `working` hides what the screen says by now: look for a draft or a question again
+        let taken = behind && {
+            let status = ctx.term.program_status(&session, &block).await;
+            let screen = ctx.term.capture(&session, &block, 60).await;
+            !still_takes_a_message(&status.map_err(rex)?, &screen.map_err(rex)?)
+        };
         // a continue may have started the next turn while this waited for the lock
-        if pending || (is_oc && !at_rest(now.prog_state.as_deref())) {
+        if pending || taken || (is_oc && !at_rest(now.prog_state.as_deref())) {
             if keep {
                 append(&dir.join("inbox.md"), &entry(ctx, text))?;
             }

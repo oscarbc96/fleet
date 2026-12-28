@@ -622,6 +622,40 @@ pub fn fleet_on_path_check(env: &dyn Fn(&str) -> Option<String>) -> Option<Check
     })
 }
 
+/// What to do about a fleetd of another version. An older CLI (a shell opened before an upgrade
+/// keeps the old install first on PATH) is the side to replace: a restart would not help.
+/// `stable` is [`Paths::fleet_bin`], `$FLEET_BIN` or the path that survives upgrades. It is named
+/// only when its `--version` says it is at least as new as fleetd.
+fn version_mismatch(
+    mine: &str,
+    theirs: &str,
+    stable: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let parse = |v: &str| semver::Version::parse(v).ok();
+    let fleetd = parse(theirs).filter(|t| parse(mine).is_some_and(|m| m.cmp_precedence(t).is_lt()));
+    let Some(fleetd) = fleetd else {
+        return format!(
+            "version {theirs} differs from the CLI {mine}: {}",
+            crate::hints::restart_fleetd()
+        );
+    };
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(crate::BIN_NAME));
+    let newer = run_within(stable, &["--version"], env, VERSION_TIMEOUT)
+        .filter(|(ok, _)| *ok)
+        .and_then(|(_, out)| parse(out.split_whitespace().last()?))
+        .is_some_and(|v| !v.cmp_precedence(&fleetd).is_lt());
+    let advice = if newer {
+        format!("open a new shell or run {}", stable.display())
+    } else {
+        "open a new shell, or upgrade or rebuild this CLI".into()
+    };
+    format!(
+        "this CLI is old: {} is {mine}, fleetd is {theirs}: {advice}",
+        exe.display()
+    )
+}
+
 /// How long `fleet --version` may take before the program counts as another one.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -676,11 +710,7 @@ pub fn checks_loaded(
         Some(h) => mk(
             Status::Miss,
             "fleetd",
-            format!(
-                "version {} differs from the CLI {version}: {}",
-                h.daemon_version,
-                crate::hints::restart_fleetd()
-            ),
+            version_mismatch(version, &h.daemon_version, &paths.fleet_bin, env),
         ),
         None => mk(Status::Miss, "fleetd", "not running"),
     });
@@ -950,5 +980,18 @@ mod run_tests {
     #[test]
     fn a_missing_name_gives_none() {
         assert_eq!(run(Path::new("fleet-no-such-program"), &[], &env), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `0.6.10` sorts before `0.6.8` as a string and after it as a version.
+    #[test]
+    fn version_mismatch_compares_semver_not_strings() {
+        let at = |mine, theirs| version_mismatch(mine, theirs, Path::new("/nope"), &|_| None);
+        assert!(at("0.6.8", "0.6.10").starts_with("this CLI is old"));
+        assert!(at("0.6.10", "0.6.8").contains("daemon restart"));
     }
 }

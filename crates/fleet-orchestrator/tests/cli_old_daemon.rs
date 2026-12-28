@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::TestEnv;
 
-/// Methods the stub was asked for. It answers `hello`; every other call gets an error.
+/// Methods the stub was asked for. It answers `hello` and `status`; every other call gets an error.
 fn old_daemon(env: &TestEnv) -> Arc<Mutex<Vec<String>>> {
     stub(env, env!("CARGO_PKG_VERSION"))
 }
@@ -38,7 +38,7 @@ fn stub(env: &TestEnv, version: &'static str) -> Arc<Mutex<Vec<String>>> {
                     let req: Value = serde_json::from_str(&line).unwrap();
                     let method = req["method"].as_str().unwrap().to_owned();
                     let mut reply = json!({"jsonrpc": "2.0", "id": req["id"]});
-                    if method == "hello" {
+                    if method == "hello" || method == "status" {
                         reply["result"] = json!({"daemon_version": version,
                             "protocol": [1, 6], "pid": 1, "socket": "x"});
                     } else {
@@ -161,4 +161,77 @@ fn a_named_dash_does_not_give_up_without_a_daemon() {
     let _ = child.kill();
     let err = String::from_utf8_lossy(&child.wait_with_output().unwrap().stderr).into_owned();
     assert!(!err.contains("is not running"), "{err}");
+}
+
+/// `fleet doctor` against a fleetd that says it is `version`, with `$FLEET_BIN` as `bin`.
+fn doctor_line(version: &'static str, bin: Option<&std::path::Path>) -> String {
+    let env = TestEnv::new();
+    stub(&env, version);
+    let mut c = env.fleet(&["doctor"]);
+    c.current_dir(env.paths().state_dir);
+    if let Some(b) = bin {
+        c.env("FLEET_BIN", b);
+    }
+    let o = c.output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    out.lines()
+        .find(|l| l.contains("fleetd"))
+        .unwrap_or_else(|| panic!("no fleetd line: {out}"))
+        .to_owned()
+}
+
+#[test]
+fn doctor_says_this_cli_is_old() {
+    let exe = env!("CARGO_BIN_EXE_fleet");
+    let mine = env!("CARGO_PKG_VERSION");
+    let line = doctor_line("999.0.0", None);
+    for want in [
+        "this CLI is old",
+        exe,
+        mine,
+        "999.0.0",
+        "open a new shell",
+        "upgrade or rebuild",
+    ] {
+        assert!(line.contains(want), "{want}: {line}");
+    }
+    assert!(!line.contains("daemon restart"), "{line}");
+}
+
+/// The `fleetd` line with `$FLEET_BIN` a program whose `--version` says `says`.
+fn doctor_line_with_bin(says: &str) -> (String, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::TempDir::new().unwrap();
+    let bin = t.path().join("fleet");
+    std::fs::write(&bin, format!("#!/bin/sh\necho '{says}'\n")).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let line = doctor_line("999.0.0", Some(&bin));
+    (line, bin.display().to_string())
+}
+
+#[test]
+fn doctor_names_the_newer_binary_for_an_old_cli() {
+    for says in ["fleet 999.0.0", "fleet 999.0.1"] {
+        let (line, bin) = doctor_line_with_bin(says);
+        assert!(line.contains(&format!("or run {bin}")), "{says}: {line}");
+        assert!(!line.contains("rebuild"), "{says}: {line}");
+    }
+}
+
+#[test]
+fn doctor_does_not_name_a_binary_that_is_not_known_to_be_newer() {
+    for says in ["fleet 998.0.0", "no version here"] {
+        let (line, bin) = doctor_line_with_bin(says);
+        assert!(!line.contains(&bin), "{says}: {line}");
+        assert!(line.contains("upgrade or rebuild"), "{says}: {line}");
+    }
+}
+
+#[test]
+fn doctor_restarts_an_older_fleetd() {
+    for older in ["0.0.1", "not-a-version"] {
+        let line = doctor_line(older, None);
+        assert!(line.contains("daemon restart"), "{line}");
+        assert!(!line.contains("CLI is old"), "{line}");
+    }
 }

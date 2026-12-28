@@ -150,6 +150,16 @@ impl Paths {
     }
 }
 
+impl Paths {
+    /// The `$FLEET_BIN` of the tabs fleet opens.
+    pub fn tab_fleet_bin(&self) -> String {
+        std::path::absolute(&self.fleet_bin)
+            .unwrap_or_else(|_| self.fleet_bin.clone())
+            .display()
+            .to_string()
+    }
+}
+
 /// Absolute against the current directory.
 pub fn absolute_path(v: &str) -> crate::Result<PathBuf> {
     std::path::absolute(v).map_err(|e| crate::Error::Io {
