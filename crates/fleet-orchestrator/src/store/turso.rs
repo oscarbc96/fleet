@@ -3075,6 +3075,59 @@ impl Store for TursoStore {
         finish(&c, r).await
     }
 
+    async fn set_rex_program_status(
+        &self,
+        id: RunId,
+        state: &str,
+        kind: Option<&str>,
+        msg: Option<&str>,
+    ) -> Result<bool> {
+        let c = self.begin().await?;
+        let now = self.now();
+        let r = async {
+            let row = one(
+                &c,
+                "SELECT runtime, prog_state, prog_kind FROM runs WHERE id=?1",
+                vec![Value::Integer(id)],
+            )
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("run {id}")))?;
+            let stored = row.os(1)?;
+            let keep = row.os(0)?.as_deref() == Some("opencode")
+                && kind.is_none()
+                && ((stored.as_deref() == Some(state) && row.os(2)?.is_some())
+                    || (state == "idle" && stored.as_deref() == Some("error")));
+            if keep {
+                // a repeated report is still activity for stall detection; `idle` never is
+                if state != "idle" {
+                    exec(
+                        &c,
+                        "UPDATE runs SET prog_at=?1 WHERE id=?2",
+                        vec![Value::Integer(now), Value::Integer(id)],
+                    )
+                    .await?;
+                }
+                return Ok(true);
+            }
+            let o = |v: Option<&str>| v.map_or(Value::Null, |s| Value::Text(s.into()));
+            exec(
+                &c,
+                "UPDATE runs SET prog_state=?1, prog_kind=?2, prog_msg=?3, prog_at=?4 WHERE id=?5",
+                vec![
+                    Value::Text(state.into()),
+                    o(kind),
+                    o(msg),
+                    Value::Integer(now),
+                    Value::Integer(id),
+                ],
+            )
+            .await?;
+            Ok(false)
+        }
+        .await;
+        finish(&c, r).await
+    }
+
     async fn set_run_cwd(&self, id: RunId, cwd: &str) -> Result<()> {
         let c = self.begin().await?;
         let now = self.now();

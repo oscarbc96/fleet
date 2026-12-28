@@ -290,6 +290,16 @@ fn fallback_reset(ctx: &SpawnCtx, cfg: &Config) -> i64 {
     ctx.clock.now().as_second() + cfg.liveness.limit_wait.as_secs() as i64
 }
 
+/// Whether [`on_status`] has still to answer the reported error: it is one it acts on, and the
+/// run neither waits out a limit nor is paused.
+pub(crate) fn unanswered(run: &RunRow) -> bool {
+    let kind = run.prog_kind.as_deref().unwrap_or("");
+    let class = classify_kind_or_text(kind, run.prog_msg.as_deref());
+    !matches!(class, Class::Other | Class::Network)
+        && run.limited_until.is_none()
+        && run.waiting_reason.as_deref() != Some(REFUSAL_PAUSE)
+}
+
 /// The run waits out its rate limit.
 async fn wait_out(ctx: &SpawnCtx, cfg: &Config, run: &RunRow) -> Result<()> {
     let until = reset_of(ctx, run).unwrap_or_else(|| fallback_reset(ctx, cfg));

@@ -120,6 +120,7 @@ fn busy_and_tool_events_beat() {
         "session.step.started",
         "session.tool.called",
         "session.tool.progress",
+        "session.step.ended",
     ] {
         assert_eq!(
             map_event(&ev(kind, json!({}))),
@@ -246,6 +247,39 @@ fn hook_spools_when_daemon_down() {
     let status: Vec<&Value> = lines.iter().filter(|l| l["op"] == "status").collect();
     assert_eq!(status.len(), 1);
     assert_eq!(status[0]["params"]["state"], "idle");
+}
+
+/// Issue #167: `retry` must not outlive the retry: a tool call or an ended step clears it, once.
+/// `step.started` also fires right before each retry, so it clears nothing.
+#[test]
+fn progress_after_a_retry_clears_it() {
+    for progress in ["session.tool.called", "session.step.ended"] {
+        let env = TestEnv::new();
+        let run = env.temp.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let retry = json!({"error": {"type": "provider.rate-limit", "message": "slow down"}});
+        for (kind, data) in [
+            (progress, json!({})),
+            ("session.retry.scheduled", retry),
+            ("session.step.started", json!({})),
+            (progress, json!({})),
+            (progress, json!({})),
+        ] {
+            env.fleet(&["hook", "opencode", "--run", run.to_str().unwrap()])
+                .env("FLEET_LAUNCH", "L-1")
+                .write_stdin(ev(kind, data).to_string())
+                .assert()
+                .code(0);
+        }
+        let spool = std::fs::read_to_string(env.temp.path().join("state/spool.jsonl")).unwrap();
+        let kinds: Vec<Value> = spool
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|l| l["params"]["state"] == "working")
+            .map(|l| l["params"]["kind"].clone())
+            .collect();
+        assert_eq!(kinds, [json!("retry"), Value::Null], "{progress}");
+    }
 }
 
 #[test]

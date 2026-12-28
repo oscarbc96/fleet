@@ -127,9 +127,10 @@ pub fn map_event(v: &Value) -> Vec<OcAction> {
     match kind {
         "session.created" => vec![OcAction::PluginSeen],
         "session.execution.started" => vec![OcAction::Beat, status("working", None, None)],
-        "session.step.started" | "session.tool.called" | "session.tool.progress" => {
-            vec![OcAction::Beat]
-        }
+        "session.step.started"
+        | "session.step.ended"
+        | "session.tool.called"
+        | "session.tool.progress" => vec![OcAction::Beat],
         // A retry is waiting out a provider limit: never a stall and never a failed round.
         "session.retry.scheduled" => vec![
             OcAction::Beat,
@@ -243,12 +244,28 @@ pub fn run_hook(paths: &Paths, run_dir: &Path, launch_id: &str, ticket_env: &str
     {
         actions.push(OcAction::PluginSeen);
     }
+    // Work after a reported retry or network error: the wait is over, so clear it. Not on
+    // `step.started`, which also fires right before each retry. The marker spares every other
+    // tool call a status report.
+    let waiting = run_dir.join("oc-waiting");
+    if matches!(
+        v["type"].as_str(),
+        Some("session.tool.called" | "session.step.ended")
+    ) && waiting.exists()
+    {
+        actions.push(status("working", None, None));
+    }
     for a in actions {
         match a {
             OcAction::Beat => {
                 let _ = hooks::beat(run_dir, None, SystemTime::now());
             }
             OcAction::Status { state, kind, msg } => {
+                if matches!(kind.as_deref(), Some("retry" | "network")) {
+                    let _ = std::fs::write(&waiting, "");
+                } else {
+                    let _ = std::fs::remove_file(&waiting);
+                }
                 let _ = hooks::report(paths, run_dir, launch_id, ticket_env, (state, kind, msg));
             }
             OcAction::Usage(cum) => {

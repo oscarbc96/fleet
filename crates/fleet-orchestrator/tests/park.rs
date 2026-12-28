@@ -590,6 +590,26 @@ async fn parked_opencode_worker_resumes_its_session_with_the_message_once() {
     assert_eq!(fx.state(&run).await, RunState::Running);
 }
 
+/// Issue #167: an errored turn has no `idle` after it, and such a run parks too.
+#[tokio::test]
+async fn an_errored_opencode_worker_in_review_is_parked() {
+    let fx = opencode_fx::Fx::new().await;
+    let run = fx.spawn(None).await;
+    opencode_fx::run_session(&fx, &run).await;
+    fx.store
+        .transition(run.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    fx.store
+        .set_program_status(run.id, Some("error"), Some("unknown"), None)
+        .await
+        .unwrap();
+    fs::write(fx.rex().join("screen.b1"), real_screen("opencode-composer")).unwrap();
+    fs::write(fx.rex().join("cursor.b1"), "19;6").unwrap();
+    let ps = "1 0 0.0 01:00 opencode\n";
+    assert!(try_park(&fx.ctx, fx.dir.path(), ps).await);
+}
+
 /// A second run in review, on worker host `vm`, idle for longer than any other.
 async fn placed_in_review(fx: &AccFx) -> RunRow {
     let ticket = "---\nid: T-2\ntitle: Second\nstate: ready\n---\n\nDo it.\n";

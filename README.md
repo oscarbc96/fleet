@@ -174,7 +174,7 @@ Finished runs land in a queue (`fleet review ls`, rendered to `REVIEW.md`) as pu
 
 ## Tab labels
 
-The tab of a run is labelled `<ticket> <state> <title>`, with ` ci:red`, ` ci:green` or ` ci:pending` when the PR has checks: `DEMO-12 review Fix the thing ci:green`. fleetd follows every state change on its next tick and writes only a changed text. A running opencode worker also shows what its plugin reports when that says more: `(idle)`, `(interrupted)`, `(retry)`, `(network)` or `(error)`, as in `DEMO-12 running (idle) Fix the thing`. The machine that owns the tab writes its label, so a run on a worker host is labelled by that host.
+The tab of a run is labelled `<ticket> <state> <title>`, with ` ci:red`, ` ci:green` or ` ci:pending` when the run has a PR (a PR with no checks shows `ci:pending`): `DEMO-12 review Fix the thing ci:green`. fleetd follows every state change on its next tick and writes only a changed text. A running opencode worker also shows what its plugin reports when that says more: `(idle)`, `(interrupted)`, `(retry)`, `(network)` or `(error)`, as in `DEMO-12 running (idle) Fix the thing`. The machine that owns the tab writes its label, so a run on a worker host is labelled by that host.
 
 ## Messaging a worker
 
