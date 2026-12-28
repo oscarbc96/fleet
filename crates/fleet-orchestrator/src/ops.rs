@@ -705,7 +705,11 @@ pub(crate) async fn resume_from_review(ctx: &SpawnCtx, run: &RunRow) -> Result<(
     ctx.store
         .transition(run.id, RunState::Running, Cause::ChangesAsked, None)
         .await?;
-    review::on_changes_asked(ctx, run.id).await
+    // the run is back at work: a reviewer that would not be abandoned does not hold that up
+    if let Err(e) = review::on_changes_asked(ctx, run.id).await {
+        tracing::warn!(ticket = %run.ticket, error = %e, "the reviewer was not abandoned");
+    }
+    Ok(())
 }
 
 /// A work run is stopped or closed: its open review run (queued or running) is abandoned, its

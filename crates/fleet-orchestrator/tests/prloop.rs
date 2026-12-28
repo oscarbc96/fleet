@@ -1585,3 +1585,126 @@ async fn feedback_that_relaunches_a_dead_worker_arrives_once() {
     let now = fs::read_to_string(PathBuf::from(&work.run_dir).join("inbox.now.md")).unwrap();
     assert_eq!(now.matches("Reviewers commented").count(), 1, "{now}");
 }
+
+/// A work run in review whose reviewer still waits in the queue.
+async fn in_review_with_queued_reviewer(fx: &Fx) -> (RunRow, RunRow) {
+    use fleet_orchestrator::state::{Cause, RunState};
+    let work = fx.work().await;
+    fx.store
+        .transition(work.id, RunState::Review, Cause::Worker, None)
+        .await
+        .unwrap();
+    let cfg = (fx.ctx.cfg_for)(&work.project);
+    let rv = fleet_orchestrator::review::on_worker_review(&fx.ctx, &cfg, work.id)
+        .await
+        .unwrap()
+        .expect("a reviewer");
+    let rv = fx.run(rv).await;
+    assert_eq!(rv.state, RunState::Queued);
+    (work, rv)
+}
+
+/// The reviewer's launch claims it between the look at its state and the close: it is closed all
+/// the same.
+#[tokio::test]
+async fn reviewer_that_starts_while_it_is_abandoned_is_closed() {
+    use fleet_orchestrator::state::{Cause, RunState};
+    let mut bad = Vec::new();
+    // the store serves its callers in turn: the claim goes after the `reads`th one of the abandon
+    for reads in 0..8 {
+        let fx = Fx::pr_fx(|_| {}).await;
+        let (work, rv) = in_review_with_queued_reviewer(&fx).await;
+        fx.store
+            .transition(work.id, RunState::Running, Cause::ChangesAsked, None)
+            .await
+            .unwrap();
+        let held = fx.store.hold().await;
+        let abandon = fleet_orchestrator::review::on_worker_working(&fx.ctx, work.id);
+        let claim = async {
+            for _ in 0..reads {
+                fx.store.get_run(rv.id).await.unwrap();
+            }
+            // refused once the reviewer is closed
+            let to = RunState::Spawning;
+            let _ = fx.store.transition(rv.id, to, Cause::Scheduler, None).await;
+        };
+        let release = async { drop(held) };
+        let (abandon, (), ()) = tokio::join!(abandon, claim, release);
+        let state = fx.run(rv.id).await.state;
+        if abandon.is_err() || state != RunState::Closed {
+            bad.push((reads, abandon.err().map(|e| e.to_string()), state));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A reviewer that cannot be abandoned does not cost the worker its relaunch: the feedback goes
+/// to a new launch, not into the tab of the old one, whose goal is over.
+#[tokio::test]
+async fn change_request_relaunches_although_the_reviewer_was_not_abandoned() {
+    let fx = Fx::pr_fx(|_| {}).await;
+    let (work, _rv) = in_review_with_queued_reviewer(&fx).await;
+    fx.forge.push_note(&repo(), 7, ic(1, "alice", "one"));
+    fx.store.fail_next_list_launches();
+    fx.tick().await;
+    fx.tick().await;
+    assert_eq!(
+        fx.store.list_launches(work.id).await.unwrap().len(),
+        2,
+        "sent: {}",
+        fx.sent()
+    );
+    assert!(!fx.sent().contains("Reviewers commented"), "{}", fx.sent());
+    let now = fs::read_to_string(PathBuf::from(&work.run_dir).join("inbox.now.md")).unwrap();
+    assert_eq!(now.matches("Reviewers commented").count(), 1);
+    let inbox = fs::read_to_string(PathBuf::from(&work.run_dir).join("inbox.md")).unwrap();
+    assert!(!inbox.contains("Reviewers commented"), "{inbox}");
+}
+
+/// The same for a red CI: the worker is relaunched with the failure although its reviewer could
+/// not be abandoned.
+#[tokio::test]
+async fn red_ci_relaunches_although_the_reviewer_was_not_abandoned() {
+    let fx = Fx::pr_fx(|_| {}).await;
+    let (work, _rv) = in_review_with_queued_reviewer(&fx).await;
+    fx.forge
+        .set_checks(vec![cr(1, "build", "completed", Some("failure"))]);
+    fx.store.fail_next_list_launches();
+    fx.tick().await;
+    fx.tick().await;
+    assert_eq!(
+        fx.store.list_launches(work.id).await.unwrap().len(),
+        2,
+        "sent: {}",
+        fx.sent()
+    );
+    assert!(!fx.sent().contains("CI is red"), "{}", fx.sent());
+    let now = fs::read_to_string(PathBuf::from(&work.run_dir).join("inbox.now.md")).unwrap();
+    assert!(now.contains("CI is red"), "{now}");
+}
+
+/// A message to a worker in review that is gone relaunches it although its reviewer could not
+/// be abandoned.
+#[tokio::test]
+async fn say_relaunches_a_dead_worker_although_the_reviewer_was_not_abandoned() {
+    let fx = Fx::pr_fx(|_| {}).await;
+    let (work, rv) = in_review_with_queued_reviewer(&fx).await;
+    let block = fx.store.latest_launch(work.id).await.unwrap().unwrap();
+    fs::remove_file(fx.rex().join("alive").join(block.block_id.unwrap())).unwrap();
+    let r = fleet_orchestrator::protocol::RunRef {
+        project: work.project.clone(),
+        ticket: work.ticket.clone(),
+        kind: work.kind,
+    };
+    // a launch row that cannot be read: the reviewer's launches, and only those, fail to list
+    let row = format!(
+        "INSERT INTO launches (id, run_id, n) VALUES ('bad', {}, -1)",
+        rv.id
+    );
+    let conn = fx.store.raw_connection().unwrap();
+    conn.execute(&row, ()).await.unwrap();
+    fleet_orchestrator::ops::say(&fx.ctx, &r, "also this")
+        .await
+        .unwrap();
+    assert_eq!(fx.store.list_launches(work.id).await.unwrap().len(), 2);
+}
