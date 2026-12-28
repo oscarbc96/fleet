@@ -912,7 +912,16 @@ pub async fn pass_placed(
             }
         });
         let not_yet = rebase.is_some_and(|w| w.not_before > now.as_second());
-        let target = if not_yet {
+        // a login that timed out is tried again only once its backoff is over
+        let login_wait = store
+            .meta_get(&crate::spawn::login_retry_key(run.id))
+            .await?
+            .and_then(|v| crate::ops::parse_relaunch_retry(&v))
+            .is_some_and(|(_, at)| at > now.as_second());
+        let target = if login_wait {
+            let why = run.waiting_reason.clone();
+            Place::Wait(why.unwrap_or_else(|| "waiting: the login timed out".into()))
+        } else if not_yet {
             let host = open_on.as_ref().map_or("", |(h, _)| h);
             Place::Wait(crate::review::rebase_reason(host))
         } else if let Some(why) = held {

@@ -568,6 +568,9 @@ pub fn run_run_call(paths: &Paths, call: &RunCall) -> Result<Option<String>, Str
                         run.ticket,
                         why.strip_prefix("waiting: ").unwrap_or(why)
                     ),
+                    None if out["launching"] == true => {
+                        format!("launching {}, see fleet peek/ls", run.ticket)
+                    }
                     None => format!("relaunched {}", run.ticket),
                 })
             }),

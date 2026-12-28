@@ -793,9 +793,18 @@ async fn stray_links_to_newest_attempt() {
 #[tokio::test]
 async fn spawning_with_a_running_block_becomes_running() {
     let fx = Fx::new(RunState::Spawning).await;
+    fx.store.0.meta_set("login_retry:1", "1:60").await.unwrap();
     let r = fx.start().await;
     assert_eq!(r.reattached, vec![1]);
     assert_eq!(fx.store.state(1).await, RunState::Running);
+    assert!(
+        fx.store
+            .0
+            .meta_get("login_retry:1")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// A run `ticket` in `spawning` whose launch never got a block (fleetd died after the window

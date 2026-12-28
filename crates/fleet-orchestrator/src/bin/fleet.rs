@@ -1146,6 +1146,9 @@ fn run() -> anyhow::Result<()> {
                     "queued {ticket}: waiting: {}",
                     printable(why.strip_prefix("waiting: ").unwrap_or(why))
                 ),
+                None if out["launching"] == true => {
+                    println!("launching {ticket}, see fleet peek/ls")
+                }
                 None => println!("relaunched {ticket}"),
             }
             for note in out["notes"].as_array().into_iter().flatten() {
@@ -3934,6 +3937,9 @@ fn palette(
             );
             match out["queued"].as_str() {
                 Some(why) => println!("queued {target}: waiting: {}", printable(why)),
+                None if out["launching"] == true => {
+                    println!("launching {target}, see fleet peek/ls")
+                }
                 None => println!("relaunched {target}"),
             }
         }

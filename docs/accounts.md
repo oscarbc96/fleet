@@ -118,7 +118,7 @@ fleet only ever runs `cswap run <account> -- <claude args>` and `cswap list --js
 
 ## opencode accounts
 
-At launch fleet runs `opencode auth switch --standalone <integration> <credential>` in the run's isolated data dir (bounded by `opencode.seed_timeout`). If it fails, the launch fails.
+At launch fleet runs `opencode auth switch --standalone <integration> <credential>` in the run's isolated data dir (bounded by `opencode.seed_timeout`). If it fails, the launch fails. A switch that runs out of that time is tried again instead: the run is queued with the relaunch backoff, and after `liveness.relaunch_max` timeouts in a row it fails. After a timeout a forced launch returns to the queue as a normal run with `force not kept` in its waiting reason; a plain `fleet relaunch` tries at once. On a hub, a run placed on a worker host fails at the first timeout. At most two launches run this step at the same time.
 
 ## Not included
 

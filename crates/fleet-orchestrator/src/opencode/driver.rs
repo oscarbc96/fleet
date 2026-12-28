@@ -107,6 +107,7 @@ pub(crate) async fn prepare(
     // the run's own data dir: the seed copy keeps accounts, never sessions (a relaunch keeps
     // the sessions it already has). The logins are the owner's current ones, set before the
     // switch of a pinned account
+    let turn = LOGINS.acquire().await.expect("never closed");
     super::prepare_dbs(&kit, &oc_bin, cfg.opencode.seed_timeout, &run_dir).await?;
 
     let plugin_dir = run_dir.join("config/opencode/plugins");
@@ -138,6 +139,7 @@ pub(crate) async fn prepare(
         )
         .await?;
     }
+    drop(turn);
     let model = run
         .model
         .clone()
@@ -282,6 +284,11 @@ pub(crate) async fn prepare(
     Ok((argv, first))
 }
 
+/// Launches that build their dbs and switch their login at once. Each switch boots a private
+/// opencode server, which takes seconds on a busy machine; two bound that load while one hung
+/// switch still does not stall every other launch.
+static LOGINS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 /// `opencode auth switch --standalone <integration> <credential>` in the run's isolated environment.
 async fn auth_switch(
     oc_bin: &Path,
@@ -291,11 +298,8 @@ async fn auth_switch(
     run_dir: &Path,
     timeout: std::time::Duration,
 ) -> Result<()> {
-    let failed = |why: &str| {
-        crate::Error::Other(format!(
-            "opencode auth switch {integration} {credential} failed: {why}"
-        ))
-    };
+    let said = |why: &str| format!("opencode auth switch {integration} {credential} failed: {why}");
+    let failed = |why: &str| crate::Error::Other(said(why));
     let mut cmd = tokio::process::Command::new(oc_bin);
     // standalone: never the owner's shared background service
     cmd.args(["auth", "switch", "--standalone", integration, credential])
@@ -306,7 +310,7 @@ async fn auth_switch(
         .kill_on_drop(true);
     let out = tokio::time::timeout(timeout, cmd.output())
         .await
-        .map_err(|_| failed("timed out"))?
+        .map_err(|_| crate::Error::LoginTimeout(said("timed out")))?
         .map_err(|e| failed(&e.to_string()))?;
     if out.status.success() {
         return Ok(());

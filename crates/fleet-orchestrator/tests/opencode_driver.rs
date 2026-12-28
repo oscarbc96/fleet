@@ -17,13 +17,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fleet_orchestrator::clock::Clock;
+use fleet_orchestrator::config::CapacityCfg;
 use fleet_orchestrator::events::EventKind;
 use fleet_orchestrator::liveness::Liveness;
 use fleet_orchestrator::opencode;
 use fleet_orchestrator::ops::{self};
 use fleet_orchestrator::probe::{Pressure, Sampler, SystemSample, Thermal};
 use fleet_orchestrator::protocol::{SetParams, SpawnOverrides, SwitchParams};
-use fleet_orchestrator::queue::{RecentSpawns, pass_with};
+use fleet_orchestrator::queue::{RecentSpawns, SlotGate, pass_with};
 use fleet_orchestrator::reconcile;
 use fleet_orchestrator::remote::hostcache::NoHosts;
 use fleet_orchestrator::spawn;
@@ -1730,6 +1731,258 @@ async fn auth_switch_failure_fails_launch() {
 
 struct Roomy;
 
+/// A pinned account whose switch is given `timeout`, and two tries in all.
+async fn slow_switch_fx(timeout: Duration) -> Fx {
+    login_fx(timeout, 2).await
+}
+
+async fn login_fx(timeout: Duration, tries: u32) -> Fx {
+    Fx::with("opencode", move |cfg| {
+        cfg.opencode.seed_timeout = timeout;
+        cfg.liveness.relaunch_max = tries;
+        cfg.accounts.insert(
+            "oc".into(),
+            fleet_orchestrator::config::AccountCfg {
+                runtime: "opencode".into(),
+                integration: Some("anthropic".into()),
+                credential: Some("work".into()),
+                ..Default::default()
+            },
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn auth_switch_timeout_requeues_and_the_next_try_starts() {
+    let fx = slow_switch_fx(Duration::from_secs(2)).await;
+    let params = fx.params(None);
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &params)
+        .await
+        .unwrap();
+    let hang = fx.run_dir().join("fake-auth-hang");
+    fs::write(&hang, "").unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+
+    let row = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(row.state, RunState::Queued);
+    let why = row.waiting_reason.unwrap_or_default();
+    assert!(why.contains("timed out"), "{why}");
+    assert_eq!(fx.windows(), 0);
+    // not due yet
+    let recent = RecentSpawns::default();
+    assert!(queue_pass(&fx, &recent).await.is_empty());
+    assert_eq!(fx.state(&run).await, RunState::Queued);
+
+    fs::remove_file(&hang).unwrap();
+    fx.clock.advance(Duration::from_secs(61));
+    queue_pass(&fx, &recent).await;
+    // the pass returns once the tab is open: the first message is still on its way
+    for _ in 0..500 {
+        if fx.state(&run).await == RunState::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fx.state(&run).await, RunState::Running);
+}
+
+#[tokio::test]
+async fn auth_switch_timeouts_fail_the_run_after_the_last_try() {
+    let fx = slow_switch_fx(Duration::from_secs(2)).await;
+    let params = fx.params(None);
+    let run = spawn::prepare_run(&fx.ctx, &fx.project, &fx.cfg, &params)
+        .await
+        .unwrap();
+    fs::write(fx.run_dir().join("fake-auth-hang"), "").unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Queued);
+
+    fx.clock.advance(Duration::from_secs(61));
+    queue_pass(&fx, &RecentSpawns::default()).await;
+    assert_eq!(fx.state(&run).await, RunState::Failed);
+    let status = fs::read_to_string(fx.run_dir().join("status")).unwrap();
+    assert!(
+        status.contains("timed out") && status.contains("2 tries"),
+        "{status}"
+    );
+    assert_eq!(fx.windows(), 0);
+}
+
+/// The daemon's own relaunch retries with the same backoff, and as often.
+#[tokio::test]
+async fn auth_switch_timeouts_end_the_daemons_relaunch_retries() {
+    let fx = slow_switch_fx(Duration::from_secs(2)).await;
+    let run = fx.spawn(None).await;
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    fs::write(fx.run_dir().join("fake-auth-hang"), "").unwrap();
+    let (r, o) = (fx.r(), SpawnOverrides::default());
+    // the tab is gone: nothing is left of the worker
+    fs::remove_file(fx.rex().join("blocks.json")).ok();
+    ops::relaunch_or_fail(&fx.ctx, &r, &o).await.unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    assert!(ops::relaunch_or_fail(&fx.ctx, &r, &o).await.is_err());
+    assert_eq!(fx.state(&run).await, RunState::Failed);
+    let status = fs::read_to_string(fx.run_dir().join("status")).unwrap();
+    assert!(status.contains("timed out"), "{status}");
+}
+
+#[tokio::test]
+async fn earlier_failures_of_another_kind_do_not_count_as_login_timeouts() {
+    let fx = slow_switch_fx(Duration::from_secs(2)).await;
+    let run = fx.spawn(None).await;
+    let key = ops::relaunch_retry_key(run.id);
+    fx.store.meta_set(&key, "2:0").await.unwrap();
+    fs::write(fx.run_dir().join("fake-auth-hang"), "").unwrap();
+    fs::remove_file(fx.rex().join("blocks.json")).ok();
+    ops::relaunch_or_fail(&fx.ctx, &fx.r(), &SpawnOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(fx.state(&run).await, RunState::Running);
+}
+
+#[tokio::test]
+async fn login_timeout_requeues_are_not_dead_worker_relaunches() {
+    let fx = login_fx(Duration::from_secs(2), 5).await;
+    let run = queue_run(&fx, "T-1", "opencode").await;
+    let hang = Path::new(&run.run_dir).join("fake-auth-hang");
+    fs::write(&hang, "").unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fs::remove_file(&hang).unwrap();
+    fx.clock.advance(Duration::from_secs(61));
+    queue_pass(&fx, &RecentSpawns::default()).await;
+    settled(&fx, &run).await;
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    let launches = fx.store.list_launches(run.id).await.unwrap();
+    assert_eq!(launches.len(), 2);
+    let counted = fx
+        .store
+        .count_scheduler_relaunches(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(counted, 0);
+
+    tab_dies(&fx, &run).await;
+    fx.store
+        .transition(run.id, RunState::Failed, Cause::Daemon, Some("died".into()))
+        .await
+        .unwrap();
+    fx.store
+        .set_fail_kind(run.id, Some("process_exited"))
+        .await
+        .unwrap();
+    liveness_pass(&fx).await;
+    queue_pass(&fx, &RecentSpawns::default()).await;
+    settled(&fx, &run).await;
+    assert_eq!(fx.state(&run).await, RunState::Running);
+    let counted = fx
+        .store
+        .count_scheduler_relaunches(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(counted, 1, "the dead-worker relaunch is counted");
+}
+
+#[tokio::test]
+async fn a_forced_launch_does_not_keep_its_force_after_a_login_timeout() {
+    let fx = slow_switch_fx(Duration::from_secs(2)).await;
+    let run = queue_run(&fx, "T-1", "opencode").await;
+    let hang = Path::new(&run.run_dir).join("fake-auth-hang");
+    fs::write(&hang, "").unwrap();
+    ops::force_start(&fx.ctx, run.id).await.unwrap();
+    for _ in 0..500 {
+        let row = fx.store.get_run(run.id).await.unwrap();
+        if row.waiting_reason.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let row = fx.store.get_run(run.id).await.unwrap();
+    assert_eq!(row.state, RunState::Queued);
+    let why = row.waiting_reason.unwrap_or_default();
+    assert!(why.contains("force not kept"), "{why}");
+    fs::remove_file(&hang).unwrap();
+    fx.clock.advance(Duration::from_secs(61));
+    // no slot at all: the retry is a normal queued run
+    let mut machine = fx.cfg.capacity.clone();
+    machine.hard_max = 0;
+    machine.light_max = 0;
+    pass_on(&fx, machine, &RecentSpawns::default()).await;
+    settled(&fx, &run).await;
+    assert_eq!(fx.state(&run).await, RunState::Queued);
+}
+
+/// Every slot taken: the relaunch stays queued.
+struct NoSlot;
+
+#[async_trait]
+impl SlotGate for NoSlot {
+    async fn claim(&self, _: i64) -> fleet_orchestrator::Result<bool> {
+        Ok(false)
+    }
+}
+
+#[tokio::test]
+async fn a_plain_relaunch_of_a_run_in_login_backoff_starts_it_now() {
+    let fx = slow_switch_fx(Duration::from_secs(2)).await;
+    let run = queue_run(&fx, "T-1", "opencode").await;
+    let hang = Path::new(&run.run_dir).join("fake-auth-hang");
+    fs::write(&hang, "").unwrap();
+    spawn::start(&fx.ctx, run.id).await.unwrap();
+    fs::remove_file(&hang).unwrap();
+    let (r, o) = (fx.r(), SpawnOverrides::default());
+    ops::relaunch_gated(&fx.ctx, &r, false, false, &o, false, None, Some(&NoSlot))
+        .await
+        .unwrap();
+    // no time passed: only the backoff would hold it
+    queue_pass(&fx, &RecentSpawns::default()).await;
+    settled(&fx, &run).await;
+    assert_eq!(fx.state(&run).await, RunState::Running);
+}
+
+/// Wait for a launch a queue pass left in its task.
+async fn settled(fx: &Fx, run: &RunRow) {
+    for _ in 0..500 {
+        if fx.state(run).await != RunState::Spawning {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn at_most_two_launches_switch_their_login_at_once() {
+    let fx = slow_switch_fx(Duration::from_secs(30)).await;
+    let mut runs = Vec::new();
+    for id in ["T-1", "T-2", "T-3"] {
+        let run = queue_run(&fx, id, "opencode").await;
+        fs::write(Path::new(&run.run_dir).join("fake-auth-slow"), "").unwrap();
+        runs.push(run);
+    }
+    let (a, b, c) = tokio::join!(
+        spawn::start(&fx.ctx, runs[0].id),
+        spawn::start(&fx.ctx, runs[1].id),
+        spawn::start(&fx.ctx, runs[2].id),
+    );
+    a.unwrap();
+    b.unwrap();
+    c.unwrap();
+    let log = fx
+        .run_dir()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("switching.log");
+    let seen: Vec<u32> = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|l| l.trim().parse().unwrap())
+        .collect();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(seen.iter().all(|n| *n <= 2), "{seen:?}");
+}
+
 impl Sampler for Roomy {
     fn sample(&self, _: &Path) -> fleet_orchestrator::Result<SystemSample> {
         Ok(SystemSample {
@@ -1747,6 +2000,10 @@ impl Sampler for Roomy {
 async fn queue_pass(fx: &Fx, recent: &RecentSpawns) -> Vec<i64> {
     let mut machine = fx.cfg.capacity.clone();
     machine.hard_max = 2;
+    pass_on(fx, machine, recent).await
+}
+
+async fn pass_on(fx: &Fx, machine: CapacityCfg, recent: &RecentSpawns) -> Vec<i64> {
     let cfg = fx.cfg.clone();
     let report = pass_with(
         &*fx.store,
