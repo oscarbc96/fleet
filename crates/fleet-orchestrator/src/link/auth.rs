@@ -60,7 +60,8 @@ pub fn nonce() -> Result<[u8; 32]> {
 }
 
 pub fn proof(key: &LinkKey, role: Role, host: &str, worker: &[u8; 32], hub: &[u8; 32]) -> [u8; 32] {
-    let mut mac = Hmac::<Sha256>::new_from_slice(&key.0).expect("HMAC takes a key of any length");
+    let mut mac = <Hmac<Sha256> as hmac::digest::KeyInit>::new_from_slice(&key.0)
+        .expect("HMAC takes a key of any length");
     for part in [
         b"fleet-hub-v1|".as_slice(),
         role.as_str().as_bytes(),
