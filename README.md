@@ -31,6 +31,16 @@ Queued runs start by explicit priority, then reviews (a review run, or a run wit
 
 When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
 
+### Upgrading to 0.6.7
+
+- From 0.6.6: no database migration and no config change. From an older version, read the notes below first.
+- Run `claude plugin update fleet@fleet`: the manager and worker skills changed to match the new message delivery. Restart a running manager for it to read them.
+- Fleet now answers the "Trust this repository?" dialog of Claude Code 2.1.358, which held up the first worker in a new worktree.
+- opencode is started from its real binary, never from a mise shim. If fleet cannot find the binary behind the shim, the launch fails and names the shim.
+- A message kept for a busy worker is now typed in once the worker is idle with an empty input box. A dead or parked worker is not started for it. In hub mode, an older hub keeps showing a run as blocked or in review after a worker host delivered its message, so upgrade the hub too.
+- After a usage limit or a network outage, a `continue` that cannot be typed is retried, and you are told if a worker at rest still does not take it.
+- A change request or red CI that arrives while the reviewer is starting now relaunches the worker.
+
 ### Upgrading to 0.6.6
 
 - From 0.6.5: no database migration and no config change. From an older version, read the notes below first.
