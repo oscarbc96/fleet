@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jiff::Timestamp;
+use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
 use crate::config::Config;
@@ -38,6 +39,12 @@ impl GoWindow {
     /// A window whose limit is used up: at 100% or reported rate-limited.
     pub fn is_full(&self) -> bool {
         self.percent >= 100.0 || self.status != "ok"
+    }
+
+    /// Whether the window has not reset since it was read; once it has, its numbers are
+    /// unknown.
+    pub(crate) fn is_current(&self, now: i64) -> bool {
+        self.resets_at.is_none_or(|r| r > now)
     }
 }
 
@@ -117,6 +124,8 @@ pub struct GoSource {
     paths: Paths,
     timeout: Duration,
     http: reqwest::Client,
+    /// [`USAGE_URL`]; only a test can point it at a fake server.
+    url: String,
     reading: Arc<Mutex<Reading>>,
 }
 
@@ -156,8 +165,15 @@ impl GoSource {
             paths,
             timeout: TIMEOUT,
             http,
+            url: USAGE_URL.to_owned(),
             reading: Arc::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_url(mut self, url: &str) -> GoSource {
+        self.url = url.to_owned();
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> GoSource {
@@ -173,36 +189,57 @@ impl GoSource {
     /// running. One account's failure does not affect another's, and a failed read keeps the
     /// last good one. Nothing here waits on the network: each request is its own task.
     pub async fn refresh(&self, cfg: &Config) {
-        let accounts = targets(cfg);
+        self.start(cfg, true).await;
+    }
+
+    /// Start a read of each Go account whose own last attempt is a minute old. Like
+    /// [`GoSource::refresh`], it does not wait for the answers.
+    pub async fn poll(&self, cfg: &Config) {
+        self.start(cfg, false).await;
+    }
+
+    /// [`GoSource::poll`], then wait for the reads it started (each has the timeout): for a
+    /// process that shows them and exits.
+    pub async fn read(&self, cfg: &Config) {
+        for task in self.start(cfg, false).await {
+            if let Err(e) = task.await {
+                tracing::warn!(error = %e, "opencode usage read failed");
+            }
+        }
+    }
+
+    /// Start the reads of the due accounts (`all` makes every account due), and forget the
+    /// accounts that are no longer configured.
+    async fn start(&self, cfg: &Config, all: bool) -> Vec<JoinHandle<()>> {
+        let mut accounts = targets(cfg);
+        let now = self.clock.now().as_second();
+        {
+            let mut reading = self.reading();
+            reading
+                .accounts
+                .retain(|name, _| accounts.iter().any(|(t, _)| t == name));
+            accounts.retain(|(name, _)| {
+                let poll = reading.accounts.entry(name.clone()).or_default();
+                let due =
+                    !poll.in_flight && (all || poll.tried.is_none_or(|t| now - t >= REFRESH_SECS));
+                if due {
+                    poll.in_flight = true;
+                    poll.tried = Some(now);
+                }
+                due
+            });
+        }
         if accounts.is_empty() {
-            return;
+            return Vec::new();
         }
         // the tokens of every account from one private copy of the owner's db
         let tokens = crate::opencode::seed::credential_tokens(&self.paths, &accounts).await;
-        let now = self.clock.now().as_second();
+        let mut tasks = Vec::new();
         for (name, _) in &accounts {
-            if self
-                .reading()
-                .accounts
-                .get(name)
-                .is_some_and(|p| p.in_flight)
-            {
-                continue;
-            }
             let token = match &tokens {
                 Ok(map) => map.get(name).cloned().flatten(),
                 Err(_) => None,
             };
-            self.reading()
-                .accounts
-                .entry(name.clone())
-                .or_default()
-                .in_flight = true;
-            self.reading()
-                .accounts
-                .entry(name.clone())
-                .or_default()
-                .tried = Some(now);
             let (http, clock, reading, name, timeout) = (
                 self.http.clone(),
                 self.clock.clone(),
@@ -210,19 +247,23 @@ impl GoSource {
                 name.clone(),
                 self.timeout,
             );
-            tokio::spawn(async move {
+            let url = self.url.clone();
+            tasks.push(tokio::spawn(async move {
                 let read = async {
                     let token = token
                         .as_deref()
                         .ok_or(PollError::Other("no opencode credential".into()))?;
-                    fetch_usage(&http, USAGE_URL, token).await
+                    fetch_usage(&http, &url, token).await
                 };
                 let out = tokio::time::timeout(timeout, read)
                     .await
                     .unwrap_or_else(|_| Err(PollError::Other("timed out".into())));
                 let now = clock.now().as_second();
                 let mut map = lock(&reading);
-                let poll = map.accounts.entry(name).or_default();
+                // the account may have left the config while it was read
+                let Some(poll) = map.accounts.get_mut(&name) else {
+                    return;
+                };
                 poll.in_flight = false;
                 match out {
                     Ok(usage) => {
@@ -231,27 +272,9 @@ impl GoSource {
                     }
                     Err(why) => poll.error = Some(why.to_string()),
                 }
-            });
+            }));
         }
-    }
-
-    /// Read again when a Go account is configured and the last attempt is a minute old.
-    pub async fn poll(&self, cfg: &Config) {
-        if targets(cfg).is_empty() {
-            return;
-        }
-        let now = self.clock.now().as_second();
-        let due = {
-            let reading = self.reading();
-            reading.accounts.is_empty()
-                || reading
-                    .accounts
-                    .values()
-                    .any(|p| p.tried.is_none_or(|t| now - t >= REFRESH_SECS))
-        };
-        if due {
-            self.refresh(cfg).await;
-        }
+        tasks
     }
 }
 
@@ -630,5 +653,213 @@ mod tests {
         let debug = format!("{source:?}");
         assert!(!debug.contains(SECRET));
         assert!(!err.to_string().contains(SECRET));
+    }
+
+    /// An owner db with one `opencode` credential per `(label, key)`, and the paths to it.
+    async fn owner_db(rows: &[(&str, &str)]) -> (tempfile::TempDir, Paths) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let database = ::turso::Builder::new_local(&db.to_string_lossy())
+            .build()
+            .await
+            .unwrap();
+        let conn = database.connect().unwrap();
+        conn.execute(
+            "CREATE TABLE credential (id TEXT, integration_id TEXT, label TEXT, value TEXT, active INTEGER, time_created INTEGER, time_updated INTEGER)",
+            (),
+        )
+        .await
+        .unwrap();
+        for (label, key) in rows {
+            let value = format!(r#"{{"type":"api","key":"{key}"}}"#);
+            conn.execute(
+                "INSERT INTO credential (id, integration_id, label, value, active) VALUES (?1,'opencode',?1,?2,1)",
+                ::turso::params_from_iter(vec![
+                    ::turso::Value::Text((*label).to_owned()),
+                    ::turso::Value::Text(value),
+                ]),
+            )
+            .await
+            .unwrap();
+        }
+        let mut ck = conn
+            .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
+            .await
+            .unwrap();
+        let _ = ck.next().await;
+        drop(conn);
+        drop(database);
+        let home = dir.path().to_string_lossy().into_owned();
+        let paths = Paths::from_lookup(|k| (k == "FLEET_OPENCODE_HOME").then(|| home.clone()));
+        (dir, paths)
+    }
+
+    fn go_cfg(names: &[&str]) -> Config {
+        let mut cfg = crate::config::embedded_default().unwrap();
+        for name in names {
+            cfg.accounts.insert(
+                (*name).to_owned(),
+                crate::config::AccountCfg {
+                    runtime: "opencode".into(),
+                    integration: Some(INTEGRATION.into()),
+                    credential: Some((*name).to_owned()),
+                    ..Default::default()
+                },
+            );
+        }
+        cfg
+    }
+
+    fn body(percent: u32) -> String {
+        let w =
+            format!(r#"{{"status":"ok","percent":{percent},"resetsAt":"2030-02-01T00:00:00Z"}}"#);
+        format!(r#"{{"usage":{{"rolling":{w},"weekly":{w},"monthly":{w}}}}}"#)
+    }
+
+    async fn mock_key(server: &wiremock::MockServer, key: &str, status: u16, percent: u32) {
+        wiremock::Mock::given(wiremock::matchers::header(
+            "Authorization",
+            format!("Bearer {key}").as_str(),
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(status).set_body_string(body(percent)))
+        .mount(server)
+        .await;
+    }
+
+    async fn hits(server: &wiremock::MockServer, key: &str) -> usize {
+        let want = format!("Bearer {key}");
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r.headers
+                    .get("authorization")
+                    .is_some_and(|v| v == want.as_str())
+            })
+            .count()
+    }
+
+    fn fake_source(paths: Paths, url: &str) -> (Arc<FakeClock>, GoSource) {
+        let clock = Arc::new(FakeClock::new("2030-01-01T00:00:00Z".parse().unwrap()));
+        let source = GoSource::new(clock.clone(), paths).with_url(url);
+        (clock, source)
+    }
+
+    fn weekly(source: &GoSource, name: &str) -> Option<f64> {
+        match source.snapshot().get(name)? {
+            OpencodeStatus::Usage(u) => Some(u.weekly.percent),
+            OpencodeStatus::Unknown(_) => None,
+        }
+    }
+
+    fn advance(clock: &FakeClock, secs: u64) {
+        clock.advance(Duration::from_secs(secs));
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_keeps_the_last_good_one() {
+        let (_dir, paths) = owner_db(&[("a", "ka")]).await;
+        let server = wiremock::MockServer::start().await;
+        mock_key(&server, "ka", 200, 7).await;
+        let (clock, source) = fake_source(paths, &server.uri());
+        let cfg = go_cfg(&["a"]);
+        source.read(&cfg).await;
+        assert_eq!(weekly(&source, "a"), Some(7.0));
+        server.reset().await;
+        mock_key(&server, "ka", 500, 0).await;
+        advance(&clock, 3600);
+        source.read(&cfg).await;
+        assert_eq!(hits(&server, "ka").await, 1);
+        assert_eq!(weekly(&source, "a"), Some(7.0));
+    }
+
+    #[tokio::test]
+    async fn one_account_failing_does_not_affect_another() {
+        let (_dir, paths) = owner_db(&[("a", "ka"), ("b", "kb")]).await;
+        let server = wiremock::MockServer::start().await;
+        mock_key(&server, "ka", 401, 0).await;
+        mock_key(&server, "kb", 200, 9).await;
+        let (_clock, source) = fake_source(paths, &server.uri());
+        source.read(&go_cfg(&["a", "b"])).await;
+        assert_eq!(weekly(&source, "a"), None);
+        assert_eq!(weekly(&source, "b"), Some(9.0));
+    }
+
+    #[tokio::test]
+    async fn each_account_is_polled_on_its_own_interval() {
+        let (_dir, paths) = owner_db(&[("a", "ka"), ("b", "kb")]).await;
+        let server = wiremock::MockServer::start().await;
+        mock_key(&server, "ka", 200, 1).await;
+        mock_key(&server, "kb", 200, 2).await;
+        let (clock, source) = fake_source(paths, &server.uri());
+        source.read(&go_cfg(&["a"])).await;
+        advance(&clock, 30);
+        // an account added later is read at once, and only that one
+        source.read(&go_cfg(&["a", "b"])).await;
+        assert_eq!(
+            (hits(&server, "ka").await, hits(&server, "kb").await),
+            (1, 1)
+        );
+        advance(&clock, 30);
+        source.read(&go_cfg(&["a", "b"])).await;
+        assert_eq!(
+            (hits(&server, "ka").await, hits(&server, "kb").await),
+            (2, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removed_account_does_not_make_the_others_due() {
+        let (_dir, paths) = owner_db(&[("a", "ka"), ("b", "kb")]).await;
+        let server = wiremock::MockServer::start().await;
+        mock_key(&server, "ka", 200, 1).await;
+        mock_key(&server, "kb", 200, 2).await;
+        let (clock, source) = fake_source(paths, &server.uri());
+        source.read(&go_cfg(&["a", "b"])).await;
+        advance(&clock, 60);
+        source.read(&go_cfg(&["a"])).await;
+        advance(&clock, 5);
+        source.read(&go_cfg(&["a"])).await;
+        assert_eq!(
+            (hits(&server, "ka").await, hits(&server, "kb").await),
+            (2, 1)
+        );
+        assert!(!source.snapshot().contains_key("b"));
+    }
+
+    #[tokio::test]
+    async fn refresh_reads_every_account_now() {
+        let (_dir, paths) = owner_db(&[("a", "ka")]).await;
+        let server = wiremock::MockServer::start().await;
+        mock_key(&server, "ka", 200, 3).await;
+        let (_clock, source) = fake_source(paths, &server.uri());
+        let cfg = go_cfg(&["a"]);
+        source.read(&cfg).await;
+        source.refresh(&cfg).await;
+        for _ in 0..500 {
+            if hits(&server, "ka").await == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(hits(&server, "ka").await, 2);
+    }
+
+    // `account ls` without a daemon reads on a runtime it drops right after.
+    #[test]
+    fn a_read_is_done_when_its_runtime_goes_away() {
+        let outer = tokio::runtime::Runtime::new().unwrap();
+        let (_dir, paths) = outer.block_on(owner_db(&[("a", "ka")]));
+        let server = outer.block_on(wiremock::MockServer::start());
+        outer.block_on(mock_key(&server, "ka", 200, 4));
+        let (_clock, source) = fake_source(paths, &server.uri());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(source.read(&go_cfg(&["a"])));
+        assert_eq!(weekly(&source, "a"), Some(4.0));
     }
 }

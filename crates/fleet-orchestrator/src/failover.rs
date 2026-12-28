@@ -271,7 +271,11 @@ pub async fn on_status(
     {
         // an opencode Go limit used up: mark the account until its reset, else limit_wait.
         // Other opencode billing errors (an unavailable model) do not block the account.
-        limit_account(ctx, &cfg, &run, kind, reset_of(ctx, &run)).await?;
+        let reset = match reset_of(ctx, &run) {
+            Some(at) => Some(at),
+            None => usage_reset(ctx, &cfg, &run).await?,
+        };
+        limit_account(ctx, &cfg, &run, kind, reset).await?;
     }
     match (class, cfg.on_limit) {
         (Class::Failover, _) | (Class::Limit, OnLimit::Failover) => {
@@ -310,6 +314,19 @@ fn opencode_used_up(text: Option<&str>) -> bool {
 fn reset_of(ctx: &SpawnCtx, run: &RunRow) -> Option<i64> {
     let msg = run.prog_msg.as_deref()?;
     reset_time(msg, ctx.clock.now(), TimeZone::system())
+}
+
+/// When the last Go usage reading of the run's account says its full window resets.
+async fn usage_reset(ctx: &SpawnCtx, cfg: &Config, run: &RunRow) -> Result<Option<i64>> {
+    let launch = ctx.store.latest_launch(run.id).await?;
+    let Some(name) = launch.and_then(|l| l.account) else {
+        return Ok(None);
+    };
+    Ok(accounts::opencode_limit(
+        ctx.opencode_source().snapshot().get(&name),
+        cfg.cswap.threshold,
+        ctx.clock.now().as_second(),
+    ))
 }
 
 fn fallback_reset(ctx: &SpawnCtx, cfg: &Config) -> i64 {

@@ -1775,7 +1775,7 @@ fn read_opencode(
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(source.poll(cfg));
+        .block_on(source.read(cfg));
     Ok(source)
 }
 

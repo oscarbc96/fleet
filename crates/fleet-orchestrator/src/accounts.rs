@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::config::{AccountCfg, Config, CswapCfg};
-use crate::cswap::{CswapAccount, CswapSource, CswapState};
+use crate::cswap::{CswapAccount, CswapSource, CswapState, FiveHour};
 use crate::opencode::{OpencodeStatus, OpencodeUsageSource};
 use crate::paths::Paths;
 use crate::protocol::{AccountNameParams, AccountUseParams, AccountView};
@@ -158,6 +158,8 @@ pub enum CswapStatus {
         pct: f64,
         resets_at: Option<i64>,
         will_last: bool,
+        /// Shown by `account ls`; selection does not read it.
+        five_hour: Option<FiveHour>,
     },
     /// cswap lists no account for the selector.
     Unknown(String),
@@ -200,6 +202,7 @@ pub(crate) fn cswap_statuses(
                                 pct: c.pct,
                                 resets_at: c.resets_at,
                                 will_last: c.will_last,
+                                five_hour: c.five_hour.clone(),
                             },
                         },
                     }
@@ -243,17 +246,33 @@ pub fn cswap_pcts(cfg: &Config, source: &dyn CswapSource) -> BTreeMap<String, f6
         .collect()
 }
 
+/// ` resets <date>` in local time, empty without a reset.
+fn resets_text(resets_at: Option<i64>) -> String {
+    resets_at
+        .and_then(|at| Timestamp::from_second(at).ok())
+        .map_or_else(String::new, |t| {
+            let at = t.to_zoned_datetime(TimeZone::system());
+            format!(" resets {}", at.strftime("%b %d %H:%M"))
+        })
+}
+
 /// The `account ls` text of a cswap account.
-fn cswap_text(status: &CswapStatus) -> String {
+fn cswap_text(status: &CswapStatus, now: i64) -> String {
     match status {
-        CswapStatus::Usage { pct, resets_at, .. } => {
-            let resets = resets_at
-                .and_then(|at| Timestamp::from_second(at).ok())
-                .map_or_else(String::new, |t| {
-                    let at = t.to_zoned_datetime(TimeZone::system());
-                    format!(" resets {}", at.strftime("%b %d %H:%M"))
-                });
-            format!("cswap {pct:.0}%{resets}")
+        CswapStatus::Usage {
+            pct,
+            resets_at,
+            five_hour,
+            ..
+        } => {
+            let five = five_hour.as_ref().map_or_else(String::new, |w| {
+                if w.resets_at.is_some_and(|r| r <= now) {
+                    "; 5h unknown".into()
+                } else {
+                    format!("; 5h {:.0}%{}", w.pct, resets_text(w.resets_at))
+                }
+            });
+            format!("cswap {pct:.0}%{}{five}", resets_text(*resets_at))
         }
         CswapStatus::Unknown(why) => format!("cswap: {why}"),
         CswapStatus::NoUsage(status) => format!("cswap usage unknown ({status})"),
@@ -265,19 +284,19 @@ fn cswap_text(status: &CswapStatus) -> String {
 }
 
 /// The `account ls` text of an opencode account's Go usage.
-fn opencode_text(status: &OpencodeStatus) -> String {
+fn opencode_text(status: &OpencodeStatus, now: i64) -> String {
     match status {
         OpencodeStatus::Usage(usage) => {
             let win = |label: &str, w: &crate::opencode::GoWindow| {
-                let resets = w
-                    .resets_at
-                    .and_then(|at| Timestamp::from_second(at).ok())
-                    .map_or_else(String::new, |t| {
-                        let at = t.to_zoned_datetime(TimeZone::system());
-                        format!(" resets {}", at.strftime("%b %d %H:%M"))
-                    });
-                let state = if w.is_full() { "full" } else { "" };
-                format!("{label} {:.0}%{resets}{state}", w.percent)
+                if !w.is_current(now) {
+                    return format!("{label} unknown");
+                }
+                let state = if w.is_full() { " full" } else { "" };
+                format!(
+                    "{label} {:.0}%{}{state}",
+                    w.percent,
+                    resets_text(w.resets_at)
+                )
             };
             format!(
                 "opencode {}; {}; {}",
@@ -410,7 +429,7 @@ fn block(
         }
         _ => None,
     };
-    let go = opencode_limit(view.opencode.get(name), now);
+    let go = opencode_limit(view.opencode.get(name), threshold, now);
     let until = [limited, spent, go].into_iter().flatten().max();
     if let Some(until) = until {
         Some(Block::Limited(until))
@@ -438,17 +457,21 @@ fn block(
     }
 }
 
-/// When an opencode account's Go usage limits it: a window at or over the threshold (a full
-/// window), limited until the latest reset of the full windows. A full window whose reset is
-/// already past has reset and blocks nothing.
-fn opencode_limit(status: Option<&OpencodeStatus>, now: i64) -> Option<i64> {
+/// When an opencode account's Go usage limits it: a window at or over the threshold (or
+/// reported full), until the latest reset of those windows. A window whose reset is past has
+/// reset and blocks nothing.
+pub(crate) fn opencode_limit(
+    status: Option<&OpencodeStatus>,
+    threshold: f64,
+    now: i64,
+) -> Option<i64> {
     let OpencodeStatus::Usage(usage) = status? else {
         return None;
     };
     [&usage.rolling, &usage.weekly, &usage.monthly]
         .into_iter()
-        .filter(|w| w.is_full())
-        .filter_map(|w| w.resets_at.filter(|&r| r > now))
+        .filter(|w| w.is_current(now) && (w.percent >= threshold || w.is_full()))
+        .filter_map(|w| w.resets_at)
         .max()
 }
 
@@ -461,9 +484,9 @@ fn reserve_bound(view: &AccountsView, name: &str, a: &AccountCfg, now: i64) -> b
     let reserve = a.reserve;
     let hit = |pct: f64| pct >= 100.0 - reserve;
     let opencode = match view.opencode.get(name) {
-        Some(OpencodeStatus::Usage(usage)) => {
-            hit(usage.weekly.percent) || hit(usage.monthly.percent)
-        }
+        Some(OpencodeStatus::Usage(usage)) => [&usage.weekly, &usage.monthly]
+            .into_iter()
+            .any(|w| w.is_current(now) && hit(w.percent)),
         _ => false,
     };
     let cswap = match view.cswap.get(name) {
@@ -797,7 +820,7 @@ pub async fn ls_rows(
         // a full Go window limits the account until its reset, as `account ls` shows
         let limited_until = [
             state.and_then(|s| s.limited_until).filter(|u| *u > now),
-            opencode_limit(opencode.get(name), now),
+            opencode_limit(opencode.get(name), cfg.cswap.threshold, now),
         ]
         .into_iter()
         .flatten()
@@ -822,8 +845,8 @@ pub async fn ls_rows(
                 .map(|(scope, _)| scope.clone())
                 .collect(),
             live: u32::try_from(live).unwrap_or(u32::MAX),
-            cswap: cswap.get(name).map(cswap_text),
-            opencode: opencode.get(name).map(opencode_text),
+            cswap: cswap.get(name).map(|s| cswap_text(s, now)),
+            opencode: opencode.get(name).map(|s| opencode_text(s, now)),
         });
     }
     Ok(rows)
@@ -1201,7 +1224,10 @@ mod tests {
         let mut m = BTreeMap::new();
         m.insert("full".into(), full.clone());
         let v = view(m);
-        assert_eq!(opencode_limit(v.opencode.get("full"), now), Some(reset));
+        assert_eq!(
+            opencode_limit(v.opencode.get("full"), 90.0, now),
+            Some(reset)
+        );
         // not picked
         let cfg = cfg_accounts(&[("full", oc("full", "f")), ("other", oc("other", "o"))]);
         let mut m2 = BTreeMap::new();
@@ -1239,7 +1265,7 @@ mod tests {
         }
         let mut m = BTreeMap::new();
         m.insert("fast".into(), fast);
-        m.insert("slow".into(), go(0.0, 90.0, 90.0));
+        m.insert("slow".into(), go(0.0, 80.0, 80.0));
         let cfg = cfg_accounts(&[
             (
                 "fast",
@@ -1277,7 +1303,7 @@ mod tests {
     fn reserve_holds_back_new_workers_but_not_a_requested_account() {
         let now = at("2030-01-01T00:00:00Z");
         let mut m = BTreeMap::new();
-        m.insert("low".into(), go(0.0, 90.0, 0.0));
+        m.insert("low".into(), go(0.0, 88.0, 0.0));
         m.insert("fine".into(), go(0.0, 0.0, 0.0));
         let cfg = cfg_accounts(&[
             (
@@ -1289,7 +1315,7 @@ mod tests {
             ),
             ("fine", oc("fine", "f")),
         ]);
-        // 90% used leaves 10%, under the 15% reserve: low is skipped for new workers
+        // 88% used leaves 12%, under the 15% reserve: low is skipped for new workers
         assert_eq!(
             eligible(&cfg, &view(m.clone()), "opencode", "demo", now),
             ["fine"]
@@ -1349,6 +1375,7 @@ mod tests {
                 pct: 0.0,
                 resets_at: Some(now + 24 * 3600),
                 will_last: false,
+                five_hour: None,
             },
         );
         m.insert(
@@ -1357,6 +1384,7 @@ mod tests {
                 pct: 40.0,
                 resets_at: Some(now + 5 * 24 * 3600),
                 will_last: true,
+                five_hour: None,
             },
         );
         let mut v = view(BTreeMap::new());
@@ -1397,7 +1425,92 @@ mod tests {
             .unwrap();
         let row = &rows[0];
         assert_eq!(row.limited_until, Some(reset));
-        assert!(row.opencode.as_deref().unwrap().contains("weekly"));
+        let text = row.opencode.as_deref().unwrap();
+        assert!(text.contains("weekly 100% resets "), "{text}");
+        assert!(text.contains(" full; monthly"), "{text}");
         assert!(render_ls(&rows, now).contains("limited until"));
+    }
+
+    struct FixedGo(BTreeMap<String, OpencodeStatus>);
+    impl OpencodeUsageSource for FixedGo {
+        fn snapshot(&self) -> BTreeMap<String, OpencodeStatus> {
+            self.0.clone()
+        }
+    }
+
+    fn rows_of(cfg: &Config, m: BTreeMap<String, OpencodeStatus>, now: i64) -> Vec<AccountView> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(ls_rows(None, cfg, &paths(), None, Some(&FixedGo(m)), now))
+            .unwrap()
+    }
+
+    #[test]
+    fn every_go_window_is_held_to_the_threshold() {
+        let now = at("2030-01-01T00:00:00Z");
+        let cfg = cfg_accounts(&[("near", oc("near", "n")), ("other", oc("other", "o"))]);
+        for (usage, reset) in [
+            (go(95.0, 0.0, 0.0), "2030-01-01T05:00:00Z"),
+            (go(0.0, 95.0, 0.0), "2030-01-07T00:00:00Z"),
+            (go(0.0, 0.0, 95.0), "2030-02-01T00:00:00Z"),
+        ] {
+            let mut m = BTreeMap::new();
+            m.insert("near".into(), usage);
+            m.insert("other".into(), go(0.0, 0.0, 0.0));
+            assert_eq!(
+                eligible(&cfg, &view(m.clone()), "opencode", "demo", now),
+                ["other"]
+            );
+            assert_eq!(rows_of(&cfg, m, now)[0].limited_until, Some(at(reset)));
+        }
+        // the setting is the one cswap uses
+        let mut cfg = cfg;
+        cfg.cswap.threshold = 96.0;
+        let m: BTreeMap<_, _> = [("near".to_owned(), go(0.0, 95.0, 0.0))].into();
+        assert_eq!(rows_of(&cfg, m, now)[0].limited_until, None);
+    }
+
+    #[test]
+    fn a_window_past_its_reset_is_unknown() {
+        // weekly reset on the 7th, monthly still runs
+        let now = at("2030-01-08T00:00:00Z");
+        let cfg = cfg_accounts(&[(
+            "low",
+            AccountCfg {
+                reserve: 15.0,
+                ..oc("low", "l")
+            },
+        )]);
+        let m: BTreeMap<_, _> = [("low".to_owned(), go(99.0, 95.0, 0.0))].into();
+        assert_eq!(
+            eligible(&cfg, &view(m.clone()), "opencode", "demo", now),
+            ["low"]
+        );
+        let rows = rows_of(&cfg, m, now);
+        assert_eq!(rows[0].limited_until, None);
+        let text = rows[0].opencode.as_deref().unwrap();
+        assert!(
+            text.contains("5h unknown; weekly unknown; monthly 0%"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn ls_shows_the_cswap_five_hour_window() {
+        let now = at("2030-01-01T00:00:00Z");
+        let five = |resets_at| CswapStatus::Usage {
+            pct: 41.0,
+            resets_at: None,
+            will_last: true,
+            five_hour: Some(crate::cswap::FiveHour {
+                pct: 12.0,
+                resets_at: Some(resets_at),
+            }),
+        };
+        let text = cswap_text(&five(now + 3600), now);
+        assert!(text.starts_with("cswap 41%; 5h 12% resets "), "{text}");
+        assert_eq!(cswap_text(&five(now - 1), now), "cswap 41%; 5h unknown");
     }
 }
