@@ -81,12 +81,17 @@ async fn flush(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     if launch.ended_at.is_some() || !ops::alive(ctx, &session, block).await? {
         return Ok(());
     }
-    let Some(screen) = idle_screen(ctx, &run, &session, block).await? else {
+    let Some((screen, behind)) = idle_screen(ctx, &run, &session, block).await? else {
         return Ok(());
     };
     ops::reset_goal(ctx, &run, &session, block, &screen).await?;
     // the owner may have started to type meanwhile
-    if empty_box(ctx, &run, &session, block).await?.is_none() {
+    let still_empty = match behind {
+        // the goal just set may run by now: only the box matters
+        true => ops::box_is_empty(&capture(ctx, &session, block).await?),
+        false => empty_box(ctx, &run, &session, block).await?.is_some(),
+    };
+    if !still_empty {
         return Ok(());
     }
     let typed = ops::paste_inbox(ctx, &run, &session, &launch, None, false).await?;
@@ -101,30 +106,40 @@ async fn flush(ctx: &SpawnCtx, id: RunId) -> Result<()> {
     Ok(())
 }
 
-/// The screen of a worker that said it is idle and has an empty input box; `None` otherwise. No
-/// record is not idle, and neither is a worker that waits on a dialog.
+/// The screen of a worker that can take a message: it said it is idle and has an empty input box,
+/// or (`true`) it rests behind a shell or monitor ([`ops::rests_behind_background`]). No record is
+/// not idle, and neither is a worker that waits on a dialog.
 async fn idle_screen(
     ctx: &SpawnCtx,
     run: &RunRow,
     session: &str,
     block: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, bool)>> {
     let term = |e: crate::rex::RexError| Error::Terminal(e.to_string());
     if run.runtime.as_deref() == Some("opencode") {
         if !matches!(run.prog_state.as_deref(), Some("idle" | "done" | "error")) {
             return Ok(None);
         }
-        return empty_box(ctx, run, session, block).await;
+        let screen = empty_box(ctx, run, session, block).await?;
+        return Ok(screen.map(|s| (s, false)));
     }
     let status = ctx
         .term
         .program_status(session, block)
         .await
         .map_err(term)?;
-    if !says_idle(&status) {
-        return Ok(None);
+    if says_idle(&status) {
+        let screen = empty_box(ctx, run, session, block).await?;
+        return Ok(screen.map(|s| (s, false)));
     }
-    empty_box(ctx, run, session, block).await
+    let screen = capture(ctx, session, block).await?;
+    let behind = ops::rests_behind_background(run.state, &status, &screen);
+    Ok(behind.then_some((screen, true)))
+}
+
+async fn capture(ctx: &SpawnCtx, session: &str, block: &str) -> Result<String> {
+    let screen = ctx.term.capture(session, block, 60).await;
+    screen.map_err(|e| Error::Terminal(e.to_string()))
 }
 
 /// The screen of a tab whose input box is empty, with no draft set aside; `None` otherwise.
@@ -137,8 +152,7 @@ async fn empty_box(
     if run.runtime.as_deref() == Some("opencode") {
         return empty_composer(ctx, session, block).await;
     }
-    let screen = ctx.term.capture(session, block, 60).await;
-    let screen = screen.map_err(|e| Error::Terminal(e.to_string()))?;
+    let screen = capture(ctx, session, block).await?;
     Ok(ops::no_draft(&screen).then_some(screen))
 }
 

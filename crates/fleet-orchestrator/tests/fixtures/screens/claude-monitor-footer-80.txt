@@ -1,0 +1,8 @@
+❯ watch the sample build
+⏺ I started a monitor on it and need your answer.
+✻ Cooked for 1m 4s · done 18:20
+
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on · 2 monitors · ↓ to manage

@@ -514,6 +514,165 @@ async fn a_kept_message_reaches_the_idle_worker_once() {
     }
 }
 
+/// A capture with a background monitor: the turn is over and the prompt is empty.
+fn monitor_screen(name: &str) -> String {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/screens");
+    fs::read_to_string(dir.join(format!("claude-monitor-{name}-80.txt"))).unwrap()
+}
+
+impl Fx {
+    /// A worker in `state` whose Claude reports `working` for its background monitor.
+    async fn behind_monitor(state: RunState, screen: &str) -> (Fx, RunRow) {
+        let fx = Fx::new().await;
+        let run = fx.spawn("T-1").await;
+        if state != RunState::Running {
+            fx.to(&run, state).await;
+        }
+        fx.screen("b1", screen);
+        fx.program("working");
+        (fx, run)
+    }
+
+    async fn mail(&self) {
+        fs::write(
+            self.run_dir().join("inbox.md"),
+            "\n## t manager\nkept words\n",
+        )
+        .unwrap();
+    }
+}
+
+/// Issue #172: a blocked or review worker whose turn ended with a monitor left running.
+#[tokio::test]
+async fn say_reaches_a_worker_at_rest_behind_a_monitor() {
+    for state in [RunState::Blocked, RunState::Review] {
+        for name in ["done", "footer"] {
+            let (fx, run) = Fx::behind_monitor(state, &monitor_screen(name)).await;
+            let out = ops::say(&fx.ctx, &fx.r("T-1"), "new words").await.unwrap();
+            assert_eq!(out.outcome, SayOutcome::Typed, "{state:?} {name}");
+            fx.pass().await;
+            let sent = fx.sent();
+            assert_eq!(sent.matches("new words").count(), 1, "{name}: {sent}");
+            assert!(fx.inbox().is_empty(), "{state:?} {name}");
+            assert_eq!(fx.state(&run).await, RunState::Running);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_pass_reaches_a_worker_at_rest_behind_a_monitor_once() {
+    for state in [RunState::Blocked, RunState::Review] {
+        for name in ["done", "footer"] {
+            let (fx, run) = Fx::behind_monitor(state, &monitor_screen(name)).await;
+            fx.mail().await;
+            fx.pass().await;
+            fx.pass().await;
+            let sent = fx.sent();
+            assert_eq!(sent.matches("kept words").count(), 1, "{name}: {sent}");
+            assert!(fx.inbox().is_empty(), "{state:?} {name}");
+            assert_eq!(fx.state(&run).await, RunState::Running);
+        }
+    }
+}
+
+/// Anything but a finished turn at an empty prompt is busy.
+#[tokio::test]
+async fn a_monitor_does_not_open_a_draft_a_turn_or_a_dialog() {
+    let done = monitor_screen("done");
+    let footer = monitor_screen("footer");
+    let with = |s: &str, from: &str, to: &str| {
+        let new = s.replacen(from, to, 1);
+        assert_ne!(new, s, "{from}");
+        new
+    };
+    let rule = "\u{2500}".repeat(80);
+    let ended = "\u{273b} Cooked for 12s \u{b7} 1 monitor still running";
+    let cases = [
+        (
+            "draft",
+            with(&done, "\u{276f} \n", "\u{276f} half a draft\n"),
+        ),
+        (
+            "footer draft",
+            with(&footer, "\u{276f} \n", "\u{276f} half a draft\n"),
+        ),
+        (
+            "stashed",
+            with(&done, "running\n\n", "running\n   draft stashed\n"),
+        ),
+        (
+            "spinner",
+            with(
+                &done,
+                "running\n",
+                "running\n\u{276f} go on\n\u{25cf} Perusing\u{2026} (21s)\n",
+            ),
+        ),
+        (
+            "interrupt",
+            with(&footer, "to manage", "to manage \u{b7} esc to interrupt"),
+        ),
+        (
+            "dialog",
+            format!("{ended}\n{rule}\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n"),
+        ),
+        ("no turn end", with(&done, ended, "some words")),
+        (
+            "no monitor",
+            with(&done, "1 monitor still running", "done 18:20"),
+        ),
+        (
+            "agent",
+            with(&done, "1 monitor still", "1 local agent still"),
+        ),
+    ];
+    for (what, screen) in cases {
+        let (fx, run) = Fx::behind_monitor(RunState::Blocked, &screen).await;
+        let out = ops::say(&fx.ctx, &fx.r("T-1"), "kept words").await.unwrap();
+        assert_eq!(out.outcome, SayOutcome::Inboxed, "{what}");
+        fx.pass().await;
+        assert!(fx.sent().is_empty(), "{what}: {}", fx.sent());
+        assert!(fx.inbox().contains("kept words"), "{what}");
+        assert_eq!(fx.state(&run).await, RunState::Blocked, "{what}");
+    }
+}
+
+/// The program waits on a dialog, or the run is not blocked or review: busy as before.
+#[tokio::test]
+async fn a_monitor_changes_nothing_for_a_running_run_or_a_blocked_program() {
+    for (state, program) in [
+        (RunState::Running, "working"),
+        (RunState::Blocked, "blocked"),
+    ] {
+        let (fx, _) = Fx::behind_monitor(state, &monitor_screen("done")).await;
+        fx.program(program);
+        let out = ops::say(&fx.ctx, &fx.r("T-1"), "kept words").await.unwrap();
+        assert_eq!(out.outcome, SayOutcome::Inboxed, "{state:?}");
+        fx.pass().await;
+        assert!(fx.sent().is_empty(), "{state:?}: {}", fx.sent());
+    }
+}
+
+/// The owner starts to type between the first look and the paste.
+#[tokio::test]
+async fn a_draft_typed_after_the_first_look_behind_a_monitor_is_kept() {
+    let done = monitor_screen("done");
+    let draft = done.replacen("\u{276f} \n", "\u{276f} half a draft\n", 1);
+    for say in [true, false] {
+        let (fx, _) = Fx::behind_monitor(RunState::Blocked, &done).await;
+        fs::write(fx.rex().join("screen.b1.next"), &draft).unwrap();
+        if say {
+            let out = ops::say(&fx.ctx, &fx.r("T-1"), "kept words").await.unwrap();
+            assert_eq!(out.outcome, SayOutcome::Inboxed);
+        } else {
+            fx.mail().await;
+            fx.pass().await;
+        }
+        assert!(!fx.sent().contains("kept words"), "{say}: {}", fx.sent());
+        assert!(fx.inbox().contains("kept words"), "{say}");
+    }
+}
+
 #[tokio::test]
 async fn no_status_record_or_a_dialog_is_not_idle() {
     let (fx, _) = Fx::idle_with_mail().await;

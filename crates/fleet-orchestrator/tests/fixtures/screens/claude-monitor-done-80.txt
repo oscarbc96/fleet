@@ -1,0 +1,8 @@
+❯ watch the sample build
+⏺ I started a monitor on it and need your answer.
+✻ Cooked for 12s · 1 monitor still running
+
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
