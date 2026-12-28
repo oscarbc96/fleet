@@ -111,7 +111,7 @@ pass rates by runtime, persona and model.
   Spawn flags such as `--runtime`, `--model` and `--exec` override the stored ones.
   With no free slot the run is queued with those flags and `relaunch` says why; a live
   run keeps its own slot. `--force` starts it now, urgent only.
-  A launch that takes over about 20 s is answered `launching T, see fleet peek/ls` with
+  A launch that takes over about 20 s is answered `launching T` (watch it with peek) with
   exit 0 and goes on in fleetd; a failure then arrives as `spawn_failed`. Do not retry it.
   Do not spawn the same ticket again for this.
 - `"$FLEET_BIN" health` shows how quiet each open run is.
