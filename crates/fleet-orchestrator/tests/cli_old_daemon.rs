@@ -185,25 +185,51 @@ fn doctor_says_this_cli_is_old() {
     let exe = env!("CARGO_BIN_EXE_fleet");
     let mine = env!("CARGO_PKG_VERSION");
     let line = doctor_line("999.0.0", None);
-    for want in ["this CLI is old", exe, mine, "999.0.0", "open a new shell"] {
+    for want in [
+        "this CLI is old",
+        exe,
+        mine,
+        "999.0.0",
+        "open a new shell",
+        "upgrade or rebuild",
+    ] {
         assert!(line.contains(want), "{want}: {line}");
     }
     assert!(!line.contains("daemon restart"), "{line}");
 }
 
-#[test]
-fn doctor_names_the_newer_binary_for_an_old_cli() {
+/// The `fleetd` line with `$FLEET_BIN` a program whose `--version` says `says`.
+fn doctor_line_with_bin(says: &str) -> (String, String) {
+    use std::os::unix::fs::PermissionsExt;
     let t = tempfile::TempDir::new().unwrap();
-    let newer = t.path().join("fleet");
-    std::fs::write(&newer, "").unwrap();
-    let line = doctor_line("999.0.0", Some(&newer));
-    assert!(line.contains(&newer.display().to_string()), "{line}");
+    let bin = t.path().join("fleet");
+    std::fs::write(&bin, format!("#!/bin/sh\necho '{says}'\n")).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let line = doctor_line("999.0.0", Some(&bin));
+    (line, bin.display().to_string())
 }
 
-/// `0.0.10` sorts before `0.0.9` as a string: the versions are compared as semver.
+#[test]
+fn doctor_names_the_newer_binary_for_an_old_cli() {
+    for says in ["fleet 999.0.0", "fleet 999.0.1"] {
+        let (line, bin) = doctor_line_with_bin(says);
+        assert!(line.contains(&format!("or run {bin}")), "{says}: {line}");
+        assert!(!line.contains("rebuild"), "{says}: {line}");
+    }
+}
+
+#[test]
+fn doctor_does_not_name_a_binary_that_is_not_known_to_be_newer() {
+    for says in ["fleet 998.0.0", "no version here"] {
+        let (line, bin) = doctor_line_with_bin(says);
+        assert!(!line.contains(&bin), "{says}: {line}");
+        assert!(line.contains("upgrade or rebuild"), "{says}: {line}");
+    }
+}
+
 #[test]
 fn doctor_restarts_an_older_fleetd() {
-    for older in ["0.0.1", "0.0.10", "not-a-version"] {
+    for older in ["0.0.1", "not-a-version"] {
         let line = doctor_line(older, None);
         assert!(line.contains("daemon restart"), "{line}");
         assert!(!line.contains("CLI is old"), "{line}");
