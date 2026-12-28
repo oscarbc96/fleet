@@ -769,3 +769,41 @@ fn a_closed_stdout_ends_the_command_quietly() {
         assert_eq!(out.status.code(), Some(141), "{args:?}: {err}");
     }
 }
+
+#[test]
+fn capacity_shows_the_battery_hold_of_fleetd() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new();
+    let pmset = env.temp.path().join("pmset-low");
+    std::fs::write(
+        &pmset,
+        "#!/bin/sh\nprintf \"Now drawing from 'Battery Power'\\n -InternalBattery-0 (id=1)\\t19%%; discharging; 1:00 remaining\\n\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&pmset, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = env.fleetd_command();
+    cmd.env("FLEET_PMSET_BIN", &pmset);
+    let _d = support::start_daemon(cmd, env.socket_path(), std::time::Duration::from_secs(60));
+    let hold = "battery 19% (no spawn until AC or 25%)";
+    // the first daemon tick after start records the hold
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let v = loop {
+        let out = env.fleet(&["capacity", "--json"]).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        if v["limit"] == hold || std::time::Instant::now() > deadline {
+            break v;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert_eq!(v["slots"], 0, "{v}");
+    assert_eq!(v["light_slots"], 0, "{v}");
+    assert_eq!(v["limit"], hold, "{v}");
+    assert_eq!(v["light_limit"], hold, "{v}");
+    env.fleet(&["capacity"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(format!(
+            "slots 0 (limited by {hold})"
+        )))
+        .stdout(predicate::str::contains("light slots 0"));
+}

@@ -152,7 +152,9 @@ impl Checker {
                 }
             }
         }
-        if let Err(e) = watch_closed(ctx, forge, &self.last_poll).await {
+        // one token renewal per poll: after a 401 the closed runs wait for the next one
+        if let Err(e) = watch_closed(ctx, forge, &self.last_poll, rep.auth_failed).await {
+            rep.auth_failed |= matches!(e, crate::Error::Unauthorized(_));
             tracing::warn!(error = %e, "watching closed runs failed");
         }
         Ok(rep)
@@ -471,13 +473,10 @@ async fn queue_done(ctx: &SpawnCtx, run: &RunRow) {
 /// a merge by hand after the close is the usual way a ticket gets done.
 const CLOSED_WATCH_SECS: i64 = 7 * 24 * 3600;
 
-async fn watch_closed(
-    ctx: &SpawnCtx,
-    forge: &dyn Forge,
-    last_poll: &Mutex<HashMap<i64, i64>>,
-) -> Result<()> {
+/// The closed runs [`watch_closed`] still has to read. Reads the store only.
+async fn closed_to_watch(ctx: &SpawnCtx) -> Result<Vec<RunRow>> {
     let now = ctx.clock.now().as_second();
-    let runs = ctx
+    let mut runs = ctx
         .store
         .list_runs(RunFilter {
             kind: Some(RunKind::Work),
@@ -485,21 +484,38 @@ async fn watch_closed(
             ..Default::default()
         })
         .await?;
+    runs.retain(|run| {
+        run.pr.is_some()
+            && run.merged_at.is_none()
+            && run.updated_at.is_some_and(|t| now - t < CLOSED_WATCH_SECS)
+            && run.verdict.as_deref().and_then(Verdict::parse) == Some(Verdict::Pass)
+            && (ctx.cfg_for)(&run.project).checks.enabled
+    });
+    Ok(runs)
+}
+
+async fn watch_closed(
+    ctx: &SpawnCtx,
+    forge: &dyn Forge,
+    last_poll: &Mutex<HashMap<i64, i64>>,
+    stale_token: bool,
+) -> Result<()> {
+    let now = ctx.clock.now().as_second();
+    let runs = closed_to_watch(ctx).await?;
+    let ids: Vec<i64> = runs.iter().map(|r| r.id).collect();
+    let all_polled = || {
+        let mut g = last_poll.lock().unwrap();
+        g.extend(ids.iter().map(|id| (*id, now)));
+    };
+    if stale_token {
+        all_polled();
+        return Ok(());
+    }
     for run in runs {
-        let fresh = run.updated_at.is_some_and(|t| now - t < CLOSED_WATCH_SECS);
         let Some(number) = run.pr else {
             continue;
         };
-        if run.merged_at.is_some()
-            || !fresh
-            || run.verdict.as_deref().and_then(Verdict::parse) != Some(Verdict::Pass)
-        {
-            continue;
-        }
         let cfg = (ctx.cfg_for)(&run.project);
-        if !cfg.checks.enabled {
-            continue;
-        }
         {
             let mut g = last_poll.lock().unwrap();
             if g.get(&run.id)
@@ -512,7 +528,14 @@ async fn watch_closed(
         let Some(repo) = pr_repo(ctx, &run).await? else {
             continue;
         };
-        if forge.pr_state(&repo, number).await? == PrState::Merged {
+        let state = match forge.pr_state(&repo, number).await {
+            Err(e @ crate::Error::Unauthorized(_)) => {
+                all_polled();
+                return Err(e);
+            }
+            state => state?,
+        };
+        if state == PrState::Merged {
             ctx.store.set_merged_at(run.id).await?;
             if ctx.store.notify_once(run.id, "merged-done").await? {
                 queue_done(ctx, &run).await;
@@ -1037,14 +1060,37 @@ async fn green(
     Ok(())
 }
 
-enum ForgeState {
-    /// Not resolved yet (or 1Password was locked): try again at `retry_at`.
-    Unresolved {
-        retry_at: i64,
-    },
-    Ready(std::sync::Arc<dyn Forge>),
-    /// No token anywhere: one warning was logged.
-    Disabled,
+/// The one client all projects share, and the token lookups that failed so far.
+#[derive(Default)]
+struct ForgeState {
+    /// Provisional while `failed` has a lookup to try again: it came after that one failed.
+    ready: Option<std::sync::Arc<dyn Forge>>,
+    /// In the order they were first asked.
+    failed: Vec<FailedToken>,
+    /// No `op` read before this: 1Password was locked or missing.
+    op_retry_at: i64,
+}
+
+struct FailedToken {
+    /// The configured reference, `None` for `gh`.
+    reference: Option<String>,
+    /// A project that reads it.
+    project: String,
+    /// `None`: never.
+    retry_at: Option<i64>,
+}
+
+impl ForgeState {
+    fn fail(&mut self, reference: Option<String>, project: &str, retry_at: Option<i64>) {
+        match self.failed.iter_mut().find(|f| f.reference == reference) {
+            Some(f) => f.retry_at = retry_at,
+            None => self.failed.push(FailedToken {
+                reference,
+                project: project.to_owned(),
+                retry_at,
+            }),
+        }
+    }
 }
 
 /// What one token resolution means for the checks task.
@@ -1063,7 +1109,7 @@ pub enum TokenStep {
     Retry {
         retry_at: i64,
     },
-    /// No usable token source: checks stay off.
+    /// No token configured and no `gh` to ask: checks stay off.
     Disabled,
 }
 
@@ -1074,6 +1120,8 @@ pub struct Runner {
     checker: Checker,
     forge: tokio::sync::Mutex<ForgeState>,
     busy: tokio::sync::Mutex<()>,
+    /// References (`None`: `gh`) whose failure was warned about and that did not work since.
+    token_warned: Mutex<BTreeSet<Option<String>>>,
     /// Clock seconds of the last review queue sync (throttle).
     last_sync: std::sync::Mutex<Option<i64>>,
 }
@@ -1084,7 +1132,8 @@ impl Default for Runner {
             secrets: std::sync::Arc::new(Cached::new(OpCli::from_env())),
             lock_sink: None,
             checker: Checker::default(),
-            forge: tokio::sync::Mutex::new(ForgeState::Unresolved { retry_at: 0 }),
+            forge: tokio::sync::Mutex::new(ForgeState::default()),
+            token_warned: Mutex::default(),
             busy: tokio::sync::Mutex::new(()),
             last_sync: std::sync::Mutex::new(None),
         }
@@ -1131,23 +1180,33 @@ impl Runner {
     /// after a GitHub auth error.
     pub async fn invalidate_forge(&self) {
         self.invalidate_token();
-        *self.forge.lock().await = ForgeState::Unresolved { retry_at: 0 };
+        *self.forge.lock().await = ForgeState::default();
     }
 
-    /// Resolve the GitHub token and say what to do next. Only a malformed or missing
-    /// configured reference (or no source at all) disables checks; a lock or a transient
-    /// failure retries after `poll`. Tells the lock sink when the vault is locked; unlock news comes
+    /// Resolve the GitHub token and say what to do next. Only a setup with no token configured
+    /// and no `gh` disables checks; every failed lookup is retried after `poll`. Tells the lock sink when the vault is locked; unlock news comes
     /// from the secrets layer (`OpCli::with_sink`).
     pub async fn token_step(&self, cfg: &Config, now: i64) -> TokenStep {
         let retry_at = now + (cfg.checks.poll.as_secs() as i64).max(1);
         let reference = cfg.github.token.clone();
         let configured = reference.is_some();
+        let key = reference.clone();
         let src = self.secrets.clone();
-        let r =
-            tokio::task::spawn_blocking(move || secrets::github_token(&*src, reference.as_deref()))
-                .await;
+        let r = tokio::task::spawn_blocking(move || {
+            let r = secrets::github_token(&*src, reference.as_deref());
+            let none = r.is_err() && reference.is_none() && secrets::gh_missing();
+            (r, none)
+        })
+        .await;
+        let (r, no_source) = match r {
+            Ok((r, none)) => (Ok(r), none),
+            Err(e) => (Err(e), false),
+        };
         match r {
-            Ok(Ok(t)) => TokenStep::Found(t),
+            Ok(Ok(t)) => {
+                self.token_warned.lock().unwrap().remove(&key);
+                TokenStep::Found(t)
+            }
             Ok(Err(SecretError::Locked)) => {
                 if let Some(sink) = &self.lock_sink {
                     sink.op_locked();
@@ -1160,15 +1219,28 @@ impl Runner {
                 }
                 TokenStep::OpMissing { retry_at }
             }
-            Ok(Err(e @ (SecretError::NotARef(_) | SecretError::Missing(_)))) => {
-                if configured {
-                    tracing::warn!(error = %e, "PR checks disabled: the configured [github] token reference failed");
-                } else {
-                    tracing::warn!(
-                        "PR checks disabled: no GitHub token (set [github] token or run gh auth login)"
-                    );
-                }
+            Ok(Err(_)) if no_source => {
+                tracing::warn!(
+                    "PR checks disabled: no GitHub token (set [github] token or run gh auth login)"
+                );
                 TokenStep::Disabled
+            }
+            Ok(Err(e @ (SecretError::NotARef(_) | SecretError::Missing(_)))) => {
+                let text = if configured {
+                    format!(
+                        "PR checks: the configured [github] token reference failed, will retry: {e}"
+                    )
+                } else {
+                    "PR checks: no GitHub token, will retry (set [github] token or run gh auth login)"
+                        .to_string()
+                };
+                // said once: a setup that stays broken is asked again every poll
+                if self.token_warned.lock().unwrap().insert(key) {
+                    tracing::warn!("{text}");
+                } else {
+                    tracing::debug!("{text}");
+                }
+                TokenStep::Retry { retry_at }
             }
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "PR checks: could not resolve the GitHub token, will retry");
@@ -1217,6 +1289,11 @@ impl Runner {
                 RunState::Running | RunState::Review | RunState::Closing
             ) && (ctx.cfg_for)(&r.project).checks.enabled
         });
+        // a PR may merge after the last open run was closed: its ticket is not done yet
+        let closed = closed_to_watch(ctx).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "checks: could not list closed runs");
+            Vec::new()
+        });
         // the review queue sync needs a forge even when no run is open (C21)
         let now = ctx.clock.now().as_second();
         let sync_due = self
@@ -1244,16 +1321,27 @@ impl Runner {
             } else {
                 None
             };
-        let project = match (first, &sync_project) {
-            (Some(r), _) => r.project.clone(),
-            (None, Some(p)) => p.clone(),
-            (None, None) => return,
+        let watched = first.is_some() || !closed.is_empty();
+        let open = runs.iter().filter(|r| {
+            matches!(
+                r.state,
+                RunState::Running | RunState::Review | RunState::Closing
+            ) && (ctx.cfg_for)(&r.project).checks.enabled
+        });
+        // one project without a usable token must not stop the others: ask each in turn
+        let projects = open.chain(&closed).map(|r| &r.project).chain(&sync_project);
+        let mut forge = None;
+        for project in projects {
+            let alert = first.filter(|r| r.project == *project);
+            forge = self.forge(ctx, project, alert).await;
+            if forge.is_some() {
+                break;
+            }
+        }
+        let Some(forge) = forge else {
+            return;
         };
-        let forge = match self.forge(ctx, &project, first).await {
-            Some(f) => f,
-            None => return,
-        };
-        if first.is_some() {
+        if watched {
             match self.checker.tick(ctx, forge.as_ref()).await {
                 Ok(rep) if rep.auth_failed => {
                     // re-read the token from 1Password and rebuild the client on the next pass
@@ -1274,9 +1362,11 @@ impl Runner {
         }
     }
 
-    /// The shared GitHub client: resolved once from the project's effective config and kept,
+    /// The shared GitHub client: resolved once from a project's effective config and kept,
     /// so the checks tick, `review add` and `review sync` read the token (and ask 1Password)
-    /// once. `first` only names the run to alert for when no daemon-wide lock sink is set.
+    /// once. One found after another lookup failed is provisional: the failed ones are asked
+    /// again after their pause and take over when they work. `first` only names the run to
+    /// alert for when no daemon-wide lock sink is set.
     pub async fn forge(
         &self,
         ctx: &SpawnCtx,
@@ -1284,32 +1374,69 @@ impl Runner {
         first: Option<&RunRow>,
     ) -> Option<std::sync::Arc<dyn Forge>> {
         let mut g = self.forge.lock().await;
-        let now = ctx.clock.now().as_second();
-        match &*g {
-            ForgeState::Ready(f) => return Some(f.clone()),
-            ForgeState::Disabled => return None,
-            ForgeState::Unresolved { retry_at } if now < *retry_at => return None,
-            ForgeState::Unresolved { .. } => {}
+        if g.ready.is_none() {
+            self.look_up(ctx, &mut g, project, first).await;
+        } else {
+            let now = ctx.clock.now().as_second();
+            let due: Vec<String> = g
+                .failed
+                .iter()
+                .filter(|f| f.retry_at.is_some_and(|t| now >= t))
+                .map(|f| f.project.clone())
+                .collect();
+            for project in due {
+                if self.look_up(ctx, &mut g, &project, None).await {
+                    break;
+                }
+            }
         }
+        g.ready.clone()
+    }
+
+    /// Ask for the token of `project`, unless its reference waits for a retry. True when it
+    /// gave the client now in `g`.
+    async fn look_up(
+        &self,
+        ctx: &SpawnCtx,
+        g: &mut ForgeState,
+        project: &str,
+        first: Option<&RunRow>,
+    ) -> bool {
+        let now = ctx.clock.now().as_second();
         let cfg = (ctx.cfg_for)(project);
+        let key = cfg.github.token.clone();
+        // a config that changed its reference has nothing to wait for under the old one
+        g.failed
+            .retain(|f| f.project != project || f.reference == key);
+        let waits = g
+            .failed
+            .iter()
+            .any(|f| f.reference == key && f.retry_at.is_none_or(|t| now < t));
+        if waits || (key.is_some() && now < g.op_retry_at) {
+            return false;
+        }
         match self.token_step(&cfg, now).await {
             TokenStep::Found(t) => {
                 let api = std::env::var("FLEET_GITHUB_API").ok();
                 match crate::forge::GithubForge::new(api.as_deref(), &t) {
                     Ok(f) => {
-                        let f: std::sync::Arc<dyn Forge> = std::sync::Arc::new(f);
-                        *g = ForgeState::Ready(f.clone());
-                        Some(f)
+                        g.ready = Some(std::sync::Arc::new(f));
+                        // what was asked after this one no longer matters
+                        if let Some(i) = g.failed.iter().position(|f| f.reference == key) {
+                            g.failed.truncate(i);
+                        }
+                        true
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "checks disabled: could not build the GitHub client");
-                        *g = ForgeState::Disabled;
-                        None
+                        g.fail(key, project, None);
+                        false
                     }
                 }
             }
             TokenStep::Locked { retry_at } => {
-                *g = ForgeState::Unresolved { retry_at };
+                g.op_retry_at = retry_at;
+                g.fail(key, project, Some(retry_at));
                 if self.lock_sink.is_none()
                     && let Some(first) = first
                     && !ctx
@@ -1328,10 +1455,11 @@ impl Runner {
                 {
                     tracing::warn!(error = %e, "could not raise the 1Password alert");
                 }
-                None
+                false
             }
             TokenStep::OpMissing { retry_at } => {
-                *g = ForgeState::Unresolved { retry_at };
+                g.op_retry_at = retry_at;
+                g.fail(key, project, Some(retry_at));
                 if self.lock_sink.is_none()
                     && let Some(first) = first
                     && !ctx
@@ -1350,15 +1478,15 @@ impl Runner {
                 {
                     tracing::warn!(error = %e, "could not raise the missing `op` alert");
                 }
-                None
+                false
             }
             TokenStep::Retry { retry_at } => {
-                *g = ForgeState::Unresolved { retry_at };
-                None
+                g.fail(key, project, Some(retry_at));
+                false
             }
             TokenStep::Disabled => {
-                *g = ForgeState::Disabled;
-                None
+                g.fail(key, project, None);
+                false
             }
         }
     }

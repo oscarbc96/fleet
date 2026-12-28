@@ -140,10 +140,13 @@ async fn unlock_signal_after_found() {
 }
 
 #[tokio::test]
-async fn missing_ref_disables_with_configured_warning() {
+async fn missing_ref_retries_with_configured_warning() {
     let f = fx(None);
     let step = f.runner.token_step(&cfg(Some(REF)), 0).await;
-    assert_eq!(step, TokenStep::Disabled);
+    assert!(
+        matches!(step, TokenStep::Retry { retry_at } if retry_at > 0),
+        "{step:?}"
+    );
     let l = log(&f);
     assert!(
         l.contains("configured [github] token reference failed"),

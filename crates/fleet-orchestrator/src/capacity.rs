@@ -11,6 +11,10 @@ pub struct Capacity {
     pub light_slots: u32,
     pub limit: Option<String>,
     pub light_limit: Option<String>,
+    /// Set while something outside the measures holds all slots at zero (see [`block_slots`]),
+    /// so a client that computes the slots itself can apply fleetd's hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<String>,
     pub live: u32,
     pub light_live: u32,
     /// Set when on battery below `power.battery_warn_pct`; warn only, never refuses a run.
@@ -177,6 +181,7 @@ fn slots_for(
         light_slots: light_slots as u32,
         limit,
         light_limit,
+        hold: None,
         live,
         light_live,
         battery_warn: None,
@@ -305,6 +310,7 @@ pub fn block_slots(c: &mut Capacity, reason: &str) {
     c.light_slots = 0;
     c.limit = Some(reason.to_string());
     c.light_limit = Some(reason.to_string());
+    c.hold = Some(reason.to_string());
 }
 
 /// One-line human summary for `fleet capacity`.
@@ -346,11 +352,11 @@ pub fn cli_output(
     live: (u32, u32),
     json: bool,
 ) -> crate::Result<String> {
-    cli_output_power(sampler, cfg, None, disk_path, live, 0, 0, json)
+    cli_output_power(sampler, cfg, None, disk_path, live, 0, 0, None, json)
 }
 
-/// [`cli_output`] with the battery warning from `power`, the remote runs of this machine and
-/// fleetd's `idle_review` count.
+/// [`cli_output`] with the battery warning from `power`, the remote runs of this machine, and
+/// fleetd's `idle_review` count and `hold`.
 #[allow(clippy::too_many_arguments)]
 pub fn cli_output_power(
     sampler: &dyn crate::probe::Sampler,
@@ -360,12 +366,16 @@ pub fn cli_output_power(
     live: (u32, u32),
     remote_live: u32,
     idle_review: u32,
+    hold: Option<&str>,
     json: bool,
 ) -> crate::Result<String> {
     let sample = sampler.sample(disk_path)?;
     let mut cap = compute_remote(&sample, cfg, live.0, live.1, remote_live, 0, 0);
     cap.idle_review = idle_review;
     cap.battery_warn = power.and_then(|p| battery_warning(&sample, p));
+    if let Some(reason) = hold {
+        block_slots(&mut cap, reason);
+    }
     if json {
         // the bash `capacity_json` keys for the raw readings, next to the computed slots
         let mut v = serde_json::to_value(&cap).map_err(|e| crate::Error::Other(e.to_string()))?;
