@@ -196,9 +196,10 @@ async fn a_parked_run_shows_everywhere_and_holds_no_account_slot() {
     assert!(row.contains("review") && row.ends_with("parked"), "{text}");
     let peek = ops::peek(&fx.ctx, &work(), 40).await.unwrap();
     assert!(peek.contains("parked"), "{peek}");
-    let view = fleet_orchestrator::accounts::view(&*fx.store, &fx.cfg, &fx.ctx.paths, None, NOW)
-        .await
-        .unwrap();
+    let view =
+        fleet_orchestrator::accounts::view(&*fx.store, &fx.cfg, &fx.ctx.paths, None, None, NOW)
+            .await
+            .unwrap();
     let text = format!("{view:?}");
     assert!(!text.contains("live: 1"), "{text}");
     // the launch is still open: its tokens are booked once, when it wakes or closes

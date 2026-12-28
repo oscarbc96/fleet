@@ -8,6 +8,7 @@ use jiff::tz::TimeZone;
 
 use crate::config::{AccountCfg, Config, CswapCfg};
 use crate::cswap::{CswapAccount, CswapSource, CswapState};
+use crate::opencode::{OpencodeStatus, OpencodeUsageSource};
 use crate::paths::Paths;
 use crate::protocol::{AccountNameParams, AccountUseParams, AccountView};
 use crate::spawn::SpawnCtx;
@@ -145,6 +146,9 @@ pub struct AccountsView {
     pub pins: BTreeMap<String, String>,
     /// Account name to what cswap says of it; accounts with `cswap` set only.
     pub cswap: BTreeMap<String, CswapStatus>,
+    /// Account name to what the Go usage endpoint says of it; opencode accounts on the
+    /// `opencode` integration only.
+    pub opencode: BTreeMap<String, OpencodeStatus>,
 }
 
 /// What cswap says of one account.
@@ -206,6 +210,28 @@ pub(crate) fn cswap_statuses(
         .collect()
 }
 
+/// The Go usage of the opencode accounts, from the daemon's cached reading. Only accounts on
+/// the `opencode` integration are read; anything else has no Go usage.
+pub(crate) fn opencode_statuses(
+    cfg: &Config,
+    source: &dyn OpencodeUsageSource,
+) -> BTreeMap<String, OpencodeStatus> {
+    let mut snap = source.snapshot();
+    cfg.accounts
+        .iter()
+        .filter_map(|(name, a)| {
+            let is_go = a.runtime == "opencode" && a.integration.as_deref() == Some("opencode");
+            is_go.then(|| {
+                (
+                    name.clone(),
+                    snap.remove(name)
+                        .unwrap_or_else(|| OpencodeStatus::Unknown("usage not read yet".into())),
+                )
+            })
+        })
+        .collect()
+}
+
 /// The share of the seven-day limit used, per cswap account with usage numbers.
 pub fn cswap_pcts(cfg: &Config, source: &dyn CswapSource) -> BTreeMap<String, f64> {
     cswap_statuses(cfg, source)
@@ -238,16 +264,46 @@ fn cswap_text(status: &CswapStatus) -> String {
     }
 }
 
+/// The `account ls` text of an opencode account's Go usage.
+fn opencode_text(status: &OpencodeStatus) -> String {
+    match status {
+        OpencodeStatus::Usage(usage) => {
+            let win = |label: &str, w: &crate::opencode::GoWindow| {
+                let resets = w
+                    .resets_at
+                    .and_then(|at| Timestamp::from_second(at).ok())
+                    .map_or_else(String::new, |t| {
+                        let at = t.to_zoned_datetime(TimeZone::system());
+                        format!(" resets {}", at.strftime("%b %d %H:%M"))
+                    });
+                let state = if w.is_full() { "full" } else { "" };
+                format!("{label} {:.0}%{resets}{state}", w.percent)
+            };
+            format!(
+                "opencode {}; {}; {}",
+                win("5h", &usage.rolling),
+                win("weekly", &usage.weekly),
+                win("monthly", &usage.monthly)
+            )
+        }
+        OpencodeStatus::Unknown(why) => format!("opencode {why}"),
+    }
+}
+
 pub async fn view(
     store: &dyn Store,
     cfg: &Config,
     paths: &Paths,
     cswap: Option<&dyn CswapSource>,
+    opencode: Option<&dyn OpencodeUsageSource>,
     now: i64,
 ) -> Result<AccountsView> {
     let mut view = view_and_live(store, cfg, paths, now).await?.0;
     if let Some(source) = cswap {
         view.cswap = cswap_statuses(cfg, source);
+    }
+    if let Some(source) = opencode {
+        view.opencode = opencode_statuses(cfg, source);
     }
     Ok(view)
 }
@@ -297,6 +353,7 @@ async fn view_and_live(
         usage,
         pins,
         cswap: BTreeMap::new(),
+        opencode: BTreeMap::new(),
     };
     Ok((view, booked.live))
 }
@@ -353,7 +410,9 @@ fn block(
         }
         _ => None,
     };
-    if let Some(until) = limited.max(spent) {
+    let go = opencode_limit(view.opencode.get(name), now);
+    let until = [limited, spent, go].into_iter().flatten().max();
+    if let Some(until) = until {
         Some(Block::Limited(until))
     } else if a.budget_daily.is_some_and(|b| today >= b) {
         Some(Block::OverBudget)
@@ -377,6 +436,69 @@ fn block(
             }
         }
     }
+}
+
+/// When an opencode account's Go usage limits it: a window at or over the threshold (a full
+/// window), limited until the latest reset of the full windows. A full window whose reset is
+/// already past has reset and blocks nothing.
+fn opencode_limit(status: Option<&OpencodeStatus>, now: i64) -> Option<i64> {
+    let OpencodeStatus::Usage(usage) = status? else {
+        return None;
+    };
+    [&usage.rolling, &usage.weekly, &usage.monthly]
+        .into_iter()
+        .filter(|w| w.is_full())
+        .filter_map(|w| w.resets_at.filter(|&r| r > now))
+        .max()
+}
+
+/// Whether the account keeps `reserve` percent (or more) back for interactive work: a long
+/// window has `reserve` or less left. Pins and requested accounts are not checked here.
+fn reserve_bound(view: &AccountsView, name: &str, a: &AccountCfg, now: i64) -> bool {
+    if a.reserve <= 0.0 {
+        return false;
+    }
+    let reserve = a.reserve;
+    let hit = |pct: f64| pct >= 100.0 - reserve;
+    let opencode = match view.opencode.get(name) {
+        Some(OpencodeStatus::Usage(usage)) => {
+            hit(usage.weekly.percent) || hit(usage.monthly.percent)
+        }
+        _ => false,
+    };
+    let cswap = match view.cswap.get(name) {
+        Some(CswapStatus::Usage { pct, resets_at, .. }) => {
+            resets_at.is_none_or(|r| r > now) && hit(*pct)
+        }
+        _ => false,
+    };
+    opencode || cswap
+}
+
+/// The quota at risk of one account: the maximum over its long windows (weekly, monthly;
+/// seven-day for cswap) of remaining percent per hour to reset. `None` when no long window has
+/// a usable reset, which ranks the account last but still eligible.
+fn long_rate(view: &AccountsView, name: &str, now: i64) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    let mut consider = |pct: f64, resets_at: Option<i64>| {
+        let Some(at) = resets_at else {
+            return;
+        };
+        let secs = at - now;
+        if secs <= 0 {
+            return;
+        }
+        let rate = (100.0 - pct).max(0.0) / (secs as f64 / 3600.0);
+        best = Some(best.map_or(rate, |b: f64| b.max(rate)));
+    };
+    if let Some(OpencodeStatus::Usage(usage)) = view.opencode.get(name) {
+        consider(usage.weekly.percent, usage.weekly.resets_at);
+        consider(usage.monthly.percent, usage.monthly.resets_at);
+    }
+    if let Some(CswapStatus::Usage { pct, resets_at, .. }) = view.cswap.get(name) {
+        consider(*pct, *resets_at);
+    }
+    best
 }
 
 fn allows(a: &AccountCfg, project: &str) -> bool {
@@ -414,7 +536,8 @@ fn bind(paths: &Paths, cswap: &CswapCfg, name: &str, a: &AccountCfg) -> Pick {
 }
 
 /// The accounts of `runtime` that can take a launch of `project` now, best first: the project
-/// pin, the global pin, then priority, cswap accounts on pace to last and with more headroom, lower 5 h usage and name.
+/// pin, the global pin, then priority, the quota most at risk of being lost, lower 5 h usage
+/// and name. An account with no usable reading ranks last but stays eligible.
 pub fn eligible(
     cfg: &Config,
     view: &AccountsView,
@@ -429,15 +552,6 @@ pub fn eligible(
             .position(|scope| view.pins.get(scope).is_some_and(|p| p == n))
             .unwrap_or(pins.len())
     };
-    // on pace to last the window, not on pace, usage unknown; then per mille of the cswap
-    // limit used; accounts without cswap count as unused
-    let spent = |n: &str| match view.cswap.get(n) {
-        Some(CswapStatus::Usage { pct, will_last, .. }) => {
-            (u8::from(!will_last), (pct * 10.0).round() as i64)
-        }
-        Some(CswapStatus::NoUsage(_)) => (2, 0),
-        _ => (0, 0),
-    };
     let mut out: Vec<(&String, &AccountCfg)> = cfg
         .accounts
         .iter()
@@ -445,9 +559,27 @@ pub fn eligible(
             a.runtime == runtime
                 && allows(a, project)
                 && block(view, n, a, cfg.cswap.threshold, now).is_none()
+                // a pin wins over the reserve; a requested account is handled by `pick`
+                && (rank(n) < pins.len() || !reserve_bound(view, n, a, now))
         })
         .collect();
-    out.sort_by_key(|(n, a)| (rank(n), a.priority, spent(n), used(n), *n));
+    // pins, priority, then the quota most at risk first (unknown last), then lower 5 h usage
+    // and name
+    out.sort_by(|(na, a), (nb, b)| {
+        rank(na)
+            .cmp(&rank(nb))
+            .then_with(|| a.priority.cmp(&b.priority))
+            .then_with(
+                || match (long_rate(view, na, now), long_rate(view, nb, now)) {
+                    (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                },
+            )
+            .then_with(|| used(na).cmp(&used(nb)))
+            .then_with(|| na.cmp(nb))
+    });
     out.into_iter().map(|(n, _)| n.clone()).collect()
 }
 
@@ -533,6 +665,10 @@ pub fn pick(
         _ => None,
     }) {
         reason.clone()
+    } else if blocks.is_empty() {
+        // no account is limited, paused, over budget or broken in cswap: only the reserve
+        // holds every account back
+        format!("waiting: all {runtime} accounts are at their reserve")
     } else {
         format!("waiting: all {runtime} accounts paused")
     })
@@ -643,6 +779,7 @@ pub async fn ls_rows(
     cfg: &Config,
     paths: &Paths,
     cswap: Option<&dyn CswapSource>,
+    opencode: Option<&dyn OpencodeUsageSource>,
     now: i64,
 ) -> Result<Vec<AccountView>> {
     let (view, live) = match store {
@@ -650,11 +787,21 @@ pub async fn ls_rows(
         None => Default::default(),
     };
     let cswap = cswap.map(|s| cswap_statuses(cfg, s)).unwrap_or_default();
+    let opencode = opencode
+        .map(|s| opencode_statuses(cfg, s))
+        .unwrap_or_default();
     let mut rows = Vec::new();
     for (name, a) in &cfg.accounts {
         let state = view.states.get(name);
         let paused = state.is_some_and(|s| s.paused);
-        let limited_until = state.and_then(|s| s.limited_until).filter(|u| *u > now);
+        // a full Go window limits the account until its reset, as `account ls` shows
+        let limited_until = [
+            state.and_then(|s| s.limited_until).filter(|u| *u > now),
+            opencode_limit(opencode.get(name), now),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
         let usage = view.usage.get(name).copied().unwrap_or_default();
         let live = live.get(name).copied().unwrap_or(0);
         rows.push(AccountView {
@@ -676,6 +823,7 @@ pub async fn ls_rows(
                 .collect(),
             live: u32::try_from(live).unwrap_or(u32::MAX),
             cswap: cswap.get(name).map(cswap_text),
+            opencode: opencode.get(name).map(opencode_text),
         });
     }
     Ok(rows)
@@ -690,6 +838,7 @@ pub async fn rpc_ls(ctx: &SpawnCtx) -> Result<Vec<AccountView>> {
         &cfg,
         &ctx.paths,
         Some(ctx.cswap_source()),
+        Some(ctx.opencode_source()),
         now,
     )
     .await
@@ -747,6 +896,13 @@ pub fn render_ls(rows: &[AccountView], now: i64) -> String {
     if rows.iter().any(|r| r.cswap.is_some()) {
         let cells =
             std::iter::once("CSWAP").chain(rows.iter().map(|r| r.cswap.as_deref().unwrap_or("-")));
+        for (row, cell) in table.iter_mut().zip(cells) {
+            row.push(cell.to_owned());
+        }
+    }
+    if rows.iter().any(|r| r.opencode.is_some()) {
+        let cells = std::iter::once("OPENCODE")
+            .chain(rows.iter().map(|r| r.opencode.as_deref().unwrap_or("-")));
         for (row, cell) in table.iter_mut().zip(cells) {
             row.push(cell.to_owned());
         }
@@ -926,4 +1082,322 @@ pub async fn rpc_resume(ctx: &SpawnCtx, p: AccountNameParams) -> Result<()> {
     ctx.store
         .set_account_limited(&p.name, None, None, now)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: &str) -> i64 {
+        s.parse::<Timestamp>().unwrap().as_second()
+    }
+
+    /// A Go reading with `rolling`, `weekly`, `monthly` percents and one shared reset per
+    /// window (defaulting to a month away).
+    fn go(rolling: f64, weekly: f64, monthly: f64) -> OpencodeStatus {
+        let window = |pct: f64, resets: &str| crate::opencode::GoWindow {
+            status: "ok".into(),
+            percent: pct,
+            resets_at: Some(at(resets)),
+        };
+        OpencodeStatus::Usage(crate::opencode::GoUsage {
+            rolling: window(rolling, "2030-01-01T05:00:00Z"),
+            weekly: window(weekly, "2030-01-07T00:00:00Z"),
+            monthly: window(monthly, "2030-02-01T00:00:00Z"),
+        })
+    }
+
+    fn cfg_accounts(accounts: &[(&str, AccountCfg)]) -> Config {
+        let mut cfg = crate::config::embedded_default().unwrap();
+        for (name, a) in accounts {
+            cfg.accounts.insert(name.to_string(), a.clone());
+        }
+        cfg
+    }
+
+    fn oc(_name: &str, credential: &str) -> AccountCfg {
+        AccountCfg {
+            runtime: "opencode".into(),
+            integration: Some("opencode".into()),
+            credential: Some(credential.into()),
+            ..Default::default()
+        }
+    }
+
+    fn view(opencode: BTreeMap<String, OpencodeStatus>) -> AccountsView {
+        AccountsView {
+            states: BTreeMap::new(),
+            usage: BTreeMap::new(),
+            pins: BTreeMap::new(),
+            cswap: BTreeMap::new(),
+            opencode,
+        }
+    }
+
+    fn paths() -> Paths {
+        Paths::from_lookup(|k| match k {
+            "HOME" => Some("/nonexistent".into()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn quota_that_expires_first_is_picked() {
+        let now = at("2030-01-01T00:00:00Z");
+        let mut m = BTreeMap::new();
+        // fast: 0% used, weekly resets in a day; slow: 40% used, resets in five days
+        let mut fast = go(0.0, 0.0, 0.0);
+        let mut slow = go(0.0, 40.0, 40.0);
+        if let OpencodeStatus::Usage(g) = &mut fast {
+            g.weekly.resets_at = Some(now + 24 * 3600);
+        }
+        if let OpencodeStatus::Usage(g) = &mut slow {
+            g.weekly.resets_at = Some(now + 5 * 24 * 3600);
+        }
+        m.insert("fast".into(), fast);
+        m.insert("slow".into(), slow);
+        let cfg = cfg_accounts(&[("fast", oc("fast", "f")), ("slow", oc("slow", "s"))]);
+        assert_eq!(
+            eligible(&cfg, &view(m), "opencode", "demo", now),
+            ["fast", "slow"]
+        );
+    }
+
+    #[test]
+    fn a_full_short_window_is_skipped_until_its_reset() {
+        let now = at("2030-01-01T00:00:00Z");
+        let reset = now + 3600;
+        let mut full = go(0.0, 0.0, 0.0);
+        if let OpencodeStatus::Usage(g) = &mut full {
+            g.rolling.status = "rate-limited".into();
+            g.rolling.percent = 100.0;
+            g.rolling.resets_at = Some(reset);
+        }
+        let mut m = BTreeMap::new();
+        m.insert("full".into(), full);
+        m.insert("ok".into(), go(0.0, 10.0, 10.0));
+        let cfg = cfg_accounts(&[("full", oc("full", "f")), ("ok", oc("ok", "o"))]);
+        // blocked while the rolling window is full
+        assert_eq!(
+            eligible(&cfg, &view(m.clone()), "opencode", "demo", now),
+            ["ok"]
+        );
+        // eligible again after the reset
+        assert_eq!(
+            eligible(&cfg, &view(m), "opencode", "demo", reset + 1),
+            ["full", "ok"]
+        );
+    }
+
+    #[test]
+    fn a_full_weekly_window_limits_until_its_reset() {
+        let now = at("2030-01-01T00:00:00Z");
+        let reset = now + 2 * 24 * 3600;
+        let mut full = go(0.0, 100.0, 0.0);
+        if let OpencodeStatus::Usage(g) = &mut full {
+            g.weekly.status = "rate-limited".into();
+            g.weekly.resets_at = Some(reset);
+        }
+        let mut m = BTreeMap::new();
+        m.insert("full".into(), full.clone());
+        let v = view(m);
+        assert_eq!(opencode_limit(v.opencode.get("full"), now), Some(reset));
+        // not picked
+        let cfg = cfg_accounts(&[("full", oc("full", "f")), ("other", oc("other", "o"))]);
+        let mut m2 = BTreeMap::new();
+        m2.insert("full".into(), full);
+        m2.insert("other".into(), go(0.0, 0.0, 0.0));
+        assert_eq!(
+            eligible(&cfg, &view(m2), "opencode", "demo", now),
+            ["other"]
+        );
+    }
+
+    #[test]
+    fn no_reading_stays_eligible_but_ranks_last() {
+        let now = at("2030-01-01T00:00:00Z");
+        let mut m = BTreeMap::new();
+        m.insert("known".into(), go(0.0, 0.0, 0.0));
+        m.insert(
+            "unknown".into(),
+            OpencodeStatus::Unknown("usage not read yet".into()),
+        );
+        let cfg = cfg_accounts(&[("known", oc("known", "k")), ("unknown", oc("unknown", "u"))]);
+        assert_eq!(
+            eligible(&cfg, &view(m), "opencode", "demo", now),
+            ["known", "unknown"]
+        );
+    }
+
+    #[test]
+    fn a_pin_and_priority_beat_the_rate() {
+        let now = at("2030-01-01T00:00:00Z");
+        // fast has the highest rate, but `b` is pinned and `a` has the lowest priority
+        let mut fast = go(0.0, 0.0, 0.0);
+        if let OpencodeStatus::Usage(g) = &mut fast {
+            g.weekly.resets_at = Some(now + 3600);
+        }
+        let mut m = BTreeMap::new();
+        m.insert("fast".into(), fast);
+        m.insert("slow".into(), go(0.0, 90.0, 90.0));
+        let cfg = cfg_accounts(&[
+            (
+                "fast",
+                AccountCfg {
+                    priority: 10,
+                    ..oc("fast", "f")
+                },
+            ),
+            (
+                "slow",
+                AccountCfg {
+                    priority: 1,
+                    ..oc("slow", "s")
+                },
+            ),
+        ]);
+        // priority first: slow wins despite the lower rate
+        assert_eq!(
+            eligible(&cfg, &view(m.clone()), "opencode", "demo", now),
+            ["slow", "fast"]
+        );
+        // a global pin on fast wins over both
+        let v = {
+            let mut v = view(m);
+            v.pins.insert("*".into(), "fast".into());
+            v
+        };
+        assert_eq!(
+            eligible(&cfg, &v, "opencode", "demo", now),
+            ["fast", "slow"]
+        );
+    }
+
+    #[test]
+    fn reserve_holds_back_new_workers_but_not_a_requested_account() {
+        let now = at("2030-01-01T00:00:00Z");
+        let mut m = BTreeMap::new();
+        m.insert("low".into(), go(0.0, 90.0, 0.0));
+        m.insert("fine".into(), go(0.0, 0.0, 0.0));
+        let cfg = cfg_accounts(&[
+            (
+                "low",
+                AccountCfg {
+                    reserve: 15.0,
+                    ..oc("low", "l")
+                },
+            ),
+            ("fine", oc("fine", "f")),
+        ]);
+        // 90% used leaves 10%, under the 15% reserve: low is skipped for new workers
+        assert_eq!(
+            eligible(&cfg, &view(m.clone()), "opencode", "demo", now),
+            ["fine"]
+        );
+        // a requested account ignores the reserve
+        let p = pick(
+            &cfg,
+            &paths(),
+            &view(m),
+            "opencode",
+            "demo",
+            Some("low"),
+            now,
+        );
+        assert!(matches!(p, Pick::Use(b) if b.name == "low"));
+    }
+
+    #[test]
+    fn reserve_rejects_out_of_range_in_the_config_check() {
+        let mut acc = toml::Table::new();
+        acc.insert("reserve".into(), toml::Value::Float(101.0));
+        acc.insert("runtime".into(), toml::Value::String("opencode".into()));
+        acc.insert("integration".into(), toml::Value::String("opencode".into()));
+        acc.insert("credential".into(), toml::Value::String("x".into()));
+        let mut accounts = toml::Table::new();
+        accounts.insert("bad".into(), toml::Value::Table(acc));
+        let mut flags = toml::Table::new();
+        flags.insert("accounts".into(), toml::Value::Table(accounts));
+        assert!(crate::config::check(&paths(), None, &flags).is_err());
+    }
+
+    #[test]
+    fn cswap_ranked_by_expiring_rate_too() {
+        let now = at("2030-01-01T00:00:00Z");
+        let cfg = cfg_accounts(&[
+            (
+                "a",
+                AccountCfg {
+                    runtime: "claude".into(),
+                    cswap: Some("1".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "b",
+                AccountCfg {
+                    runtime: "claude".into(),
+                    cswap: Some("2".into()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let mut m = BTreeMap::new();
+        m.insert(
+            "a".into(),
+            CswapStatus::Usage {
+                pct: 0.0,
+                resets_at: Some(now + 24 * 3600),
+                will_last: false,
+            },
+        );
+        m.insert(
+            "b".into(),
+            CswapStatus::Usage {
+                pct: 40.0,
+                resets_at: Some(now + 5 * 24 * 3600),
+                will_last: true,
+            },
+        );
+        let mut v = view(BTreeMap::new());
+        v.cswap = m;
+        // a (0% used, resets in a day) is more at risk than b despite b being on pace
+        assert_eq!(eligible(&cfg, &v, "claude", "demo", now), ["a", "b"]);
+    }
+
+    #[test]
+    fn ls_shows_the_limit_and_windows_of_a_full_week() {
+        let now = at("2030-01-01T00:00:00Z");
+        let reset = now + 2 * 24 * 3600;
+        let mut full = go(0.0, 100.0, 0.0);
+        if let OpencodeStatus::Usage(g) = &mut full {
+            g.weekly.status = "rate-limited".into();
+            g.weekly.resets_at = Some(reset);
+        }
+        struct Src(BTreeMap<String, OpencodeStatus>);
+        impl OpencodeUsageSource for Src {
+            fn snapshot(&self) -> BTreeMap<String, OpencodeStatus> {
+                self.0.clone()
+            }
+        }
+        let cfg = cfg_accounts(&[("full", oc("full", "f"))]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rows = rt
+            .block_on(ls_rows(
+                None,
+                &cfg,
+                &paths(),
+                None,
+                Some(&Src([("full".into(), full)].into_iter().collect())),
+                now,
+            ))
+            .unwrap();
+        let row = &rows[0];
+        assert_eq!(row.limited_until, Some(reset));
+        assert!(row.opencode.as_deref().unwrap().contains("weekly"));
+        assert!(render_ls(&rows, now).contains("limited until"));
+    }
 }

@@ -89,6 +89,7 @@ impl Fx {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            opencode: Default::default(),
             link: Default::default(),
         };
         Fx {
@@ -1017,6 +1018,7 @@ fn echo_ctx_probe(fx: &Fx) -> (SpawnCtx, Arc<std::sync::Mutex<Vec<RunState>>>) {
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        opencode: Default::default(),
         link: Default::default(),
     };
     (ctx, states)

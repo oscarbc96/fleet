@@ -244,6 +244,7 @@ async fn open(
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        opencode: Default::default(),
         link: Default::default(),
     });
     ctx.hub.set_claude_home(ctx.paths.claude_home.clone());

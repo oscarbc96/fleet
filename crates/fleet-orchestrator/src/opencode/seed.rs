@@ -309,6 +309,63 @@ async fn owner_logins(paths: &Paths) -> Result<Option<Vec<Table>>> {
     Ok(Some(read_tables(&copy.db).await?))
 }
 
+/// The bearer token of an active `opencode` credential matched by id or label, read from the
+/// owner's db (a private copy; the owner's db is never opened). `None` when the credential is
+/// absent, inactive or holds no readable token.
+pub(crate) async fn credential_tokens(
+    paths: &Paths,
+    targets: &[(String, String)],
+) -> Result<std::collections::BTreeMap<String, Option<String>>> {
+    let mut out: std::collections::BTreeMap<String, Option<String>> =
+        targets.iter().map(|(n, _)| (n.clone(), None)).collect();
+    let Some(tables) = owner_logins(paths).await? else {
+        return Ok(out);
+    };
+    let Some(t) = tables.iter().find(|t| t.name == "credential") else {
+        return Ok(out);
+    };
+    for (name, cred) in targets {
+        for row in t.rows.iter().filter(|r| truthy(t.get(r, "active"))) {
+            if value_text(t.get(row, "integration_id")) != Some("opencode") {
+                continue;
+            }
+            let label = value_text(t.get(row, "label")).unwrap_or_default();
+            let id = value_text(t.get(row, "id")).unwrap_or_default();
+            if label != cred && id != cred {
+                continue;
+            }
+            out.insert(name.clone(), token_of_value(t.get(row, "value")));
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The text of a [`Value::Text`] cell, as a borrowed string.
+fn value_text(v: Option<&Value>) -> Option<&str> {
+    match v {
+        Some(Value::Text(t)) => Some(t.as_str()),
+        _ => None,
+    }
+}
+
+/// The bearer token from a credential `value` JSON: `access` for an oauth login, `key` for an
+/// API key. `None` when the value is missing or unreadable.
+fn token_of_value(v: Option<&Value>) -> Option<String> {
+    let Value::Text(json) = v? else {
+        return None;
+    };
+    let json: serde_json::Value = serde_json::from_str(json).ok()?;
+    for key in ["access", "key"] {
+        if let Some(t) = json.get(key).and_then(serde_json::Value::as_str)
+            && !t.is_empty()
+        {
+            return Some(t.to_owned());
+        }
+    }
+    None
+}
+
 /// `(integration, label)` of the active credentials of the db at `path`.
 pub(crate) async fn active_labels(path: &Path) -> Result<Vec<(String, String)>> {
     let tables = read_tables(&DbCopy::of(path)?.db).await?;

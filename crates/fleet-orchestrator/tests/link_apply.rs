@@ -99,6 +99,7 @@ async fn hub(dir: &TempDir, clock: Arc<FakeClock>) -> (SpawnCtx, Arc<TursoStore>
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        opencode: Default::default(),
         link: Default::default(),
     };
     (ctx, store)

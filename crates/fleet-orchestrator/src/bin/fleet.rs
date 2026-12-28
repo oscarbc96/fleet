@@ -1763,6 +1763,22 @@ fn read_cswap(cfg: &config::Config) -> anyhow::Result<fleet_orchestrator::cswap:
     Ok(source)
 }
 
+/// The opencode Go usage of this process, taken once for the accounts that have it.
+fn read_opencode(
+    cfg: &config::Config,
+    paths: &Paths,
+) -> anyhow::Result<fleet_orchestrator::opencode::GoSource> {
+    let source = fleet_orchestrator::opencode::GoSource::new(
+        std::sync::Arc::new(fleet_orchestrator::clock::SystemClock),
+        paths.clone(),
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(source.poll(cfg));
+    Ok(source)
+}
+
 fn account_import_cswap(paths: &Paths) -> anyhow::Result<()> {
     use fleet_orchestrator::cswap::{CommandSource, CswapSource, CswapState};
     use fleet_orchestrator::protocol::AccountNameParams;
@@ -1875,12 +1891,14 @@ fn account_ls(paths: &Paths, json: bool) -> anyhow::Result<()> {
             eprintln!("{DOWN_NOTICE}");
             let (cfg, _) = config::load(paths, None, &toml::Table::new())?;
             let cswap = read_cswap(&cfg)?;
+            let opencode = read_opencode(&cfg, paths)?;
             let read = |store: Option<&dyn Store>, rt: &tokio::runtime::Runtime| {
                 rt.block_on(fleet_orchestrator::accounts::ls_rows(
                     store,
                     &cfg,
                     paths,
                     Some(&cswap),
+                    Some(&opencode),
                     now_s(),
                 ))
             };

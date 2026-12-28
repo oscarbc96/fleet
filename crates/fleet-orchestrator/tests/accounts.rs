@@ -421,7 +421,7 @@ async fn windows_5h_7d_today() {
             .unwrap();
     }
     let c = cfg(&[("a", acct(1))]);
-    let v = accounts::view(&*s, &c, &paths(t.path()), None, now)
+    let v = accounts::view(&*s, &c, &paths(t.path()), None, None, now)
         .await
         .unwrap();
     assert_eq!(
@@ -467,7 +467,7 @@ async fn view_reads_live_launches_states_and_pins() {
         .unwrap();
 
     let c = cfg(&[("a", acct(1)), ("b", acct(2))]);
-    let v = accounts::view(&*s, &c, &paths(t.path()), None, now)
+    let v = accounts::view(&*s, &c, &paths(t.path()), None, None, now)
         .await
         .unwrap();
     assert_eq!(v.usage["b"].tokens_5h, 7);
@@ -511,6 +511,7 @@ async fn rpc_bodies_pin_pause_and_resume() {
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        opencode: Default::default(),
         link: Default::default(),
     };
     let named = |n: &str| AccountNameParams { name: n.into() };
@@ -628,7 +629,7 @@ async fn open_opencode_launch_counts_once() {
         ..AccountCfg::default()
     };
     let c = cfg(&[("old", oc.clone()), ("new", oc)]);
-    let v = accounts::view(&*s, &c, &paths(t.path()), None, now)
+    let v = accounts::view(&*s, &c, &paths(t.path()), None, None, now)
         .await
         .unwrap();
     let once = Usage {

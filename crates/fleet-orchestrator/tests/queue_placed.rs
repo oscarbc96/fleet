@@ -440,6 +440,7 @@ async fn an_account_of_another_runtime_does_not_block_a_placed_run() {
                 priority: 0,
                 projects: vec![],
                 budget_daily: None,
+                reserve: 0.0,
             },
         );
     });
@@ -561,6 +562,7 @@ async fn spawn_fx() -> Spawn {
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        opencode: Default::default(),
         link: Default::default(),
     };
     Spawn {

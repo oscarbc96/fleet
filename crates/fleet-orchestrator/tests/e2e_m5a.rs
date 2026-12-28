@@ -500,6 +500,7 @@ async fn requires_cpu_gate() {
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        opencode: Default::default(),
         link: Default::default(),
     };
     let project = Project {
