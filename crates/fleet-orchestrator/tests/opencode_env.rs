@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use fleet_orchestrator::config::ExecLevel;
 use fleet_orchestrator::config::OpencodeCfg;
-use fleet_orchestrator::opencode::{build_env, copy_seed_into, rebuild_seed, resolve_opencode};
+use fleet_orchestrator::opencode::{
+    build_env, copy_seed_into, prepare_dbs, rebuild_seed, resolve_opencode, seed_drift,
+};
 use fleet_orchestrator::paths::{Paths, RunKind};
 use fleet_orchestrator::state::RunState;
 use fleet_orchestrator::store::RunRow;
@@ -443,6 +445,186 @@ async fn copy_seed_into_run() {
     std::fs::write(&dst, b"mine").unwrap();
     copy_seed_into(&run_dir, &seed).unwrap();
     assert_eq!(std::fs::read(&dst).unwrap(), b"mine");
+}
+
+// logins of a relaunch
+
+struct Logins {
+    _t: tempfile::TempDir,
+    p: Paths,
+    main: PathBuf,
+    run_dir: PathBuf,
+}
+
+impl Logins {
+    /// The owner is signed in as `old`, and one launch has run with that.
+    async fn new() -> Logins {
+        let t = tempfile::tempdir().unwrap();
+        let (template, main) = dbs(t.path()).await;
+        let p = paths(
+            t.path(),
+            &[(
+                "FLEET_OPENCODE_HOME",
+                main.parent().unwrap().to_str().unwrap(),
+            )],
+        );
+        with_fake_env(&template, &p);
+        sql(
+            &main,
+            &[
+                "DELETE FROM credential",
+                "INSERT INTO credential VALUES ('old', 'i', 'old-label', 'secret-old', NULL, NULL, 1, 1, 2)",
+            ],
+        )
+        .await;
+        let run_dir = t.path().join("run");
+        let l = Logins {
+            _t: t,
+            p,
+            main,
+            run_dir,
+        };
+        l.launch().await;
+        sql(&l.db(), &["INSERT INTO session VALUES ('mine', 'kept')"]).await;
+        l
+    }
+
+    async fn launch(&self) {
+        prepare_dbs(&self.p, &fake_oc(), TIMEOUT, &self.run_dir)
+            .await
+            .unwrap();
+    }
+
+    fn db(&self) -> PathBuf {
+        self.run_dir.join("data/opencode/opencode.db")
+    }
+
+    fn seed(&self) -> PathBuf {
+        self.p.oc_kit_dir.join("seed/opencode/opencode.db")
+    }
+
+    /// `id:active` of every credential, sorted.
+    async fn creds(&self, db: &Path) -> String {
+        text(
+            db,
+            "SELECT group_concat(id || ':' || coalesce(active, 0), ',') FROM \
+             (SELECT * FROM credential ORDER BY id)",
+        )
+        .await
+    }
+}
+
+async fn sql(db: &Path, statements: &[&str]) {
+    let d = opencode_db::open(db).await;
+    for s in statements {
+        opencode_db::exec(&d, s).await;
+    }
+    d.finish().await;
+}
+
+async fn text(db: &Path, query: &str) -> String {
+    let d = opencode_db::open(db).await;
+    let mut rows = d.c.query(query, ()).await.unwrap();
+    match rows.next().await.unwrap().unwrap().get_value(0).unwrap() {
+        turso::Value::Text(t) => t,
+        v => format!("{v:?}"),
+    }
+}
+
+/// The db and its wal, byte for byte.
+fn bytes(db: &Path) -> (Vec<u8>, Vec<u8>) {
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    (
+        std::fs::read(db).unwrap(),
+        std::fs::read(PathBuf::from(wal)).unwrap_or_default(),
+    )
+}
+
+#[tokio::test]
+async fn relaunch_replaces_removed_logins_and_keeps_sessions() {
+    let l = Logins::new().await;
+    sql(
+        &l.main,
+        &[
+            "DELETE FROM credential",
+            "INSERT INTO credential VALUES ('new', 'i', 'new-label', 'secret-new', NULL, NULL, 1, 3, 3)",
+        ],
+    )
+    .await;
+    l.launch().await;
+    assert_eq!(l.creds(&l.seed()).await, "new:1");
+    assert_eq!(l.creds(&l.db()).await, "new:1");
+    assert_eq!(opencode_db::count(&l.db(), "session").await, 1);
+}
+
+#[tokio::test]
+async fn relaunch_keeps_the_runs_active_login_while_it_exists() {
+    let l = Logins::new().await;
+    // the owner signs in to a second account and switches to it
+    sql(
+        &l.main,
+        &[
+            "UPDATE credential SET active = 0",
+            "INSERT INTO credential VALUES ('new', 'i', 'new-label', 'secret-new', NULL, NULL, 1, 3, 3)",
+        ],
+    )
+    .await;
+    l.launch().await;
+    assert_eq!(l.creds(&l.seed()).await, "new:1,old:0");
+    assert_eq!(l.creds(&l.db()).await, "new:0,old:1");
+    // and then signs out of the first
+    sql(&l.main, &["DELETE FROM credential WHERE id = 'old'"]).await;
+    l.launch().await;
+    assert_eq!(l.creds(&l.db()).await, "new:1");
+}
+
+#[tokio::test]
+async fn relaunch_with_the_same_logins_writes_nothing() {
+    let l = Logins::new().await;
+    // a token the run's own opencode refreshed is newer than the owner's: it stays
+    sql(
+        &l.db(),
+        &["UPDATE credential SET value = 'rotated', time_updated = 9"],
+    )
+    .await;
+    let before = (bytes(&l.db()), bytes(&l.seed()));
+    l.launch().await;
+    assert!((bytes(&l.db()), bytes(&l.seed())) == before);
+}
+
+#[tokio::test]
+async fn relaunch_goes_on_when_the_owners_db_is_unreadable() {
+    let l = Logins::new().await;
+    for suffix in ["-wal", "-shm"] {
+        let mut p = l.main.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+    std::fs::write(&l.main, "not a database".repeat(100)).unwrap();
+    let before = bytes(&l.db());
+    l.launch().await;
+    assert!(bytes(&l.db()) == before);
+    assert_eq!(l.creds(&l.db()).await, "old:1");
+}
+
+#[tokio::test]
+async fn seed_drift_names_ids_and_never_values() {
+    let l = Logins::new().await;
+    assert_eq!(seed_drift(&l.p, &l.seed()).await.unwrap(), None);
+    sql(
+        &l.main,
+        &[
+            "DELETE FROM credential",
+            "INSERT INTO credential VALUES ('new', 'i', 'new-label', 'secret-new', NULL, NULL, 1, 3, 3)",
+        ],
+    )
+    .await;
+    let said = seed_drift(&l.p, &l.seed()).await.unwrap().unwrap();
+    assert!(said.contains("new") && said.contains("old"), "{said}");
+    for hidden in ["secret", "label", "example.org"] {
+        assert!(!said.contains(hidden), "{said}");
+    }
 }
 
 #[test]

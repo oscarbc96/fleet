@@ -1004,7 +1004,7 @@ pub struct AccountCfg {
     pub cswap: Option<String>,
     /// opencode only.
     pub integration: Option<String>,
-    /// opencode only.
+    /// opencode only: credential id or label.
     pub credential: Option<String>,
     /// Lower goes first.
     pub priority: i64,

@@ -529,7 +529,7 @@ enum AccountCmd {
         /// opencode only.
         #[arg(long)]
         integration: Option<String>,
-        /// opencode only.
+        /// opencode only: credential id or label.
         #[arg(long)]
         credential: Option<String>,
         /// Lower goes first.

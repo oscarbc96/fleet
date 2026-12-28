@@ -105,12 +105,9 @@ pub(crate) async fn prepare(
     let oc_bin = super::resolve_opencode(&kit.opencode_bin, &kit.home, &|k| std::env::var_os(k))?;
 
     // the run's own data dir: the seed copy keeps accounts, never sessions (a relaunch keeps
-    // the sessions it already has)
-    let seed = super::seed_db_path(&kit);
-    if !std::fs::metadata(&seed).is_ok_and(|m| m.len() > 0) {
-        super::rebuild_seed(&kit, &oc_bin, cfg.opencode.seed_timeout).await?;
-    }
-    super::copy_seed_into(&run_dir, &seed)?;
+    // the sessions it already has). The logins are the owner's current ones, set before the
+    // switch of a pinned account
+    super::prepare_dbs(&kit, &oc_bin, cfg.opencode.seed_timeout, &run_dir).await?;
 
     let plugin_dir = run_dir.join("config/opencode/plugins");
     std::fs::create_dir_all(&plugin_dir).map_err(|e| io(&plugin_dir, e))?;

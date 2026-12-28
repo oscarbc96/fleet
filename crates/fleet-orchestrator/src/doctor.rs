@@ -839,6 +839,17 @@ pub fn checks_loaded(
         }
     });
 
+    if seed.is_file()
+        && let Some(Ok(Some(said))) =
+            rt().map(|r| r.block_on(crate::opencode::seed_drift(&kit, &seed)))
+    {
+        out.push(mk(
+            Status::Warn,
+            "seed-logins",
+            format!("seed differs from the owner's: {said}: fleet seed --rebuild"),
+        ));
+    }
+
     // config
     match loaded {
         Ok(w) if w.is_empty() => out.push(mk(Status::Ok, "config", "clean")),

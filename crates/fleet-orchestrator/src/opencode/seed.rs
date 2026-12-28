@@ -144,7 +144,7 @@ pub async fn rebuild_seed(paths: &Paths, oc_bin: &Path, timeout: Duration) -> Re
     let main = paths.opencode_home.join("opencode.db");
     if nonempty(&main) {
         let copy = DbCopy::of(&main)?;
-        copy_credentials(&copy.db, &db).await?;
+        sync(&read_tables(&copy.db).await?, &db, false).await?;
     }
     Ok(db)
 }
@@ -174,17 +174,86 @@ async fn open(path: &Path) -> Result<Connection> {
     Ok(database.connect()?)
 }
 
-async fn copy_credentials(from: &Path, to: &Path) -> Result<()> {
-    let src = open(from).await?;
-    let dst = open(to).await?;
-    // read everything first: a table the source lacks is skipped, never half applied
-    let mut data = Vec::new();
-    for t in CREDENTIAL_TABLES {
-        let Ok(mut rows) = src.query(&format!("SELECT * FROM {t}"), ()).await else {
-            continue;
+/// The rows of one credential table.
+#[derive(Clone)]
+struct Table {
+    name: &'static str,
+    cols: Vec<String>,
+    rows: Vec<Vec<Value>>,
+}
+
+impl Table {
+    fn col(&self, name: &str) -> Option<usize> {
+        self.cols.iter().position(|c| c == name)
+    }
+
+    fn get<'a>(&self, row: &'a [Value], col: &str) -> Option<&'a Value> {
+        row.get(self.col(col)?)
+    }
+
+    fn key(&self, row: &[Value]) -> Vec<Value> {
+        let cols: &[&str] = match self.name {
+            "control_account" => &["email", "url"],
+            _ => &["id"],
         };
+        cols.iter()
+            .filter_map(|c| self.get(row, c).cloned())
+            .collect()
+    }
+
+    fn find(&self, key: &[Value]) -> Option<&Vec<Value>> {
+        self.rows.iter().find(|r| self.key(r) == key)
+    }
+
+    /// `row` of `from` in this table's column order.
+    fn adopt(&self, from: &Table, row: &[Value]) -> Option<Vec<Value>> {
+        self.cols
+            .iter()
+            .map(|c| from.get(row, c).cloned())
+            .collect()
+    }
+
+    /// Whether `other` holds exactly these rows, in any order.
+    fn same(&self, other: &Table) -> bool {
+        self.rows.len() == other.rows.len()
+            && other
+                .rows
+                .iter()
+                .all(|r| self.adopt(other, r).is_some_and(|r| self.rows.contains(&r)))
+    }
+}
+
+fn truthy(v: Option<&Value>) -> bool {
+    matches!(v, Some(Value::Integer(n)) if *n != 0)
+}
+
+fn number(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Integer(n)) => *n,
+        _ => 0,
+    }
+}
+
+/// The credential tables of the db at `path`; a table it lacks is left out.
+async fn read_tables(path: &Path) -> Result<Vec<Table>> {
+    let conn = open(path).await?;
+    let mut present = Vec::new();
+    let mut rows = conn
+        .query("SELECT name FROM sqlite_master WHERE type = 'table'", ())
+        .await?;
+    while let Some(row) = rows.next().await? {
+        if let Value::Text(t) = row.get_value(0)? {
+            present.push(t);
+        }
+    }
+    let mut out = Vec::new();
+    for name in CREDENTIAL_TABLES {
+        if !present.iter().any(|t| t == name) {
+            continue;
+        }
+        let mut rows = conn.query(&format!("SELECT * FROM {name}"), ()).await?;
         let cols = rows.column_names();
-        let mut vals: Vec<Vec<Value>> = Vec::new();
+        let mut vals = Vec::new();
         while let Some(row) = rows.next().await? {
             vals.push(
                 (0..cols.len())
@@ -192,23 +261,153 @@ async fn copy_credentials(from: &Path, to: &Path) -> Result<()> {
                     .collect::<std::result::Result<_, _>>()?,
             );
         }
-        data.push((t, cols, vals));
+        out.push(Table {
+            name,
+            cols,
+            rows: vals,
+        });
     }
+    Ok(out)
+}
+
+/// The owner's logins, read from a private copy: the owner's db is never opened.
+async fn owner_logins(paths: &Paths) -> Result<Option<Vec<Table>>> {
+    let main = paths.opencode_home.join("opencode.db");
+    if !nonempty(&main) {
+        return Ok(None);
+    }
+    let copy = DbCopy::of(&main)?;
+    Ok(Some(read_tables(&copy.db).await?))
+}
+
+/// `(integration, label)` of the active credentials of the db at `path`.
+pub(crate) async fn active_labels(path: &Path) -> Result<Vec<(String, String)>> {
+    let tables = read_tables(&DbCopy::of(path)?.db).await?;
+    let text = |v: Option<&Value>| match v {
+        Some(Value::Text(t)) => t.clone(),
+        _ => String::new(),
+    };
+    Ok(tables
+        .iter()
+        .filter(|t| t.name == "credential")
+        .flat_map(|t| {
+            t.rows
+                .iter()
+                .filter(|r| truthy(t.get(r, "active")))
+                .map(|r| (text(t.get(r, "integration_id")), text(t.get(r, "label"))))
+        })
+        .collect())
+}
+
+/// What the run's db should hold: the owner's logins, but a row the run's own opencode
+/// refreshed later stays, and so does the run's active login while it still exists.
+fn merged(owner: &Table, run: &Table) -> Table {
+    let mut out = owner.clone();
+    if owner.name == "account_state" {
+        let id = run
+            .rows
+            .first()
+            .and_then(|r| run.get(r, "active_account_id"));
+        // the caller drops a kept id that the owner no longer has
+        if id.is_some_and(|v| !matches!(v, Value::Null))
+            && let Some(rows) = run.rows.iter().map(|r| owner.adopt(run, r)).collect()
+        {
+            out.rows = rows;
+        }
+        return out;
+    }
+    for row in &mut out.rows {
+        let Some(mine) = run.find(&owner.key(row)) else {
+            continue;
+        };
+        if number(run.get(mine, "time_updated")) > number(owner.get(row, "time_updated"))
+            && let Some(mine) = owner.adopt(run, mine)
+        {
+            *row = mine;
+        }
+    }
+    let Some(active) = owner.col("active") else {
+        return out;
+    };
+    // one active login per integration; control accounts have one in all
+    let group = |t: &Table, r: &[Value]| t.get(r, "integration_id").cloned();
+    let kept: Vec<(Option<Value>, Vec<Value>)> = run
+        .rows
+        .iter()
+        .filter(|r| truthy(run.get(r, "active")))
+        .map(|r| (group(run, r), run.key(r)))
+        .filter(|(g, k)| out.find(k).is_some_and(|r| group(&out, r) == *g))
+        .collect();
+    let inactive = match owner.name {
+        "control_account" => Value::Integer(0),
+        _ => Value::Null,
+    };
+    let rows = out.rows.clone();
+    for (row, was) in out.rows.iter_mut().zip(&rows) {
+        let g = group(owner, was);
+        let Some((_, keep)) = kept.iter().find(|(k, _)| *k == g) else {
+            continue;
+        };
+        let key = owner.key(was);
+        let mine = run.find(&key).and_then(|r| run.get(r, "active"));
+        row[active] = if key == *keep {
+            mine.cloned().unwrap_or(Value::Integer(1))
+        } else {
+            mine.filter(|v| !truthy(Some(v)))
+                .or(Some(&was[active]).filter(|v| !truthy(Some(v))))
+                .cloned()
+                .unwrap_or_else(|| inactive.clone())
+        };
+    }
+    out
+}
+
+/// Bring the credential tables of `target` to the owner's, in one transaction. `keep` is for a
+/// run's db (see [`merged`]). Nothing is written when nothing differs.
+async fn sync(owner: &[Table], target: &Path, keep: bool) -> Result<()> {
+    let have = read_tables(&DbCopy::of(target)?.db).await?;
+    let find = |name: &str| have.iter().find(|t| t.name == name);
+    let mut want: Vec<Table> = owner
+        .iter()
+        .map(|o| match find(o.name) {
+            Some(h) if keep => merged(o, h),
+            _ => o.clone(),
+        })
+        .collect();
+    // a kept active account that the owner signed out of
+    let accounts = want.iter().find(|t| t.name == "account").cloned();
+    if let Some(state) = want.iter_mut().find(|t| t.name == "account_state")
+        && let Some(accounts) = accounts
+        && state.rows.iter().any(|r| {
+            state.get(r, "active_account_id").is_some_and(|id| {
+                !matches!(id, Value::Null) && accounts.find(std::slice::from_ref(id)).is_none()
+            })
+        })
+        && let Some(o) = owner.iter().find(|t| t.name == "account_state")
+    {
+        *state = o.clone();
+    }
+    want.retain(|w| !find(w.name).is_some_and(|h| w.same(h)));
+    if want.is_empty() {
+        return Ok(());
+    }
+    let dst = open(target).await?;
     dst.execute("BEGIN", ()).await?;
     let res = async {
-        for (t, cols, vals) in &data {
-            dst.execute(&format!("DELETE FROM {t}"), ()).await?;
-            let names = cols
+        for t in &want {
+            dst.execute(&format!("DELETE FROM {}", t.name), ()).await?;
+            let names = t
+                .cols
                 .iter()
                 .map(|c| format!("\"{c}\""))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let marks = (1..=cols.len())
+            let marks = (1..=t.cols.len())
                 .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let sql = format!("INSERT INTO {t} ({names}) VALUES ({marks})");
-            for v in vals {
+            let sql = format!("INSERT INTO {} ({names}) VALUES ({marks})", t.name);
+            for v in &t.rows {
                 dst.execute(&sql, ::turso::params_from_iter(v.clone()))
                     .await?;
             }
@@ -249,4 +448,91 @@ pub fn copy_seed_into(run_dir: &Path, seed: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The databases of a launch: the seed, and the run's own db, both with the owner's current
+/// logins. When the owner's db cannot be read, the run goes on with what it has.
+pub async fn prepare_dbs(
+    paths: &Paths,
+    oc_bin: &Path,
+    timeout: Duration,
+    run_dir: &Path,
+) -> Result<()> {
+    // launches share the seed
+    static SEED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = SEED.lock().await;
+    let seed = seed_db_path(paths);
+    let run_db = super::driver::run_db(run_dir);
+    if !nonempty(&seed)
+        && let Err(e) = rebuild_seed(paths, oc_bin, timeout).await
+    {
+        if !nonempty(&run_db) {
+            return Err(e);
+        }
+        tracing::warn!(error = %e, "cannot build the opencode seed; the run keeps its db");
+    }
+    let owner = owner_logins(paths).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "cannot read the owner's opencode db");
+        None
+    });
+    if let Some(owner) = &owner
+        && nonempty(&seed)
+        && let Err(e) = sync(owner, &seed, false).await
+    {
+        tracing::warn!(error = %e, "cannot refresh the logins of the opencode seed");
+    }
+    copy_seed_into(run_dir, &seed)?;
+    if let Some(owner) = &owner
+        && let Err(e) = sync(owner, &run_db, true).await
+    {
+        tracing::warn!(error = %e, "cannot refresh the logins of the run's opencode db");
+    }
+    Ok(())
+}
+
+/// What differs between the logins of the seed and of the owner; `None` when nothing does.
+/// Counts and credential ids only, never a value.
+pub async fn seed_drift(paths: &Paths, seed: &Path) -> Result<Option<String>> {
+    let Some(owner) = owner_logins(paths).await? else {
+        return Ok(None);
+    };
+    let have = read_tables(&DbCopy::of(seed)?.db).await?;
+    let (mut new, mut gone, mut changed) = (0, 0, 0);
+    let mut ids = Vec::new();
+    for o in &owner {
+        let empty = Table {
+            rows: Vec::new(),
+            ..o.clone()
+        };
+        let h = have.iter().find(|t| t.name == o.name).unwrap_or(&empty);
+        let mut differ = |count: &mut u32, key: &[Value]| {
+            *count += 1;
+            if let (true, [Value::Text(id)]) = (o.name == "credential", key) {
+                ids.push(id.clone());
+            }
+        };
+        for row in &o.rows {
+            let key = o.key(row);
+            match h.find(&key) {
+                None => differ(&mut new, &key),
+                Some(r) if o.adopt(h, r).as_ref() != Some(row) => differ(&mut changed, &key),
+                Some(_) => {}
+            }
+        }
+        for row in &h.rows {
+            let key = h.key(row);
+            if o.find(&key).is_none() {
+                differ(&mut gone, &key);
+            }
+        }
+    }
+    if new + gone + changed == 0 {
+        return Ok(None);
+    }
+    let mut said =
+        format!("{new} rows only at the owner, {gone} only in the seed, {changed} changed");
+    if !ids.is_empty() {
+        said.push_str(&format!(" (credentials {})", ids.join(", ")));
+    }
+    Ok(Some(said))
 }

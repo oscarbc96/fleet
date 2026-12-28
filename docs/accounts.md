@@ -20,7 +20,7 @@ integration = "anthropic"
 credential = "work"
 ```
 
-Names match `^[a-z0-9][a-z0-9_-]*$`. Two Claude accounts may not share a home. An opencode account needs both `integration` and `credential`.
+Names match `^[a-z0-9][a-z0-9_-]*$`. Two Claude accounts may not share a home. An opencode account needs both `integration` and `credential` (the credential id or label).
 
 ## Login
 

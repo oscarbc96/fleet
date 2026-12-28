@@ -312,6 +312,34 @@ async fn composer_with_other_values_fails_the_launch_before_anything_is_sent() {
     }
 }
 
+#[tokio::test]
+async fn model_not_offered_names_the_login() {
+    let cases = [
+        (short_wait().await, "login used: no active credential"),
+        (
+            Fx::with("opencode", |cfg| {
+                cfg.opencode.plugin_wait = Duration::from_millis(1500);
+                cfg.accounts.insert(
+                    "oc".into(),
+                    fleet_orchestrator::config::AccountCfg {
+                        runtime: "opencode".into(),
+                        integration: Some("anthropic".into()),
+                        credential: Some("work".into()),
+                        ..Default::default()
+                    },
+                );
+            })
+            .await,
+            "login used: account `oc`",
+        ),
+    ];
+    for (fx, want) in cases {
+        fs::write(fx.rex().join("oc.nomodel"), "").unwrap();
+        let status = failed_spawn(&fx, None).await;
+        assert!(status.contains(want), "{status}");
+    }
+}
+
 /// Rex reports the closed tab as an event, and its "window closed" must not become the reason.
 #[tokio::test]
 async fn failed_launch_is_recorded_before_its_tab_closes() {
