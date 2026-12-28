@@ -21,10 +21,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
         with:
-          version: v2026.12.12
-          sha256: cc98a038f7c1cc65842e94f2f6640c030f992482163f50cdb86f38232b6a7a7b
+          version: v2026.12.21
+          sha256: 43f7f3f2176f0cbf5ff69345604c86d55d6dacf062a73c5a4805b952afe406c0
       - run: actionlint
       - run: cargo fmt --all --check
       - name: Parity test count
@@ -65,10 +65,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
         with:
-          version: v2026.12.12
-          sha256: e8f3262fecfbb5ce5f02f22741aab81c9cfbd133c6664b653dd57a3b7d9feb25
+          version: v2026.12.21
+          sha256: 69a8f8d4fa69a53dfda560532c09bc9247bbbdcd2a866ab174ba3438bd33994b
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo nextest run --workspace --locked --no-fail-fast
@@ -95,10 +95,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
         with:
-          version: v2026.12.12
-          sha256: cc98a038f7c1cc65842e94f2f6640c030f992482163f50cdb86f38232b6a7a7b
+          version: v2026.12.21
+          sha256: 43f7f3f2176f0cbf5ff69345604c86d55d6dacf062a73c5a4805b952afe406c0
       - run: bun install --frozen-lockfile
         working-directory: plugins/fleet-opencode
       - run: bun test
