@@ -284,6 +284,9 @@ pub struct AccountView {
     /// What cswap says of the account, as `account ls` shows it; `None` without `cswap`.
     #[serde(default)]
     pub cswap: Option<String>,
+    /// What the Go usage endpoint says of an opencode account; `None` without a reading.
+    #[serde(default)]
+    pub opencode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

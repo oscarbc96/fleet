@@ -78,6 +78,8 @@ pub struct SpawnCtx {
     pub run_locks: RunLocks,
     /// The cached cswap reading. Set once by the daemon when it has one.
     pub cswap: Arc<std::sync::OnceLock<Arc<dyn CswapSource>>>,
+    /// The cached opencode Go usage reading. Set once by the daemon when it has one.
+    pub opencode: Arc<std::sync::OnceLock<Arc<dyn crate::opencode::OpencodeUsageSource>>>,
     /// The worker hosts of a coordinator. Set once by the link; empty in standalone.
     pub link: Arc<std::sync::OnceLock<Arc<dyn crate::link::HostLink>>>,
 }
@@ -87,6 +89,13 @@ impl SpawnCtx {
         match self.cswap.get() {
             Some(source) => &**source,
             None => &crate::cswap::NotRead,
+        }
+    }
+
+    pub(crate) fn opencode_source(&self) -> &dyn crate::opencode::OpencodeUsageSource {
+        match self.opencode.get() {
+            Some(source) => &**source,
+            None => &crate::opencode::NotRead,
         }
     }
 }
@@ -2472,7 +2481,15 @@ pub(crate) async fn pick_account(
         return Ok(Pick::Legacy);
     }
     let now = ctx.clock.now().as_second();
-    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, Some(ctx.cswap_source()), now).await?;
+    let view = accounts::view(
+        &*ctx.store,
+        cfg,
+        &ctx.paths,
+        Some(ctx.cswap_source()),
+        Some(ctx.opencode_source()),
+        now,
+    )
+    .await?;
     Ok(accounts::pick(
         cfg, &ctx.paths, &view, runtime, project, requested, now,
     ))
@@ -3818,6 +3835,7 @@ impl Spawner for SpawnCtx {
                         &cfg,
                         &self.paths,
                         Some(self.cswap_source()),
+                        Some(self.opencode_source()),
                         now,
                     )
                     .await?,

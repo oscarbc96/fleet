@@ -264,6 +264,19 @@ pub async fn on_status(
         // a broken login or billing stays broken: selection skips the account, as for a limit
         limit_account(ctx, &cfg, &run, kind, None).await?;
     }
+    if class == Class::Failover
+        && kind == "billing_error"
+        && current(&cfg, &run).0 == "opencode"
+        && run.prog_msg.as_deref() == Some(crate::opencode::events::QUOTA_USED_MSG)
+    {
+        // an opencode Go limit used up: mark the account until its reset, else limit_wait.
+        // Other opencode billing errors (an unavailable model) do not block the account.
+        let reset = match reset_of(ctx, &run) {
+            Some(at) => Some(at),
+            None => usage_reset(ctx, &cfg, &run).await?,
+        };
+        limit_account(ctx, &cfg, &run, kind, reset).await?;
+    }
     match (class, cfg.on_limit) {
         (Class::Failover, _) | (Class::Limit, OnLimit::Failover) => {
             fail_over(ctx, &cfg, &run, class, kind).await
@@ -284,6 +297,19 @@ fn blocks_account(runtime: &str, class: Class, kind: &str) -> bool {
 fn reset_of(ctx: &SpawnCtx, run: &RunRow) -> Option<i64> {
     let msg = run.prog_msg.as_deref()?;
     reset_time(msg, ctx.clock.now(), TimeZone::system())
+}
+
+/// When the last Go usage reading of the run's account says its full window resets.
+async fn usage_reset(ctx: &SpawnCtx, cfg: &Config, run: &RunRow) -> Result<Option<i64>> {
+    let launch = ctx.store.latest_launch(run.id).await?;
+    let Some(name) = launch.and_then(|l| l.account) else {
+        return Ok(None);
+    };
+    Ok(accounts::opencode_limit(
+        ctx.opencode_source().snapshot().get(&name),
+        cfg.cswap.threshold,
+        ctx.clock.now().as_second(),
+    ))
 }
 
 fn fallback_reset(ctx: &SpawnCtx, cfg: &Config) -> i64 {
@@ -393,7 +419,15 @@ async fn hop_accounts(
     };
     let (rt, model, _) = current(cfg, run);
     let now = ctx.clock.now().as_second();
-    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, Some(ctx.cswap_source()), now).await?;
+    let view = accounts::view(
+        &*ctx.store,
+        cfg,
+        &ctx.paths,
+        Some(ctx.cswap_source()),
+        Some(ctx.opencode_source()),
+        now,
+    )
+    .await?;
     let mut out = accounts::eligible(cfg, &view, &rt, &run.project, now);
     out.retain(|n| n != current_name);
     if !blocked {
@@ -417,7 +451,15 @@ async fn limited_entries(
     persona: &str,
 ) -> Result<Vec<(String, Option<String>)>> {
     let now = ctx.clock.now().as_second();
-    let view = accounts::view(&*ctx.store, cfg, &ctx.paths, Some(ctx.cswap_source()), now).await?;
+    let view = accounts::view(
+        &*ctx.store,
+        cfg,
+        &ctx.paths,
+        Some(ctx.cswap_source()),
+        Some(ctx.opencode_source()),
+        now,
+    )
+    .await?;
     Ok(cfg
         .failover_chain
         .get(persona)

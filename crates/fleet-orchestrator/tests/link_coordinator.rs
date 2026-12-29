@@ -1136,6 +1136,7 @@ fn spawn_ctx(
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        opencode: Default::default(),
         link: Default::default(),
     })
 }

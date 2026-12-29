@@ -159,6 +159,7 @@ impl Fx {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            opencode: Default::default(),
             link: Default::default(),
         });
         let link = FakeLink::new(vec![worker("vm"), worker("vm2")]);

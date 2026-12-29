@@ -1092,6 +1092,7 @@ mod daemon_side {
                 tracker_opener: Default::default(),
                 run_locks: Default::default(),
                 cswap: Default::default(),
+                opencode: Default::default(),
                 link: Default::default(),
             };
             Rx {
@@ -1383,6 +1384,7 @@ mod daemon_side {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            opencode: Default::default(),
             link: Default::default(),
         });
         let running = Arc::new(AtomicBool::new(false));

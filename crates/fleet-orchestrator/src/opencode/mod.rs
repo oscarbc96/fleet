@@ -6,6 +6,7 @@ pub mod events;
 pub(crate) mod launch;
 pub mod seed;
 pub mod tokens;
+pub mod usage;
 
 pub use env::{build_env, resolve_opencode, system_which};
 pub use seed::{
@@ -13,6 +14,7 @@ pub use seed::{
     seed_drift,
 };
 pub use tokens::{opencode_tokens, tokens_since};
+pub use usage::{GoSource, GoUsage, GoWindow, NotRead, OpencodeStatus, OpencodeUsageSource};
 
 use std::path::{Path, PathBuf};
 

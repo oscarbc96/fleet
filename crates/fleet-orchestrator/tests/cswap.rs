@@ -96,6 +96,7 @@ fn account(number: u32, pct: f64) -> CswapAccount {
         unknown_usage: None,
         api_key: false,
         active: false,
+        five_hour: None,
     }
 }
 
@@ -111,7 +112,7 @@ fn cfg(list: &[(&str, AccountCfg)]) -> Config {
 async fn view_of(c: &Config, state: CswapState) -> AccountsView {
     let fx = AccFx::with(|_, _| {}).await;
     let source = FakeCswap(state);
-    accounts::view(&*fx.store, c, &fx.ctx.paths, Some(&source), NOW)
+    accounts::view(&*fx.store, c, &fx.ctx.paths, Some(&source), None, NOW)
         .await
         .unwrap()
 }
@@ -281,12 +282,13 @@ async fn over_threshold_blocks_until_reset() {
 }
 
 #[tokio::test]
-async fn will_not_last_ranks_last() {
+async fn off_pace_does_not_rank_last() {
     let c = cfg(&[("a", cswap_account("1")), ("b", cswap_account("2"))]);
     let mut a = account(1, 50.0);
     a.will_last = false;
     let v = view_of(&c, CswapState::Ok(vec![a.clone(), account(2, 60.0)])).await;
-    assert_eq!(eligible(&c, &v), ["b", "a"]);
+    // the ranking is by the quota at risk, not by pace: a has more headroom at the same reset
+    assert_eq!(eligible(&c, &v), ["a", "b"]);
     let c = cfg(&[("a", cswap_account("1"))]);
     let v = view_of(&c, CswapState::Ok(vec![a])).await;
     assert!(matches!(go(&c, &v, None), Pick::Use(b) if b.name == "a"));
@@ -463,7 +465,7 @@ async fn account_ls_tells_not_read_yet_from_unavailable() {
     let paths =
         fleet_orchestrator::paths::Paths::from_lookup(|k| (k == "HOME").then(|| "/x".to_owned()));
     let (_clock, src) = source();
-    let rows = accounts::ls_rows(None, &c, &paths, Some(&src), NOW)
+    let rows = accounts::ls_rows(None, &c, &paths, Some(&src), None, NOW)
         .await
         .unwrap();
     assert_eq!(rows[0].cswap.as_deref(), Some("cswap: usage not read yet"));
@@ -473,8 +475,16 @@ async fn account_ls_tells_not_read_yet_from_unavailable() {
         Pick::Hold("waiting: cswap usage not read yet".into())
     );
     src.refresh("/no/such/cswap").await;
-    let rows = accounts::ls_rows(None, &c, &paths, Some(&src), NOW)
+    let rows = accounts::ls_rows(None, &c, &paths, Some(&src), None, NOW)
         .await
         .unwrap();
     assert_eq!(rows[0].cswap.as_deref(), Some("cswap: unavailable"));
+}
+
+#[test]
+fn a_five_hour_window_is_read() {
+    let list = r#"{"schemaVersion":1,"accounts":[{"number":1,"email":"user1@example.com","usageStatus":"ok","usage":{"fiveHour":{"pct":12.0,"resetsAt":"2026-12-27T01:00:00+00:00"},"sevenDay":{"pct":41.0}}}]}"#;
+    let got = cswap::parse_list(list).unwrap();
+    let five = got[0].five_hour.as_ref().unwrap();
+    assert_eq!((five.pct, five.resets_at), (12.0, Some(RESET)));
 }

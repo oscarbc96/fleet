@@ -25,7 +25,7 @@ const REFRESH_SECS: i64 = 60;
 const STALE_SECS: i64 = 300;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// One account of `cswap list`, with its seven-day window.
+/// One account of `cswap list`, with its windows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CswapAccount {
     pub number: u32,
@@ -43,6 +43,15 @@ pub struct CswapAccount {
     pub api_key: bool,
     /// The default login of the machine: `cswap run` then runs plain claude.
     pub active: bool,
+    pub five_hour: Option<FiveHour>,
+}
+
+/// The five-hour window of an account.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FiveHour {
+    /// Percent of the limit used.
+    pub pct: f64,
+    pub resets_at: Option<i64>,
 }
 
 /// `usageStatus` of an API key account.
@@ -82,6 +91,7 @@ struct Row {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RowUsage {
+    five_hour: Option<Window>,
     seven_day: Option<Window>,
 }
 
@@ -110,9 +120,15 @@ pub fn parse_list(json: &str) -> Result<Vec<CswapAccount>> {
         .map(|r| {
             let dead = r.status.as_deref().is_some_and(|s| DEAD_LOGIN.contains(&s));
             // an old reading says nothing for a dead login
-            let week = r.usage.or(r.last_good.filter(|_| !dead));
-            let week = week.and_then(|u| u.seven_day);
+            let usage = r.usage.or(r.last_good.filter(|_| !dead));
+            let (five, week) = usage.map_or((None, None), |u| (u.five_hour, u.seven_day));
             let pct = week.as_ref().and_then(|w| w.pct);
+            let seconds = |w: &Window| {
+                w.resets_at
+                    .as_deref()
+                    .and_then(|t| t.parse::<Timestamp>().ok())
+                    .map(Timestamp::as_second)
+            };
             let api_key = r.status.as_deref() == Some(API_KEY);
             CswapAccount {
                 api_key,
@@ -123,11 +139,13 @@ pub fn parse_list(json: &str) -> Result<Vec<CswapAccount>> {
                 email: r.email,
                 alias: r.alias,
                 pct: pct.unwrap_or(0.0),
-                resets_at: week
-                    .as_ref()
-                    .and_then(|w| w.resets_at.as_deref())
-                    .and_then(|t| t.parse::<Timestamp>().ok())
-                    .map(Timestamp::as_second),
+                resets_at: week.as_ref().and_then(seconds),
+                five_hour: five.and_then(|w| {
+                    Some(FiveHour {
+                        pct: w.pct?,
+                        resets_at: seconds(&w),
+                    })
+                }),
                 will_last: week.and_then(|w| w.will_last_to_reset).unwrap_or(true),
                 disabled: r.disabled || r.enabled == Some(false),
             }

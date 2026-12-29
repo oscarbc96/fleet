@@ -1508,6 +1508,7 @@ async fn login_alert_for_a_cswap_account_names_cswap_login() {
         unknown_usage: None,
         api_key: false,
         active: false,
+        five_hour: None,
     }]);
     let run = fx.spawn(None).await;
     break_login(&fx, run.id, "authentication_failed").await;
@@ -1562,4 +1563,119 @@ async fn opencode_billing_error_moves_to_the_next_model_and_blocks_no_account() 
         states.iter().all(|s| s.limited_until.is_none()),
         "{states:?}"
     );
+}
+
+struct GoReading(fleet_orchestrator::opencode::GoUsage);
+impl fleet_orchestrator::opencode::OpencodeUsageSource for GoReading {
+    fn snapshot(
+        &self,
+    ) -> std::collections::BTreeMap<String, fleet_orchestrator::opencode::OpencodeStatus> {
+        [(
+            "oc".to_owned(),
+            fleet_orchestrator::opencode::OpencodeStatus::Usage(self.0.clone()),
+        )]
+        .into()
+    }
+}
+
+/// The account's `limited_until` after the plugin reports `session.execution.failed` with
+/// `error`, with the seconds now and the configured `limit_wait`.
+async fn limit_after_failed(
+    error: serde_json::Value,
+    weekly_reset: Option<i64>,
+) -> (Option<i64>, i64, i64) {
+    let fx = Fx::with(|cfg| {
+        cfg.accounts.insert(
+            "oc".into(),
+            config::AccountCfg {
+                runtime: "opencode".into(),
+                integration: Some("opencode".into()),
+                credential: Some("y".into()),
+                ..Default::default()
+            },
+        );
+        cfg.defaults.runtime = "opencode".into();
+        cfg.failover_chain
+            .insert("coder".into(), vec!["opencode:m1".into()]);
+    })
+    .await;
+    let run = fx.spawn("T-1").await;
+    // the reading arrives after the launch, or selection would skip the account
+    if let Some(reset) = weekly_reset {
+        let window = |percent, resets_at| fleet_orchestrator::opencode::GoWindow {
+            status: "ok".into(),
+            percent,
+            resets_at: Some(resets_at),
+        };
+        let now = fx.clock.now().as_second();
+        let source = Arc::new(GoReading(fleet_orchestrator::opencode::GoUsage {
+            rolling: window(0.0, now + 60),
+            weekly: window(100.0, reset),
+            monthly: window(0.0, now + 90 * 86_400),
+        }));
+        assert!(fx.ctx.opencode.set(source).is_ok());
+    }
+    let event = serde_json::json!({"type": "session.execution.failed", "data": {"error": error}});
+    let actions = fleet_orchestrator::opencode::events::map_event(&event);
+    let [fleet_orchestrator::opencode::events::OcAction::Status { state, kind, msg }] =
+        &actions[..]
+    else {
+        panic!("{actions:?}")
+    };
+    assert_eq!(kind.as_deref(), Some("billing_error"), "{actions:?}");
+    fx.store
+        .set_program_status(run.id, Some(state), kind.as_deref(), msg.as_deref())
+        .await
+        .unwrap();
+    let row = fx.row(run.id).await;
+    failover::on_status(&fx.ctx, &row, state, kind.as_deref())
+        .await
+        .unwrap();
+    let until = fx
+        .store
+        .account_states()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.name == "oc")
+        .and_then(|s| s.limited_until);
+    (
+        until,
+        fx.clock.now().as_second(),
+        fx.cfg.liveness.limit_wait.as_secs() as i64,
+    )
+}
+
+fn go_limit() -> serde_json::Value {
+    serde_json::json!({"type": "provider.go-limit", "message": "OpenCode Go weekly usage limit reached. Switch to a free model."})
+}
+
+fn quota_exceeded() -> serde_json::Value {
+    serde_json::json!({"type": "provider.quota", "message": "QuotaExceeded: monthly token quota exhausted", "status": 403})
+}
+
+#[tokio::test]
+async fn an_opencode_used_up_error_limits_the_account_for_limit_wait() {
+    for error in [go_limit(), quota_exceeded()] {
+        let (until, now, wait) = limit_after_failed(error, None).await;
+        assert_eq!(until, Some(now + wait));
+    }
+}
+
+#[tokio::test]
+async fn an_opencode_used_up_error_takes_the_reset_of_the_full_window() {
+    let reset = T0.parse::<jiff::Timestamp>().unwrap().as_second() + 3 * 86_400;
+    for error in [go_limit(), quota_exceeded()] {
+        let (until, _, _) = limit_after_failed(error, Some(reset)).await;
+        assert_eq!(until, Some(reset));
+    }
+}
+
+#[tokio::test]
+async fn an_opencode_billing_error_without_a_used_up_limit_limits_nothing() {
+    for message in ["Model unavailable", "Insufficient balance"] {
+        let error = serde_json::json!({"type": "provider.quota", "message": message});
+        let (until, _, _) = limit_after_failed(error, None).await;
+        assert_eq!(until, None, "{message}");
+    }
 }

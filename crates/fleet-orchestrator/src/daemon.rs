@@ -367,6 +367,7 @@ mod hook_link_tests {
             tracker_opener: Default::default(),
             run_locks: Default::default(),
             cswap: Default::default(),
+            opencode: Default::default(),
             link: Default::default(),
         };
         assert!(ctx.link.set(link).is_ok());
@@ -2061,10 +2062,13 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
         tracker_opener: Default::default(),
         run_locks: Default::default(),
         cswap: Default::default(),
+        opencode: Default::default(),
         link: Default::default(),
     });
     let cswap = Arc::new(crate::cswap::CommandSource::new(clock.clone()));
     let _ = spawn_ctx.cswap.set(cswap.clone());
+    let opencode = Arc::new(crate::opencode::GoSource::new(clock.clone(), paths.clone()));
+    let _ = spawn_ctx.opencode.set(opencode.clone());
     crate::power::set_power_ttl(global.power.cache_ttl);
     let sched = Arc::new(Sched {
         store: store.clone(),
@@ -2205,6 +2209,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
     // idle until the global config has a cswap account; added accounts are seen without a restart
     let cswap_task = {
         let (paths, global, mut stop) = (paths.clone(), global.clone(), stop_rx.clone());
+        let opencode = opencode.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(5));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2215,6 +2220,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<i32> {
                         let cfg = config::load(&paths, None, &toml::Table::new())
                             .map_or_else(|_| global.clone(), |(c, _)| c);
                         cswap.poll(&cfg).await;
+                        opencode.poll(&cfg).await;
                     }
                 }
             }

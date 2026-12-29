@@ -13,6 +13,7 @@ config_dir = "~/.claude-accounts/a"  # claude only; unset means the default logi
 priority = 1                         # lower goes first, default 100
 projects = []                        # empty: all projects
 budget_daily = 2000000               # input + output tokens per local day
+reserve = 15                         # percent of a long window kept back for interactive work
 
 [accounts.work]
 runtime = "opencode"
@@ -20,7 +21,7 @@ integration = "anthropic"
 credential = "work"
 ```
 
-Names match `^[a-z0-9][a-z0-9_-]*$`. Two Claude accounts may not share a home. An opencode account needs both `integration` and `credential` (the credential id or label).
+Names match `^[a-z0-9][a-z0-9_-]*$`. Two Claude accounts may not share a home. An opencode account needs both `integration` and `credential` (the credential id or label). `reserve` (default `0`) stops new workers landing on the account once a long usage window has that percent or less left; a requested account and a pinned one ignore it (both are your explicit choice), and values outside `0..100` are rejected.
 
 ## Login
 
@@ -57,7 +58,7 @@ fleet stats --by account
 
 ## Selection order
 
-If the run asked for an account (`spawn --account` or a switch) that account is used, or the run waits for it. Otherwise fleet takes, in order: the project pin, the global pin, `priority`, the lower 5h usage, the name. It skips accounts that are limited, over `budget_daily`, paused or not allowed for the project. When none is left the run is held with `waiting: all <runtime> accounts limited until HH:MM` (or `over budget_daily`, `paused`, or `no <runtime> account allows project P`).
+If the run asked for an account (`spawn --account` or a switch) that account is used, or the run waits for it. Otherwise fleet takes, in order: the project pin, the global pin, `priority`, then the account whose quota is most at risk of being lost — the highest remaining-percent-per-hour across the long windows (weekly and monthly for opencode, the seven-day window for cswap) — with ties broken by the lower 5 h usage and then the name. An account with no usable reading stays eligible but ranks last. It skips accounts that are limited, over `budget_daily`, paused, not allowed for the project, or (for a non-pinned account) past its `reserve`. When none is left the run is held with `waiting: all <runtime> accounts limited until HH:MM` (or `over budget_daily`, `paused`, `at their reserve`, or `no <runtime> account allows project P`).
 
 ## Windows
 
@@ -100,7 +101,7 @@ cswap = "1"           # a cswap account number or email; excludes config_dir
 
 [cswap]
 bin = "cswap"         # default
-threshold = 90        # percent of the seven-day limit at which an account is skipped
+threshold = 90        # percent used at which an account is skipped: cswap's seven-day and five-hour windows, every opencode window
 ```
 
 ```sh
@@ -114,11 +115,15 @@ fleet account add work --runtime claude --cswap me@example.com   # or one by han
 
 fleet only ever runs `cswap run <account> -- <claude args>` and `cswap list --json`; it never switches, logs in or changes settings, so the default login is never moved by fleet. `cswap run` on the currently active default account runs plain claude, so a manual `cswap switch` can move those workers. To keep work and personal use apart, give each account a `projects` allow list. Machines without cswap, and opencode, keep using `config_dir` and opencode accounts as before.
 
-**Picking by usage.** `fleetd` reads `cswap list --json` every minute. After the pins and `priority`, fleet takes the account on pace to last its seven-day window with the most headroom. An account at or over `threshold` is limited until its reset. One that is not on pace (`willLastToReset = false`) is only ranked last within its priority. When cswap has no current usage for an account (`token_expired` while a session is live, a failed fetch), its last good reading counts until that window resets. With no reading at all the account stays eligible but is ranked last, and `ls` shows `cswap usage unknown (<status>)`. A dead login (`relogin_required`, `no_credentials`) is never picked until `cswap login <account>`. All cswap accounts sit out when cswap cannot be read. A slow `cswap list` is never killed (that could log an account out): fleet keeps the last reading and takes the result when it arrives. `fleet account ls` shows each one's usage and reset, `fleet stats --by account` the percentage used, and `fleet doctor` whether `cswap list --json` answers and which profiles lack the fleet plugin. For a broken login, run `cswap login <account>`.
+**Picking by usage.** `fleetd` reads `cswap list --json` every minute. After the pins and `priority`, fleet takes the account whose seven-day quota is most at risk of being lost (remaining percent against the hours to its reset), with the lower 5 h usage and the name as tie-breakers. An account whose seven-day or five-hour window is at or over `threshold` is limited until that window's reset (the latest when both are; an hour when cswap gives no reset). A five-hour window past its reset, or not reported, limits nothing, and it does not enter the ranking. When cswap has no current usage for an account (`token_expired` while a session is live, a failed fetch), its last good reading counts until that window resets. With no reading at all the account stays eligible but is ranked last, and `ls` shows `cswap usage unknown (<status>)`. A dead login (`relogin_required`, `no_credentials`) is never picked until `cswap login <account>`. All cswap accounts sit out when cswap cannot be read. A slow `cswap list` is never killed (that could log an account out): fleet keeps the last reading and takes the result when it arrives. `fleet account ls` shows each one's seven-day usage and reset, plus the five-hour window when cswap reports it, `fleet stats --by account` the percentage used, and `fleet doctor` whether `cswap list --json` answers and which profiles lack the fleet plugin. For a broken login, run `cswap login <account>`.
 
 ## opencode accounts
 
 At launch fleet runs `opencode auth switch --standalone <integration> <credential>` in the run's isolated data dir (bounded by `opencode.seed_timeout`). If it fails, the launch fails. A switch that runs out of that time is tried again instead: the run is queued with the relaunch backoff, and after `liveness.relaunch_max` timeouts in a row it fails. After a timeout a forced launch returns to the queue as a normal run with `force not kept` in its waiting reason; a plain `fleet relaunch` tries at once. On a hub, a run placed on a worker host fails at the first timeout. At most two launches run this step at the same time.
+
+For an account on the `opencode` integration (OpenCode Go), `fleetd` also polls `GET https://opencode.ai/inference/go/v1/usage` with the account's bearer token, at the cswap interval, in the background and never on the launch path. Each account has its own one minute interval. The token is read from the owner's opencode db (read-only, never rotated) and goes only to that host, with no redirects, and is never logged. The response has `rolling` (5 h), `weekly` and `monthly` windows, each with a `status`, `percent` and `resetsAt`.
+
+A window (5 h, weekly or monthly) at or over `[cswap] threshold` (default 90, the same setting cswap accounts use), or reported `rate-limited`, limits the account until that window's reset (the latest when several do), and `account ls` shows `limited until HH:MM`; the run is held or fails over. Selection otherwise ranks accounts by the quota at risk of being lost across the long windows, the way cswap accounts are. Each window reads as unknown once its own reset passes, for the limit, `reserve`, the ranking and `ls`. With no usable reading the account stays eligible and ranks last, and `ls` shows `opencode usage unknown: <reason>`. On an expired token or a 401/403 the last good reading counts until its windows reset, then reads as unknown. The token of a login opencode is not using may expire; fleet does not refresh it, and its usage then reads unknown until opencode uses that login again. An opencode error that says the limit is used up (the `provider.go-limit` "usage limit reached" error, or `QuotaExceeded`) marks the account limited until the reset of the full window in the last usage reading, else for `limit_wait`; other quota errors (an unavailable model, insufficient balance) do not. A full window with no reset time limits the account for an hour. `fleet account ls` shows the percent and reset of each window in an `OPENCODE` column for both text and `--json`.
 
 ## Not included
 

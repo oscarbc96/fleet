@@ -1012,6 +1012,9 @@ pub struct AccountCfg {
     pub projects: Vec<String>,
     /// Tokens per local day; `None` is no cap.
     pub budget_daily: Option<u64>,
+    /// Percent of a long usage window to keep back for interactive work: new workers are not
+    /// picked onto the account once a long window has this much or less left. `0` is off.
+    pub reserve: f64,
 }
 
 impl Default for AccountCfg {
@@ -1025,6 +1028,7 @@ impl Default for AccountCfg {
             priority: 100,
             projects: Vec::new(),
             budget_daily: None,
+            reserve: 0.0,
         }
     }
 }
@@ -1442,6 +1446,11 @@ pub fn validate_m5b(cfg: &Config, paths: &Paths) -> Result<()> {
         if !valid_account_name(name) {
             return bad(format!(
                 "accounts.{name}: a name must match ^[a-z0-9][a-z0-9_-]*$"
+            ));
+        }
+        if !(0.0..=100.0).contains(&a.reserve) {
+            return bad(format!(
+                "accounts.{name}: reserve must be between 0 and 100"
             ));
         }
         let set = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.is_empty());
