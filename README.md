@@ -31,6 +31,18 @@ Queued runs start by explicit priority, then reviews (a review run, or a run wit
 
 When queued work waits only for memory, fleet parks an idle worker in review: its process ends, its session is kept, and `fleet say`, a red check or `fleet relaunch` resumes it. `fleet ls` shows it as `parked`. Turn it off with `park_idle_review = false` under `[capacity]`. See [docs/parking.md](docs/parking.md).
 
+### Upgrading to 0.6.9
+
+- From 0.6.8: no database migration and no config change. From an older version, read the notes below first.
+- Run `claude plugin update fleet@fleet`: the manager skill changed for the new `relaunch` answers. Restart a running manager for it to read it.
+- `fleet relaunch` of a run that holds no slot now waits in the queue for a worker slot; `--force` starts it now. `spawn --force`, ignored until now, starts over the limit. A run that only a worker host may take goes first in the queue instead.
+- A `fleet relaunch` that takes over about 20 s answers `launching` and goes on in fleetd; a failure then shows on the run.
+- An opencode account switch that times out is tried again, up to `liveness.relaunch_max` times in a row, and a forced launch goes back to the queue as a normal run. A run placed on a worker host still fails at once.
+- Every opencode launch now takes your current logins, so a relaunch after a login change works, and `fleet doctor` warns about a stale seed.
+- `fleet say` now reaches a `blocked` or `review` Claude worker that rests with a shell or monitor still running.
+- `fleet doctor` now says when the CLI is older than fleetd, and new manager tabs get `$FLEET_BIN`.
+- The `(retry)`, `(network)` or `(error)` of an opencode tab label is no longer wiped by opencode's own report to Rex.
+
 ### Upgrading to 0.6.8
 
 - From 0.6.7: no database migration and no config change. From an older version, read the notes below first.
